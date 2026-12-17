@@ -1,7 +1,7 @@
-param([Parameter(Mandatory)][string]$Stage,[Parameter(Mandatory)][version]$Version)
+param([Parameter(Mandatory)][string]$Stage,[Parameter(Mandatory)][version]$Version,[string]$Revision="")
 $ErrorActionPreference='Stop'
 $src = $PSScriptRoot
-$buildId = (git -C $src rev-parse HEAD)
+$buildId = if ($Revision) { $Revision } else { git -C $src rev-parse HEAD }
 if ($buildId -notmatch '^[0-9a-f]{40}$') {throw 'Expected a Git revision'}
 $versionFile = Join-Path (Split-Path -Parent $Stage) 'Version.cs'
 [IO.File]::WriteAllText($versionFile,("[assembly:System.Reflection.AssemblyVersion("""+$Version.ToString(3)+".0"")] static class Build {internal const string Source="""+$buildId+""";}"))

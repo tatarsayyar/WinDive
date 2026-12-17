@@ -143,7 +143,7 @@ class Updates {
             }finally{if(File.Exists(tmp))File.Delete(tmp);}
         }
         update.Installer=file;
-        update.Message="WinDive "+update.version+" готов к установке. Нажмите «Установить».";
+        update.Message="WinDive "+update.version+" готов к установке.";
         return update;
     }
     // Used by the offline release verifier. Neither downloads nor stages a package.
@@ -173,7 +173,7 @@ class Updates {
             CheckReceipt();
             if(version<=Version.Parse(VersionText) || Hash(file)!=digest)throw new InvalidDataException();
             Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"msiexec.exe"),
-                "/i \""+Installer+"\" /passive /norestart"){UseShellExecute=true});
+                "/i \""+Installer+"\" /passive /norestart MSIRESTARTMANAGERCONTROL=Disable"){UseShellExecute=true,Verb="runas"});
         }
     }
 }

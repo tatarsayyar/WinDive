@@ -61,6 +61,7 @@ internal sealed class Freefall {
     IntPtr trayIconHandle=IntPtr.Zero;
     HwndSource hwndSource;
     Updates pendingUpdate;
+    bool autoUpdate,sessionEnding;
 
     int mode,vendor,steps,micDevice=-1;
     bool checking,closing,office,interrupted,sheet,isLight,isPinned,loadingPrefs;
@@ -603,10 +604,23 @@ internal sealed class Freefall {
         Btn("RefreshMic").Click+=(s,e)=>{RefreshMics(true);Status("Список микрофонов обновлён");};
         Btn("Save").Click+=(s,e)=>Save();
         Btn("Back").Click+=(s,e)=>Prefs(false);
+        var policy=Path.Combine(Home,"auto-update.txt");
+        autoUpdate=Read(policy,"1")=="1";
+        Check("AutoUpdate").IsChecked=autoUpdate;
+        Check("AutoUpdate").Click+=(s,e)=>{
+            bool enabled=Check("AutoUpdate").IsChecked==true;
+            try{
+                Write(policy,Utf.GetBytes(enabled?"1":"0"));
+                autoUpdate=enabled;
+            }catch(Exception){
+                Check("AutoUpdate").IsChecked=autoUpdate;
+                Status("Не удалось сохранить настройку обновлений.",true);
+            }
+        };
         Btn("Check").Click+=async(s,e)=>await UpdatesCheck(false);
         Btn("InstallUpdate").Click+=(s,e)=>{
             if(pendingUpdate!=null&&pendingUpdate.Installer!=null&&active==null){
-                try{pendingUpdate.Install();win.Close();}
+                try{pendingUpdate.Install();pendingUpdate=null;autoUpdate=false;win.Close();}
                 catch(Exception){Status("Не удалось запустить установщик обновления.",true);}
             }
         };
@@ -764,7 +778,7 @@ internal sealed class Freefall {
             bool hasInstaller=u.Installer!=null;
             Show("InstallUpdate",hasInstaller);
             // Never close the app unexpectedly during startup; notify cleanly instead.
-            if(hasInstaller)Status("Доступно обновление WinDive — откройте Настройки для установки.");
+            if(hasInstaller)Status(autoUpdate?"WinDive обновится при выходе.":"Обновление доступно в настройках.");
         }catch(Exception){
             if(!automatic)Txt("UpdateInfo").Text="Не удалось проверить обновления. Повторите позже.";
         }finally{checking=false;Btn("Check").IsEnabled=true;}
@@ -1146,7 +1160,16 @@ internal sealed class Freefall {
         bool first;
         using(var mutex=new Mutex(true,@"Local\Freefall.OpenAI.Desktop",out first)){
             if(!first){MessageBox.Show("WinDive уже открыт. Выберите его на панели задач или нажмите Ctrl+Shift+Space.");return;}
-            var app=new Application();var window=new Window();new Freefall(window);app.Run(window);
+            var app=new Application();var window=new Window();var desktop=new Freefall(window);
+            app.SessionEnding+=(s,e)=>desktop.sessionEnding=true;
+            app.Run(window);
+            // Normal exit only, after the Live worker, audio and tray have shut down.
+            var update=desktop.pendingUpdate;
+            if(desktop.closing&&!desktop.sessionEnding&&desktop.active==null&&desktop.autoUpdate&&
+                update!=null&&update.Installer!=null){
+                try{update.Install();}
+                catch(Exception){/* Keep the verified download for the next launch. */}
+            }
         }
     }
 }

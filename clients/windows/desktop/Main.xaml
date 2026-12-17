@@ -627,8 +627,12 @@
       <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource BorderHair}" Margin="0,8,0,0" Padding="0,8,0,0">
        <Grid>
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <TextBlock x:Name="UpdateInfo" Style="{StaticResource Small}" VerticalAlignment="Center" Margin="0,0,12,0"
-                   Text="Обновления проверяются без закрытия окна."/>
+        <StackPanel>
+         <CheckBox x:Name="AutoUpdate" Content="Обновлять при выходе" IsChecked="True" FontSize="12"
+                   Foreground="{DynamicResource InkPrimary}" Margin="0,0,0,4"/>
+         <TextBlock x:Name="UpdateInfo" TextWrapping="Wrap" Style="{StaticResource Small}" VerticalAlignment="Center" Margin="0,0,12,0"
+                   Text="Проверка при запуске"/>
+        </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
          <Button x:Name="InstallUpdate" Style="{StaticResource AccentBtn}" Content="Установить" Visibility="Collapsed" Padding="12,5" FontSize="12" Margin="0,0,6,0"/>
          <Button x:Name="Check" Content="Проверить обновления" Padding="11,5" FontSize="12"/>
