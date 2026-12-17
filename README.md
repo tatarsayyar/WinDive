@@ -1,5 +1,7 @@
 # WinDive
 
+**Поддерживается только русский язык. Интерфейс и голосовые команды — на русском.**
+
 Голосовое управление компьютером в реальном времени для Windows x64. Переключайте окна, диктуйте и исправляйте текст. WinDive работает с открытыми приложениями без ручного добавления в список.
 
 [Скачать установщик 0.7.0](https://github.com/tatarsayyar/WinDive/releases/download/v0.7.0/WinDive-0.7.0-x64.msi) · [Все выпуски](https://github.com/tatarsayyar/WinDive/releases) · [Руководство](clients/windows/desktop/README.ru.md)
@@ -28,4 +30,4 @@
 
 WinDive — независимая адаптация [Freefall](https://github.com/walidboulanouar/freefall) для Windows. Проект не связан с Microsoft, Sportlicht или командой Freefall и не выпускается от их имени. Copyright (c) 2026 Freefall contributors. [MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY.md) · [Сборка и проверка](clients/windows/desktop/RELEASE.md).
 
-WinDive is an independent Windows adaptation of Freefall. Download the x64 MSI from Releases. Live needs a supported provider API key and microphone access. The application UI is in Russian. Review data sharing before enabling Live.
+WinDive is an independent Windows adaptation of Freefall. Download the x64 MSI from Releases. Live needs a supported provider API key and microphone access. Russian only for both the interface and voice commands. Review data sharing before enabling Live.

@@ -269,6 +269,10 @@ $Body = $LicenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -r
 
 & (Join-Path $Here 'stage-speech.ps1') -Stage $Stage -Cache (Join-Path $Out 'speech-cache')
 & (Join-Path $Here "..\desktop\build.ps1") -Stage $Stage -Version $Version
+# Cargo metadata covers the whole workspace. A clean CI worker will not
+# have cached crates belonging only to other packages in this target graph.
+cargo fetch --locked --manifest-path $Manifest --target $Target
+if ($LASTEXITCODE -ne 0) { throw "Could not fetch the locked Windows dependency graph" }
 & (Join-Path $Here 'third-party-notices.ps1') -Stage $Stage -HostPython $HostPython
 # Nothing in the package may name the checkout or the stage folder: fail the
 # build if any file does. The cargo home (the build user's profile) is checked

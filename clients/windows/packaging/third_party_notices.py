@@ -52,6 +52,9 @@ def command(*args):
 
 
 def find_runtime():
+    bundled = Path(__file__).resolve().parent / "runtime-licenses"
+    if all((bundled / file).is_file() for file in RUNTIME):
+        return bundled
     git = Path(shutil.which("git") or "git").resolve()
     for parent in git.parents:
         for folder in ("ucrt64", "mingw64"):
