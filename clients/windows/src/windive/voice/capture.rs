@@ -4,10 +4,7 @@
 use super::{AtomicBool, AtomicU64, FRAME, Ordering, RATE, mpsc, thread};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::AtomicU8,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows::{
@@ -37,7 +34,10 @@ impl ComGuard {
         } else if hr == RPC_E_CHANGED_MODE {
             Ok(Self(false))
         } else {
-            Err(format!("Не удалось инициализировать аудио COM (0x{:08x}).", hr.0 as u32))
+            Err(format!(
+                "Не удалось инициализировать аудио COM (0x{:08x}).",
+                hr.0 as u32
+            ))
         }
     }
 }
@@ -64,8 +64,9 @@ enum MixFormat {
 }
 
 struct Capture {
-    client: IAudioClient,
+    // Rust drops fields in declaration order. Release the service before its client.
     reader: IAudioCaptureClient,
+    client: IAudioClient,
     event: HANDLE,
     format: MixFormat,
     pending: VecDeque<i16>,
@@ -186,7 +187,7 @@ impl Capture {
                 .GetDefaultAudioEndpoint(eCapture, eCommunications)
                 .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
                 .map_err(|e| wasapi_err("endpoint", e))?;
-            let client: IAudioClient = device
+            let mut client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| wasapi_err("activate", e))?;
 
@@ -211,6 +212,11 @@ impl Capture {
             {
                 MixFormat::DirectPcm16Mono24k
             } else {
+                // A failed Initialize can leave the interface unusable for a retry.
+                drop(client);
+                client = device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| wasapi_err("reactivate", e))?;
                 let mix_ptr = client.GetMixFormat().map_err(|e| wasapi_err("mixfmt", e))?;
                 let parsed = parse_mix_format(mix_ptr);
                 let init_res = if parsed.is_some() {
@@ -262,10 +268,7 @@ impl Capture {
         // SAFETY: reader belongs exclusively to this Capture instance; every GetBuffer is paired with ReleaseBuffer.
         unsafe {
             loop {
-                let packet_len = self
-                    .reader
-                    .GetNextPacketSize()
-                    .map_err(|e| wasapi_err("packet", e))?;
+                let packet_len = self.reader.GetNextPacketSize().map_err(|e| wasapi_err("packet", e))?;
                 if packet_len == 0 {
                     break;
                 }
@@ -366,37 +369,9 @@ impl Drop for Capture {
     }
 }
 
-// A disconnected remote endpoint can briefly delay IAudioClient::Stop/Release.
-// Retire on a single dedicated MTA thread and keep CLOSING set until the old
-// WASAPI client is completely released so two AUDIO_INPUT channels can NEVER
-// exist simultaneously.
-static CLOSING: AtomicBool = AtomicBool::new(false);
-struct Lease(Option<Capture>);
-struct Retire(Option<Capture>);
-// SAFETY: Capture is created in the process MTA (or released inside MTA) and
-// exclusively owned by one thread at a time.
-unsafe impl Send for Retire {}
-impl Drop for Retire {
-    fn drop(&mut self) {
-        // Ensure the closer thread has an MTA apartment while releasing COM proxies.
-        let _com = ComGuard::enter_mta();
-        drop(self.0.take());
-        CLOSING.store(false, Ordering::Release);
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if self.0.is_none() {
-            return;
-        }
-        CLOSING.store(true, Ordering::Release);
-        let job = Retire(self.0.take());
-        // Spawn failure drops `job` synchronously and still clears CLOSING.
-        let _ = thread::Builder::new()
-            .name("WinDive-WASAPI-close".into())
-            .spawn(move || drop(job));
-    }
-}
+// The PCM worker that called GetService must also release the reader.
+// capture_loop drops its previous endpoint before opening a new one. The
+// UI and session watcher never own a COM object from the PCM worker.
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -518,9 +493,7 @@ impl Monitor {
         !self.managers.is_empty()
     }
     fn busy(&mut self) -> Option<bool> {
-        let stale = self
-            .managers_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        let stale = self.managers_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if (self.managers.is_empty() || stale) && !self.refresh_managers() {
             return None;
         }
@@ -654,8 +627,9 @@ pub(super) fn run(
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let watch_state = Arc::new(AtomicU8::new(WATCH_UNKNOWN));
-    let watch_seq = Arc::new(AtomicU64::new(0));
+    // Publish the sequence and observation together. A single idle observation
+    // must not count twice when releasing the microphone after Type.
+    let watch_sample = Arc::new(AtomicU64::new(u64::from(WATCH_UNKNOWN)));
     let watch_fast = Arc::new(AtomicBool::new(false));
     let watch_done = Arc::new(AtomicBool::new(false));
     let remote = session_rdp();
@@ -663,16 +637,13 @@ pub(super) fn run(
     // Run COM audio-session monitoring off the PCM capture thread so AudioSrv
     // latency can never starve WASAPI reads or stall RDP AUDIO_INPUT.
     thread::scope(|scope| {
-        let w_state = watch_state.clone();
-        let w_seq = watch_seq.clone();
+        let w_sample = watch_sample.clone();
         let w_fast = watch_fast.clone();
         let w_done = watch_done.clone();
         let watcher = scope.spawn(move || {
             let mut monitor = Monitor::new(started);
-            while !stop.load(Ordering::Acquire)
-                && !quit.load(Ordering::Acquire)
-                && !w_done.load(Ordering::Acquire)
-            {
+            let mut sequence = 0u64;
+            while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
                 if monitor.is_none() {
                     monitor = Monitor::new(started);
                 }
@@ -682,8 +653,8 @@ pub(super) fn run(
                     Some(true) => WATCH_BUSY,
                     None => WATCH_UNKNOWN,
                 };
-                w_state.store(code, Ordering::Release);
-                w_seq.fetch_add(1, Ordering::Release);
+                sequence = sequence.wrapping_add(4);
+                w_sample.store(sequence | u64::from(code), Ordering::Release);
                 let cadence = if w_fast.load(Ordering::Acquire) { 75 } else { 200 };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
                 while Instant::now() < deadline
@@ -716,15 +687,16 @@ pub(super) fn run(
             |now| {
                 // A redirected device can keep returning silence after an RDP
                 // disconnect. Release it and acquire a fresh one only on return.
-                if CLOSING.load(Ordering::Acquire) || connection.suspended(now, session_active) {
+                if connection.suspended(now, session_active) {
                     watch_fast.store(true, Ordering::Release);
                     return true;
                 }
                 let chord_down = chord();
-                let seq = watch_seq.load(Ordering::Acquire);
+                let sample = watch_sample.load(Ordering::Acquire);
+                let seq = sample & !3;
                 if seq != last_seq {
                     last_seq = seq;
-                    let obs = match watch_state.load(Ordering::Acquire) {
+                    let obs = match (sample & 3) as u8 {
                         WATCH_IDLE => Some(false),
                         WATCH_BUSY => Some(true),
                         _ => None,
@@ -735,8 +707,8 @@ pub(super) fn run(
                 watch_fast.store(paused, Ordering::Release);
                 paused
             },
-            || Capture::open().map(|capture| Lease(Some(capture))),
-            |lease| lease.0.as_mut().unwrap().next(),
+            Capture::open,
+            Capture::next,
         );
         drop(_end_watch);
         let _ = watcher.join();
@@ -1363,11 +1335,6 @@ mod device_test {
             }
             drop(guard);
             reader.join().unwrap().unwrap();
-            let t = Instant::now();
-            while CLOSING.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(3) {
-                thread::sleep(Duration::from_millis(5))
-            }
-            assert!(!CLOSING.load(Ordering::Acquire));
         })
     }
 }

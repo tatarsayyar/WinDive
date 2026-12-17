@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::OnceLock,
 };
 use windows::{
@@ -21,7 +21,47 @@ type Map = BTreeMap<String, String>;
 
 fn is_valid_exe(path: &Path) -> bool {
     let Some(value) = path.to_str() else { return false };
-    path.is_absolute() && value.to_lowercase().ends_with(".exe") && !value.starts_with(r"\\") && path.is_file()
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && value.to_lowercase().ends_with(".exe")
+        && path.is_file()
+}
+
+// SLGP_RAWPATH can return e.g. %windir%\system32\charmap.exe. Expand only a
+// known leading directory, never a command line, arbitrary variable or UNC path.
+fn shortcut_target(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let raw = if let Some(quoted) = raw.strip_prefix('"') {
+        quoted.strip_suffix('"')?
+    } else {
+        raw
+    };
+    if raw.contains('"') {
+        return None;
+    }
+    let Some(input) = raw.strip_prefix('%') else {
+        return Some(PathBuf::from(raw));
+    };
+    let (name, tail) = input.split_once('%')?;
+    let key = match name.to_ascii_lowercase().as_str() {
+        "windir" | "systemroot" => "SystemRoot",
+        "programfiles" => "ProgramFiles",
+        "programfiles(x86)" => "ProgramFiles(x86)",
+        "programw6432" => "ProgramW6432",
+        "localappdata" => "LOCALAPPDATA",
+        "appdata" => "APPDATA",
+        "programdata" => "ProgramData",
+        "userprofile" => "USERPROFILE",
+        _ => return None,
+    };
+    let tail = tail.strip_prefix(['\\', '/'])?;
+    if tail.is_empty()
+        || tail.contains(['%', ':'])
+        || !Path::new(tail).components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(PathBuf::from(std::env::var_os(key)?).join(tail))
 }
 
 fn add(map: &mut Map, path: &Path, label: Option<String>) {
@@ -105,10 +145,7 @@ fn detect_default_browser(apps: &Map) -> Option<String> {
     ) && !prog_id.is_empty()
     {
         for (hive, subkey) in [
-            (
-                HKEY_CLASSES_ROOT,
-                format!(r"{prog_id}\shell\open\command"),
-            ),
+            (HKEY_CLASSES_ROOT, format!(r"{prog_id}\shell\open\command")),
             (
                 HKEY_LOCAL_MACHINE,
                 format!(r"SOFTWARE\Classes\{prog_id}\shell\open\command"),
@@ -212,15 +249,21 @@ fn menu(map: &mut Map, dir: &Path, depth: u8) {
                 continue;
             }
             let mut data = [0u16; 2048];
-            if link.GetPath(&mut data, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_err() {
+            if link
+                .GetPath(&mut data, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                .is_err()
+            {
                 continue;
             }
-            let target = String::from_utf16_lossy(&data[..data.iter().position(|&c| c == 0).unwrap_or(data.len())]);
-            add(
-                map,
-                Path::new(&target),
-                path.file_stem().map(|s| s.to_string_lossy().into_owned()),
-            );
+            let Some(end) = data.iter().position(|&c| c == 0) else {
+                continue;
+            };
+            let Ok(raw) = String::from_utf16(&data[..end]) else {
+                continue;
+            };
+            if let Some(target) = shortcut_target(&raw) {
+                add(map, &target, path.file_stem().map(|s| s.to_string_lossy().into_owned()));
+            }
         }
     }
 }
@@ -283,6 +326,8 @@ pub fn init() {
             ("эдж", "msedge"),
             ("ворд", "winword"),
             ("эксель", "excel"),
+            ("таблица символов", "charmap"),
+            ("таблицу символов", "charmap"),
             ("телеграм", "telegram"),
         ] {
             if let Some(path) = apps.get(stem).cloned() {
@@ -297,6 +342,60 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_expands_standard_roots_only() {
+        let expected = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"system32\charmap.exe");
+        for raw in [
+            r"%windir%\system32\charmap.exe",
+            r#""%SYSTEMROOT%\system32\charmap.exe""#,
+        ] {
+            assert_eq!(shortcut_target(raw).unwrap(), expected);
+        }
+        for raw in [
+            r"%PATH%\app.exe",
+            r"%windir%\\server\share\app.exe",
+            r"%windir%\..\app.exe",
+            r"%windir%\D:\app.exe",
+            r"%windir%\%UNKNOWN%\app.exe",
+            r#""%windir%\system32\charmap.exe" /arg"#,
+        ] {
+            assert!(shortcut_target(raw).is_none(), "{raw}");
+        }
+        assert!(!is_valid_exe(Path::new("//server/share/app.exe")));
+    }
+
+    #[test]
+    fn character_map_shortcut_resolves_without_launching() {
+        let root = PathBuf::from(std::env::var_os("ProgramData").unwrap())
+            .join(r"Microsoft\Windows\Start Menu\Programs\Accessories\System Tools");
+        if !root.join("Character Map.lnk").is_file() {
+            return; // Optional Windows accessory, absent on some runners.
+        }
+        let mut apps = Map::new();
+        // SAFETY: initialize this test thread for ShellLink and balance the successful call.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        menu(&mut apps, &root, 1);
+        unsafe { CoUninitialize() };
+        let path = &apps["character map"];
+        assert!(path.to_ascii_lowercase().ends_with(r"\system32\charmap.exe"));
+        assert_eq!(apps["charmap"], *path);
+    }
+
+    #[test]
+    fn matching_targets_coalesce_and_distinct_targets_stay_ambiguous() {
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut apps = Map::new();
+        let first = root.join(r"System32\notepad.exe");
+        let second = root.join("explorer.exe");
+        for file in [&first, &first] {
+            add(&mut apps, file, Some("Test".into()));
+        }
+        assert!(!apps["test"].is_empty());
+        add(&mut apps, &second, Some("TEST".into()));
+        add(&mut apps, &first, Some("test".into()));
+        assert!(apps["test"].is_empty());
+    }
+
     #[test]
     fn extracts_quoted_and_unquoted_browser_commands() {
         let notepad = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\notepad.exe");

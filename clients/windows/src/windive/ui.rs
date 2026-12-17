@@ -36,6 +36,7 @@ const CHOOSE: i32 = 117;
 const LOGIN: i32 = 118;
 const THEME_BTN: i32 = 119;
 const LIVE: i32 = 101;
+const LOCAL_LIVE: i32 = 120;
 const RUN: i32 = 102;
 const TASK: i32 = 103;
 const ENDPOINT: i32 = 104;
@@ -61,9 +62,10 @@ type Area = [i32; 4];
 const CONTROLS: &[(i32, &str, Area)] = &[
     (THEME_BTN, "◐", [379, 19, 44, 38]),
     (TAB, "Настройки", [431, 19, 135, 38]),
-    (LIVE, "Начать Live", [32, 153, 534, 58]),
+    (LIVE, "Начать Live", [32, 153, 302, 58]),
     (TASK, "", [32, 295, 388, 46]),
     (RUN, "Выполнить", [432, 295, 134, 46]),
+    (LOCAL_LIVE, "Live без облака", [346, 153, 220, 58]),
     (API, "API-ключи", [32, 82, 256, 40]),
     (PLAN, "Подписка ChatGPT", [300, 82, 266, 40]),
     (CHOOSE, "Провайдер и ключ   ▾", [32, 136, 534, 36]),
@@ -198,9 +200,10 @@ fn visible(id: i32, settings: bool) -> bool {
     id == TAB
         || id == THEME_BTN
         || if !settings {
-            matches!(id, LIVE | TASK | RUN)
+            matches!(id, LIVE | TASK | RUN | LOCAL_LIVE)
         } else {
             match id {
+                LOCAL_LIVE => false,
                 LOGIN => CODEX.get(),
                 ENDPOINT | MODEL | KEY | CHOOSE => !CODEX.get(),
                 _ => id >= ENDPOINT && id != THEME_BTN,
@@ -397,7 +400,7 @@ fn paint(hwnd: HWND) {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
         }
         line([80, 14, 153, 44], "windive", 3, p.ink);
-        line([212, 20, 160, 36], "1.0.1   /   Русский", 0, p.muted);
+        line([212, 20, 160, 36], "1.0.3   /   Русский", 0, p.muted);
         rounded(dc, rect([32, 68, 534, 1]), 0, p.edge);
         let prefs = PREFS.get();
         for &(id, _, [x, y, w, h]) in CONTROLS {
@@ -785,6 +788,9 @@ fn shortcut(hwnd: HWND, backup: bool) -> bool {
 }
 
 fn start(hwnd: HWND, next: Mode, task: String) {
+    start_session(hwnd, next, task, false)
+}
+fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     if MODE.get() != Mode::Idle {
         return;
     }
@@ -857,7 +863,7 @@ fn start(hwnd: HWND, next: Mode, task: String) {
     if thread::Builder::new()
         .name("WinDive".into())
         .spawn(move || {
-            let result = work(cfg, task, stop, |value| {
+            let result = work(cfg, task, stop, local_only, |value| {
                 let _ = tx.send(Event::Status(value));
             });
             let _ = tx.send(Event::Finished(result));
@@ -996,6 +1002,7 @@ fn command(hwnd: HWND, id: i32) {
         }
         LOGIN => start(hwnd, Mode::Login, "::login".into()),
         LIVE => start(hwnd, Mode::Live, String::new()),
+        LOCAL_LIVE => start_session(hwnd, Mode::Live, String::new(), true),
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
             if task.is_empty() || task.starts_with("::") {
@@ -1294,6 +1301,7 @@ mod tests {
             assert_eq!(visible(KEY, true), !codex);
         }
         assert!(!visible(KEY, false) && visible(KEY, true));
+        assert!(visible(LOCAL_LIVE, false) && !visible(LOCAL_LIVE, true));
         assert!(visible(LIVE, false) && !visible(LIVE, true));
     }
     #[test]

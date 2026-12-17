@@ -29,7 +29,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.1";
+const VERSION: &str = "1.0.3";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -110,7 +110,14 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                         paused = false;
                     }
                     println!("live ready t={}", began.elapsed().as_millis());
-                    emit("Live · слушаю".into())
+                    emit(
+                        if engine.local_only {
+                            "Live без облака · слушаю"
+                        } else {
+                            "Live · слушаю"
+                        }
+                        .into(),
+                    )
                 }
                 Ok(Event::Paused) => {
                     paused = true;
@@ -242,7 +249,13 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
         outcome
     })
 }
-pub fn work(cfg: Settings, task: String, stop: Arc<AtomicBool>, mut emit: impl FnMut(String)) -> Result<(), String> {
+pub fn work(
+    cfg: Settings,
+    task: String,
+    stop: Arc<AtomicBool>,
+    local_only: bool,
+    mut emit: impl FnMut(String),
+) -> Result<(), String> {
     let _com = Apartment::new()?;
     if task == "Проверить речь в Блокноте и Калькуляторе" {
         return livecheck::fixtures(cfg, stop, &mut emit);
@@ -263,6 +276,7 @@ pub fn work(cfg: Settings, task: String, stop: Arc<AtomicBool>, mut emit: impl F
     }
     let mut engine = drive::Drive::new(stop.clone())?;
     if task.trim().is_empty() {
+        engine.local_only = local_only;
         live(engine, &cfg, &mut emit)
     } else {
         let start = Instant::now();

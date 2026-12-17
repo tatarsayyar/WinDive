@@ -518,6 +518,7 @@ pub struct Drive {
     pub sequence: Arc<AtomicU64>,
     pub current: u64,
     pub verified_note: bool,
+    pub local_only: bool,
     remote: bool,
     input: WinInput,
     monitor: Monitor,
@@ -537,6 +538,7 @@ impl Drive {
             sequence: Arc::new(AtomicU64::new(0)),
             current: 0,
             verified_note: false,
+            local_only: false,
             remote: false,
             input: WinInput::default(),
             monitor: Monitor::start()?,
@@ -680,6 +682,11 @@ impl Drive {
         }
         if steps.is_none() && Self::active_calculator() {
             steps = arithmetic(&task.trim().to_lowercase())
+        }
+        // Reject before minimizing or constructing a screen capture. This session
+        // cannot invoke either the saved API provider or the Codex subscription.
+        if steps.is_none() && self.local_only {
+            return Err("Локальная команда не распознана. Повторите или уточните.".into());
         }
         // Never send local blind hotkeys or typing into WinDive's own controls.
         // For cloud Computer Use tasks (`steps.is_none()`), minimize WinDive so
