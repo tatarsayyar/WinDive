@@ -1,0 +1,44 @@
+name: Verify published WinDive
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published tag to verify
+        required: true
+        default: v0.7.0
+permissions:
+  contents: read
+jobs:
+  msi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the actual published assets before installation
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid tag' }
+          $version=$env:TAG.Substring(1)
+          $msi="WinDive-$version-x64.msi"
+          gh release download $env:TAG --repo "$env:GITHUB_REPOSITORY" -p $msi -p WinDive-Windows.json
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          ./clients/windows/desktop/check-feed.ps1 -OutputDirectory . -Version $version
+          python scripts/ci/check_msi.py tables $msi
+          if ($LASTEXITCODE) { throw 'Invalid package' }
+      - name: Check deployment on a fresh machine
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem -Filter 'WinDive-*-x64.msi').FullName
+          ./clients/windows/packaging/check-msi.ps1 -Msi $msi
+          ./clients/windows/desktop/soak-handoff.ps1 -Seconds 90

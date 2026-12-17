@@ -1,0 +1,29 @@
+name: Review Freefall updates
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "31 6 * * 1"
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare upstream without executing or merging its code
+        shell: bash
+        run: |
+          set -eu
+          old=$(cat clients/windows/desktop/freefall-reviewed.txt)
+          url=https://github.com/walidboulanouar/freefall
+          new=$(git ls-remote "$url.git" refs/heads/main | cut -f1)
+          [[ "$old" =~ ^[0-9a-f]{40}$ && "$new" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$old" != "$new" ]]; then
+            echo "::warning::Review $url/compare/$old...$new"
+            echo "[Review new Freefall changes]($url/compare/$old...$new)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Freefall $new reviewed" >> "$GITHUB_STEP_SUMMARY"
