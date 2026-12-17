@@ -29,7 +29,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.3";
+const VERSION: &str = "1.0.4";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -43,7 +43,52 @@ impl Drop for Apartment {
     }
 }
 
+// One-session local diagnostics. No audio, transcriptions, window names or credentials.
+// Opt in with an empty live-health.once file. Never truncate a prior report.
+static HEALTH: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+struct HealthRun;
+impl HealthRun {
+    fn begin() -> Self {
+        if let Some(root) = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            let dir = root.join("WinDive");
+            let flag = dir.join("live-health.once");
+            if std::fs::symlink_metadata(&flag).is_ok_and(|m| m.is_file() && m.len() == 0)
+                && let Ok(mut slot) = HEALTH.lock()
+                && slot.is_none()
+                && let Ok(file) = std::fs::File::create_new(dir.join("live-health.log"))
+                && std::fs::remove_file(flag).is_ok()
+            {
+                *slot = Some(file);
+            }
+        }
+        Self
+    }
+}
+impl Drop for HealthRun {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = HEALTH.lock() {
+            slot.take();
+        }
+    }
+}
+fn health(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Ok(mut slot) = HEALTH.lock()
+        && let Some(f) = slot.as_mut()
+    {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let _ = writeln!(f, "{time} {args}");
+    }
+}
 fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    let _health = HealthRun::begin();
+    health(format_args!("starting local_only={}", engine.local_only));
     let stop = engine.stop.clone();
     let generation = engine.generation.clone();
     let sequence = engine.sequence.clone();
@@ -51,6 +96,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
     let mut dispatched = 0_usize;
     let mut resumes = 0_usize;
     let mut paused = false;
+    let mut heard_pcm = false;
     let mut times = std::collections::VecDeque::<u128>::new();
     let mut errors = 0usize;
     let mut confirmed = 0usize;
@@ -105,10 +151,12 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
             }
             match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(Event::Ready) => {
-                    if paused {
+                    if paused && heard_pcm {
                         resumes += 1;
-                        paused = false;
                     }
+                    heard_pcm = true;
+                    paused = false;
+                    health(format_args!("ready"));
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if engine.local_only {
@@ -124,6 +172,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     if pending.take().is_some() {
                         errors += 1;
                     }
+                    health(format_args!("paused"));
                     println!("live paused t={}", began.elapsed().as_millis());
                     emit("Пауза · жду микрофон или подключение RDP".into())
                 }
@@ -131,12 +180,14 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
                         pending = None;
+                        health(format_args!("stale"));
                         println!("live skipped stale");
                         continue;
                     }
                     if physical != win::monitor::user_input_count() {
                         errors += 1;
                         pending = None;
+                        health(format_args!("input_changed"));
                         println!("live skipped input");
                         emit("Вы изменили ввод. Повторите команду в нужном окне.".into());
                         continue;
@@ -165,6 +216,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                         }
                     }
                     if drive::partial(&task) {
+                        health(format_args!("partial"));
                         pending = Some((
                             task.trim_end_matches(['.', ',', '!', '?', ':']).to_string(),
                             Instant::now(),
@@ -186,6 +238,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     match engine.execute_task(cfg, &task, emit) {
                         Ok(()) => {
                             let ms = start.elapsed().as_millis();
+                            health(format_args!("sent route={route} ms={ms}"));
                             dispatched += 1;
                             if engine.verified_note {
                                 confirmed += 1
@@ -217,6 +270,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                             } else {
                                 "other"
                             };
+                            health(format_args!("rejected route={route} class={class} heard_ms={heard}"));
                             println!("live interrupted {route} reason={class} heard_ms={heard}");
                             emit(format!("«{}» · {e}", task.chars().take(48).collect::<String>()))
                         }
@@ -231,6 +285,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     {
                         pending = None;
                         errors += 1;
+                        health(format_args!("incomplete"));
                         emit("Фраза не закончена. Повторите команду целиком.".into());
                     }
                 }
@@ -241,9 +296,19 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
             if pending.is_some() {
                 errors += 1
             }
-            let timing = times.into_iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" / ");
+            health(format_args!(
+                "stopped sent={dispatched} errors={errors} resumes={resumes}"
+            ));
+            let timing = if times.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · {} мс",
+                    times.into_iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" / ")
+                )
+            };
             emit(format!(
-                "Live остановлен · действий {dispatched} · ввод {confirmed} · сбоев {errors} · возвратов {resumes} · {timing} мс"
+                "Live остановлен · действий {dispatched} · ввод {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
             ))
         }
         outcome

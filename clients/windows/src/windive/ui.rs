@@ -400,7 +400,7 @@ fn paint(hwnd: HWND) {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
         }
         line([80, 14, 153, 44], "windive", 3, p.ink);
-        line([212, 20, 160, 36], "1.0.3   /   Русский", 0, p.muted);
+        line([212, 20, 160, 36], "1.0.4   /   Русский", 0, p.muted);
         rounded(dc, rect([32, 68, 534, 1]), 0, p.edge);
         let prefs = PREFS.get();
         for &(id, _, [x, y, w, h]) in CONTROLS {

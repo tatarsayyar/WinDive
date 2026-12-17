@@ -77,6 +77,9 @@ const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
 
 #[derive(Default)]
 struct Gate {
+    frames: u32,
+    peak_rms: u32,
+    voiced_frames: u32,
     pre: VecDeque<Vec<i16>>,
     voiced: u32,
     quiet: u32,
@@ -127,6 +130,18 @@ impl Gate {
     ) -> Result<Option<(String, Instant)>, String> {
         let level = (frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / frame.len() as f32).sqrt();
         let talking = self.talking(level);
+        self.frames += 1;
+        self.peak_rms = self.peak_rms.max(level as u32);
+        self.voiced_frames += u32::from(talking);
+        if self.frames == 50 {
+            super::health(format_args!(
+                "pcm peak_rms={} noise={} voiced_frames={}",
+                self.peak_rms, self.noise as u32, self.voiced_frames
+            ));
+            self.frames = 0;
+            self.voiced_frames = 0;
+            self.peak_rms = 0;
+        }
         if talking {
             self.last_voice = Some(at);
         }
@@ -177,6 +192,7 @@ impl Gate {
             }
         }
         let text = decoder.finish()?;
+        super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
         Ok((keep && !text.is_empty()).then_some((text, end)))
     }
 }

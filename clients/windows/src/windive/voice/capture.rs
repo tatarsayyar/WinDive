@@ -589,7 +589,19 @@ struct Handoff {
     chord_held: bool,
 }
 impl Handoff {
-    fn observe(&mut self, busy: Option<bool>) {
+    fn starting(started: Instant) -> Self {
+        Self {
+            launching_until: Some(started),
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, busy: Option<bool>, poll_started: Instant) {
+        // Never open on an idle scan that started before the grace period
+        // ended, even if COM returned after the deadline.
+        if busy == Some(false) && self.launching_until.is_some_and(|until| poll_started >= until) {
+            self.launching_until = None;
+        }
         match busy {
             Some(true) => {
                 self.recording = true;
@@ -611,7 +623,15 @@ impl Handoff {
             self.launching_until = Some(now + Duration::from_millis(180));
         }
         self.chord_held = chord_down;
-        chord_down || self.recording || self.launching_until.is_some_and(|until| now < until)
+        // If the endpoint inventory is unavailable, do not deadlock startup.
+        // A confirmed recorder still requires two distinct clean observations.
+        if self
+            .launching_until
+            .is_some_and(|until| now.saturating_duration_since(until) >= Duration::from_millis(450))
+        {
+            self.launching_until = None;
+        }
+        chord_down || self.recording || self.launching_until.is_some()
     }
 }
 
@@ -642,22 +662,27 @@ pub(super) fn run(
         let w_done = watch_done.clone();
         let watcher = scope.spawn(move || {
             let mut monitor = Monitor::new(started);
-            let mut sequence = 0u64;
+
             while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
                 if monitor.is_none() {
                     monitor = Monitor::new(started);
                 }
+                // A monotonic poll timestamp is also a unique sequence number.
+                // Reserve zero for "no observation yet".
+                let stamp = (started.elapsed().as_micros() as u64 + 1) << 2;
                 let sample = monitor.as_mut().and_then(Monitor::busy);
                 let code = match sample {
                     Some(false) => WATCH_IDLE,
                     Some(true) => WATCH_BUSY,
                     None => WATCH_UNKNOWN,
                 };
-                sequence = sequence.wrapping_add(4);
-                w_sample.store(sequence | u64::from(code), Ordering::Release);
-                let cadence = if w_fast.load(Ordering::Acquire) { 75 } else { 200 };
+                w_sample.store(stamp | u64::from(code), Ordering::Release);
+                let fast = w_fast.load(Ordering::Acquire);
+                let cadence = if fast { 75 } else { 200 };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
                 while Instant::now() < deadline
+                    // Ctrl+Win may arrive just as a slow poll finishes.
+                    && (fast || !w_fast.load(Ordering::Acquire))
                     && !stop.load(Ordering::Acquire)
                     && !quit.load(Ordering::Acquire)
                     && !w_done.load(Ordering::Acquire)
@@ -677,7 +702,7 @@ pub(super) fn run(
 
         let mut last_seq = 0u64;
         let mut connection = Connection::default();
-        let mut handoff = Handoff::default();
+        let mut handoff = Handoff::starting(started);
         let res = capture_loop(
             stop,
             quit,
@@ -701,7 +726,8 @@ pub(super) fn run(
                         WATCH_BUSY => Some(true),
                         _ => None,
                     };
-                    handoff.observe(obs);
+                    let poll_started = started + Duration::from_micros((seq >> 2) - 1);
+                    handoff.observe(obs, poll_started);
                 }
                 let paused = handoff.paused(now, chord_down);
                 watch_fast.store(paused, Ordering::Release);
@@ -997,7 +1023,7 @@ mod tests {
                     true,
                     |now| {
                         let recording = polls.recv_timeout(Duration::from_secs(2)).unwrap();
-                        handoff.observe(Some(recording));
+                        handoff.observe(Some(recording), now);
                         handoff.paused(now, false)
                     },
                     || {
@@ -1141,10 +1167,10 @@ mod tests {
     fn held_stop_chord_does_not_schedule_another_launch() {
         let mut state = Handoff::default();
         let start = Instant::now();
-        state.observe(Some(true));
+        state.observe(Some(true), start);
         assert!(state.paused(start, true));
         for ms in [45, 90] {
-            state.observe(Some(false));
+            state.observe(Some(false), start);
             assert!(state.paused(start + Duration::from_millis(ms), true));
         }
         assert!(!state.paused(start + Duration::from_millis(100), false));
@@ -1156,21 +1182,55 @@ mod tests {
         let mut state = Handoff::default();
         let start = Instant::now();
         assert!(state.paused(start, true));
-        state.observe(Some(false));
+        state.observe(Some(false), start);
         assert!(state.paused(start + Duration::from_millis(179), false));
-        assert!(!state.paused(start + Duration::from_millis(180), false));
+        assert!(state.paused(start + Duration::from_millis(180), false));
+        state.observe(Some(false), start + Duration::from_millis(179));
+        assert!(state.paused(start + Duration::from_millis(201), false));
+        state.observe(Some(false), start + Duration::from_millis(218));
+        assert!(!state.paused(start + Duration::from_millis(219), false));
+    }
+
+    #[test]
+    fn startup_waits_for_a_real_poll_or_a_bounded_timeout() {
+        let start = Instant::now();
+        let mut state = Handoff::starting(start);
+        assert!(state.paused(start, false));
+        state.observe(None, start);
+        assert!(state.paused(start + Duration::from_millis(200), false));
+        assert!(!state.paused(start + Duration::from_millis(451), false));
+        let mut state = Handoff::starting(start);
+        state.observe(Some(false), start);
+        assert!(!state.paused(start, false));
+        let mut state = Handoff::starting(start);
+        state.observe(Some(true), start);
+        assert!(state.paused(start + Duration::from_secs(1), false));
+    }
+
+    #[test]
+    fn late_type_observation_prevents_transient_reopen() {
+        let start = Instant::now();
+        let mut state = Handoff::default();
+        assert!(state.paused(start, true));
+        assert!(state.paused(start + Duration::from_millis(199), false));
+        state.observe(Some(true), start + Duration::from_millis(205));
+        assert!(state.paused(start + Duration::from_millis(700), false));
+        state.observe(Some(false), start + Duration::from_millis(760));
+        assert!(state.paused(start + Duration::from_millis(761), false));
+        state.observe(Some(false), start + Duration::from_millis(840));
+        assert!(!state.paused(start + Duration::from_millis(841), false));
     }
     #[test]
     fn known_capture_requires_two_clean_polls() {
         let mut state = Handoff::default();
         let start = Instant::now();
         assert!(state.paused(start, true));
-        state.observe(Some(true));
+        state.observe(Some(true), start);
         for sample in [Some(false), None, Some(false), Some(true), Some(false)] {
-            state.observe(sample);
+            state.observe(sample, start);
             assert!(state.paused(start, false));
         }
-        state.observe(Some(false));
+        state.observe(Some(false), start);
         assert!(!state.paused(start + Duration::from_millis(90), false));
     }
     #[test]

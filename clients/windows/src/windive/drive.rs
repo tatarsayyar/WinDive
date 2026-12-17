@@ -133,6 +133,16 @@ pub fn spoken(raw: &str) -> String {
             break;
         }
     }
+    // A pause after the verb can end the first speech segment. Use the
+    // same canonical prefix as in uninterrupted dictation so the existing
+    // focus, input, generation and timeout checks apply to its continuation.
+    if is_dictation(
+        &s.trim_end_matches(['.', ',', '!', '?', ':', '…', '—'])
+            .trim_end()
+            .to_lowercase(),
+    ) {
+        return "напечатай".into();
+    }
     if let Some((word, rest)) = s.split_once(sep) {
         let verb = word.to_lowercase();
         if is_dictation(&verb) {
@@ -871,6 +881,44 @@ mod tests {
         assert_eq!(spoken("Напечатайте слово: Маяк"), "напечатай слово Маяк");
         assert!(partial(&spoken("Введи слово")));
         assert!(!partial(&spoken("Печатай слово один")));
+    }
+    #[test]
+    fn split_dictation_uses_the_same_prefix_as_a_single_phrase() {
+        for verb in [
+            "Напиши",
+            "Введи.",
+            "Напечатайте!",
+            "Печатай",
+            "Набери…",
+            "Виндайв, пожалуйста, запиши",
+            "Напечатать",
+            "Напишите",
+            "Введите:",
+        ] {
+            let head = spoken(verb);
+            assert_eq!(head, "напечатай");
+            assert!(partial(&head));
+            assert!(local(&head).is_none());
+            let tail = spoken("слово Маяк");
+            assert!(continuation(&head, &tail));
+            assert_eq!(local(&format!("{head} {tail}")), Some(vec![action("type", "Маяк")]));
+            assert!(continuation(&head, "один"));
+            assert!(!continuation(&head, "открой калькулятор"));
+            assert!(!continuation(&head, "закрой окно"));
+        }
+    }
+    #[test]
+    fn split_dictation_preserves_payload_across_three_segments() {
+        let head = spoken("Введи");
+        assert!(continuation(&head, "текст"));
+        let prefix = format!("{head} текст");
+        assert!(partial(&prefix));
+        assert!(continuation(&prefix, "Май и Июнь!"));
+        assert_eq!(
+            local(&format!("{prefix} Май и Июнь!")),
+            Some(vec![action("type", "Май и Июнь!")])
+        );
+        assert_eq!(spoken("Напиши слово Введи!"), "напечатай слово Введи!");
     }
     #[test]
     fn queue_keeps_local_commands() {
