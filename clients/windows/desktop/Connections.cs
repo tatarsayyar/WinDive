@@ -12,12 +12,14 @@ using System.Windows.Controls;
 internal sealed partial class Freefall {
     const int DeepSeek=7,GigaChat=8,Custom=9,Plan=10;
     const string Speech="GigaAM v4";
+    const string BuiltInVoice="Vosk";
+    static bool IsLocalVoice(string modelName){return modelName==Speech||modelName==BuiltInVoice;}
     const string SpeechZip="WinDive-GigaAM-v4-x64.zip";
     static readonly string EndpointFile=Path.Combine(Home,"compatible-endpoint.txt");
     string endpoint="";
     bool connecting;
     Process accessory;
-    bool LocalVoice { get {return liveModel==Speech;} }
+    bool LocalVoice { get {return IsLocalVoice(liveModel);} }
     static string ServerId(string url){
         using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Utf.GetBytes(url))).Replace("-","");
     }
@@ -65,11 +67,12 @@ internal sealed partial class Freefall {
     }
 
     void VoiceHelp(){
-        bool local=(Combo("LiveModel").SelectedItem as string)==Speech;
-        Show("VoicePack",local);
+        var choice=Combo("LiveModel").SelectedItem as string;
+        Show("VoicePack",choice==Speech);
         int id=Combo("Vendor").SelectedIndex;
-        Txt("LiveHelp").Text=local?
-            "Голос распознаётся на этом компьютере. Команда и изображение экрана поступают выбранной модели. Для отмены скажите «Стоп».":
+        Txt("LiveHelp").Text=IsLocalVoice(choice)?
+            (choice==Speech?"GigaAM v4 · дополнительный пакет 559 МБ. ":"Vosk · встроенное распознавание. Возможны ошибки в словах. ")+
+            "Звук остаётся на компьютере. Выбранная модель получает текст и снимки экрана.":
             "Микрофон и экран передаются в "+(id==1?"Gemini Live.":"OpenAI Realtime.");
     }
     void ConnectionFields(int id){

@@ -85,17 +85,18 @@ internal sealed partial class Freefall {
     static string DefaultLiveModel(int id){
         if(id==0)return OpenAILiveModels[0];
         if(id==1)return GeminiLiveModels[0];
-        return Speech;
+        return BuiltInVoice;
     }
 
     static string[] LiveChoices(int id){
-        if(id==0)return OpenAILiveModels.Concat(new[]{Speech}).ToArray();
-        if(id==1)return GeminiLiveModels.Concat(new[]{Speech}).ToArray();
-        return new[]{Speech};
+        if(id==0)return OpenAILiveModels.Concat(new[]{BuiltInVoice,Speech}).ToArray();
+        if(id==1)return GeminiLiveModels.Concat(new[]{BuiltInVoice,Speech}).ToArray();
+        return new[]{BuiltInVoice,Speech};
     }
 
     static string GetModel(int id){
         if(id==1)return Read(ModelFile(id),GeminiDefault);
+        if(id==3)return Read(ModelFile(id),"google/gemini-3.1-flash-lite");
         if(id!=0)return Read(ModelFile(id),id==DeepSeek?"deepseek-flash":id==GigaChat?"GigaChat-2-Pro":"");
         string saved=Read(ModelFile(id));
         if(saved.Length>0)return saved;
@@ -112,7 +113,7 @@ internal sealed partial class Freefall {
     }
 
     static string ServiceLabel(int id,string lm){
-        if(lm==Speech)return "GigaAM v4 · "+Labels[id];
+        if(IsLocalVoice(lm))return lm+" · "+Labels[id];
         if(id==0)return lm=="gpt-realtime-2.1-mini"?"Realtime 2.1 Mini":"Realtime 2.1";
         if(id==1)return "Gemini 3.8 Live";
         return "Нужен OpenAI или Gemini";
@@ -404,7 +405,7 @@ internal sealed partial class Freefall {
                     standbyProc=null;
                 }
                 try{
-                    var info=new ProcessStartInfo(py,"-I -B -u session.py"+(LocalVoice?" --gigaam":"")){
+                    var info=new ProcessStartInfo(py,"-I -B -u session.py"+(liveModel==Speech?" --gigaam":"")){
                         WorkingDirectory=Root,CreateNoWindow=true,UseShellExecute=false,
                         RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
                         StandardOutputEncoding=Utf,StandardErrorEncoding=Utf
@@ -764,9 +765,9 @@ internal sealed partial class Freefall {
             Write(Path.Combine(Home,"provider.txt"),Utf.GetBytes(Vendors[id]));
             Write(Path.Combine(Home,"mic.txt"),Utf.GetBytes(micDevice.ToString(CultureInfo.InvariantCulture)));
             Write(Path.Combine(Home,"speak.txt"),Utf.GetBytes(Check("Speak").IsChecked==true?"1":"0"));
-            bool rewarm=LocalVoice!=(lm==Speech);
+            bool rewarm=(liveModel==Speech)!=(lm==Speech);
             model=m;vendor=id;liveModel=lm;liveError=null;
-            if(rewarm||LocalVoice){DisposeStandby();PrewarmWorker();}
+            if(rewarm||lm==Speech){DisposeStandby();PrewarmWorker();}
             UpdateMicTag();
             Latest("Нажмите «Запустить Live» или Ctrl+Shift+Space и говорите свободно.");
             Choose(mode);Prefs(false);Status("Настройки сохранены");
@@ -813,7 +814,7 @@ internal sealed partial class Freefall {
         var startBtn=Btn("Start");
         startBtn.Style=(Style)view.Resources[Live?"AccentBtn":"PrimaryBtn"];
         if(Live){
-            Txt("Scope").Text=LocalVoice?"Локальная речь · "+Labels[vendor]:vendor<2?
+            Txt("Scope").Text=LocalVoice?liveModel+" · "+Labels[vendor]:vendor<2?
                 "Экран + микрофон ("+ServiceLabel(vendor,liveModel)+")":
                 "Выберите OpenAI или Gemini в настройках для Live";
             Txt("Scope").ToolTip=Txt("Scope").Text;

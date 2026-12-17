@@ -98,6 +98,12 @@ def test_desktop_route(monkeypatch):
                key="fixture", live=True, liveModel="GigaAM v4")
     with pytest.raises(ValueError):
         command(dict(job, consent=False), "test")
+    with pytest.raises(ValueError):
+        command(dict(job, liveModel="unknown"), "тест")
+    vosk = command(dict(job, vendor="openrouter", liveModel="Vosk"), "тест")
+    assert not vosk["live"] and vosk["task"] == "тест"
+    route = worker.provider_env(vosk)
+    assert route["OPENROUTER_API_KEY"] == "fixture" and "FREEFALL_LIVE_PROVIDER" not in route
     local = command(job, "тест")
     env = worker.provider_env(local)
     assert not local["live"] and "key" not in local

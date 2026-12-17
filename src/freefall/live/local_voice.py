@@ -52,7 +52,7 @@ class Segmenter:
 
 def command(job, text):
     if (not job.get("live") or job.get("mode") != "drive" or job.get("consent") is not True
-            or job.get("sheet") or job.get("liveModel") != "GigaAM v4"):
+            or job.get("sheet") or job.get("liveModel") not in ("GigaAM v4", "Vosk")):
         raise ValueError("Local speech requires explicit Drive consent")
     return dict(job, task=text, live=False, liveVoice=False, liveModel="", sheet=None)
 
@@ -60,8 +60,12 @@ def command(job, text):
 def listen(job, cancelled, run, *, audio_factory=None, decoder=None):
     command(job, "")
     if decoder is None:
-        from .gigaam import GigaAMRecognizer
-        decoder = GigaAMRecognizer()
+        if job["liveModel"] == "Vosk":
+            from .windows_keys import KeyRecognizer
+            decoder = KeyRecognizer()
+        else:
+            from .gigaam import GigaAMRecognizer
+            decoder = GigaAMRecognizer()
     if audio_factory is None:
         from .windows_audio import WindowsAudio
         audio_factory = WindowsAudio

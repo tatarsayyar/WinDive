@@ -347,7 +347,7 @@ def main():
             cancelled.set()
 
     threading.Thread(target=watch, daemon=True).start()
-    if job.get("live") and job.get("liveModel") == "GigaAM v4":
+    if job.get("live") and job.get("liveModel") in ("GigaAM v4", "Vosk"):
         from freefall.live.local_voice import listen
         return listen(job, cancelled, run)
     with tempfile.TemporaryDirectory(prefix="freefall-", ignore_cleanup_errors=True) as tmp:
