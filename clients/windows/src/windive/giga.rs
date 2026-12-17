@@ -486,6 +486,8 @@ impl Fft320 {
     }
 }
 
+pub(crate) mod local_asr;
+
 pub struct Giga {
     front: Vec<Obj>,
     cache: Vec<Obj>,

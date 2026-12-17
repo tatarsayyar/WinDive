@@ -4,7 +4,6 @@ use serde_json::Value;
 use std::{
     ffi::c_void,
     fs,
-    io::Write,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -198,42 +197,32 @@ pub fn authenticate(json: &[u8]) -> Result<(String, String), String> {
     )?;
     Ok((ver.into(), hash.to_lowercase()))
 }
-fn replace(exe: &Path, data: &[u8], hash: &str) -> Result<(), String> {
-    if sha256(data)? != hash || !data.starts_with(b"MZ") {
-        return Err(INVALID.into());
-    }
-    let temp = exe.with_extension(format!("{}.pending", std::process::id()));
-    let old = exe.with_extension(format!("{}.previous", super::VERSION));
-    if old.exists() {
-        return Err("Сохранён предыдущий EXE. Освободите имя резервного файла".into());
-    }
-    let mut file = fs::File::create_new(&temp).map_err(|_| "Нет прав на обновление в папке WinDive")?;
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(exe, &old)?;
-        if let Err(err) = fs::rename(&temp, exe) {
-            fs::rename(&old, exe)?;
-            return Err(err);
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-        return Err("Ошибка обновления. Проверьте файл .previous рядом с программой".into());
-    }
-    Ok(())
-}
+mod cache;
+mod replace;
+use self::replace::replace;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+const MAX_FEED: usize = 8192;
+const MAX_IMAGE: usize = 48 * 1024 * 1024;
+const INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const RETRY: Duration = Duration::from_secs(15 * 60);
 struct Prepared {
+    version: String,
     bytes: Vec<u8>,
     hash: String,
     original: String,
     automatic: bool,
+    cached: bool,
 }
-
-static PENDING: std::sync::Mutex<Option<Prepared>> = std::sync::Mutex::new(None);
+static PENDING: Mutex<Option<Prepared>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn pending_version() -> Option<String> {
+    PENDING.lock().ok()?.as_ref().map(|p| p.version.clone())
+}
 
 fn profile() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -246,41 +235,26 @@ pub fn auto_enabled() -> bool {
 }
 pub fn toggle_auto() -> Result<bool, String> {
     let dir = profile().ok_or("Недоступен профиль")?;
-    let path = dir.join("updates.off");
-    let enable = !auto_enabled();
+    let flag = dir.join("updates.off");
     let err = "Не удалось сохранить настройку обновлений";
-    if enable {
-        fs::remove_file(path).map_err(|_| err)?;
-    } else {
-        fs::create_dir_all(dir).map_err(|_| err)?;
-        fs::File::create_new(path).map_err(|_| err)?;
+    if auto_enabled() {
+        fs::create_dir_all(&dir).map_err(|_| err)?;
+        fs::File::create_new(flag).map_err(|_| err)?;
         let mut pending = PENDING.lock().map_err(|_| err)?;
         if pending.as_ref().is_some_and(|p| p.automatic) {
             pending.take();
         }
-    }
-    Ok(enable)
-}
-pub fn background() {
-    let Some(dir) = profile() else { return };
-    if !auto_enabled() {
-        return;
-    }
-    let marker = dir.join("updates.checked");
-    if fs::metadata(&marker)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < 86_400)
-    {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("release-check".into()).spawn(move || {
-        if matches!(stage(&AtomicBool::new(false), &mut |_| {}, true), Ok(false)) && auto_enabled() {
-            let _ = fs::create_dir_all(dir);
-            let _ = fs::write(marker, []);
+        drop(pending);
+        if let Ok(hash) = current_hash() {
+            cache::clear(&dir, &hash);
         }
-    });
+        Ok(false)
+    } else {
+        fs::remove_file(flag).map_err(|_| err)?;
+        *NEXT.lock().map_err(|_| err)? = None;
+        background();
+        Ok(true)
+    }
 }
 fn newer(v: &str, current: &str) -> Result<bool, String> {
     let base = current.split('-').next().ok_or(INVALID)?;
@@ -289,10 +263,63 @@ fn newer(v: &str, current: &str) -> Result<bool, String> {
 fn image_hash(path: &Path) -> Result<String, String> {
     sha256(&fs::read(path).map_err(|_| "Не удалось прочитать WinDive.exe")?)
 }
-pub fn check(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
-    stage(stop, emit, false).map(|_| ())
+fn current_hash() -> Result<String, String> {
+    image_hash(&std::env::current_exe().map_err(|_| NETWORK)?)
 }
-fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> Result<bool, String> {
+
+// One timer is shared by idle, hidden and Live windows. No filesystem,
+// networking or signature verification runs on the voice thread.
+fn later(delay: Duration) {
+    if let Ok(mut next) = NEXT.lock() {
+        *next = Some(Instant::now() + delay);
+    }
+}
+fn remaining(marker: &Path, current: &str) -> Option<Duration> {
+    let meta = fs::metadata(marker).ok()?;
+    if meta.len() != current.len() as u64 || fs::read(marker).ok()? != current.as_bytes() {
+        return None;
+    }
+    INTERVAL.checked_sub(meta.modified().ok()?.elapsed().ok()?)
+}
+fn restore(root: &Path, current: &str) {
+    if pending_version().is_some() || !root.join("Updates").is_dir() || !auto_enabled() {
+        return;
+    }
+    let Ok(original) = current_hash() else { return };
+    if let Some(p) = cache::load(root, current, &original) {
+        if let Ok(mut pending) = PENDING.lock() {
+            if pending.is_none() && auto_enabled() {
+                *pending = Some(p);
+            }
+        }
+    }
+}
+pub fn background() {
+    {
+        let Ok(mut next) = NEXT.lock() else { return };
+        if next.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        *next = Some(Instant::now() + RETRY);
+    }
+    let _ = std::thread::Builder::new().name("release-check".into()).spawn(|| {
+        let Some(dir) = profile() else { return };
+        if !auto_enabled() {
+            return;
+        }
+        restore(&dir, super::VERSION);
+        if let Some(delay) = remaining(&dir.join("updates.checked"), super::VERSION) {
+            later(delay);
+            return;
+        }
+        let _ = stage(&AtomicBool::new(false), &mut |_| {}, true, super::VERSION);
+    });
+}
+pub fn check(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    stage(stop, emit, false, super::VERSION).map(|_| ())
+}
+
+fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, current: &str) -> Result<bool, String> {
     if CHECKING.swap(true, Ordering::AcqRel) {
         return Err("Проверка уже идёт".into());
     }
@@ -303,42 +330,83 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> R
         }
     }
     let _guard = Guard;
-    if PENDING.lock().map_err(|_| INVALID)?.is_some() {
-        emit("Обновление уже готово. Для установки выберите «Выйти из WinDive» в трее.".into());
-        return Ok(true);
+    if let Some(dir) = profile() {
+        restore(&dir, current);
     }
+    let result = download(stop, emit, automatic, current);
+    if result.is_ok() && auto_enabled() {
+        let durable = PENDING.lock().is_ok_and(|p| p.as_ref().is_none_or(|v| v.cached));
+        if let Some(dir) = profile() {
+            let marker = dir.join("updates.checked");
+            if durable {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(marker, current.as_bytes());
+            } else {
+                let _ = fs::remove_file(marker);
+            }
+        }
+        later(INTERVAL);
+    } else if result.is_err() {
+        later(RETRY);
+    }
+    result
+}
+fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, current: &str) -> Result<bool, String> {
     emit("Проверяю подписанный выпуск…".into());
-    let Some(feed) = get(FEED, 8192, stop)? else {
-        emit("В стабильном канале нет выпуска для Rust".into());
-        return Ok(false);
-    };
+    let feed = get(FEED, MAX_FEED, stop)?.ok_or(NETWORK)?;
     let (v, hash) = authenticate(&feed)?;
-    if !newer(&v, super::VERSION)? {
+    if let Some(old) = pending_version() {
+        if !newer(&v, &old)? {
+            emit(format!(
+                "Версия {old} готова. В трее выберите «Обновить и перезапустить»."
+            ));
+            return Ok(true);
+        }
+    }
+    if !newer(&v, current)? {
         emit("Установлена актуальная версия".into());
         return Ok(false);
     }
-    let original = image_hash(&std::env::current_exe().map_err(|_| NETWORK)?)?;
+    let original = current_hash()?;
     emit(format!("Загружаю WinDive {v}…"));
     let bytes = get(
         &format!("/tatarsayyar/WinDive/releases/download/v{v}/WinDive.exe"),
-        48 * 1024 * 1024,
+        MAX_IMAGE,
         stop,
     )?
     .ok_or(NETWORK)?;
     if !bytes.starts_with(b"MZ") || sha256(&bytes)? != hash {
         return Err(INVALID.into());
     }
-    let mut pending = PENDING.lock().map_err(|_| INVALID)?;
-    if stop.load(Ordering::Acquire) || (automatic && !auto_enabled()) {
+    let cancelled = || stop.load(Ordering::Acquire) || (automatic && !auto_enabled());
+    if cancelled() {
         return Err("Отменено".into());
     }
-    *pending = Some(Prepared {
+    let mut next = Prepared {
+        version: v.clone(),
         bytes,
         hash,
         original,
         automatic,
-    });
-    emit(format!("Версия {v} проверена. Для установки выйдите через трей или Ctrl+Q."));
+        cached: false,
+    };
+    if let Some(dir) = profile().filter(|_| auto_enabled()) {
+        next.cached = cache::save(&dir, &feed, &next).is_ok();
+    }
+    let mut pending = PENDING.lock().map_err(|_| INVALID)?;
+    if cancelled() {
+        if next.cached
+            && let Some(dir) = profile()
+        {
+            cache::clear(&dir, &next.original);
+        }
+        return Err("Отменено".into());
+    }
+    *pending = Some(next);
+    drop(pending);
+    emit(format!(
+        "Версия {v} готова. В трее выберите «Обновить и перезапустить»."
+    ));
     Ok(true)
 }
 fn install(path: &Path, p: Prepared) -> Result<(), String> {
@@ -347,14 +415,24 @@ fn install(path: &Path, p: Prepared) -> Result<(), String> {
     }
     replace(path, &p.bytes, &p.hash)
 }
-pub fn on_exit() -> Result<(), String> {
+pub fn on_exit() -> Result<bool, String> {
+    // A restart can happen before the first timer fires.
+    if let Some(dir) = profile() {
+        restore(&dir, super::VERSION);
+    }
     let Some(p) = PENDING.lock().map_err(|_| INVALID)?.take() else {
-        return Ok(());
+        return Ok(false);
     };
     if p.automatic && !auto_enabled() {
-        return Ok(());
+        return Ok(false);
     }
-    install(&std::env::current_exe().map_err(|_| NETWORK)?, p)
+    let original = p.original.clone();
+    install(&std::env::current_exe().map_err(|_| NETWORK)?, p)?;
+    if let Some(dir) = profile() {
+        cache::clear(&dir, &original);
+        let _ = fs::remove_file(dir.join("updates.checked"));
+    }
+    Ok(true)
 }
 #[cfg(test)]
 mod tests {
@@ -384,6 +462,8 @@ mod tests {
             hash: sha256(data).unwrap(),
             original: sha256(original).unwrap(),
             automatic: false,
+            version: "9.9.9".into(),
+            cached: false,
         };
         assert!(install(&file, prepare(b"changed")).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"previous");
@@ -395,5 +475,139 @@ mod tests {
         fs::remove_file(old).unwrap();
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+}
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use std::process::Command;
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("WD update {} {unique}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn previous_release_does_not_suppress_check() {
+        let home = Scratch::new();
+        let marker = home.0.join("updates.checked");
+        assert_eq!(remaining(&marker, "1.0.7"), None);
+        fs::write(&marker, []).unwrap();
+        assert_eq!(remaining(&marker, "1.0.7"), None);
+        fs::write(&marker, b"1.0.6").unwrap();
+        assert_eq!(remaining(&marker, "1.0.7"), None);
+        fs::write(&marker, b"1.0.7").unwrap();
+        let time = remaining(&marker, "1.0.7").unwrap();
+        assert!(time > RETRY && time <= INTERVAL);
+    }
+    #[test]
+    #[ignore = "Fetches the signed WinDive public release and replaces a private test executable only"]
+    fn public_update() {
+        let scratch = Scratch::new();
+        let this = std::env::current_exe().unwrap();
+        let target = scratch.0.join("WinDive.exe");
+        fs::copy(&this, &target).unwrap();
+        let before = image_hash(&target).unwrap();
+        let child = |phase: &str| {
+            let output = Command::new(&target)
+                .args(["--ignored", "--exact", "update::integration::child", "--nocapture"])
+                .env("LOCALAPPDATA", &scratch.0)
+                .env("WINDIVE_TEST_UPDATE", phase)
+                .current_dir(&scratch.0)
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        child("download");
+        assert_eq!(image_hash(&target).unwrap(), before);
+        let cache = scratch.0.join("WinDive/Updates").join(format!("{before}.bundle"));
+        let mut bundle = fs::read(&cache).unwrap();
+        let expected = cache::load(&scratch.0.join("WinDive"), "1.0.0", &before).unwrap();
+        assert!(cache::load(&scratch.0.join("WinDive"), &expected.version, &before).is_none());
+        assert!(cache::load(&scratch.0.join("WinDive"), "1.0.0", &"0".repeat(64)).is_none());
+        let idx = bundle.len() - 1;
+        bundle[idx] ^= 1;
+        fs::write(&cache, &bundle).unwrap();
+        assert!(cache::load(&scratch.0.join("WinDive"), "1.0.0", &before).is_none());
+        bundle[idx] ^= 1;
+        fs::write(&cache, &bundle).unwrap();
+        child("offline");
+        assert_eq!(image_hash(&target).unwrap(), expected.hash);
+        assert!(!cache.exists());
+        let saved = fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "previous"))
+            .collect::<Vec<_>>();
+        assert!(!saved.is_empty());
+        for p in &saved {
+            assert_eq!(image_hash(p).unwrap(), before);
+        }
+        assert!(
+            !fs::read_dir(&scratch.0)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "pending"))
+        );
+        let output = Command::new(&target)
+            .env("LOCALAPPDATA", &scratch.0)
+            .arg("--self-test")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        println!(
+            "Verified {} {} backup copies {}. {}",
+            expected.version,
+            expected.hash,
+            saved.len(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    #[test]
+    #[ignore = "Child of public_update, never changes the normal test binary"]
+    fn child() {
+        let Ok(phase) = std::env::var("WINDIVE_TEST_UPDATE") else {
+            return;
+        };
+        let exe = std::env::current_exe().unwrap();
+        let root = profile().unwrap();
+        assert_eq!(exe.file_name().unwrap(), "WinDive.exe");
+        assert!(
+            exe.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("WD update ")
+        );
+        assert_eq!(
+            root.parent().unwrap().canonicalize().unwrap(),
+            exe.parent().unwrap().canonicalize().unwrap()
+        );
+        let base = "1.0.0";
+        assert!(auto_enabled());
+        if phase == "download" {
+            assert!(stage(&AtomicBool::new(false), &mut |s| println!("{s}"), true, base).unwrap());
+            assert!(pending_version().is_some());
+        } else {
+            assert_eq!(phase, "offline");
+            assert!(pending_version().is_none());
+            restore(&root, base);
+            assert!(pending_version().is_some());
+            assert!(on_exit().unwrap());
+        }
     }
 }

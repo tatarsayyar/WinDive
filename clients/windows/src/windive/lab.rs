@@ -182,6 +182,10 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     match (args[0].to_str(), &args[1..]) {
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
         (Some("--self-test"), []) => self_test()?,
+        (Some("--use-type-gigaam"), []) => {
+            voice::prepare_local(&false.into(), |s| println!("{s}"))?;
+            println!("GigaAM из Type OK");
+        }
         (Some("--install-gigaam"), []) => {
             super::speech_setup::prepare(Path::new(&load().speech), &false.into(), &mut |s| println!("{s}"))?;
             println!("GigaAM v4 OK");
@@ -189,11 +193,16 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--check-gigaam"), []) => {
             let current = load();
             let path = Path::new(&current.speech);
-            if !super::speech_setup::selected(path) {
-                return Err("GigaAM v4 не выбран.".into());
+            if super::giga::local_asr::installed().as_deref() == Some(path) {
+                let _ = super::giga::local_asr::LocalAsr::open(path)?;
+                println!("GigaAM из Type · SHA-256 OK");
+            } else {
+                if !super::speech_setup::selected(path) {
+                    return Err("GigaAM v4 не выбран.".into());
+                }
+                super::giga::verify_pack(path, &false.into())?;
+                println!("GigaAM v4 · SHA-256 OK");
             }
-            super::giga::verify_pack(path, &false.into())?;
-            println!("GigaAM v4 · SHA-256 OK");
         }
         (Some("--live-check"), []) => super::livecheck::run()?,
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,

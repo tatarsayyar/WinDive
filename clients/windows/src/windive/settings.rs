@@ -96,15 +96,9 @@ fn speech() -> PathBuf {
             }
         }
     }
-    let candidates = [
-        near.clone(),
-        local().unwrap_or_default().join(r"WinDive\speech"),
-        PathBuf::from(env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinDive\speech"),
-    ];
-    candidates
-        .into_iter()
-        .find(|p| p.join("libvosk.dll").is_file())
-        .unwrap_or(near)
+    // A saved Vosk selection is still respected. New profiles should never
+    // silently switch to a legacy speech engine installed by an old MSI.
+    local().unwrap_or_default().join(r"WinDive\Models\gigaam-v4")
 }
 fn decode(data: &[u8]) -> Result<Settings, String> {
     let obj: Value = serde_json::from_slice(&dpapi(data, false)?).map_err(|_| "Неверный профиль")?;

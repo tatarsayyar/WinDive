@@ -150,7 +150,20 @@ pub fn spoken(raw: &str) -> String {
             if let Some((word, body)) = rest.split_once(sep)
                 && matches!(word.to_lowercase().as_str(), "слово" | "текст")
             {
-                return format!("напечатай {} {}", word.to_lowercase(), body.trim_start_matches(sep));
+                let body = body.trim_start_matches(sep);
+                let body = if word.to_lowercase() == "слово" {
+                    let bare = body.trim_end_matches(['.', '!', '?', '…']).trim_end();
+                    // End-to-end ASR often wraps a dictated word in quotes
+                    // and places sentence punctuation outside the quoted part.
+                    [('"', '"'), ('«', '»'), ('“', '”'), ('„', '“')]
+                        .into_iter()
+                        .find_map(|(a, b)| bare.strip_prefix(a)?.strip_suffix(b))
+                        .filter(|word| !word.trim().is_empty())
+                        .unwrap_or(body)
+                } else {
+                    body
+                };
+                return format!("напечатай {} {}", word.to_lowercase(), body);
             }
             return format!("напечатай {rest}");
         }
@@ -871,6 +884,10 @@ mod tests {
     }
     #[test]
     fn spoken_prefixes_keep_payload() {
+        assert_eq!(spoken("Напиши слово «Встреча»."), "напечатай слово Встреча");
+        assert_eq!(spoken(r#"Напечатай слово "проверка"."#), "напечатай слово проверка");
+        assert_eq!(spoken("Напечатай слово «да!»."), "напечатай слово да!");
+        assert_eq!(spoken("Напечатай текст Вы готовы?"), "напечатай текст Вы готовы?");
         assert_eq!(spoken("Выдели всю."), "выдели всё");
         assert_eq!(spoken("Напечатай выдели всю"), "напечатай выдели всю");
         assert_eq!(spoken("Выдели всю строку"), "Выдели всю строку");

@@ -6,7 +6,7 @@ Freefall contributors. Keep the [MIT license](LICENSE) with the source and
 the matching `LICENSE.txt` in the installation. The MIT grant for Freefall
 does not set the terms of every library shipped with it.
 
-## WinDive 1.0.6 speech components
+## WinDive 1.0.7 speech components
 
 The portable Rust executable includes the [GigaAM v4 streaming graph layout](clients/windows/src/windive/giga/LAYOUT.md)
 derived from [GigaAM](https://github.com/salute-developers/GigaAM) by Giga.
@@ -15,6 +15,11 @@ WinDive downloads the checkpoint from Giga and the native CPU runtime from
 [Microsoft's ONNX Runtime distribution on PyPI](https://pypi.org/project/onnxruntime/1.23.2/)
 only when requested. The local speech folder retains the GigaAM license
 and ONNX Runtime's LICENSE, ThirdPartyNotices.txt and Privacy.md.
+When explicitly selected, the optional [Type](https://gigatype.app/) integration
+reads a compatible GigaAM ASR graph and ONNX Runtime from an existing local
+installation. The executable contains no Type model, vocabulary, runtime or
+application files. Those components remain subject to their original terms.
+
 The older MSI build instructions below only apply to the legacy desktop client.
 
 ## Rebuild the notice bundle

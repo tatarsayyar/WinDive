@@ -47,6 +47,8 @@ const DOWNLOAD: i32 = 124;
 const SPEECH_DIR: i32 = 125;
 const TRAY_SETTINGS: i32 = 126;
 const QUIT: i32 = 127;
+const HOME_DOWNLOAD: i32 = 128;
+const HOME_TYPE: i32 = 129;
 const RUN: i32 = 102;
 const TASK: i32 = 103;
 const ENDPOINT: i32 = 104;
@@ -72,6 +74,8 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (SETUP_BTN, "Установка и трей", [254, 19, 154, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
     (TAB, "Настройки", [465, 19, 101, 38]),
+    (HOME_TYPE, "GigaAM из Type", [32, 89, 259, 46]),
+    (HOME_DOWNLOAD, "Скачать GigaAM · 486 МБ", [303, 89, 263, 46]),
     (LIVE, "Начать Live", [32, 153, 302, 58]),
     (TASK, "", [32, 295, 388, 46]),
     (RUN, "Выполнить", [432, 295, 134, 46]),
@@ -185,7 +189,9 @@ struct Job {
 
 thread_local! {
     static DPI: Cell<i32> = const { Cell::new(96) };
+    static RESTART_UPDATED: Cell<bool> = const { Cell::new(false) };
     static EXIT_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
+    static CHECK_TYPE: Cell<bool> = const { Cell::new(false) };
     static SETUP: Cell<bool> = const { Cell::new(false) };
     static PREFS: Cell<bool> = const { Cell::new(false) };
     static BACKUP: Cell<bool> = const { Cell::new(false) };
@@ -221,6 +227,12 @@ fn visible(id: i32, settings: bool) -> bool {
     }
     if SETUP.get() {
         return matches!(id, INSTALL | OPEN_HOME | DOWNLOAD | SPEECH_DIR | TRAY_SETTINGS | QUIT);
+    }
+    if id == HOME_TYPE {
+        return !settings && setup::has_type();
+    }
+    if id == HOME_DOWNLOAD {
+        return !settings;
     }
     if id >= INSTALL {
         return false;
@@ -366,7 +378,7 @@ fn paint_button(item: &DrawItem) {
     let mode = MODE.get();
     let p = palette();
     let is_active_tab = id == API && !CODEX.get() || id == PLAN && CODEX.get();
-    let is_stop = id == LIVE && mode != Mode::Idle || id == DOWNLOAD && mode == Mode::Download;
+    let is_stop = id == LIVE && mode != Mode::Idle || matches!(id, DOWNLOAD | HOME_DOWNLOAD) && mode == Mode::Download;
     let (bg, fg, border) = if item.state & ODS_DISABLED != 0 {
         (p.panel, p.muted, p.edge)
     } else if item.state & ODS_SELECTED != 0 {
@@ -376,7 +388,7 @@ fn paint_button(item: &DrawItem) {
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)
     } else if matches!(id, LIVE | SAVE | LOGIN)
-        || id == DOWNLOAD && setup::installed()
+        || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga() && !setup::using_type()
         || id == INSTALL && !setup::installed()
     {
         (p.red, p.on_red, p.red)
@@ -473,20 +485,25 @@ fn paint(hwnd: HWND) {
             }
             line([32, 368, 534, 24], "Распознавание речи на этом компьютере", 0, p.muted);
         } else {
-            line([32, 85, 534, 31], "Голосовое управление", 2, p.ink);
-            line(
-                [32, 115, 534, 26],
-                if BACKUP.get() {
-                    "Остановить из любого окна    Ctrl + Shift + F10"
-                } else {
-                    "Остановить из любого окна    Ctrl + Shift + Space"
-                },
-                0,
-                p.muted,
-            );
+            if !setup::has_type() {
+                line([32, 83, 261, 31], "Голосовое управление", 2, p.ink);
+                line([32, 115, 261, 26], setup::speech_label(), 0, p.muted);
+            }
             line(
                 [32, 219, 534, 25],
-                "Live управляет активным окном. × не останавливает Live.",
+                if MODE.get() == Mode::Download && CHECK_TYPE.get() {
+                    "Проверяю файлы Type на этом компьютере. Загрузка не нужна."
+                } else if MODE.get() == Mode::Download {
+                    "Ход установки показан внизу. Для отмены нажмите Esc."
+                } else if !setup::speech_ready() && setup::has_type() && MODE.get() == Mode::Idle {
+                    "Выберите модель из Type или скачайте отдельную для WinDive."
+                } else if !setup::speech_ready() && MODE.get() == Mode::Idle {
+                    "Для Live нужен пакет речи. Текстовые команды уже доступны."
+                } else if BACKUP.get() {
+                    "Остановить    Ctrl + Shift + F10. Кнопка × скрывает окно."
+                } else {
+                    "Остановить    Ctrl + Shift + Space. Кнопка × скрывает окно."
+                },
                 0,
                 p.muted,
             );
@@ -577,6 +594,9 @@ fn page(hwnd: HWND, prefs: bool) {
 }
 fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
+    if !prefs {
+        setup::labels(hwnd);
+    }
     set(
         child(hwnd, SETUP_BTN),
         if SETUP.get() {
@@ -604,24 +624,35 @@ fn render_page(hwnd: HWND, prefs: bool) {
     }
 }
 
+fn enabled(id: i32, next: Mode, speech: bool) -> bool {
+    match next {
+        Mode::Idle => speech || !matches!(id, LIVE | LOCAL_LIVE),
+        Mode::Download => matches!(id, DOWNLOAD | HOME_DOWNLOAD),
+        Mode::Stopping => false,
+        _ => id == LIVE,
+    }
+}
+
 fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
     mark::apply(hwnd);
     tray::sync(hwnd);
-    let idle = next == Mode::Idle;
+    let speech = setup::speech_ready();
     unsafe {
         for &(id, _, _) in CONTROLS {
-            let _ = EnableWindow(
-                child(hwnd, id),
-                idle || id == LIVE && next != Mode::Stopping || id == DOWNLOAD && next == Mode::Download,
-            );
+            let _ = EnableWindow(child(hwnd, id), enabled(id, next, speech));
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
-    set(child(hwnd, LIVE), next.caption());
-    if SETUP.get() {
-        setup::labels(hwnd);
-    }
+    set(
+        child(hwnd, LIVE),
+        if next == Mode::Download {
+            Mode::Idle.caption()
+        } else {
+            next.caption()
+        },
+    );
+    setup::buttons(hwnd);
     set(
         hwnd,
         match next {
@@ -667,6 +698,35 @@ fn refresh_provider(hwnd: HWND) {
         .unwrap_or_else(|| "Свой сервер".into());
     set(child(hwnd, CHOOSE), &format!("{}    ▾", name));
 }
+const RESTART_ITEM: usize = 7;
+
+fn can_restart(mode: Mode, pending: bool) -> bool {
+    mode == Mode::Idle && pending
+}
+
+fn append_restart(menu: HMENU) {
+    if MODE.get() != Mode::Idle {
+        return;
+    }
+    if let Some(version) = super::update::pending_version() {
+        let title = wide(&format!("Готово обновление · {version}"));
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(title.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, RESTART_ITEM, w!("Обновить и перезапустить"));
+        }
+    }
+}
+
+fn restart_update(hwnd: HWND) {
+    if can_restart(MODE.get(), super::update::pending_version().is_some()) {
+        RESTART_UPDATED.set(true);
+        if unsafe { DestroyWindow(hwnd) }.is_err() {
+            RESTART_UPDATED.set(false);
+            status(hwnd, "Не удалось закрыть WinDive для обновления.", true);
+        }
+    }
+}
 fn updates(hwnd: HWND) {
     let enabled = super::update::auto_enabled();
     let option = unsafe {
@@ -674,6 +734,7 @@ fn updates(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Проверить сейчас"));
         let flags = if enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(menu, flags, 2, w!("Автоматически обновлять при выходе"));
+        append_restart(menu);
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, UPDATE), &mut r);
         let idx = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
@@ -681,9 +742,10 @@ fn updates(hwnd: HWND) {
         idx
     };
     match option {
+        id if id == RESTART_ITEM as i32 => restart_update(hwnd),
         1 => start(hwnd, Mode::Update, "::update".into()),
         2 => match super::update::toggle_auto() {
-            Ok(true) => status(hwnd, "Автообновления включены со следующего запуска.", false),
+            Ok(true) => status(hwnd, "Автообновления включены.", false),
             Ok(false) => status(hwnd, "Автообновления выключены.", false),
             Err(e) => status(hwnd, &e, true),
         },
@@ -803,15 +865,23 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         return;
     }
     mode(hwnd, Mode::Idle);
-    if job.downloading && result.is_ok() {
-        let cfg = load();
-        set(child(hwnd, SPEECH), &cfg.speech);
-        super::voice::warm(std::path::Path::new(&cfg.speech));
+    if job.downloading {
+        if result.is_ok() {
+            let cfg = load();
+            set(child(hwnd, SPEECH), &cfg.speech);
+            super::voice::warm(std::path::Path::new(&cfg.speech));
+        }
         setup::labels(hwnd);
+    }
+    if job.downloading && result.is_ok() {
         status(
             hwnd,
             if setup::editing() {
                 "GigaAM готов. Осталось сохранить настройки подключения."
+            } else if !SETUP.get() && setup::using_type() {
+                "GigaAM из Type готов. Можно начать Live без повторной загрузки."
+            } else if !SETUP.get() {
+                "GigaAM готов. Нажмите «Live без облака» или «Начать Live»."
             } else {
                 "GigaAM готов. Перейдите к командам и нажмите «Live без облака»."
             },
@@ -830,7 +900,19 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         && !(job.downloading && result.is_ok())
         && !STATUS.with_borrow(|s| s.0.starts_with("Live остановлен"))
     {
-        status(hwnd, "Сеанс остановлен.", false);
+        status(
+            hwnd,
+            if job.downloading {
+                if CHECK_TYPE.get() {
+                    "Проверка GigaAM из Type отменена."
+                } else {
+                    "Установка GigaAM отменена."
+                }
+            } else {
+                "Сеанс остановлен."
+            },
+            false,
+        );
     } else if let Err(error) = result {
         status(hwnd, &scrub(&error, &job.key), true);
         if job.hotkey || previous == Mode::Download {
@@ -902,7 +984,11 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     if MODE.get() != Mode::Idle {
         return;
     }
-    let cfg = settings(hwnd);
+    let mut cfg = settings(hwnd);
+    if next == Mode::Download {
+        // Reuse an already installed pack even if the saved selection was Vosk.
+        cfg.speech = setup::giga_path().unwrap_or_default().to_string_lossy().into_owned();
+    }
     let desktop = next.controls_desktop();
     if next == Mode::Probe
         && !cfg.codex
@@ -960,6 +1046,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         hotkey: desktop,
         downloading: next == Mode::Download,
     }));
+    CHECK_TYPE.set(next == Mode::Download && task == "::use-type");
     mode(hwnd, next);
     status(hwnd, "Запускаю…", false);
     if next == Mode::Live {
@@ -978,7 +1065,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             let mut emit = |value| {
                 let _ = tx.send(Event::Status(value));
             };
-            let result = if next == Mode::Download {
+            let result = if next == Mode::Download && task == "::use-type" {
+                super::voice::prepare_local(&stop, &mut emit)
+            } else if next == Mode::Download {
                 super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
             } else {
                 work(cfg, task, stop, local_only, &mut emit)
@@ -1009,7 +1098,8 @@ unsafe extern "system" {
 }
 
 fn is_pack(path: &std::path::Path) -> bool {
-    super::speech_setup::selected(path)
+    setup::giga_present(path)
+        || setup::is_type(path)
         || (path.is_absolute()
             && include_str!("voice/vosk.sha256")
                 .lines()
@@ -1037,7 +1127,9 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
         return;
     }
     set(child(hwnd, SPEECH), &path.to_string_lossy());
-    let name = if path.join("network").is_dir() {
+    let name = if setup::is_type(path) {
+        "GigaAM из Type"
+    } else if path.join("network").is_dir() {
         "GigaAM v4"
     } else {
         "Vosk"
@@ -1046,19 +1138,7 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
 }
 
 fn preset(hwnd: HWND) {
-    use std::{env, path::PathBuf};
-    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let near = env::current_exe().ok().map(|p| p.with_file_name("gigaam-v4"));
-    let candidates = [
-        local.as_ref().map(|p| p.join(r"WinDive\Models\gigaam-v4")),
-        near,
-        local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
-    ];
-    if let Some(p) = candidates
-        .into_iter()
-        .flatten()
-        .find(|p| is_pack(p) && p.join("network/streaming.json").is_file())
-    {
+    if let Some(p) = setup::giga_path() {
         select_pack(hwnd, &p);
     } else {
         setup::open(hwnd);
@@ -1103,7 +1183,7 @@ fn pick(hwnd: HWND) {
 
 fn command(hwnd: HWND, id: i32) {
     if MODE.get() != Mode::Idle {
-        if id == LIVE || id == DOWNLOAD && MODE.get() == Mode::Download {
+        if id == LIVE || matches!(id, DOWNLOAD | HOME_DOWNLOAD) && MODE.get() == Mode::Download {
             stop(hwnd)
         }
         return;
@@ -1118,7 +1198,8 @@ fn command(hwnd: HWND, id: i32) {
         }
         OPEN_HOME => setup::home(hwnd),
         INSTALL => setup::install(hwnd),
-        DOWNLOAD => start(hwnd, Mode::Download, String::new()),
+        HOME_TYPE if setup::has_type() => start(hwnd, Mode::Download, "::use-type".into()),
+        DOWNLOAD | HOME_DOWNLOAD => start(hwnd, Mode::Download, String::new()),
         SPEECH_DIR => pick(hwnd),
         TRAY_SETTINGS => setup::taskbar(hwnd),
         QUIT => quit(hwnd),
@@ -1175,8 +1256,8 @@ fn command(hwnd: HWND, id: i32) {
                     CODEX.set(cfg.codex);
                     CLOUD.set(!cfg.key.is_empty() || cfg.endpoint.starts_with("http://"));
                     super::voice::warm(std::path::Path::new(&cfg.speech));
-                    page(hwnd, false);
                     fill(hwnd, &load());
+                    page(hwnd, false);
                     status(hwnd, "Настройки сохранены.", false);
                 }
                 Err(err) => status(hwnd, &scrub(&err, &cfg.key), true),
@@ -1222,8 +1303,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
             WM_TIMER if wp.0 == 1 => receive(hwnd),
-            WM_TIMER if wp.0 == 2 && MODE.get() == Mode::Idle => {
-                let _ = SetTimer(Some(hwnd), 2, 86_400_000, None);
+            WM_TIMER if wp.0 == 2 && matches!(MODE.get(), Mode::Idle | Mode::Live) => {
                 super::update::background();
             }
             WM_DPICHANGED => {
@@ -1340,7 +1420,11 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("WinDive"),
+            if cfg!(test) {
+                w!("WinDive · Проверка загрузки")
+            } else {
+                w!("WinDive")
+            },
             style,
             work_area.left + (width - w) / 2,
             work_area.top + (height - h) / 2,
@@ -1368,19 +1452,22 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         }
         mark::reload(hwnd);
         tray::install(hwnd, wc.hIcon);
-        let _ = SetTimer(Some(hwnd), 2, 15000, None);
-        if !is_pack(std::path::Path::new(&cfg.speech)) && !cfg.codex && cfg.key.is_empty() {
-            setup::open(hwnd);
-        } else {
-            setup::home(hwnd);
-        }
+        let _ = SetTimer(Some(hwnd), 2, 5000, None);
+        setup::home(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // A launcher's first ShowWindow flag may hide or minimize a fresh window.
+        // Restore only at startup. Later explicit Hide/Minimize must be respected.
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = SetFocus(Some(child(
             hwnd,
-            if SETUP.get() {
-                if setup::installed() { DOWNLOAD } else { INSTALL }
-            } else {
+            if setup::speech_ready() {
                 TASK
+            } else if setup::has_type() {
+                HOME_TYPE
+            } else {
+                HOME_DOWNLOAD
             },
         )));
         let mut msg = MSG::default();
@@ -1444,22 +1531,92 @@ pub fn run() -> Result<(), String> {
         mark::release();
         OleUninitialize();
         result?;
-        if setup::restart_pending() {
-            let path = super::install::target()?;
-            drop(_instance);
+        let restart = if setup::restart_pending() {
+            Some(super::install::target()?)
+        } else {
+            // Resolve the current path before replacing the binary. The old
+            // process may point at the rollback copy after the rename.
+            let requested = RESTART_UPDATED.replace(false);
+            let path = if requested {
+                Some(std::env::current_exe().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            if super::update::on_exit()? { path } else { None }
+        };
+        drop(_instance);
+        if let Some(path) = restart {
             std::process::Command::new(path)
                 .spawn()
-                .map_err(|_| "Откройте WinDive Live из меню «Пуск».".to_string())?;
-            Ok(())
-        } else {
-            super::update::on_exit()
+                .map_err(|_| "Запустите WinDive снова.".to_string())?;
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Run the regular first-run window with a disposable local profile.
+    // No Windows or application settings of the interactive user are used.
+    #[test]
+    #[ignore = "interactive first-run check; requires a new isolated directory"]
+    fn new_profile_window() {
+        let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(root.file_name().unwrap(), "WinDive Test Profile");
+        assert!(root.is_absolute() && root.is_dir());
+        assert_eq!(
+            root.parent().unwrap().canonicalize().unwrap(),
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(std::env::var_os("APPDATA").unwrap(), root.as_os_str());
+        unsafe {
+            OleInitialize(None).unwrap();
+            let result = window(w!("WinDiveLiveRust.TestFirstRun"));
+            mark::release();
+            OleUninitialize();
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn home_download_and_session_controls() {
+        assert!(visible(HOME_DOWNLOAD, false) && !visible(HOME_DOWNLOAD, true));
+        assert!(enabled(HOME_DOWNLOAD, Mode::Idle, false));
+        assert!(enabled(HOME_TYPE, Mode::Idle, false));
+        assert!(!enabled(HOME_TYPE, Mode::Download, true));
+        assert!(!visible(HOME_TYPE, true));
+        assert!(enabled(RUN, Mode::Idle, false));
+        for id in [LIVE, LOCAL_LIVE] {
+            assert!(!enabled(id, Mode::Idle, false));
+            assert!(enabled(id, Mode::Idle, true));
+            assert!(!enabled(id, Mode::Download, true));
+        }
+        for id in [HOME_DOWNLOAD, DOWNLOAD] {
+            assert!(enabled(id, Mode::Download, false));
+            assert!(!enabled(id, Mode::Stopping, false));
+            assert!(!enabled(id, Mode::Live, true));
+        }
+        assert!(enabled(LIVE, Mode::Task, false));
+        assert!(can_restart(Mode::Idle, true));
+        assert!(!can_restart(Mode::Idle, false));
+        for m in [
+            Mode::Live,
+            Mode::Task,
+            Mode::Download,
+            Mode::Update,
+            Mode::Stopping,
+            Mode::Login,
+            Mode::Probe,
+        ] {
+            assert!(!can_restart(m, true));
+        }
+    }
     #[test]
     fn pages_fit_and_do_not_overlap() {
         SETUP.set(true);

@@ -198,6 +198,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             Mode::Idle => {
                 let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live"));
                 let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live без облака"));
+                append_restart(menu);
             }
             Mode::Live => {
                 let _ = AppendMenuW(menu, MF_STRING, 4, w!("Остановить Live"));
@@ -259,6 +260,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
         }
         4 => stop(hwnd),
         5 => quit(hwnd),
+        id if id == RESTART_ITEM as i32 => restart_update(hwnd),
         _ => {}
     }
 }

@@ -1,13 +1,113 @@
 //! First run, local installation and Windows notification-area preferences.
 use super::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 thread_local! {
     static INSTALLED: bool = super::super::install::installed_here();
     static FROM_PREFS: Cell<bool> = const {Cell::new(false)};
     static RESTART: Cell<bool> = const { Cell::new(false) };
     static SPEECH_READY: Cell<bool> = const { Cell::new(false) };
+    static GIGA_SELECTED: Cell<bool> = const { Cell::new(false) };
+    static TYPE_FOUND:Cell<bool>=const{Cell::new(false)};
+    static TYPE_SELECTED:Cell<bool>=const{Cell::new(false)};
+    static KNOWN_GIGA: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
+pub(super) fn has_type() -> bool {
+    TYPE_FOUND.get()
+}
+pub(super) fn using_type() -> bool {
+    TYPE_SELECTED.get()
+}
+pub(super) fn is_type(path: &Path) -> bool {
+    path.ends_with(r"asr\model") && super::super::giga::local_asr::installed().as_deref() == Some(path)
+}
+pub(super) fn speech_ready() -> bool {
+    SPEECH_READY.get()
+}
+pub(super) fn needs_giga() -> bool {
+    KNOWN_GIGA.with_borrow(Option::is_none)
+}
+pub(super) fn giga_path() -> Option<PathBuf> {
+    KNOWN_GIGA.with_borrow(Clone::clone)
+}
+
+// Only check the layout on a page change. The worker verifies all hashes before use.
+pub(super) fn giga_present(path: &Path) -> bool {
+    super::super::speech_setup::selected(path)
+        && [
+            "network/window.npy",
+            "network/mel.npy",
+            "network/raw.json",
+            "network/v4_ctc_160ms_stream_frontend.onnx",
+            "network/v4_ctc_160ms_stream_step.onnx",
+            "network/v4_ctc_160ms_raw_ctc.onnx",
+        ]
+        .iter()
+        .all(|part| path.join(part).is_file())
+}
+
+fn find_giga() -> Option<PathBuf> {
+    use std::env;
+    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    [
+        local.as_ref().map(|p| p.join(r"WinDive\Models\gigaam-v4")),
+        env::current_exe().ok().map(|p| p.with_file_name("gigaam-v4")),
+        local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| giga_present(p))
+}
+
+pub(super) fn speech_label() -> &'static str {
+    match () {
+        _ if MODE.get() == Mode::Download => "Установка GigaAM v4",
+        _ if using_type() => "Выбран GigaAM из Type",
+        _ if GIGA_SELECTED.get() => "Выбран GigaAM v4",
+        _ if speech_ready() => "Выбран Vosk",
+        _ if !needs_giga() => "GigaAM v4 найден",
+        _ => "Нет пакета речи",
+    }
+}
+
+fn caption(mode: Mode, selected: bool, found: bool) -> &'static str {
+    match mode {
+        Mode::Download => "Отменить загрузку",
+        Mode::Stopping => "Останавливаю…",
+        _ if selected => "Проверить GigaAM",
+        _ if found => "Выбрать GigaAM v4",
+        _ => "Скачать GigaAM · 486 МБ",
+    }
+}
+
+pub(super) fn buttons(hwnd: HWND) {
+    let mode = MODE.get();
+    let caption = if mode == Mode::Download && CHECK_TYPE.get() {
+        "Отменить проверку"
+    } else {
+        caption(mode, GIGA_SELECTED.get(), !needs_giga())
+    };
+    set(
+        child(hwnd, HOME_TYPE),
+        if using_type() {
+            "✓ GigaAM из Type"
+        } else {
+            "GigaAM из Type"
+        },
+    );
+    if has_type() && GIGA_SELECTED.get() && mode == Mode::Idle {
+        set(child(hwnd, HOME_DOWNLOAD), "✓ GigaAM WinDive");
+    } else {
+        set(child(hwnd, HOME_DOWNLOAD), caption);
+    }
+    set(child(hwnd, DOWNLOAD), caption);
+    for id in [LIVE, LOCAL_LIVE] {
+        unsafe {
+            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready()));
+        }
+    }
+}
+
 pub(super) fn installed() -> bool {
     INSTALLED.with(|v| *v)
 }
@@ -29,8 +129,12 @@ pub(super) fn home(hwnd: HWND) {
         return;
     }
     page(hwnd, false);
-    let state = if !is_pack(Path::new(&text(child(hwnd, SPEECH)))) {
-        "Текстовые команды доступны. Для голоса откройте «Установка и трей»."
+    let state = if !speech_ready() && has_type() {
+        "В Type найден GigaAM v4. Нажмите «GigaAM из Type» для работы без загрузки."
+    } else if !speech_ready() && needs_giga() {
+        "Нажмите «Скачать GigaAM». Нужно 2 ГБ свободного места."
+    } else if !speech_ready() {
+        "Нажмите «Выбрать GigaAM v4». Загружать пакет заново не нужно."
     } else if !tray::available() {
         "Значок недоступен. Окно останется на панели задач."
     } else {
@@ -41,8 +145,13 @@ pub(super) fn home(hwnd: HWND) {
 pub(super) fn labels(hwnd: HWND) {
     let path = text(child(hwnd, SPEECH));
     let speech = Path::new(&path);
-    let ready = is_pack(speech);
-    SPEECH_READY.set(ready);
+    let compatible = super::super::giga::local_asr::installed();
+    TYPE_FOUND.set(compatible.is_some());
+    TYPE_SELECTED.set(compatible.as_deref() == Some(speech));
+    let selected = giga_present(speech);
+    GIGA_SELECTED.set(selected);
+    SPEECH_READY.set(selected || is_pack(speech));
+    KNOWN_GIGA.replace(if selected { Some(speech.to_owned()) } else { find_giga() });
     set(
         child(hwnd, INSTALL),
         if installed() {
@@ -61,15 +170,7 @@ pub(super) fn labels(hwnd: HWND) {
             "Открыть без установки"
         },
     );
-    set(
-        child(hwnd, DOWNLOAD),
-        match MODE.get() {
-            Mode::Download => "Отменить загрузку",
-            Mode::Stopping => "Останавливаю…",
-            _ if ready && speech.join("network/streaming.json").is_file() => "Проверить GigaAM",
-            _ => "Скачать GigaAM · 486 МБ",
-        },
-    );
+    buttons(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -77,11 +178,12 @@ pub(super) fn labels(hwnd: HWND) {
 pub(super) fn open(hwnd: HWND) {
     FROM_PREFS.set(PREFS.get());
     SETUP.set(true);
-    labels(hwnd);
     render_page(hwnd, false);
     status(
         hwnd,
-        if installed() {
+        if speech_ready() {
+            "Пакет речи выбран. Для Live перейдите к командам."
+        } else if installed() {
             "Текстовые команды работают без микрофона. Для Live нужен пакет речи."
         } else {
             "Установка не обязательна. WinDive можно запустить прямо из файла."
@@ -148,17 +250,14 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         p.muted,
     );
     rounded(dc, rect([32, 211, 534, 1]), 0, p.edge);
-    heading(
-        224,
-        if SPEECH_READY.get() {
-            "Папка речи выбрана"
-        } else {
-            "Русская речь · GigaAM v4"
-        },
-    );
+    heading(224, speech_label());
     line(
         [32, 256, 534, 26],
-        "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ.",
+        if needs_giga() {
+            "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ."
+        } else {
+            "Можно проверить модель или выбрать другую папку речи."
+        },
         0,
         p.muted,
     );
@@ -170,4 +269,19 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         0,
         p.muted,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn download_action_matches_local_packages_and_worker() {
+        assert_eq!(caption(Mode::Idle, false, false), "Скачать GigaAM · 486 МБ");
+        assert_eq!(caption(Mode::Idle, false, true), "Выбрать GigaAM v4");
+        assert_eq!(caption(Mode::Idle, true, true), "Проверить GigaAM");
+        for selected in [false, true] {
+            assert_eq!(caption(Mode::Download, selected, selected), "Отменить загрузку");
+            assert_eq!(caption(Mode::Stopping, selected, selected), "Останавливаю…");
+        }
+    }
 }

@@ -1,7 +1,10 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
 mod vosk;
-use super::giga::Giga;
+use super::giga::{
+    Giga,
+    local_asr::{self, LocalAsr},
+};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -21,10 +24,13 @@ use vosk::Model;
 enum Weights {
     Vosk(Model),
     Giga(Box<Giga>),
+    Local(Box<LocalAsr>),
 }
 impl Weights {
     fn open(pack: &Path) -> Result<Self, String> {
-        if pack.join("network/streaming.json").is_file() {
+        if pack.join("model.onnx").is_file() && pack.join("model.weights").is_file() {
+            Ok(Self::Local(Box::new(LocalAsr::open(pack)?)))
+        } else if pack.join("network/streaming.json").is_file() {
             Ok(Self::Giga(Box::new(Giga::new(pack)?)))
         } else {
             Ok(Self::Vosk(Model::open(pack)?))
@@ -33,6 +39,7 @@ impl Weights {
     fn decoder(&mut self, rate: u32) -> Result<Decoder<'_>, String> {
         match self {
             Self::Giga(g) => Ok(Decoder::Giga(g.as_mut())),
+            Self::Local(g) => Ok(Decoder::Local(g.as_mut())),
             Self::Vosk(m) => Ok(Decoder::Vosk(m.decoder(rate)?)),
         }
     }
@@ -40,6 +47,7 @@ impl Weights {
 enum Decoder<'a> {
     Vosk(vosk::Decoder<'a>),
     Giga(&'a mut Giga),
+    Local(&'a mut LocalAsr),
 }
 
 // Both paths receive complete 20 ms blocks; each block is exactly 320 samples
@@ -65,18 +73,22 @@ impl Decoder<'_> {
             Self::Vosk(rec) => rec.accept(pcm),
             Self::Giga(rec) if pcm.len() == 320 => rec.accept(pcm),
             Self::Giga(rec) => rec.accept(&resample(pcm)),
+            Self::Local(rec) if pcm.len() == 320 => rec.accept(pcm),
+            Self::Local(rec) => rec.accept(&resample(pcm)),
         }
     }
     fn finish(&mut self) -> Result<String, String> {
         match self {
             Self::Vosk(rec) => rec.finish(),
             Self::Giga(rec) => rec.finish(),
+            Self::Local(rec) => rec.finish(),
         }
     }
     fn reset(&mut self) -> Result<(), String> {
         match self {
             Self::Vosk(rec) => rec.reset(RATE)?,
             Self::Giga(rec) => rec.reset(),
+            Self::Local(rec) => rec.reset(),
         }
         Ok(())
     }
@@ -192,8 +204,8 @@ impl Gate {
         self.quiet = 0;
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
-        if !keep && let Decoder::Giga(rec) = decoder {
-            rec.reset();
+        if !keep && !matches!(decoder, Decoder::Vosk(_)) {
+            decoder.reset()?;
             return Ok(None);
         }
         // The streaming CTC decoder flushes its own last partial frame.
@@ -231,6 +243,7 @@ struct Listening {
 struct Request {
     pack: PathBuf,
     live: Option<Listening>,
+    ready: Option<mpsc::Sender<Result<(), String>>>,
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -297,12 +310,18 @@ fn owner(rx: mpsc::Receiver<Request>) {
             match loaded {
                 Ok(weights) => cached = Some((req.pack, weights)),
                 Err(error) => {
+                    if let Some(response) = req.ready {
+                        let _ = response.send(Err(error.clone()));
+                    }
                     if let Some(l) = req.live {
                         let _ = l.events.send(Err(error));
                     }
                     continue;
                 }
             }
+        }
+        if let Some(response) = req.ready {
+            let _ = response.send(Ok(()));
         }
         let Some(live) = req.live else { continue };
         if live.cancel.load(Ordering::Acquire) {
@@ -333,8 +352,8 @@ fn owner(rx: mpsc::Receiver<Request>) {
             })
         };
         // The model weights are reusable. Never keep speech or recurrent state.
-        if let Decoder::Giga(g) = &mut decoder {
-            g.reset();
+        if !matches!(decoder, Decoder::Vosk(_)) {
+            let _ = decoder.reset();
         }
         drop(decoder);
         if let Err(err) = result {
@@ -344,9 +363,45 @@ fn owner(rx: mpsc::Receiver<Request>) {
     }
 }
 
+// Resolve the read-only Type graph on the existing decoder worker. This
+// operation does not acquire a microphone or listen for speech.
+pub fn prepare_local(stop: &AtomicBool, mut emit: impl FnMut(String)) -> Result<(), String> {
+    let pack = local_asr::installed().ok_or("Совместимая модель Type не найдена. Скачайте GigaAM в WinDive.")?;
+    if stop.load(Ordering::Acquire) {
+        return Err("Отменено".into());
+    }
+    emit("Проверяю и открываю GigaAM из Type…".into());
+    let (tx, rx) = mpsc::channel();
+    submit(Request {
+        pack: pack.clone(),
+        live: None,
+        ready: Some(tx),
+    })?;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("Отменено".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(result) => {
+                result?;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err("Отменено".into());
+    }
+    super::settings::save_speech(&pack)
+}
 pub fn warm(pack: &Path) {
-    if pack.join("network/streaming.json").is_file() || pack.join("libvosk.dll").is_file() {
+    if pack.join("network/streaming.json").is_file()
+        || pack.join("libvosk.dll").is_file()
+        || (pack.ends_with(r"asr\model") && local_asr::installed().as_deref() == Some(pack))
+    {
         let _ = submit(Request {
+            ready: None,
             pack: pack.to_owned(),
             live: None,
         });
@@ -383,6 +438,7 @@ pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instan
     }
     let guard = Cancel(cancel.clone());
     submit(Request {
+        ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
             playback: None,
@@ -617,6 +673,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (events, output) = mpsc::channel();
         tx.send(Request {
+            ready: None,
             pack: PathBuf::from("absent"),
             live: Some(Listening {
                 playback: None,
@@ -668,6 +725,7 @@ pub fn replay_pcm(
     }
     let _guard = Cancel(cancel.clone());
     submit(Request {
+        ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
             cancel,

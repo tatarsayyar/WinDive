@@ -32,7 +32,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.6";
+const VERSION: &str = "1.0.7";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
