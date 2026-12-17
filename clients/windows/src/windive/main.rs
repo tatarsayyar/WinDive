@@ -4,9 +4,12 @@ mod apps;
 mod brain;
 mod drive;
 mod giga;
+mod giga_source;
+mod install;
 mod lab;
 mod livecheck;
 mod settings;
+mod speech_setup;
 mod subscription;
 mod ui;
 mod update;
@@ -29,7 +32,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.5";
+const VERSION: &str = "1.0.6";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -355,7 +358,19 @@ pub fn work(
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
-        let result = lab::cli(&args);
+        let result = if args.len() == 1 && args[0] == "--install" {
+            // Same checked per-user install as the button. ShellLink needs STA.
+            use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+            unsafe { OleInitialize(None) }.map_err(|e| e.to_string()).and_then(|_| {
+                let result = install::install();
+                unsafe {
+                    OleUninitialize();
+                }
+                result.map(|message| println!("{message}"))
+            })
+        } else {
+            lab::cli(&args)
+        };
         if let Err(e) = result {
             eprintln!("{e}");
             std::process::exit(1)

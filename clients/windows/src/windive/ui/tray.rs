@@ -15,6 +15,7 @@ thread_local! {
     static CREATED: Cell<u32> = const { Cell::new(0) };
     static ICON: Cell<HICON> = Cell::new(HICON::default());
     static PRESENT: Cell<bool> = const { Cell::new(false) };
+    static WAITING: Cell<bool> = const { Cell::new(false) };
     static V4: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -55,8 +56,11 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
 pub(super) fn phase(message: &str) -> &'static str {
     if message.starts_with("Пауза ·") {
         "Пауза"
-    } else if message.starts_with("Live · загружаю") || message == "Запускаю…" {
+    } else if message.starts_with("Live · загружаю") || message.starts_with("Загружаю речь") || message == "Запускаю…"
+    {
         "Загрузка"
+    } else if message.starts_with("Повторите") || message.contains("Повторите команду") {
+        "Повторите команду"
     } else if message.ends_with("· слушаю") {
         "Слушаю"
     } else {
@@ -80,6 +84,7 @@ fn tip(mode: Mode, backup: bool) -> String {
         Mode::Login => "WinDive · Вход",
         Mode::Probe => "WinDive · Проверка",
         Mode::Update => "WinDive · Обновление",
+        Mode::Download => "WinDive · Установка GigaAM",
         Mode::Stopping => "WinDive · Останавливаю…",
     }
     .to_owned()
@@ -105,8 +110,16 @@ fn notify(hwnd: HWND, action: shell::NOTIFY_ICON_MESSAGE) -> bool {
     unsafe { shell::Shell_NotifyIconW(action, &data).as_bool() }
 }
 
-pub(super) fn install(hwnd: HWND, icon: HICON) {
+pub(super) fn available() -> bool {
+    PRESENT.get()
+}
+pub(super) fn set_icon(icon: HICON) {
     ICON.set(icon);
+}
+pub(super) fn install(hwnd: HWND, icon: HICON) {
+    if ICON.get().is_invalid() {
+        set_icon(icon);
+    }
     CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     sync(hwnd);
 }
@@ -143,19 +156,33 @@ pub(super) fn remove(hwnd: HWND) {
     notify(hwnd, shell::NIM_DELETE);
 }
 fn show(hwnd: HWND) {
+    WAITING.set(false);
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
     }
 }
 fn hide(hwnd: HWND) {
+    WAITING.set(false);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
-pub(super) fn hide_live(hwnd: HWND) {
-    if PRESENT.get() {
-        hide(hwnd);
+pub(super) fn wait_for_audio(hwnd: HWND) {
+    // A tray command may start while the main window is already hidden.
+    WAITING.set(unsafe { IsWindowVisible(hwnd).as_bool() });
+}
+pub(super) fn ready(hwnd: HWND) {
+    // A user who restored the window explicitly must never lose it on a
+    // later Type hand-off or a reconnect.
+    if WAITING.replace(false) && MODE.get() == Mode::Live {
+        if PRESENT.get() {
+            hide(hwnd);
+        } else {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
     }
 }
 
@@ -207,9 +234,22 @@ fn popup(hwnd: HWND, wp: WPARAM) {
         result
     };
     match choice {
+        0 => {
+            notify(hwnd, shell::NIM_SETFOCUS);
+        }
         1 => show(hwnd),
         2 | 3 if MODE.get() == Mode::Idle => {
-            if PREFS.get() {
+            if PREFS.get() || setup::editing() {
+                // Only dispatch from saved settings. Never discard a draft key.
+                show(hwnd);
+                status(
+                    hwnd,
+                    "Сохраните настройки или вернитесь к командам перед запуском Live.",
+                    true,
+                );
+                return;
+            }
+            if SETUP.get() {
                 page(hwnd, false);
             }
             command(hwnd, if choice == 2 { LIVE } else { LOCAL_LIVE });
@@ -218,9 +258,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             }
         }
         4 => stop(hwnd),
-        5 => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        5 => quit(hwnd),
         _ => {}
     }
 }

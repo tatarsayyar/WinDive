@@ -1,6 +1,7 @@
 //! Russian streaming GigaAM v4. Same 160 ms CTC model as the optional 0.8
 //! pack. Uses only the native ONNX runtime and model files, no Python or NumPy.
 //! Model and streaming layout by Giga (MIT), see GigaAM-LICENSE in the pack.
+mod materialize;
 use data_encoding::HEXLOWER;
 use serde_json::Value;
 use std::{
@@ -21,6 +22,8 @@ use windows::{
 };
 
 const MANIFEST: &str = "2c2b70bef8e4c3e4580fe580316104dae0798aad19e6a7a3ec6315785fa9af89";
+const NATIVE: &str = "2a83cac62023f02f84ce835aa9cdfae9b092f11da2150b02ec3126bd219359de";
+const NATIVE_INDEX: &[u8] = include_bytes!("giga/manifest.json");
 const INVALID: &str = "Пакет GigaAM v4 повреждён или несовместим.";
 const ORT: &str = "Ошибка ONNX Runtime при распознавании GigaAM v4.";
 type R<T> = Result<T, String>;
@@ -36,7 +39,7 @@ unsafe extern "system" {
 // Stream-hash large ONNX/DLL files in 64 KiB chunks while holding a FILE_SHARE_READ
 // lock so we verify SHA-256 without allocating a ~542 MiB Vec<u8> copy in RAM
 // (which previously caused ~1.5 GB spikes and Windows RADAR_PRE_LEAK_64 warnings).
-fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs::File> {
+pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs::File> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -115,6 +118,48 @@ fn verified(path: &Path, expected: &str, max: u64) -> R<(std::fs::File, Vec<u8>)
     Ok((file, buf))
 }
 
+fn read_manifest(pack: &Path) -> R<Value> {
+    let file = pack.join("manifest.json");
+    let (_, bytes) = verified(&file, NATIVE, 100_000).or_else(|_| verified(&file, MANIFEST, 100_000))?;
+    serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
+}
+pub(super) fn verify_pack(pack: &Path, stop: &std::sync::atomic::AtomicBool) -> R<()> {
+    let index = read_manifest(pack)?;
+    let native: Value = serde_json::from_slice(NATIVE_INDEX).map_err(|_| INVALID)?;
+    for (name, hash) in native.as_object().ok_or(INVALID)? {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Установка GigaAM отменена.".into());
+        }
+        if index[name] != *hash {
+            return Err(INVALID.into());
+        }
+        verified_file(&pack.join(name), hash.as_str().ok_or(INVALID)?, 1_000_000_000)
+            .map_err(|_| format!("Не совпала контрольная сумма GigaAM · {name}"))?;
+    }
+    Ok(())
+}
+pub(super) fn assemble(
+    input: &mut std::fs::File,
+    pack: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    emit: &mut impl FnMut(String),
+) -> R<()> {
+    use std::io::Write;
+    let network = pack.join("network");
+    std::fs::create_dir(&network).map_err(|e| e.to_string())?;
+    materialize::assemble(input, &network, stop, emit)?;
+    for (name, data) in [
+        ("GigaAM-LICENSE", &include_bytes!("giga/GigaAM-LICENSE")[..]),
+        ("manifest.json", NATIVE_INDEX),
+    ] {
+        std::fs::File::create_new(pack.join(name))
+            .and_then(|mut f| f.write_all(data))
+            .map_err(|e| e.to_string())?;
+    }
+    emit("Проверяю 13 файлов GigaAM…".into());
+    verify_pack(pack, stop)
+}
+
 struct Library(P);
 impl Drop for Library {
     fn drop(&mut self) {
@@ -153,7 +198,9 @@ impl Api {
         unsafe {
             let dll = LoadLibraryExW(wide.as_ptr(), null_mut(), 0x800);
             if dll.is_null() {
-                return Err("Не удалось загрузить ONNX Runtime x64.".into());
+                return Err(
+                    "Не удалось загрузить ONNX Runtime. Проверьте Microsoft Visual C++ Redistributable x64.".into(),
+                );
             }
             let lib = Library(dll);
             let p = GetProcAddress(dll, c"OrtGetApiBase".as_ptr().cast());
@@ -457,8 +504,7 @@ pub struct Giga {
 impl Giga {
     pub fn new(pack: &Path) -> R<Self> {
         let pack = pack.canonicalize().map_err(|_| INVALID)?;
-        let manifest: Value = serde_json::from_slice(&verified(&pack.join("manifest.json"), MANIFEST, 100_000)?.1)
-            .map_err(|_| INVALID)?;
+        let manifest = read_manifest(&pack)?;
         let load = |name: &str, max: u64| verified(&pack.join(name), manifest[name].as_str().ok_or(INVALID)?, max);
         let lock_file =
             |name: &str, max: u64| verified_file(&pack.join(name), manifest[name].as_str().ok_or(INVALID)?, max);

@@ -203,9 +203,11 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
         {
             out.key = k;
             if let Ok(m) = fs::read_to_string(legacy.join(name).with_extension("model")) {
-                let mut candidate=out.clone();
-                candidate.model=m.trim().to_owned();
-                if validate(&candidate).is_ok(){out.model=candidate.model}
+                let mut candidate = out.clone();
+                candidate.model = m.trim().to_owned();
+                if validate(&candidate).is_ok() {
+                    out.model = candidate.model
+                }
             }
             break;
         }
@@ -348,6 +350,25 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     };
     write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)
 }
+// A speech-only change must not validate or replace any provider's key.
+pub fn save_speech(pack: &Path) -> Result<(), String> {
+    save_speech_at(&local()?, pack)
+}
+fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
+    let dest = root.join(r"WinDive\active-v2.dpapi");
+    let mut state = match active(root) {
+        Some(existing) => existing,
+        None if dest.exists() || root.join(r"WinDive\profile-v1.dpapi").exists() => {
+            return Err("Не удалось открыть сохранённые настройки. Профиль оставлен без изменений.".into());
+        }
+        None => empty(ROUTER),
+    };
+    state.key.clear();
+    state.model.clear();
+    state.speech = pack.to_str().ok_or("Недопустимое имя папки речи.")?.into();
+    write_profile(&dest, &state)
+}
+
 pub fn save_theme(light: bool) {
     let Ok(root) = local() else { return };
     let mut state = active(&root).unwrap_or_else(|| empty(ROUTER));
@@ -445,6 +466,13 @@ mod tests {
         save_at(&root, &s).unwrap();
         let c = load_at(&root);
         assert!(c.codex && c.key == "test-3" && c.endpoint == url && c.model == "vision");
+        let provider = api_path(&root, url).unwrap();
+        let bytes = fs::read(&provider).unwrap();
+        save_speech_at(&root, Path::new(r"C:\Модели\speech")).unwrap();
+        let voice = load_at(&root);
+        assert!(voice.codex && voice.endpoint == url && voice.key == "test-3" && voice.model == "vision");
+        assert_eq!(voice.speech, r"C:\Модели\speech");
+        assert_eq!(fs::read(provider).unwrap(), bytes);
         assert_eq!(read_api(&root, ROUTER).key, "test-1");
         assert!(
             list_at(Some(&root))

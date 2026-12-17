@@ -1,5 +1,7 @@
 //! Native WinDive window. The UI thread owns every HWND. Workers exchange
 //! status strings and cancellation flags, never handles or borrowed UI state.
+mod mark;
+mod setup;
 mod tray;
 use super::{Settings, load, save, work};
 use std::{
@@ -38,6 +40,13 @@ const LOGIN: i32 = 118;
 const THEME_BTN: i32 = 119;
 const LIVE: i32 = 101;
 const LOCAL_LIVE: i32 = 120;
+const SETUP_BTN: i32 = 121;
+const INSTALL: i32 = 122;
+const OPEN_HOME: i32 = 123;
+const DOWNLOAD: i32 = 124;
+const SPEECH_DIR: i32 = 125;
+const TRAY_SETTINGS: i32 = 126;
+const QUIT: i32 = 127;
 const RUN: i32 = 102;
 const TASK: i32 = 103;
 const ENDPOINT: i32 = 104;
@@ -50,7 +59,6 @@ const SAVE: i32 = 110;
 const UPDATE: i32 = 111;
 const TAB: i32 = 112;
 const GIGA: i32 = 113;
-const VOSK: i32 = 114;
 const HOTKEY: i32 = 0x5744;
 const EM_SETLIMITTEXT: u32 = 0x00c5;
 const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
@@ -61,8 +69,9 @@ const ODS_FOCUS: u32 = 16;
 
 type Area = [i32; 4];
 const CONTROLS: &[(i32, &str, Area)] = &[
-    (THEME_BTN, "◐", [379, 19, 44, 38]),
-    (TAB, "Настройки", [431, 19, 135, 38]),
+    (SETUP_BTN, "Установка и трей", [254, 19, 154, 38]),
+    (THEME_BTN, "◐", [416, 19, 41, 38]),
+    (TAB, "Настройки", [465, 19, 101, 38]),
     (LIVE, "Начать Live", [32, 153, 302, 58]),
     (TASK, "", [32, 295, 388, 46]),
     (RUN, "Выполнить", [432, 295, 134, 46]),
@@ -76,11 +85,16 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (LOGIN, "Войти через Codex", [52, 260, 260, 44]),
     (SPEECH, "", [32, 394, 246, 38]),
     (BROWSE, "Папка…", [286, 394, 89, 38]),
-    (VOSK, "Vosk", [383, 394, 73, 38]),
-    (GIGA, "GigaAM v4", [464, 394, 102, 38]),
+    (GIGA, "GigaAM v4", [383, 394, 183, 38]),
     (PROBE, "Проверить модель", [32, 456, 191, 43]),
     (UPDATE, "Обновления", [234, 456, 150, 43]),
     (SAVE, "Сохранить", [395, 456, 171, 43]),
+    (INSTALL, "Установить для меня", [32, 151, 263, 43]),
+    (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
+    (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
+    (SPEECH_DIR, "Выбрать папку речи…", [305, 292, 261, 43]),
+    (TRAY_SETTINGS, "Открыть настройки панели задач", [32, 442, 344, 43]),
+    (QUIT, "Выйти", [386, 442, 180, 43]),
 ];
 #[derive(Clone, Copy)]
 struct Palette {
@@ -140,6 +154,7 @@ enum Mode {
     Probe,
     Login,
     Update,
+    Download,
     Stopping,
 }
 
@@ -165,10 +180,13 @@ struct Job {
     rx: mpsc::Receiver<Event>,
     key: String,
     hotkey: bool,
+    downloading: bool,
 }
 
 thread_local! {
     static DPI: Cell<i32> = const { Cell::new(96) };
+    static EXIT_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
+    static SETUP: Cell<bool> = const { Cell::new(false) };
     static PREFS: Cell<bool> = const { Cell::new(false) };
     static BACKUP: Cell<bool> = const { Cell::new(false) };
     static CODEX: Cell<bool> = const { Cell::new(false) };
@@ -198,18 +216,25 @@ fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
 fn visible(id: i32, settings: bool) -> bool {
-    id == TAB
-        || id == THEME_BTN
-        || if !settings {
-            matches!(id, LIVE | TASK | RUN | LOCAL_LIVE)
-        } else {
-            match id {
-                LOCAL_LIVE => false,
-                LOGIN => CODEX.get(),
-                ENDPOINT | MODEL | KEY | CHOOSE => !CODEX.get(),
-                _ => id >= ENDPOINT && id != THEME_BTN,
-            }
+    if matches!(id, SETUP_BTN | TAB | THEME_BTN) {
+        return true;
+    }
+    if SETUP.get() {
+        return matches!(id, INSTALL | OPEN_HOME | DOWNLOAD | SPEECH_DIR | TRAY_SETTINGS | QUIT);
+    }
+    if id >= INSTALL {
+        return false;
+    }
+    if !settings {
+        matches!(id, LIVE | TASK | RUN | LOCAL_LIVE)
+    } else {
+        match id {
+            LOCAL_LIVE => false,
+            LOGIN => CODEX.get(),
+            ENDPOINT | MODEL | KEY | CHOOSE => !CODEX.get(),
+            _ => id >= ENDPOINT && id != THEME_BTN,
         }
+    }
 }
 fn is_edit(id: i32) -> bool {
     matches!(id, TASK | ENDPOINT | KEY | MODEL | SPEECH)
@@ -341,7 +366,7 @@ fn paint_button(item: &DrawItem) {
     let mode = MODE.get();
     let p = palette();
     let is_active_tab = id == API && !CODEX.get() || id == PLAN && CODEX.get();
-    let is_stop = id == LIVE && mode != Mode::Idle;
+    let is_stop = id == LIVE && mode != Mode::Idle || id == DOWNLOAD && mode == Mode::Download;
     let (bg, fg, border) = if item.state & ODS_DISABLED != 0 {
         (p.panel, p.muted, p.edge)
     } else if item.state & ODS_SELECTED != 0 {
@@ -350,7 +375,10 @@ fn paint_button(item: &DrawItem) {
         (p.stop_bg, p.on_red, p.red)
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)
-    } else if matches!(id, LIVE | SAVE | LOGIN) {
+    } else if matches!(id, LIVE | SAVE | LOGIN)
+        || id == DOWNLOAD && setup::installed()
+        || id == INSTALL && !setup::installed()
+    {
         (p.red, p.on_red, p.red)
     } else {
         (p.btn, p.ink, p.edge)
@@ -394,14 +422,11 @@ fn paint(hwnd: HWND) {
         let dc = BeginPaint(hwnd, &mut ps);
         FillRect(dc, &ps.rcPaint, THEME.with_borrow(|t| t.bg));
         let line = |area: Area, s: &str, font, fg| label(dc, rect(area), s, font, fg, DT_SINGLELINE | DT_VCENTER);
-        if let Ok(icon) = LoadIconW(
-            GetModuleHandleW(None).ok().map(Into::into),
-            PCWSTR(std::ptr::without_provenance(1)),
-        ) {
+        if let Some(icon) = mark::header() {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
         }
-        line([80, 14, 153, 44], "windive", 3, p.ink);
-        line([212, 20, 160, 36], "1.0.5   /   Русский", 0, p.muted);
+        line([80, 14, 125, 44], "windive", 3, p.ink);
+        line([200, 20, 60, 36], super::VERSION, 0, p.muted);
         rounded(dc, rect([32, 68, 534, 1]), 0, p.edge);
         let prefs = PREFS.get();
         for &(id, _, [x, y, w, h]) in CONTROLS {
@@ -410,7 +435,9 @@ fn paint(hwnd: HWND) {
                 rounded(dc, rect([x + 1, y + 1, w - 2, h - 2]), 6, p.input);
             }
         }
-        if prefs {
+        if SETUP.get() {
+            setup::paint(dc, p, &line);
+        } else if prefs {
             if CODEX.get() {
                 rounded(dc, rect([32, 142, 534, 216]), 10, p.panel);
                 line([52, 154, 484, 34], "ChatGPT через Codex", 2, p.ink);
@@ -545,7 +572,19 @@ fn status(hwnd: HWND, message: &str, error: bool) {
 }
 
 fn page(hwnd: HWND, prefs: bool) {
+    SETUP.set(false);
+    render_page(hwnd, prefs);
+}
+fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
+    set(
+        child(hwnd, SETUP_BTN),
+        if SETUP.get() {
+            "Назад"
+        } else {
+            "Установка и трей"
+        },
+    );
     set(child(hwnd, TAB), if prefs { "Назад" } else { "Настройки" });
     unsafe {
         for &(id, _, _) in CONTROLS {
@@ -553,7 +592,9 @@ fn page(hwnd: HWND, prefs: bool) {
         }
         let _ = SetFocus(Some(child(
             hwnd,
-            if prefs {
+            if SETUP.get() {
+                if setup::installed() { DOWNLOAD } else { INSTALL }
+            } else if prefs {
                 if CODEX.get() { LOGIN } else { CHOOSE }
             } else {
                 TASK
@@ -565,15 +606,22 @@ fn page(hwnd: HWND, prefs: bool) {
 
 fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
+    mark::apply(hwnd);
     tray::sync(hwnd);
     let idle = next == Mode::Idle;
     unsafe {
         for &(id, _, _) in CONTROLS {
-            let _ = EnableWindow(child(hwnd, id), idle || id == LIVE && next != Mode::Stopping);
+            let _ = EnableWindow(
+                child(hwnd, id),
+                idle || id == LIVE && next != Mode::Stopping || id == DOWNLOAD && next == Mode::Download,
+            );
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
     set(child(hwnd, LIVE), next.caption());
+    if SETUP.get() {
+        setup::labels(hwnd);
+    }
     set(
         hwnd,
         match next {
@@ -712,6 +760,20 @@ fn scrub(value: &str, key: &str) -> String {
         .take(500)
         .collect()
 }
+fn quit(hwnd: HWND) {
+    // Let the worker close WinHTTP handles and remove both temporary archives.
+    // WM_DESTROY cannot wait synchronously for a slow network response.
+    if JOB.with_borrow(|job| job.as_ref().is_some_and(|j| j.downloading)) {
+        EXIT_AFTER_CLEANUP.set(true);
+        stop(hwnd);
+        status(hwnd, "Удаляю временные файлы перед выходом…", false);
+    } else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
 fn stop(hwnd: HWND) {
     if MODE.get() == Mode::Idle {
         return;
@@ -734,7 +796,28 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
         }
     }
+    if EXIT_AFTER_CLEANUP.replace(false) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
     mode(hwnd, Mode::Idle);
+    if job.downloading && result.is_ok() {
+        let cfg = load();
+        set(child(hwnd, SPEECH), &cfg.speech);
+        super::voice::warm(std::path::Path::new(&cfg.speech));
+        setup::labels(hwnd);
+        status(
+            hwnd,
+            if setup::editing() {
+                "GigaAM готов. Осталось сохранить настройки подключения."
+            } else {
+                "GigaAM готов. Перейдите к командам и нажмите «Live без облака»."
+            },
+            false,
+        );
+    }
     if result.is_ok() {
         let report = STATUS.with_borrow(|s| {
             (s.0.starts_with("WAV · 5/5 · ") || s.0.starts_with("Live остановлен · действий ")).then(|| s.0.clone())
@@ -743,11 +826,14 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
             set(hwnd, &format!("WinDive · {report}"));
         }
     }
-    if previous == Mode::Stopping && !STATUS.with_borrow(|s| s.0.starts_with("Live остановлен")) {
+    if previous == Mode::Stopping
+        && !(job.downloading && result.is_ok())
+        && !STATUS.with_borrow(|s| s.0.starts_with("Live остановлен"))
+    {
         status(hwnd, "Сеанс остановлен.", false);
     } else if let Err(error) = result {
         status(hwnd, &scrub(&error, &job.key), true);
-        if job.hotkey {
+        if job.hotkey || previous == Mode::Download {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -761,12 +847,22 @@ fn receive(hwnd: HWND) {
     // Only the UI thread consumes the receiver. Release its borrow before any
     // window calls, which may synchronously deliver additional notifications.
     let mut message = None;
+    let mut ready = false;
     let mut done = None;
     JOB.with_borrow(|slot| {
         if let Some(job) = slot {
             for _ in 0..100 {
                 match job.rx.try_recv() {
-                    Ok(Event::Status(value)) => message = Some(scrub(&value, &job.key)),
+                    Ok(Event::Status(value)) => {
+                        if matches!(value.as_str(), "Live · слушаю" | "Live без облака · слушаю")
+                        {
+                            ready = true;
+                        }
+                        if value.starts_with("Пауза ·") {
+                            ready = false;
+                        }
+                        message = Some(scrub(&value, &job.key));
+                    }
                     Ok(Event::Finished(r)) => {
                         done = Some(r);
                         break;
@@ -781,10 +877,16 @@ fn receive(hwnd: HWND) {
         }
     });
     if let Some(value) = message {
-        status(hwnd, &value, false)
+        if value == "Live · загружаю модель речи…" {
+            status(hwnd, "Загружаю речь. Окно скроется, когда можно будет говорить.", false);
+        } else {
+            status(hwnd, &value, false)
+        }
     }
     if let Some(result) = done {
         finish(hwnd, result)
+    } else if ready {
+        tray::ready(hwnd);
     }
 }
 
@@ -813,10 +915,10 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         return;
     }
     if next == Mode::Live && !is_pack(std::path::Path::new(&cfg.speech)) {
-        page(hwnd, true);
+        setup::open(hwnd);
         status(
             hwnd,
-            "Распакуйте Vosk или GigaAM v4 и выберите папку пакета речи.",
+            "Для Live скачайте GigaAM v4 или выберите папку готовой модели.",
             true,
         );
         return;
@@ -856,11 +958,13 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         rx,
         key: cfg.key.clone(),
         hotkey: desktop,
+        downloading: next == Mode::Download,
     }));
     mode(hwnd, next);
     status(hwnd, "Запускаю…", false);
     if next == Mode::Live {
-        tray::hide_live(hwnd);
+        status(hwnd, "Загружаю речь. Окно скроется, когда можно будет говорить.", false);
+        tray::wait_for_audio(hwnd);
     } else if next == Mode::Task {
         // Minimize before handing off to the worker. No SetForegroundWindow
         // or automatic restore on a successful action: keep the target focused.
@@ -871,9 +975,14 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     if thread::Builder::new()
         .name("WinDive".into())
         .spawn(move || {
-            let result = work(cfg, task, stop, local_only, |value| {
+            let mut emit = |value| {
                 let _ = tx.send(Event::Status(value));
-            });
+            };
+            let result = if next == Mode::Download {
+                super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
+            } else {
+                work(cfg, task, stop, local_only, &mut emit)
+            };
             let _ = tx.send(Event::Finished(result));
         })
         .is_err()
@@ -900,16 +1009,31 @@ unsafe extern "system" {
 }
 
 fn is_pack(path: &std::path::Path) -> bool {
-    path.is_absolute() && (path.join("libvosk.dll").is_file() || path.join("network").is_dir())
+    super::speech_setup::selected(path)
+        || (path.is_absolute()
+            && include_str!("voice/vosk.sha256")
+                .lines()
+                .all(|line| path.join(&line[66..]).is_file()))
 }
 
 fn select_pack(hwnd: HWND, path: &std::path::Path) {
     if !is_pack(path) {
         status(
             hwnd,
-            "Выберите папку с libvosk.dll для Vosk или с каталогом network для GigaAM v4.",
+            "Выберите папку GigaAM v4 с файлами модели и библиотекой ONNX Runtime.",
             true,
         );
+        return;
+    }
+    if SETUP.get() {
+        if let Err(error) = super::settings::save_speech(path) {
+            status(hwnd, &error, true);
+            return;
+        }
+        set(child(hwnd, SPEECH), &path.to_string_lossy());
+        super::voice::warm(path);
+        setup::labels(hwnd);
+        status(hwnd, "Папка речи выбрана. Теперь можно перейти к командам.", false);
         return;
     }
     set(child(hwnd, SPEECH), &path.to_string_lossy());
@@ -921,32 +1045,28 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
     status(hwnd, &format!("Выбран {name}. Нажмите «Сохранить»."), false);
 }
 
-fn preset(hwnd: HWND, giga: bool) {
+fn preset(hwnd: HWND) {
     use std::{env, path::PathBuf};
     let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let installed = env::var_os("ProgramFiles").map(PathBuf::from);
-    let near = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
-    let candidates = if giga {
-        [
-            near.map(|p| p.join("gigaam-v4")),
-            local.as_ref().map(|p| p.join(r"WinDive\Models\gigaam-v4")),
-            local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
-        ]
-    } else {
-        [
-            near.map(|p| p.join("speech")),
-            local.map(|p| p.join(r"WinDive\speech")),
-            installed.map(|p| p.join(r"WinDive\speech")),
-        ]
-    };
+    let near = env::current_exe().ok().map(|p| p.with_file_name("gigaam-v4"));
+    let candidates = [
+        local.as_ref().map(|p| p.join(r"WinDive\Models\gigaam-v4")),
+        near,
+        local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
+    ];
     if let Some(p) = candidates
         .into_iter()
         .flatten()
-        .find(|p| is_pack(p) && p.join("network").is_dir() == giga)
+        .find(|p| is_pack(p) && p.join("network/streaming.json").is_file())
     {
         select_pack(hwnd, &p);
     } else {
-        pick(hwnd);
+        setup::open(hwnd);
+        status(
+            hwnd,
+            "Нажмите «Скачать GigaAM» или выберите папку готовой модели.",
+            false,
+        );
     }
 }
 
@@ -959,7 +1079,7 @@ fn pick(hwnd: HWND) {
             owner: hwnd,
             root: std::ptr::null_mut(),
             display: display.as_mut_ptr(),
-            title: w!("Выберите папку Vosk с libvosk.dll или GigaAM v4 с каталогом network").as_ptr(),
+            title: w!("Выберите папку GigaAM v4 с manifest.json и каталогами network и runtime").as_ptr(),
             flags: 0x51,
             callback: std::ptr::null(),
             data: 0,
@@ -983,12 +1103,25 @@ fn pick(hwnd: HWND) {
 
 fn command(hwnd: HWND, id: i32) {
     if MODE.get() != Mode::Idle {
-        if id == LIVE {
+        if id == LIVE || id == DOWNLOAD && MODE.get() == Mode::Download {
             stop(hwnd)
         }
         return;
     }
     match id {
+        SETUP_BTN => {
+            if SETUP.get() {
+                setup::home(hwnd)
+            } else {
+                setup::open(hwnd)
+            }
+        }
+        OPEN_HOME => setup::home(hwnd),
+        INSTALL => setup::install(hwnd),
+        DOWNLOAD => start(hwnd, Mode::Download, String::new()),
+        SPEECH_DIR => pick(hwnd),
+        TRAY_SETTINGS => setup::taskbar(hwnd),
+        QUIT => quit(hwnd),
         THEME_BTN => {
             let next_light = !LIGHT_MODE.get();
             apply_theme(hwnd, next_light);
@@ -1052,7 +1185,7 @@ fn command(hwnd: HWND, id: i32) {
         PROBE => start(hwnd, Mode::Probe, "::probe".into()),
         UPDATE => updates(hwnd),
         BROWSE => pick(hwnd),
-        VOSK | GIGA => preset(hwnd, id == GIGA),
+        GIGA => preset(hwnd),
         _ => {}
     }
 }
@@ -1092,6 +1225,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TIMER if wp.0 == 2 && MODE.get() == Mode::Idle => {
                 let _ = SetTimer(Some(hwnd), 2, 86_400_000, None);
                 super::update::background();
+            }
+            WM_DPICHANGED => {
+                mark::reload(hwnd);
+                tray::sync(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
                 tray::remove(hwnd);
@@ -1187,7 +1325,8 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
             hInstance: instance.into(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1)))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
@@ -1227,21 +1366,23 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         if !BACKUP.get() {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
         }
-        let first = !cfg.codex && (cfg.model.is_empty() || cfg.endpoint.is_empty());
-        page(hwnd, first);
-        status(
-            hwnd,
-            if first {
-                "Введите свой API-ключ и проверьте модель."
-            } else {
-                "Готов к работе."
-            },
-            false,
-        );
+        mark::reload(hwnd);
         tray::install(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 15000, None);
+        if !is_pack(std::path::Path::new(&cfg.speech)) && !cfg.codex && cfg.key.is_empty() {
+            setup::open(hwnd);
+        } else {
+            setup::home(hwnd);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(child(hwnd, if first { KEY } else { TASK })));
+        let _ = SetFocus(Some(child(
+            hwnd,
+            if SETUP.get() {
+                if setup::installed() { DOWNLOAD } else { INSTALL }
+            } else {
+                TASK
+            },
+        )));
         let mut msg = MSG::default();
         loop {
             match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -1254,12 +1395,14 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                     && GetKeyState(VK_CONTROL.0 as i32) < 0
                     && GetKeyState(VK_MENU.0 as i32) >= 0
                 {
-                    DestroyWindow(hwnd)?;
+                    quit(hwnd);
                     continue;
                 }
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
                     if MODE.get() != Mode::Idle {
                         stop(hwnd)
+                    } else if SETUP.get() {
+                        setup::home(hwnd)
                     } else if PREFS.get() {
                         command(hwnd, TAB)
                     }
@@ -1298,8 +1441,19 @@ pub fn run() -> Result<(), String> {
         };
         OleInitialize(None).map_err(|e| e.to_string())?;
         let result = window(class).map_err(|e| e.to_string());
+        mark::release();
         OleUninitialize();
-        result.and_then(|_| super::update::on_exit())
+        result?;
+        if setup::restart_pending() {
+            let path = super::install::target()?;
+            drop(_instance);
+            std::process::Command::new(path)
+                .spawn()
+                .map_err(|_| "Откройте WinDive Live из меню «Пуск».".to_string())?;
+            Ok(())
+        } else {
+            super::update::on_exit()
+        }
     }
 }
 
@@ -1308,6 +1462,17 @@ mod tests {
     use super::*;
     #[test]
     fn pages_fit_and_do_not_overlap() {
+        SETUP.set(true);
+        for (i, &(id, _, [x, y, w, h])) in CONTROLS.iter().enumerate() {
+            if !visible(id, false) {
+                continue;
+            }
+            assert!(x >= 0 && x + w <= WIDTH && y >= 0 && y + h <= 517);
+            for &(other, _, [a, b, c, d]) in &CONTROLS[..i] {
+                assert!(!visible(other, false) || x + w <= a || y + h <= b || a + c <= x || b + d <= y);
+            }
+        }
+        SETUP.set(false);
         for codex in [true, false] {
             CODEX.set(codex);
             for prefs in [false, true] {

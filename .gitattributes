@@ -1,1 +1,4 @@
 clients/windows/packaging/runtime-licenses/** -text -diff
+clients/windows/src/windive/giga/GigaAM-LICENSE -text
+clients/windows/src/windive/giga/manifest.json -text
+clients/windows/src/windive/giga/stream.layout -text -diff

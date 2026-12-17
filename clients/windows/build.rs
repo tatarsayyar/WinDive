@@ -28,6 +28,7 @@ fn main() {
         "src/windive/windive.rc",
         "src/windive/notices.zip",
         "src/windive/windive.ico",
+        "src/windive/live.ico",
         "../../LICENSE",
     ] {
         println!("cargo:rerun-if-changed={source}");

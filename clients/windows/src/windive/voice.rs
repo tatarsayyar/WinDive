@@ -16,9 +16,30 @@ use std::{
 };
 use vosk::Model;
 
+// The owner's thread keeps only verified weights between sessions. Decoders
+// borrow them and are never sent across threads or shared by two captures.
+enum Weights {
+    Vosk(Model),
+    Giga(Box<Giga>),
+}
+impl Weights {
+    fn open(pack: &Path) -> Result<Self, String> {
+        if pack.join("network/streaming.json").is_file() {
+            Ok(Self::Giga(Box::new(Giga::new(pack)?)))
+        } else {
+            Ok(Self::Vosk(Model::open(pack)?))
+        }
+    }
+    fn decoder(&mut self, rate: u32) -> Result<Decoder<'_>, String> {
+        match self {
+            Self::Giga(g) => Ok(Decoder::Giga(g.as_mut())),
+            Self::Vosk(m) => Ok(Decoder::Vosk(m.decoder(rate)?)),
+        }
+    }
+}
 enum Decoder<'a> {
     Vosk(vosk::Decoder<'a>),
-    Giga(Box<Giga>),
+    Giga(&'a mut Giga),
 }
 
 // Both paths receive complete 20 ms blocks; each block is exactly 320 samples
@@ -38,15 +59,7 @@ fn resample(pcm: &[i16]) -> [i16; 320] {
     }
     output
 }
-impl<'a> Decoder<'a> {
-    fn open(pack: &Path, keep: &'a mut Option<Model>, rate: u32) -> Result<Self, String> {
-        if pack.join("network/streaming.json").is_file() {
-            Ok(Self::Giga(Box::new(Giga::new(pack)?)))
-        } else {
-            let model = keep.insert(Model::open(pack)?);
-            Ok(Self::Vosk(model.decoder(rate)?))
-        }
-    }
+impl Decoder<'_> {
     fn accept(&mut self, pcm: &[i16]) -> Result<(), String> {
         match self {
             Self::Vosk(rec) => rec.accept(pcm),
@@ -204,7 +217,7 @@ pub fn listen(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String)) -> R
     timed(pack, stop, |text, _| emit(text))
 }
 
-// Keep GigaAM loaded across idle gaps so ONNX Runtime is not repeatedly
+// Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
 // unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
 const MODEL_IDLE: Duration = Duration::from_secs(1800);
 const NO_WORKER: &str = "Модуль речи завершил работу. Перезапустите Live.";
@@ -233,7 +246,7 @@ fn submit(request: Request) -> Result<(), String> {
     };
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("WinDive-GigaAM".into())
+        .name("WinDive-Speech".into())
         .spawn(move || owner(rx))
         .map_err(|_| NO_WORKER)?;
     tx.send(request).map_err(|_| NO_WORKER)?;
@@ -241,13 +254,13 @@ fn submit(request: Request) -> Result<(), String> {
     Ok(())
 }
 
-// Only this thread creates, uses and releases GigaAM and its non-Send ONNX handles.
+// Only this thread owns the cached speech model and its native handles.
 // Warm-up cannot open a microphone. A cancelled request cannot start a late session.
 fn owner(rx: mpsc::Receiver<Request>) {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
-    let mut cached: Option<(PathBuf, Decoder<'static>)> = None;
+    let mut cached: Option<(PathBuf, Weights)> = None;
     loop {
         let req = match rx.recv_timeout(MODEL_IDLE) {
             Ok(r) => r,
@@ -272,7 +285,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 }
             }
             let loading = Instant::now();
-            let loaded = Giga::new(&req.pack);
+            let loaded = Weights::open(&req.pack);
             if req.live.as_ref().is_some_and(|l| l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
             }
@@ -282,7 +295,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 }
             }
             match loaded {
-                Ok(g) => cached = Some((req.pack, Decoder::Giga(Box::new(g)))),
+                Ok(weights) => cached = Some((req.pack, weights)),
                 Err(error) => {
                     if let Some(l) = req.live {
                         let _ = l.events.send(Err(error));
@@ -295,25 +308,36 @@ fn owner(rx: mpsc::Receiver<Request>) {
         if live.cancel.load(Ordering::Acquire) {
             continue;
         }
-        let Some((_, decoder)) = cached.as_mut() else { continue };
+        let Some((_, weights)) = cached.as_mut() else { continue };
+        let mut decoder = match weights.decoder(RATE) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = live.events.send(Err(e));
+                continue;
+            }
+        };
         // Keep speech decoding at normal priority so it never preempts Windows
         // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
         let result = if let Some((paths, ack)) = live.playback {
-            play_frames(decoder, &paths, &live.cancel, |file, text, end| {
+            play_frames(&mut decoder, &paths, &live.cancel, |file, text, end| {
                 live.events
                     .send(Ok((file as u64, text.to_owned(), end)))
                     .map_err(|_| NO_WORKER)?;
                 ack.recv().map_err(|_| NO_WORKER.to_string())
             })
         } else {
-            stream(decoder, &live.cancel, &live.epoch, |generation, text, end| {
+            stream(&mut decoder, &live.cancel, &live.epoch, |generation, text, end| {
                 if live.events.send(Ok((generation, text, end))).is_err() {
                     live.cancel.store(true, Ordering::Release)
                 }
             })
         };
         // The model weights are reusable. Never keep speech or recurrent state.
-        if let Err(err) = result.and_then(|_| decoder.reset()) {
+        if let Decoder::Giga(g) = &mut decoder {
+            g.reset();
+        }
+        drop(decoder);
+        if let Err(err) = result {
             cached = None;
             let _ = live.events.send(Err(err));
         }
@@ -321,7 +345,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
 }
 
 pub fn warm(pack: &Path) {
-    if pack.join("network/streaming.json").is_file() {
+    if pack.join("network/streaming.json").is_file() || pack.join("libvosk.dll").is_file() {
         let _ = submit(Request {
             pack: pack.to_owned(),
             live: None,
@@ -349,13 +373,6 @@ pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instan
         return Ok(());
     }
     let epoch = Arc::new(AtomicU64::new(0));
-    if !pack.join("network/streaming.json").is_file() {
-        let mut model = None;
-        let mut decoder = Decoder::open(pack, &mut model, RATE)?;
-        return stream(&mut decoder, stop, &epoch, |generation, text, end| {
-            forward_event(generation, text, end, &epoch, stop, &mut emit)
-        });
-    }
     let (events, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     struct Cancel(Arc<AtomicBool>);
@@ -495,8 +512,8 @@ pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let (rate, raw) = wave(&bytes)?;
-    let mut model = None;
-    let mut decoder = Decoder::open(pack, &mut model, rate)?;
+    let mut model = Weights::open(pack)?;
+    let mut decoder = model.decoder(rate)?;
     let mut gate = Gate::default();
     let mut text = Vec::new();
     let size = rate as usize / 50;
@@ -637,9 +654,6 @@ pub fn replay_pcm(
 ) -> Result<(), String> {
     if paths.is_empty() {
         return Err("Укажите хотя бы один WAV.".into());
-    }
-    if !pack.join("network/streaming.json").is_file() {
-        return Err("Проверка WAV требует GigaAM v4.".into());
     }
     // Reuse the Live owner's model. Wait for dispatch to finish before
     // replaying the next independent clip. No audio capture or cloud path.
