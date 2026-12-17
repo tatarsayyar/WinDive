@@ -4,14 +4,15 @@
 //! stops everything; other user input while the agent works takes over.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
@@ -19,10 +20,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hooks::{self, Pumped};
 
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+static SINK: OnceLock<Mutex<Option<SyncSender<UserEvent>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+/// Timestamp (microseconds since CLOCK) of the last forwarded MouseMove,
+/// throttling high-rate pointer motion so WH_MOUSE_LL never saturates the queue.
+static LAST_MOVE_US: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -56,16 +60,30 @@ pub fn user_input_count() -> u64 {
 }
 
 fn forward(e: Option<UserEvent>) {
-    if let Some(e) = &e
-        && hooks::counts_as_user_input(e)
-    {
+    let Some(e) = e else {
+        return;
+    };
+    if hooks::counts_as_user_input(&e) {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
     }
-    if let (Some(e), Some(sink)) = (e, SINK.get())
-        && let Ok(guard) = sink.lock()
+    // InputArbiter ignores releases completely; skip locking/sending them inside LL hooks.
+    if matches!(e.kind, UserEventKind::KeyUp | UserEventKind::MouseUp) {
+        return;
+    }
+    if matches!(e.kind, UserEventKind::MouseMove) {
+        let now_us = (e.t * 1_000_000.0) as u64;
+        let prev = LAST_MOVE_US.load(Ordering::Relaxed);
+        if now_us.saturating_sub(prev) < 30_000 {
+            return;
+        }
+        LAST_MOVE_US.store(now_us, Ordering::Relaxed);
+    }
+    // Never block inside WH_KEYBOARD_LL / WH_MOUSE_LL: use try_lock + bounded try_send.
+    if let Some(sink) = SINK.get()
+        && let Ok(guard) = sink.try_lock()
         && let Some(tx) = guard.as_ref()
     {
-        let _ = tx.send(e);
+        let _ = tx.try_send(e);
     }
 }
 
@@ -92,22 +110,28 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    join: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
-        let (tx, rx) = channel();
+        LOST.store(false, Ordering::SeqCst);
+        CANCELLED.store(false, Ordering::SeqCst);
+        LAST_MOVE_US.store(0, Ordering::Relaxed);
+        let (tx, rx) = sync_channel(512);
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
                 // SAFETY: hooks are installed and removed on this thread, which
-                // runs the message loop they need.
+                // runs the message loop they need at elevated priority so CPU
+                // load from ASR/capture never triggers LowLevelHooksTimeout.
                 unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                     let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                     let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
                     let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
@@ -145,10 +169,21 @@ impl Monitor {
                 }
             })
             .map_err(|e| format!("monitor: {e}"))?;
-        let thread = ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        let thread = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => {
+                let _ = join.join();
+                return Err(e);
+            }
+            Err(_) => {
+                return Err("monitor: hook thread did not start".into());
+            }
+        };
+        Ok(Monitor {
+            rx,
+            thread,
+            join: Some(join),
+        })
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -169,9 +204,12 @@ impl Drop for Monitor {
         {
             *g = None;
         }
-        // SAFETY: ends the hook thread's message loop; it unhooks itself.
+        // SAFETY: ends the hook thread's message loop; it unhooks itself cleanly.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }

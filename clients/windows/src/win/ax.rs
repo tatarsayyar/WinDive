@@ -18,15 +18,15 @@ use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -68,9 +68,21 @@ pub struct WinAx {
 impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
+        // Prefer CUIAutomation8 (IUIAutomation2) so hung/slow COM providers fail
+        // within 500–800 ms instead of stalling for the default 20 seconds.
         unsafe {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            let uia: IUIAutomation = match CoCreateInstance::<_, IUIAutomation2>(
+                &CUIAutomation8,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                Ok(uia2) => {
+                    let _ = uia2.SetConnectionTimeout(500);
+                    let _ = uia2.SetTransactionTimeout(800);
+                    uia2.cast().map_err(err("IUIAutomation2 cast"))?
+                }
+                Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?,
+            };
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -194,6 +206,28 @@ fn is_calculator(path: &str) -> bool {
         .any(|name| exe.eq_ignore_ascii_case(name))
 }
 
+fn is_slow_uia_process(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "chrome"
+            | "msedge"
+            | "firefox"
+            | "browser"
+            | "opera"
+            | "brave"
+            | "code"
+            | "codex"
+            | "antigravity"
+            | "electron"
+            | "discord"
+            | "slack"
+            | "teams"
+            | "ms-teams"
+            | "telegram"
+            | "explorer"
+    )
+}
+
 #[test]
 fn only_native_calculator_names_match() {
     assert!(is_calculator(r"C:\Windows\System32\WIN32CALC.EXE"));
@@ -208,9 +242,18 @@ impl Accessibility for WinAx {
         // SAFETY: read-only queries on this thread's live UIA client.
         unsafe {
             let front = GetForegroundWindow();
+            if front.is_invalid() {
+                return None;
+            }
+            let front_pid = probe::owner_of(front).0;
+            if let Some(path) = probe::image_path(front_pid)
+                && let Some(stem) = std::path::Path::new(&path).file_stem().and_then(|s| s.to_str())
+                && is_slow_uia_process(stem)
+            {
+                return None;
+            }
             let field = self.uia.GetFocusedElement().ok()?;
-            if front.is_invalid()
-                || probe::owner_of(front).0 != field.CurrentProcessId().ok()? as u32
+            if front_pid != field.CurrentProcessId().ok()? as u32
                 || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
             {
                 return None;
@@ -281,13 +324,7 @@ impl Accessibility for WinAx {
         // ElementFromHandleBuildCache(TreeScope_Subtree) pulls 10k+ DOM nodes
         // synchronously inside UIAutomationCore (3-8 s stall). Returning None lets
         // Resolver skip immediately (<1 ms) to the fast vision grounder.
-        let lower_proc = proc_name.to_ascii_lowercase();
-        if matches!(
-            lower_proc.as_str(),
-            "chrome" | "msedge" | "firefox" | "browser" | "opera" | "brave"
-            | "code" | "codex" | "antigravity" | "electron" | "discord"
-            | "slack" | "teams" | "ms-teams" | "telegram" | "explorer"
-        ) {
+        if is_slow_uia_process(&proc_name) {
             return Ok(None);
         }
         self.store.clear();

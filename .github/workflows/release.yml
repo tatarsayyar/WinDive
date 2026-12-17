@@ -1,53 +1,94 @@
-name: Verify published WinDive
+name: Publish signed WinDive portable
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v1.*"]
+    branches: ["publish-v1.*-retry*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Published tag to verify
+        description: Existing release tag
         required: true
-        default: v0.7.1
+        default: v1.0.1
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  msi:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  publish:
+    if: github.repository == 'tatarsayyar/WinDive'
+    permissions:
+      contents: write
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
     steps:
+      - name: Resolve existing release tag
+        id: target
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $tag = $env:REQUESTED_TAG }
+          elseif ($env:GITHUB_REF_TYPE -eq 'branch' -and $tag -cmatch '^publish-(v1\.[0-9]+\.[0-9]+)-retry[0-9]+$') { $tag = $Matches[1] }
+          if ($tag -cnotmatch '^v1\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a stable v1.x.y tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: refs/tags/${{ steps.target.outputs.tag }}
           persist-credentials: false
-      - name: Verify the actual published assets before installation
-        shell: pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: delivery-app-${{ steps.target.outputs.tag }}
+          path: release-assets
+          persist-credentials: false
+      - name: Authenticate the exact Windows x64 release before starting it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v1\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a stable v1.x.y tag' }
+          $dir = (Resolve-Path -LiteralPath 'release-assets').Path
+          foreach ($name in 'notes.md','WinDive.exe','WinDive-Rust.json') {
+            if (!(Test-Path -LiteralPath "$dir\$name" -PathType Leaf)) { throw "Missing $name" }
+          }
+          $exe = "$dir\WinDive.exe"
+          $feed = Get-Content -LiteralPath "$dir\WinDive-Rust.json" -Raw | ConvertFrom-Json
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $version = $tag.Substring(1)
+          $product = 'WinDive-Rust-Windows-x64'
+          if ($feed.product -cne $product -or $feed.version -cne $version -or $feed.sha256 -cne $hash) { throw 'Manifest mismatch' }
+          if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $version) { throw 'Version mismatch' }
+          $key = (Get-Content -LiteralPath 'clients/windows/desktop/updates.pub' -Raw).Trim()
+          $keyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($key)))
+          if ($keyHash -cne '2A8620EABD5B1C6944C3C29423850A6C84775E1283AE88434E3ACB38EE04FF1D') { throw 'Wrong publisher' }
+          $rsa = [Security.Cryptography.RSA]::Create()
+          try {
+            $rsa.FromXmlString($key)
+            $payload = [Text.Encoding]::ASCII.GetBytes("$product`n$version`n$hash")
+            $sig = [Convert]::FromBase64String($feed.signature)
+            if (!$rsa.VerifyData($payload, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Invalid update signature' }
+          } finally { $rsa.Dispose() }
+          foreach ($arg in '--self-test','--verify-update "WinDive-Rust.json" "WinDive.exe"') {
+            $p = Start-Process -FilePath $exe -ArgumentList $arg -WorkingDirectory $dir -PassThru -Wait -WindowStyle Hidden
+            if ($p.ExitCode -ne 0) { throw 'Release checks failed' }
+          }
+      - name: Publish verified files from this tag only
         env:
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid tag' }
-          $version=$env:TAG.Substring(1)
-          $msi="WinDive-$version-x64.msi"
-          gh release download $env:TAG --repo "$env:GITHUB_REPOSITORY" -p $msi -p WinDive-Windows.json
-          if ($LASTEXITCODE) { throw 'Release download failed' }
-          ./clients/windows/desktop/check-feed.ps1 -OutputDirectory . -Version $version
-          python scripts/ci/check_msi.py tables $msi
-          if ($LASTEXITCODE) { throw 'Invalid package' }
-          if ([version]$version -gt [version]'0.7.0') {
-            New-Item -ItemType Directory -Path baseline | Out-Null
-            gh release download v0.7.0 --repo "$env:GITHUB_REPOSITORY" -D baseline -p WinDive-0.7.0-x64.msi -p WinDive-Windows.json
-            if ($LASTEXITCODE) { throw 'Baseline download failed' }
-            ./clients/windows/desktop/check-feed.ps1 -OutputDirectory baseline -Version 0.7.0
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $assets = @('WinDive.exe','WinDive-Rust.json' | ForEach-Object { (Resolve-Path -LiteralPath "release-assets/$_").Path })
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "WinDive $($tag.Substring(1)) Windows x64" --notes-file release-assets/notes.md
+          if ($LASTEXITCODE) { throw 'GitHub release creation failed' }
+          $published = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets,isDraft,isPrerelease | ConvertFrom-Json
+          if ($LASTEXITCODE -or $published.isDraft -or $published.isPrerelease) { throw 'Release not public' }
+          foreach ($file in $assets) {
+            $asset = $published.assets | Where-Object name -CEQ ([IO.Path]::GetFileName($file))
+            if (!$asset -or $asset.size -ne (Get-Item -LiteralPath $file).Length) { throw "Published size mismatch for $file" }
+            if ($asset.digest -and $asset.digest -ne "sha256:$((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)") { throw 'Published checksum mismatch' }
           }
-      - name: Check deployment on a fresh machine
-        shell: pwsh
-        run: |
-          $msi = (Get-ChildItem -Filter 'WinDive-*-x64.msi').FullName
-          ./clients/windows/packaging/check-msi.ps1 -Msi $msi
-          if (Test-Path baseline) {
-            ./clients/windows/packaging/check-msi.ps1 -Msi $msi -PreviousMsi baseline/WinDive-0.7.0-x64.msi
-          }
-          ./clients/windows/desktop/soak-handoff.ps1 -Seconds 90

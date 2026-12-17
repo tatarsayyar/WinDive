@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{Capture, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
@@ -58,21 +60,36 @@ impl D3d {
     fn new() -> Result<D3d, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        // SAFETY: out pointers are valid for the call.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
+        let mut last_err = None;
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            // SAFETY: out pointers are valid for the call.
+            match unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            } {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    device = None;
+                    context = None;
+                    last_err = Some(e);
+                }
+            }
         }
-        .map_err(err("D3D11 device"))?;
+        if let Some(e) = last_err {
+            return Err(err("D3D11 device")(e));
+        }
         let device = device.ok_or("capture: no D3D11 device")?;
         let context = context.ok_or("capture: no D3D11 context")?;
         // The frame pools are free-threaded: Windows uses this device from its
@@ -92,6 +109,11 @@ impl D3d {
             winrt,
             staging: RefCell::new(None),
         })
+    }
+
+    fn device_removed(&self) -> bool {
+        // SAFETY: read-only status query on a live D3D11 device.
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
@@ -141,6 +163,13 @@ impl D3d {
     }
 }
 
+struct FrameGuard(Direct3D11CaptureFrame);
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
@@ -178,26 +207,19 @@ impl Stream {
                 Duration::ZERO
             };
         loop {
-            let mut newest = None;
+            let mut newest: Option<FrameGuard> = None;
             while let Ok(f) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    let _ = old.Close();
-                }
+                newest = Some(FrameGuard(f));
             }
-            if let Some(f) = newest {
-                let content = f.ContentSize().map_err(err("content size"))?;
-                if !frame::has_pixels(content.Width, content.Height) {
-                    // A minimized or mid-resize window sends an empty frame:
-                    // skip it (Recreate would fail with E_INVALIDARG) and keep
-                    // the last frame, as for an unchanged screen.
-                    let _ = f.Close();
-                } else {
-                    let surface = f.Surface().map_err(err("surface"))?;
+            if let Some(frame_guard) = newest {
+                let content = frame_guard.0.ContentSize().map_err(err("content size"))?;
+                if frame::has_pixels(content.Width, content.Height) {
+                    let surface = frame_guard.0.Surface().map_err(err("surface"))?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
                     // SAFETY: the surface wraps a D3D11 texture on our device.
                     let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
                     let img = d3d.read(&texture, content);
-                    let _ = f.Close();
+                    drop(frame_guard);
                     if content.Width != self.size.Width || content.Height != self.size.Height {
                         // The window or monitor changed size: new buffers for the next frames.
                         self.pool
@@ -321,25 +343,54 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
+    fn recover_device(&mut self) -> Result<(), String> {
+        self.streams.clear();
+        self.last_encoded = None;
+        self.d3d = D3d::new()?;
+        Ok(())
+    }
+
     fn monitor_stream(&mut self, display: u32) -> Result<(u64, isize, [i32; 4]), String> {
-        self.refresh_layout();
-        let m = *self
-            .monitors
-            .get(display.wrapping_sub(1) as usize)
-            .ok_or("capture: unknown display")?;
-        let key = -(display as isize);
-        if !self.streams.contains_key(&key) {
-            // SAFETY: a monitor handle from EnumDisplayMonitors.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+        for attempt in 0..2 {
+            if self.d3d.device_removed() {
+                self.recover_device()?;
+            }
+            self.refresh_layout();
+            let m = *self
+                .monitors
+                .get(display.wrapping_sub(1) as usize)
+                .ok_or("capture: unknown display")?;
+            let key = -(display as isize);
+            let res = (|| -> Result<u64, String> {
+                if !self.streams.contains_key(&key) {
+                    // SAFETY: a monitor handle from EnumDisplayMonitors.
+                    let item: GraphicsCaptureItem =
+                        unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
+                    self.streams.insert(key, Stream::open(&self.d3d, item)?);
+                }
+                let d3d = &self.d3d;
+                let (_, rev) = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+                Ok(rev)
+            })();
+            match res {
+                Ok(rev) => return Ok((rev, key, m.rect)),
+                Err(_) if attempt == 0 => {
+                    self.streams.remove(&key);
+                    self.last_encoded = None;
+                    if self.d3d.device_removed() {
+                        self.recover_device()?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let d3d = &self.d3d;
-        let (_, rev) = self.streams.get_mut(&key).unwrap().latest(d3d)?;
-        Ok((rev, key, m.rect))
+        Err("capture: Windows.Graphics.Capture sent no frame".into())
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
+        if self.d3d.device_removed() {
+            self.recover_device()?;
+        }
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =

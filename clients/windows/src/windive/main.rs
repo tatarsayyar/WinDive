@@ -1,0 +1,292 @@
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod brain;
+mod drive;
+mod giga;
+mod lab;
+mod livecheck;
+mod settings;
+mod subscription;
+mod ui;
+mod update;
+mod voice;
+
+use freefall_windows::win;
+use settings::{Settings, load, save, sha256};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    System::Com::CoUninitialize,
+    UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
+};
+use windows::core::{PCWSTR, w};
+
+const VERSION: &str = "1.0.1";
+struct Apartment;
+impl Apartment {
+    fn new() -> Result<Self, String> {
+        win::init()?;
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    let stop = engine.stop.clone();
+    let generation = engine.generation.clone();
+    let sequence = engine.sequence.clone();
+    let began = Instant::now();
+    let mut dispatched = 0_usize;
+    let mut resumes = 0_usize;
+    let mut paused = false;
+    let mut times = std::collections::VecDeque::<u128>::new();
+    let mut errors = 0usize;
+    let mut confirmed = 0usize;
+    let mut pending: Option<(String, Instant, u64, isize)> = None;
+    let (tx, rx) = mpsc::channel();
+    enum Event {
+        Ready,
+        Paused,
+        Text(u64, u64, u64, String, Instant),
+        Exit(Result<(), String>),
+    }
+    std::thread::scope(|scope| {
+        let flag = stop.clone();
+        scope.spawn(move || {
+            let result = voice::timed(Path::new(&cfg.speech), &flag, |text, end| {
+                if text.trim().is_empty() {
+                    let _ = tx.send(if text.is_empty() {
+                        Event::Ready
+                    } else {
+                        generation.fetch_add(1, SeqCst);
+                        win::monitor::interrupt_typing();
+                        Event::Paused
+                    });
+                    return;
+                }
+                let text = drive::spoken(&text);
+                let control = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+                if matches!(control.as_str(), "стоп" | "остановись" | "стоп виндайв") {
+                    flag.store(true, SeqCst);
+                    win::monitor::interrupt_typing();
+                    return;
+                }
+                if matches!(control.as_str(), "отмена" | "отмени") {
+                    generation.fetch_add(1, SeqCst);
+                    win::monitor::interrupt_typing();
+                }
+                let id = sequence.fetch_add(1, SeqCst) + 1;
+                let _ = tx.send(Event::Text(
+                    generation.load(SeqCst),
+                    id,
+                    win::monitor::user_input_count(),
+                    text,
+                    end,
+                ));
+            });
+            let _ = tx.send(Event::Exit(result));
+        });
+        emit("Live · загружаю модель речи…".into());
+        let outcome = loop {
+            if engine.check(false).is_err() || stop.load(SeqCst) {
+                break Ok(());
+            }
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(Event::Ready) => {
+                    if paused {
+                        resumes += 1;
+                        paused = false;
+                    }
+                    println!("live ready t={}", began.elapsed().as_millis());
+                    emit("Live · слушаю".into())
+                }
+                Ok(Event::Paused) => {
+                    paused = true;
+                    if pending.take().is_some() {
+                        errors += 1;
+                    }
+                    println!("live paused t={}", began.elapsed().as_millis());
+                    emit("Пауза · жду микрофон или подключение RDP".into())
+                }
+                Ok(Event::Text(n, id, physical, mut task, start)) => {
+                    if n != engine.generation.load(SeqCst) {
+                        errors += 1;
+                        pending = None;
+                        println!("live skipped stale");
+                        continue;
+                    }
+                    if physical != win::monitor::user_input_count() {
+                        errors += 1;
+                        pending = None;
+                        println!("live skipped input");
+                        emit("Вы изменили ввод. Повторите команду в нужном окне.".into());
+                        continue;
+                    }
+                    engine.current = id;
+                    engine.epoch = n;
+                    if matches!(
+                        task.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+                        "отмена" | "отмени"
+                    ) {
+                        pending = None;
+                        emit("Отменено · слушаю".into());
+                        continue;
+                    }
+                    // Retain only an incomplete prefix, never across handoff or focus change.
+                    let focus = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+                    if let Some((prefix, at, input, window)) = pending.take() {
+                        if input == physical
+                            && focus == window
+                            && at.elapsed() < Duration::from_millis(2200)
+                            && drive::continuation(&prefix, &task)
+                        {
+                            task = format!("{prefix} {task}");
+                        } else {
+                            errors += 1;
+                        }
+                    }
+                    if drive::partial(&task) {
+                        pending = Some((
+                            task.trim_end_matches(['.', ',', '!', '?', ':']).to_string(),
+                            Instant::now(),
+                            physical,
+                            focus,
+                        ));
+                        emit("Слушаю продолжение команды…".into());
+                        continue;
+                    }
+                    let heard = start.elapsed().as_millis();
+                    let route = if drive::note_request(&task).is_some() {
+                        "note".into()
+                    } else {
+                        drive::local(&task)
+                            .and_then(|plan| plan.first().and_then(|v| v["action"].as_str().map(str::to_string)))
+                            .unwrap_or_else(|| "context".into())
+                    };
+                    emit(format!("Слышу · {task}"));
+                    match engine.execute_task(cfg, &task, emit) {
+                        Ok(()) => {
+                            let ms = start.elapsed().as_millis();
+                            dispatched += 1;
+                            if engine.verified_note {
+                                confirmed += 1
+                            }
+                            if times.len() >= 5 {
+                                times.pop_front();
+                            }
+                            times.push_back(ms);
+                            println!(
+                                "live dispatched {route} heard_ms={heard} sent_ms={ms} edit_confirmed={}",
+                                engine.verified_note
+                            );
+                            emit(if engine.verified_note {
+                                format!("Блокнот подтвердил ввод за {ms} мс · слушаю")
+                            } else {
+                                format!("{ms} мс до отправки · слушаю")
+                            });
+                        }
+                        Err(e) => {
+                            errors += 1;
+                            let class = if e.contains("курсор") || e.contains("Блокнот") {
+                                "editor"
+                            } else if e.contains("окно") || e.contains("focus") {
+                                "focus"
+                            } else if e.contains("modifier") || e.contains("Shift") {
+                                "modifier"
+                            } else if e.contains("прервано") {
+                                "cancel"
+                            } else {
+                                "other"
+                            };
+                            println!("live interrupted {route} reason={class} heard_ms={heard}");
+                            emit(format!("«{}» · {e}", task.chars().take(48).collect::<String>()))
+                        }
+                    }
+                }
+                Ok(Event::Exit(result)) => break result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err("Голосовой поток прерван".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if pending
+                        .as_ref()
+                        .is_some_and(|(_, at, _, _)| at.elapsed() >= Duration::from_millis(2200))
+                    {
+                        pending = None;
+                        errors += 1;
+                        emit("Фраза не закончена. Повторите команду целиком.".into());
+                    }
+                }
+            }
+        };
+        stop.store(true, SeqCst);
+        if outcome.is_ok() {
+            if pending.is_some() {
+                errors += 1
+            }
+            let timing = times.into_iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" / ");
+            emit(format!(
+                "Live остановлен · действий {dispatched} · ввод {confirmed} · сбоев {errors} · возвратов {resumes} · {timing} мс"
+            ))
+        }
+        outcome
+    })
+}
+pub fn work(cfg: Settings, task: String, stop: Arc<AtomicBool>, mut emit: impl FnMut(String)) -> Result<(), String> {
+    let _com = Apartment::new()?;
+    if task == "Проверить речь в Блокноте и Калькуляторе" {
+        return livecheck::fixtures(cfg, stop, &mut emit);
+    }
+    if task == "::update" {
+        return update::check(&stop, &mut emit);
+    }
+    if task == "::probe" {
+        return lab::probe(&cfg, &stop, &mut emit);
+    }
+    if task == "::login" {
+        emit("Проверяю вход через Codex…".into());
+        emit(subscription::status().or_else(|_| subscription::login())?);
+        return Ok(());
+    }
+    if stop.load(SeqCst) {
+        return Ok(());
+    }
+    let mut engine = drive::Drive::new(stop.clone())?;
+    if task.trim().is_empty() {
+        live(engine, &cfg, &mut emit)
+    } else {
+        let start = Instant::now();
+        engine.execute_task(&cfg, &task, &mut emit)?;
+        if engine.verified_note {
+            emit(format!("Блокнот подтвердил ввод за {} мс", start.elapsed().as_millis()));
+        }
+        Ok(())
+    }
+}
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        let result = lab::cli(&args);
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    if let Err(e) = ui::run() {
+        let msg: Vec<u16> = e.encode_utf16().chain([0]).collect();
+        unsafe {
+            let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("WinDive"), MB_ICONERROR);
+        }
+    }
+}

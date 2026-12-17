@@ -11,6 +11,10 @@ publish.workspace = true
 name = "freefall-windows"
 path = "src/main.rs"
 
+[[bin]]
+name = "WinDive"
+path = "src/windive/main.rs"
+
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]
@@ -19,6 +23,8 @@ path = "src/bin/fixture.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
+serde_json.workspace = true
+data-encoding = "=2.11.1"
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -40,6 +46,14 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_Networking_WinHttp",
+    "Win32_UI_Shell",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",

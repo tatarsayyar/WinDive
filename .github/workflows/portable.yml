@@ -1,0 +1,31 @@
+name: WinDive Rust portable
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['clients/**', 'protocol/**', '.github/workflows/portable.yml']
+  pull_request:
+    paths: ['clients/**', 'protocol/**', '.github/workflows/portable.yml']
+permissions:
+  contents: read
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check shared Freefall behavior
+        run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-client-core -p freefall-windows --lib
+      - name: Build one EXE and run isolated checks without desktop access
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'WinDive-test'
+          ./clients/windows/packaging/build-portable.ps1 -OutputDirectory $dest
+          if (@(Get-ChildItem -LiteralPath $dest).Count -ne 1) {throw 'Expected exactly one file'}
+          if ((Get-Item "$dest\WinDive.exe").Length -gt 15MB) {throw 'Size budget exceeded'}

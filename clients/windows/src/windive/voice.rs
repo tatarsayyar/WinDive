@@ -1,0 +1,722 @@
+//! Russian speech input. No microphone access from the WAV test path.
+mod capture;
+mod vosk;
+use super::giga::Giga;
+use std::{
+    collections::VecDeque,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use vosk::Model;
+
+enum Decoder<'a> {
+    Vosk(vosk::Decoder<'a>),
+    Giga(Box<Giga>),
+}
+
+// Both paths receive complete 20 ms blocks; each block is exactly 320 samples
+// at the native GigaAM input rate. Area averaging also suppresses high frequencies.
+fn resample(pcm: &[i16]) -> [i16; 320] {
+    let mut output = [0; 320];
+    let n = pcm.len();
+    for (i, sample) in output.iter_mut().enumerate() {
+        let a = i * n;
+        let b = a + n;
+        let mut sum = 0;
+        for (j, &source) in pcm.iter().enumerate().take(b.div_ceil(320)).skip(a / 320) {
+            let weight = ((j + 1) * 320).min(b) - (j * 320).max(a);
+            sum += i32::from(source) * weight as i32;
+        }
+        *sample = (sum / n as i32) as i16;
+    }
+    output
+}
+impl<'a> Decoder<'a> {
+    fn open(pack: &Path, keep: &'a mut Option<Model>, rate: u32) -> Result<Self, String> {
+        if pack.join("network/streaming.json").is_file() {
+            Ok(Self::Giga(Box::new(Giga::new(pack)?)))
+        } else {
+            let model = keep.insert(Model::open(pack)?);
+            Ok(Self::Vosk(model.decoder(rate)?))
+        }
+    }
+    fn accept(&mut self, pcm: &[i16]) -> Result<(), String> {
+        match self {
+            Self::Vosk(rec) => rec.accept(pcm),
+            Self::Giga(rec) if pcm.len() == 320 => rec.accept(pcm),
+            Self::Giga(rec) => rec.accept(&resample(pcm)),
+        }
+    }
+    fn finish(&mut self) -> Result<String, String> {
+        match self {
+            Self::Vosk(rec) => rec.finish(),
+            Self::Giga(rec) => rec.finish(),
+        }
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        match self {
+            Self::Vosk(rec) => rec.reset(RATE)?,
+            Self::Giga(rec) => rec.reset(),
+        }
+        Ok(())
+    }
+}
+
+const RATE: u32 = 24_000;
+const FRAME: usize = RATE as usize / 50; // 20 ms
+const END_FRAMES: u32 = 16;
+// Prevent continuous background noise from holding GigaAM open indefinitely.
+const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
+
+#[derive(Default)]
+struct Gate {
+    pre: VecDeque<Vec<i16>>,
+    voiced: u32,
+    quiet: u32,
+    noise: f32,
+    levels: VecDeque<f32>,
+    last_voice: Option<Instant>,
+}
+impl Gate {
+    // Estimate the low end of the last 800 ms without training on loud
+    // syllables. A steady background can start while the gate is open.
+    fn talking(&mut self, level: f32) -> bool {
+        if self.levels.len() == 40 {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(level);
+        let mut sorted = [0.0f32; 40];
+        let n = self.levels.len();
+        sorted[..n].copy_from_slice(self.levels.make_contiguous());
+        sorted[..n].sort_unstable_by(f32::total_cmp);
+        let low = sorted[n / 8];
+        let active = self.voiced >= 2;
+        // Adapt during speech only when the bottom of the distribution
+        // is stable. Lower the threshold promptly when the room goes quiet.
+        if low < self.noise {
+            self.noise += 0.3 * (low - self.noise);
+        } else if n >= 5 && sorted[n / 2] <= low * 1.45 + 12.0 {
+            self.noise += 0.5 * (low - self.noise);
+        } else if !active && level <= 140.0 {
+            self.noise += 0.08 * (low - self.noise);
+        }
+        let threshold = if active {
+            (self.noise * 1.65).clamp(75., 1400.)
+        } else {
+            (self.noise * 2.35).clamp(105., 1800.)
+        };
+        // A fixed ceiling alone keeps the decoder running forever on a
+        // steady high-gain RDP input. Above the ceiling require a small rise
+        // over the measured floor, still allowing speech over a loud fan.
+        level > threshold.max(self.noise * if active { 1.18 } else { 1.30 })
+    }
+
+    // Keep short leading consonants and require a complete utterance before dispatch.
+    fn feed(
+        &mut self,
+        decoder: &mut Decoder<'_>,
+        frame: &[i16],
+        at: Instant,
+    ) -> Result<Option<(String, Instant)>, String> {
+        let level = (frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / frame.len() as f32).sqrt();
+        let talking = self.talking(level);
+        if talking {
+            self.last_voice = Some(at);
+        }
+        if self.voiced < 2 {
+            if self.pre.len() >= 10 {
+                self.pre.pop_front();
+            }
+            self.pre.push_back(frame.to_vec());
+            if !talking {
+                self.voiced = 0;
+                return Ok(None);
+            }
+            self.voiced += 1;
+            if self.voiced < 2 {
+                return Ok(None);
+            }
+            for data in self.pre.drain(..) {
+                decoder.accept(&data)?;
+            }
+        } else {
+            decoder.accept(frame)?;
+            if talking {
+                self.quiet = 0;
+                self.voiced = self.voiced.saturating_add(1);
+            } else {
+                self.quiet += 1;
+            }
+        }
+        if self.quiet < END_FRAMES && self.voiced < MAX_UTTERANCE_FRAMES {
+            return Ok(None);
+        }
+        let keep = self.voiced >= 5;
+        let end = self.last_voice.take().unwrap_or(at);
+        self.voiced = 0;
+        self.quiet = 0;
+        // Do not flush an extra neural inference for an impulse that the
+        // minimum utterance rule would unconditionally discard.
+        if !keep && let Decoder::Giga(rec) = decoder {
+            rec.reset();
+            return Ok(None);
+        }
+        // The streaming CTC decoder flushes its own last partial frame.
+        // Padding it to 400 ms can force an extra 160 ms encoder run.
+        if matches!(decoder, Decoder::Vosk(_)) {
+            let silence = vec![0i16; frame.len()];
+            for _ in END_FRAMES..20 {
+                decoder.accept(&silence)?;
+            }
+        }
+        let text = decoder.finish()?;
+        Ok((keep && !text.is_empty()).then_some((text, end)))
+    }
+}
+
+// Dedicated capture thread: even if decoding is busy, Ctrl+Win or another capture
+// session can release the device. A generation change discards incomplete speech.
+#[cfg(test)]
+pub fn listen(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String)) -> Result<(), String> {
+    timed(pack, stop, |text, _| emit(text))
+}
+
+// Keep GigaAM loaded across idle gaps so ONNX Runtime is not repeatedly
+// unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
+const MODEL_IDLE: Duration = Duration::from_secs(1800);
+const NO_WORKER: &str = "Модуль речи завершил работу. Перезапустите Live.";
+type VoiceEvent = Result<(u64, String, Instant), String>;
+struct Listening {
+    cancel: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    events: mpsc::Sender<VoiceEvent>,
+    playback: Option<(Vec<std::ffi::OsString>, mpsc::Receiver<()>)>,
+}
+struct Request {
+    pack: PathBuf,
+    live: Option<Listening>,
+}
+
+fn submit(request: Request) -> Result<(), String> {
+    static OWNER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
+    let mut sender = OWNER.lock().map_err(|_| NO_WORKER)?;
+    let request = if let Some(tx) = sender.as_ref() {
+        match tx.send(request) {
+            Ok(()) => return Ok(()),
+            Err(e) => e.0,
+        }
+    } else {
+        request
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("WinDive-GigaAM".into())
+        .spawn(move || owner(rx))
+        .map_err(|_| NO_WORKER)?;
+    tx.send(request).map_err(|_| NO_WORKER)?;
+    *sender = Some(tx);
+    Ok(())
+}
+
+// Only this thread creates, uses and releases GigaAM and its non-Send ONNX handles.
+// Warm-up cannot open a microphone. A cancelled request cannot start a late session.
+fn owner(rx: mpsc::Receiver<Request>) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let mut cached: Option<(PathBuf, Decoder<'static>)> = None;
+    loop {
+        let req = match rx.recv_timeout(MODEL_IDLE) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cached = None;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if req.live.as_ref().is_some_and(|l| l.cancel.load(Ordering::Acquire)) {
+            continue;
+        }
+        if cached.as_ref().is_none_or(|(path, _)| path != &req.pack) {
+            cached = None;
+            // Only throttle silent background warm-up; if the user already pressed
+            // Live, load at normal priority so startup is immediate.
+            let background = req.live.is_none();
+            if background {
+                // SAFETY: change only our own worker priority during idle warm-up.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
+            let loading = Instant::now();
+            let loaded = Giga::new(&req.pack);
+            if req.live.as_ref().is_some_and(|l| l.playback.is_some()) {
+                println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
+            }
+            if background {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                }
+            }
+            match loaded {
+                Ok(g) => cached = Some((req.pack, Decoder::Giga(Box::new(g)))),
+                Err(error) => {
+                    if let Some(l) = req.live {
+                        let _ = l.events.send(Err(error));
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(live) = req.live else { continue };
+        if live.cancel.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some((_, decoder)) = cached.as_mut() else { continue };
+        // Keep speech decoding at normal priority so it never preempts Windows
+        // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
+        let result = if let Some((paths, ack)) = live.playback {
+            play_frames(decoder, &paths, &live.cancel, |file, text, end| {
+                live.events
+                    .send(Ok((file as u64, text.to_owned(), end)))
+                    .map_err(|_| NO_WORKER)?;
+                ack.recv().map_err(|_| NO_WORKER.to_string())
+            })
+        } else {
+            stream(decoder, &live.cancel, &live.epoch, |generation, text, end| {
+                if live.events.send(Ok((generation, text, end))).is_err() {
+                    live.cancel.store(true, Ordering::Release)
+                }
+            })
+        };
+        // The model weights are reusable. Never keep speech or recurrent state.
+        if let Err(err) = result.and_then(|_| decoder.reset()) {
+            cached = None;
+            let _ = live.events.send(Err(err));
+        }
+    }
+}
+
+pub fn warm(pack: &Path) {
+    if pack.join("network/streaming.json").is_file() {
+        let _ = submit(Request {
+            pack: pack.to_owned(),
+            live: None,
+        });
+    }
+}
+
+fn forward_event(
+    generation: u64,
+    text: String,
+    end: Instant,
+    epoch: &AtomicU64,
+    stop: &AtomicBool,
+    emit: &mut impl FnMut(String, Instant),
+) {
+    // A decoded phrase can still be queued when Type takes the device or
+    // RDP disconnects. Check again on the receiving side before dispatch.
+    if !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation {
+        emit(text, end)
+    }
+}
+
+pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instant)) -> Result<(), String> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let epoch = Arc::new(AtomicU64::new(0));
+    if !pack.join("network/streaming.json").is_file() {
+        let mut model = None;
+        let mut decoder = Decoder::open(pack, &mut model, RATE)?;
+        return stream(&mut decoder, stop, &epoch, |generation, text, end| {
+            forward_event(generation, text, end, &epoch, stop, &mut emit)
+        });
+    }
+    let (events, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release)
+        }
+    }
+    let guard = Cancel(cancel.clone());
+    submit(Request {
+        pack: pack.to_owned(),
+        live: Some(Listening {
+            playback: None,
+            cancel,
+            events,
+            epoch: epoch.clone(),
+        }),
+    })?;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            guard.0.store(true, Ordering::Release);
+        }
+        match rx.recv_timeout(Duration::from_millis(12)) {
+            Ok(Ok((generation, text, end))) => forward_event(generation, text, end, &epoch, stop, &mut emit),
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return if stop.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(NO_WORKER.into())
+                };
+            }
+        }
+    }
+}
+
+fn stream(
+    decoder: &mut Decoder<'_>,
+    stop: &AtomicBool,
+    epoch: &AtomicU64,
+    mut emit: impl FnMut(u64, String, Instant),
+) -> Result<(), String> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut gate = Gate::default();
+    let quit = AtomicBool::new(false);
+    let (send, recv) = mpsc::sync_channel(50);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send));
+        struct StopOnExit<'a>(&'a AtomicBool);
+        impl Drop for StopOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = StopOnExit(&quit);
+        let mut current = None;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
+                Ok(item) => item,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if generation != epoch.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some((at, pcm)) = pcm else {
+                // A single space signals microphone handoff; no recognized sentence
+                // can consist solely of whitespace.
+                emit(generation, " ".to_string(), std::time::Instant::now());
+                continue;
+            };
+            if current != Some(generation) {
+                if current.is_some() {
+                    gate = Gate::default();
+                    decoder.reset()?;
+                }
+                current = Some(generation);
+                // Readiness is signalled by actual PCM, including a fresh lease after Type.
+                emit(generation, String::new(), at);
+            }
+            let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
+                continue;
+            };
+            if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                emit(generation, text, last_voice);
+            }
+        }
+        drop(guard);
+        read.join().map_err(|_| "Ошибка потока захвата.")?
+    })
+}
+
+fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
+    const ERROR: &str = "Нужен WAV PCM 16 бит, один канал, 16–48 кГц.";
+    if buf.len() < 12 || &buf[..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+        return Err(ERROR.into());
+    }
+    let u32le = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
+    let mut rate = None;
+    let mut body = buf
+        .get(8..8 + u32le(&buf[4..]) as usize)
+        .ok_or(ERROR)?
+        .get(4..)
+        .ok_or(ERROR)?;
+    while body.len() >= 8 {
+        let n = u32le(&body[4..]) as usize;
+        let data = body.get(8..8 + n).ok_or(ERROR)?;
+        match &body[..4] {
+            b"fmt " if n >= 16 && data[..4] == [1, 0, 1, 0] && data[12..16] == [2, 0, 16, 0] => {
+                let hz = u32le(&data[4..]);
+                if (16_000..=48_000).contains(&hz) && hz % 50 == 0 {
+                    rate = Some(hz);
+                }
+            }
+            b"data" if n > 0 && n & 1 == 0 => return Ok((rate.ok_or(ERROR)?, data)),
+            _ => {}
+        }
+        body = body.get(8 + n + n % 2..).ok_or(ERROR)?;
+    }
+    Err(ERROR.into())
+}
+
+pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(wav)
+        .map_err(|e| e.to_string())?
+        .take(128 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let (rate, raw) = wave(&bytes)?;
+    let mut model = None;
+    let mut decoder = Decoder::open(pack, &mut model, rate)?;
+    let mut gate = Gate::default();
+    let mut text = Vec::new();
+    let size = rate as usize / 50;
+    let mut frame = vec![0; size];
+    for data in raw.chunks(size * 2) {
+        frame.fill(0);
+        for (sample, pair) in frame.iter_mut().zip(data.chunks_exact(2)) {
+            *sample = i16::from_le_bytes([pair[0], pair[1]]);
+        }
+        if let Some((line, _)) = gate.feed(&mut decoder, &frame, Instant::now())? {
+            text.push(line);
+        }
+    }
+    frame.fill(0);
+    for _ in 0..20 {
+        if let Some((line, _)) = gate.feed(&mut decoder, &frame, Instant::now())? {
+            text.push(line);
+        }
+    }
+    Ok(text.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loud_steady_noise_can_end_an_utterance_and_does_not_reopen_it() {
+        let mut gate = Gate::default();
+        gate.voiced = 2;
+        for _ in 0..40 {
+            gate.talking(2200.);
+        }
+        for _ in 0..END_FRAMES {
+            assert!(!gate.talking(2300.));
+        }
+        gate.voiced = 0;
+        assert!(!gate.talking(2400.));
+        assert!(gate.talking(3300.));
+        for _ in 0..50 {
+            gate.talking(15.);
+        }
+        assert!(gate.talking(180.));
+    }
+    #[test]
+    fn gate_tracks_steady_background_and_recovers_speech() {
+        let mut gate = Gate::default();
+        gate.voiced = 2;
+        for _ in 0..40 {
+            gate.talking(310.);
+        }
+        assert!(!gate.talking(330.));
+        gate.voiced = 0;
+        assert!(gate.talking(1200.));
+        for _ in 0..50 {
+            gate.talking(12.);
+        }
+        assert!(gate.talking(165.));
+    }
+    #[test]
+    fn gate_keeps_soft_endings_after_louder_onset() {
+        let mut gate = Gate::default();
+        for _ in 0..40 {
+            assert!(!gate.talking(25.));
+        }
+        assert!(gate.talking(450.));
+        gate.voiced = 2;
+        assert!(gate.talking(115.));
+        assert!(!gate.talking(40.));
+    }
+    #[test]
+    fn invalid_wav() {
+        assert!(wave(b"RIFF").is_err());
+        assert!(wave(b"RIFF\x10\0\0\0WAVEdata\xff\xff\xff\xff\0\0\0\0").is_err());
+        assert!(wave(b"RIFF\x0c\0\0\0WAVEdata\0\0\0\0").is_err());
+    }
+    #[test]
+    fn pre_cancel_no_device() {
+        let stop = AtomicBool::new(true);
+        assert!(listen(Path::new("absent"), &stop, |_| panic!("no audio")).is_ok());
+    }
+    #[test]
+    fn queued_phrase_cannot_cross_microphone_handoff() {
+        let epoch = AtomicU64::new(1);
+        let stop = AtomicBool::new(false);
+        let mut delivered = Vec::new();
+        let mut record = |text, _| delivered.push(text);
+        for (generation, value) in [(0, "stale"), (1, " "), (1, ""), (1, "first")] {
+            forward_event(
+                generation,
+                value.to_string(),
+                Instant::now(),
+                &epoch,
+                &stop,
+                &mut record,
+            );
+        }
+        assert_eq!(delivered, [" ", "", "first"]);
+    }
+    #[test]
+    fn queued_stop_skips_loader_and_audio() {
+        let (tx, rx) = mpsc::channel();
+        let (events, output) = mpsc::channel();
+        tx.send(Request {
+            pack: PathBuf::from("absent"),
+            live: Some(Listening {
+                playback: None,
+                cancel: Arc::new(AtomicBool::new(true)),
+                epoch: Arc::new(AtomicU64::new(0)),
+                events,
+            }),
+        })
+        .unwrap();
+        drop(tx);
+        owner(rx);
+        // Even a failed load would have sent an error if cancellation arrived too late.
+        assert!(matches!(output.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+    #[test]
+    fn constant_and_impulse() {
+        assert_eq!(resample(&[i16::MIN; 480]), [i16::MIN; 320]);
+        assert_eq!(resample(&[i16::MAX; 882]), [i16::MAX; 320]);
+        let mut burst = [0; 480];
+        burst[0] = 300;
+        assert_eq!(&resample(&burst)[0..3], &[200, 0, 0]);
+    }
+}
+
+/// Replay only explicit PCM files at capture cadence. No microphone or actions.
+pub fn benchmark(pack: &Path, paths: &[std::ffi::OsString]) -> Result<(), String> {
+    replay_pcm(pack, paths, &AtomicBool::new(false), |_, _, _| Ok(()))
+}
+
+pub fn replay_pcm(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("Укажите хотя бы один WAV.".into());
+    }
+    if !pack.join("network/streaming.json").is_file() {
+        return Err("Проверка WAV требует GigaAM v4.".into());
+    }
+    // Reuse the Live owner's model. Wait for dispatch to finish before
+    // replaying the next independent clip. No audio capture or cloud path.
+    let (events, rx) = mpsc::channel();
+    let (ack, acks) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release)
+        }
+    }
+    let _guard = Cancel(cancel.clone());
+    submit(Request {
+        pack: pack.to_owned(),
+        live: Some(Listening {
+            cancel,
+            epoch: Arc::new(AtomicU64::new(0)),
+            events,
+            playback: Some((paths.to_vec(), acks)),
+        }),
+    })?;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("Остановлено".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Ok((file, text, end))) => {
+                accept(file as usize, &text, end)?;
+                ack.send(()).map_err(|_| NO_WORKER)?;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+fn play_frames(
+    decoder: &mut Decoder<'_>,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
+) -> Result<(), String> {
+    use serde_json::json;
+    for (file, path) in paths.iter().enumerate() {
+        let mut bytes = Vec::new();
+        std::fs::File::open(Path::new(path))
+            .map_err(|e| e.to_string())?
+            .take(128 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        let (rate, raw) = wave(&bytes)?;
+        if rate != RATE {
+            return Err("Для замера нужен WAV PCM 24 кГц, моно, 16 бит.".into());
+        }
+        decoder.reset()?;
+        let mut gate = Gate::default();
+        let mut count = 0usize;
+        let start = Instant::now();
+        let frames = raw
+            .chunks(FRAME * 2)
+            .chain(std::iter::repeat_n(&[][..], END_FRAMES as usize));
+        for (index, data) in frames.enumerate() {
+            if stop.load(Ordering::Acquire) {
+                return Err("Остановлено".into());
+            }
+            let mut frame = [0i16; FRAME];
+            for (sample, pair) in frame.iter_mut().zip(data.chunks_exact(2)) {
+                *sample = i16::from_le_bytes([pair[0], pair[1]]);
+            }
+            // Anchor to a fixed clock so a slow decode cannot hide queue delay.
+            let at = start + Duration::from_millis((index as u64 + 1) * 20);
+            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                thread::sleep(wait);
+            }
+            if let Some((text, end)) = gate.feed(decoder, &frame, at)? {
+                let elapsed_ms = end.elapsed().as_millis();
+                accept(file, &text, end)?;
+                count += 1;
+                println!(
+                    "{}",
+                    json!({
+                        "file": file + 1, "segment": count, "text": text, "elapsed_ms": elapsed_ms
+                    })
+                );
+            }
+        }
+        if count == 0 {
+            println!(
+                "{}",
+                json!({"file": file + 1, "segment": 0, "text": "", "elapsed_ms": null})
+            );
+        }
+    }
+    Ok(())
+}

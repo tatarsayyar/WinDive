@@ -209,6 +209,369 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+// Classic Notepad's multiline Edit accepts bursts. Never use them for RichEdit
+// (including Windows 11 Notepad), app dialogs, shortcuts or control characters.
+fn classic_focus(top: HWND, pid: u32) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GetParent;
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: thread 0 queries the foreground queue, gui is an initialized out buffer.
+    unsafe {
+        GetGUIThreadInfo(0, &mut gui).ok()?;
+        let edit = gui.hwndFocus;
+        (gui.hwndActive == top
+            && !edit.is_invalid()
+            && probe::pid_of(top) == pid
+            && probe::pid_of(edit) == pid
+            && GetParent(edit).ok() == Some(top)
+            && probe::class_name(edit).eq_ignore_ascii_case("Edit")
+            && GetForegroundWindow() == top)
+            .then_some(edit)
+    }
+}
+
+const CLASSIC_PACKET: usize = 12;
+
+fn classic_packets(
+    text: &str,
+    mut check: impl FnMut() -> Result<(), String>,
+    mut post: impl FnMut(&[Record]) -> usize,
+) -> Result<(), String> {
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        // Split by Unicode scalar, never between a surrogate pair or a down/up
+        // pair. Plain Unicode events do not depend on the screen or layout.
+        let text = chars.by_ref().take(CLASSIC_PACKET).collect();
+        let batch = keys::records(&[PlannedEvent::Unicode { text }], [0; 4])?;
+        check()?;
+        let accepted = post(&batch);
+        if accepted != batch.len() {
+            if accepted < batch.len() && accepted % 2 == 1 {
+                // Windows accepted the key down but dropped its matching up.
+                post(&batch[accepted..=accepted]);
+            }
+            // Never replay a partial line through the ordinary input path.
+            return Err("input: Windows interrupted Notepad typing".into());
+        }
+        if chars.peek().is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
+// Only length and selection positions are queried. Do not retrieve document text.
+fn classic_state(edit: HWND) -> Option<(usize, u32, u32)> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXTLENGTH},
+    };
+    let query = |id, w: usize, l: isize| {
+        let mut result = 0usize;
+        // SAFETY: EM_GETSEL is a system-marshalled Edit message. Output pointers
+        // are valid until the synchronous call returns. A hung editor fails closed.
+        let ok =
+            unsafe { SendMessageTimeoutW(edit, id, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 70, Some(&mut result)) };
+        (ok.0 != 0).then_some(result)
+    };
+    let mut a = u32::MAX;
+    let mut b = u32::MAX;
+    query(0xb0, (&mut a as *mut u32) as usize, (&mut b as *mut u32) as isize)?;
+    let n = query(WM_GETTEXTLENGTH, 0, 0)?;
+    (a <= b && b as usize <= n).then_some((n, a, b))
+}
+// Only a freshly opened, previously empty document is eligible for exact readback.
+fn new_note_matches(edit: HWND, expected: &str) -> bool {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT},
+    };
+    let units = expected.encode_utf16().count();
+    if units > 65535 {
+        return false;
+    }
+    let mut buf = vec![0u16; units + 2];
+    let mut count = 0usize;
+    // SAFETY: WM_GETTEXT is system-marshalled and the buffer is sized in UTF-16 units.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            edit,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            60,
+            Some(&mut count),
+        )
+    };
+    ok.0 != 0 && count == units && buf[..units].iter().copied().eq(expected.encode_utf16())
+}
+fn edit_after((n, a, b): (usize, u32, u32), text: &str) -> (usize, u32, u32) {
+    let units = text.encode_utf16().count();
+    let caret = a.saturating_add(units as u32);
+    (n - (b - a) as usize + units, caret, caret)
+}
+#[test]
+fn verify_classic_length_and_caret() {
+    assert_eq!(edit_after((8, 2, 7), "я😀"), (6, 5, 5));
+    assert_eq!(edit_after((8, 8, 8), "ветер"), (13, 13, 13));
+    assert_eq!(edit_after((3, 0, 3), "кот"), (3, 3, 3));
+}
+// Ctrl+A goes through SendInput once. Poll only selection offsets, never the
+// document's contents. A stale caret is not permission to insert a replacement.
+fn select_once(
+    send_chord: impl FnOnce() -> Result<(), String>,
+    mut observe: impl FnMut() -> Result<(usize, u32, u32), String>,
+) -> Result<(), String> {
+    let (len, _, _) = observe()?;
+    if len == 0 {
+        return Err("Блокнот пуст. Выделять нечего.".into());
+    }
+    send_chord()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        let (current, start, end) = observe()?;
+        if current != len {
+            return Err("Текст Блокнота изменился во время выделения.".into());
+        }
+        if start == 0 && end as usize == len {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Блокнот не подтвердил выделение.".into());
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+#[test]
+fn select_waits_for_full_range_without_retrying_input() {
+    let mut sent = 0;
+    let mut states = [(8, 8, 8), (8, 8, 8), (8, 2, 8), (8, 0, 8)].into_iter();
+    select_once(
+        || {
+            sent += 1;
+            Ok(())
+        },
+        || Ok(states.next().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(sent, 1);
+    assert!(states.next().is_none());
+}
+#[test]
+fn select_rejects_focus_loss_and_length_changes() {
+    for next in [Err("focus".to_string()), Ok((6, 0, 6))] {
+        let mut states = [Ok((8, 8, 8)), next].into_iter();
+        assert!(select_once(|| Ok(()), || states.next().unwrap()).is_err());
+    }
+    assert!(select_once(|| panic!("no input"), || Ok((0, 0, 0))).is_err());
+}
+impl WinInput {
+    /// False means this is not classic Notepad and no chord was sent.
+    pub fn select_classic_notepad(&mut self, stop: impl Fn() -> bool) -> Result<bool, String> {
+        use PlannedEvent::{KeyDown, KeyUp};
+        let before = monitor::user_input_count();
+        // SAFETY: query only. Do not activate a background document.
+        let top = unsafe { GetForegroundWindow() };
+        if top.is_invalid() || !probe::class_name(top).eq_ignore_ascii_case("Notepad") {
+            return Ok(false);
+        }
+        let pid = probe::pid_of(top);
+        let root = std::env::var_os("SystemRoot").ok_or("Нет пути Windows")?;
+        let expected = std::path::PathBuf::from(root).join(r"System32\notepad.exe");
+        let start = probe::start_time(pid).ok_or("Не удалось проверить процесс Блокнота.")?;
+        if !probe::image_path(pid)
+            .ok_or("Нет пути Блокнота.")?
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+        {
+            return Ok(false);
+        }
+        let edit = classic_focus(top, pid).ok_or("Поле Блокнота не в фокусе.")?;
+        let guard = || {
+            unchanged(before)?;
+            if stop() || probe::start_time(pid) != Some(start) || classic_focus(top, pid) != Some(edit) {
+                return Err::<(), String>("Выделение прервано. Проверьте фокус Блокнота.".into());
+            }
+            Ok(())
+        };
+        select_once(
+            || {
+                guard()?;
+                let sent = self.drive(
+                    &[
+                        KeyDown { key: "ctrl".into() },
+                        KeyDown { key: "a".into() },
+                        KeyUp { key: "a".into() },
+                        KeyUp { key: "ctrl".into() },
+                    ],
+                    None,
+                );
+                let released = self.release_all();
+                sent?;
+                released?;
+                Ok(())
+            },
+            || {
+                guard()?;
+                let state = classic_state(edit).ok_or("Не удалось проверить выделение в Блокноте.")?;
+                guard()?;
+                Ok(state)
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Opt-in only for WinDive. Ok(false) means no input has been attempted,
+    /// and the caller should use the regular character-paced path.
+    pub fn type_classic_notepad(&self, text: &str, stop: impl Fn() -> bool) -> Result<bool, String> {
+        self.send_note(text, None, stop)
+    }
+    pub fn type_new_note(&self, text: &str, top: HWND, stop: impl Fn() -> bool) -> Result<bool, String> {
+        // A window may be foreground before its child edit has keyboard focus.
+        // Retry only when the callee guarantees that zero events were posted.
+        let started = std::time::Instant::now();
+        let initial = monitor::user_input_count();
+        while started.elapsed() < Duration::from_millis(330) {
+            if stop() || initial != monitor::user_input_count() || unsafe { GetForegroundWindow() } != top {
+                return Err("Сменилось активное окно. Текст не отправлен.".into());
+            }
+            if self.send_note(text, Some(top), &stop)? {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        Err("Блокнот открылся, но поле ввода не получило фокус.".into())
+    }
+    fn send_note(&self, text: &str, required: Option<HWND>, stop: impl Fn() -> bool) -> Result<bool, String> {
+        if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let before = monitor::user_input_count();
+        // SAFETY: read the current foreground window without changing focus.
+        let top = unsafe { GetForegroundWindow() };
+        if top.is_invalid() || !probe::class_name(top).eq_ignore_ascii_case("Notepad") {
+            return Ok(false);
+        }
+        let pid = probe::pid_of(top);
+        let Some(edit) = classic_focus(top, pid) else {
+            return Ok(false);
+        };
+        let Some(start) = probe::start_time(pid) else {
+            return Ok(false);
+        };
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return Ok(false);
+        };
+        let expected = std::path::PathBuf::from(root).join(r"System32\notepad.exe");
+        if !probe::image_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(&expected.to_string_lossy())) {
+            return Ok(false);
+        }
+        let original = classic_state(edit).ok_or("Блокнот не готов к вводу. Проверьте курсор.")?;
+        if required.is_some_and(|h| h != top || original.0 != 0) {
+            return Err("Нужен новый пустой Блокнот.".into());
+        }
+        let expected = edit_after(original, text);
+        classic_packets(
+            text,
+            || {
+                if stop() || before == u64::MAX || monitor::user_input_count() != before {
+                    return Err("interrupted: typing cancelled".into());
+                }
+                // SAFETY: GetAsyncKeyState only reads modifier state.
+                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])?;
+                if probe::start_time(pid) != Some(start) || classic_focus(top, pid) != Some(edit) {
+                    return Err("off_target_window: Notepad focus changed".into());
+                }
+                Ok(())
+            },
+            send,
+        )?;
+        // Input is asynchronous. Never repeat a possibly partial insertion.
+        let deadline = std::time::Instant::now() + Duration::from_millis(380);
+        loop {
+            if classic_focus(top, pid) != Some(edit) || probe::start_time(pid) != Some(start) {
+                return Err("Фокус изменился. Проверьте текст в Блокноте.".into());
+            }
+            if if required.is_some() {
+                new_note_matches(edit, text)
+            } else {
+                classic_state(edit).is_some_and(|actual| actual == expected)
+            } {
+                return Ok(true);
+            }
+            if stop() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("Блокнот не подтвердил ввод. Проверьте текст перед повтором.".into())
+    }
+}
+
+#[test]
+fn classic_packet_keeps_unicode_scalars_together() {
+    let text = "я".repeat(CLASSIC_PACKET - 1) + "😀тест";
+    let mut packets = Vec::new();
+    classic_packets(
+        &text,
+        || Ok(()),
+        |batch| {
+            packets.push(batch.to_vec());
+            batch.len()
+        },
+    )
+    .unwrap();
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[0].len(), 2 * (CLASSIC_PACKET + 1));
+    assert_eq!(
+        packets.concat(),
+        keys::records(&[PlannedEvent::Unicode { text }], [0; 4]).unwrap()
+    );
+}
+
+#[test]
+fn classic_packet_stops_before_next_send() {
+    let mut checks = 0;
+    let mut calls = 0;
+    let result = classic_packets(
+        &"к".repeat(CLASSIC_PACKET + 1),
+        || {
+            checks += 1;
+            if checks == 1 {
+                Ok(())
+            } else {
+                Err("focus changed".into())
+            }
+        },
+        |batch| {
+            calls += 1;
+            batch.len()
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn classic_partial_send_only_releases_dangling_key() {
+    let mut sends = Vec::new();
+    assert!(
+        classic_packets(
+            "пример",
+            || Ok(()),
+            |batch| {
+                sends.push(batch.to_vec());
+                1
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1], sends[0][1..2]);
+}
+
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
@@ -329,9 +692,10 @@ fn app_matches(key: &str, path: Option<&str>, image: &str) -> bool {
         // architecture between the package name and its publisher id.
         if let Some((family, _)) = path.strip_prefix("appx:").and_then(|id| id.split_once('!'))
             && let Some((package, publisher)) = family.to_lowercase().rsplit_once('_')
-            && image.to_lowercase().split('\\').any(|part| {
-                part.starts_with(&format!("{package}_")) && part.ends_with(&format!("_{publisher}"))
-            })
+            && image
+                .to_lowercase()
+                .split('\\')
+                .any(|part| part.starts_with(&format!("{package}_")) && part.ends_with(&format!("_{publisher}")))
         {
             return true;
         }
@@ -357,37 +721,34 @@ fn wait_window(before: u64, ms: u64, ready: impl Fn() -> bool) -> Result<(), Str
     unchanged(before)
 }
 
-/// Reliably bring a top-level window to the foreground even when Windows'
-/// foreground lock would reject a bare `SetForegroundWindow` from a worker.
-pub(super) fn activate_window(h: HWND) {
+/// Reliably bring a top-level window to the foreground without risking a
+/// cross-process hung-window deadlock or corrupting modifier key states.
+pub fn activate_window(h: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, IsHungAppWindow, IsIconic, SW_RESTORE,
+        SetForegroundWindow, ShowWindowAsync,
     };
-    // SAFETY: standard Win32 foreground activation; thread attachment is always paired.
+    // SAFETY: standard Win32 foreground activation; never attaches to a hung
+    // thread or double-attaches both foreground and target input queues.
     unsafe {
-        if windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() {
+        if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
         }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(h);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
             return;
         }
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = GetWindowThreadProcessId(h, None);
+        if fg.is_invalid() || fg == h || IsHungAppWindow(fg).as_bool() || IsHungAppWindow(h).as_bool() {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg, None);
         let cur_tid = GetCurrentThreadId();
         let attach_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attach_target =
-            target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
         let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
-        if attach_target {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
-        }
         if attach_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
@@ -494,12 +855,20 @@ fn focus(name: &str, path: Option<&str>) -> Result<String, String> {
 fn server_and_store_launchers_have_distinct_process_names() {
     let apps = Applications::from([("calc".into(), "calc.exe".into())]);
     assert_eq!(lookup(&apps, "Calculator").unwrap().1, "calc.exe");
-    assert!(app_matches("calculator", Some("calc.exe"), r"C:\Windows\System32\win32calc.exe"));
+    assert!(app_matches(
+        "calculator",
+        Some("calc.exe"),
+        r"C:\Windows\System32\win32calc.exe"
+    ));
     assert!(app_matches("калькулятор", None, "CalculatorApp.exe"));
     assert!(app_matches("paint", None, "mspaint.exe"));
     assert!(!app_matches("calculator", None, "MyCalculator.exe"));
     assert!(!app_matches("paint", None, "PaintDotNet.exe"));
-    assert!(app_matches("example", Some("appx:Example.Family_abc!App"), r"C:\Apps\Example.Family_1.0_x64__abc\Host.exe"));
+    assert!(app_matches(
+        "example",
+        Some("appx:Example.Family_abc!App"),
+        r"C:\Apps\Example.Family_1.0_x64__abc\Host.exe"
+    ));
 }
 
 #[test]
@@ -512,6 +881,57 @@ fn native_names_are_exact_and_cannot_supply_arguments() {
     assert_eq!(lookup(&apps, "Paint.exe").unwrap().1, "mspaint.exe");
     for arg in ["paint /m", "cmd", "C:\\paint", "https://example.com", "paint\"wait 2"] {
         assert!(lookup(&apps, arg).is_err());
+    }
+}
+
+// RDP reconnects can shrink the desktop while Notepad remembers its previous
+// placement. Never touch a pre-existing editor or accept a hidden one as ready.
+fn note_on_screen(h: HWND, pid: u32, restore: bool) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos, ShowWindowAsync,
+    };
+    if probe::pid_of(h) != pid || !probe::class_name(h).eq_ignore_ascii_case("Notepad") {
+        return false;
+    }
+    // SAFETY: only the new child can be repositioned, and only if completely
+    // outside the current monitors. Wait for the next poll to verify the move.
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        if IsIconic(h).as_bool() {
+            if restore {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+            }
+            return false;
+        }
+        if !MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0.is_null() {
+            return true;
+        }
+        if restore {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+                && probe::pid_of(h) == pid
+            {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    info.rcWork.left + 16,
+                    info.rcWork.top + 16,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
+        }
+        false
     }
 }
 
@@ -578,9 +998,12 @@ impl Input for WinInput {
                 cmd.env_remove(key);
             }
         }
+        // Classic Notepad always creates a new document window. An already
+        // foreground editor is not evidence that the requested one is ready.
+        let new_note = display.eq_ignore_ascii_case("notepad");
         let input_before = monitor::user_input_count();
         unchanged(input_before)?;
-        let child = cmd
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -591,18 +1014,39 @@ impl Input for WinInput {
         // target window exists behind the foreground, activate it cleanly.
         let mut last = HWND::default();
         for tick in 0..300 {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(if new_note { 10 } else { 20 }));
             unchanged(input_before)?;
             // SAFETY: only querying foreground identity.
             let h = unsafe { GetForegroundWindow() };
+            if new_note && child.try_wait().ok().flatten().is_none() {
+                // A null foreground is normal during RDP focus transitions.
+                // Handle it here too, never fall through to an unrelated editor.
+                let pid = child.id();
+                let retry = tick % 4 == 2;
+                if !h.is_invalid() && probe::pid_of(h) == pid {
+                    if note_on_screen(h, pid, retry) && classic_focus(h, pid).is_some() {
+                        unchanged(input_before)?;
+                        return Ok(display);
+                    }
+                } else if retry
+                    && let Some(w) = probe::raw_windows().into_iter().find(|w| {
+                        w.pid == pid && w.visible && !w.cloaked && !w.tool && w.class.eq_ignore_ascii_case("Notepad")
+                    })
+                {
+                    unchanged(input_before)?;
+                    let target = probe::hwnd(w.hwnd);
+                    if note_on_screen(target, pid, true) {
+                        activate_window(target);
+                    }
+                }
+                continue;
+            }
             if !h.0.is_null() {
                 let pid = probe::owner_of(h).0;
-                if pid == child.id() {
+                if !new_note && pid == child.id() {
                     return Ok(display);
                 }
-                if h == last
-                    && probe::image_path(pid).is_some_and(|image| app_matches(app, Some(target), &image))
-                {
+                if h == last && probe::image_path(pid).is_some_and(|image| app_matches(app, Some(target), &image)) {
                     return Ok(display);
                 }
                 last = h;
