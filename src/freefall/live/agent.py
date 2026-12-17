@@ -30,6 +30,7 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
+from .native_audio import rms
 from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
@@ -138,14 +139,8 @@ class LiveMetrics:
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     """Cheap energy check on PCM16LE (RMS over full scale)."""
-    import array
-    import math
-
-    a = array.array("h")
-    a.frombytes(pcm[: len(pcm) // 2 * 2][:4800])  # first 100 ms is plenty
-    if not a:
-        return False
-    return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
+    size = min(4800, len(pcm) // 2 * 2)  # first 100 ms is plenty
+    return size > 0 and rms(pcm[:size]) > threshold
 
 
 def diff_box(

@@ -589,6 +589,7 @@
        <StackPanel Grid.Column="0">
         <TextBlock Style="{StaticResource Label}" Text="МОДЕЛЬ ЭКРАНА И ЗАДАЧ"/>
         <TextBox x:Name="Model" MaxLength="128" AutomationProperties.Name="Модель"/>
+        <ComboBox x:Name="PlanModels" Visibility="Collapsed" AutomationProperties.Name="Модель подписки"/>
        </StackPanel>
        <StackPanel Grid.Column="2">
         <TextBlock Style="{StaticResource Label}" Text="МИКРОФОН ДЛЯ LIVE"/>
@@ -603,9 +604,31 @@
 
       <TextBlock x:Name="LiveHelp" Style="{StaticResource Small}" Margin="0,6,0,0"/>
 
-      <StackPanel Margin="0,9,0,0">
+      <StackPanel x:Name="VoicePack" Visibility="Collapsed" Margin="0,6,0,0">
+       <WrapPanel>
+        <Button x:Name="DownloadVoice" Content="Установить из загрузок" FontSize="12" Padding="10,5" Margin="0,0,6,0"/>
+        <Button x:Name="SelectVoice" Content="Из ZIP" FontSize="12" Padding="10,5" Margin="0,0,6,0"/>
+        <Button x:Name="TestVoice" Content="Проверить" FontSize="12" Padding="10,5"/>
+       </WrapPanel>
+       <TextBlock x:Name="VoiceInfo" Style="{StaticResource Small}" Text="Для первого использования нужен отдельный пакет речи." Margin="0,4,0,0"/>
+      </StackPanel>
+      <StackPanel x:Name="PlanPanel" Visibility="Collapsed" Margin="0,9,0,0">
+       <WrapPanel>
+        <Button x:Name="SignIn" Content="Войти через ChatGPT" FontSize="12" Padding="9,5" Margin="0,0,5,3"/>
+        <Button x:Name="RefreshModels" Content="Модели" FontSize="12" Padding="9,5" Margin="0,0,5,3"/>
+        <Button x:Name="Usage" Content="Расходы и лимиты" FontSize="12" Padding="9,5" Margin="0,0,5,3"/>
+        <Button x:Name="SignOut" Content="Выйти" FontSize="12" Padding="9,5" Margin="0,0,5,3"/>
+       </WrapPanel>
+       <TextBlock x:Name="PlanInfo" Style="{StaticResource Small}" Margin="0,4,0,0"/>
+      </StackPanel>
+      <StackPanel x:Name="EndpointPanel" Visibility="Collapsed" Margin="0,9,0,0">
+       <TextBlock Style="{StaticResource Label}" Text="АДРЕС API ВКЛЮЧАЯ /v1"/>
+       <TextBox x:Name="Endpoint" MaxLength="512" AutomationProperties.Name="Адрес сервера"/>
+      </StackPanel>
+      <StackPanel x:Name="ApiPanel" Margin="0,9,0,0">
        <TextBlock Style="{StaticResource Label}" Text="КЛЮЧ API (ЗАШИФРОВАН DPAPI)"/>
-       <PasswordBox x:Name="ApiKey" AutomationProperties.Name="Ключ API" MaxLength="1024"/>
+       <Button x:Name="GoogleCredit" Visibility="Collapsed" Content="Google AI Pro / Ultra · как использовать кредиты с ключом API" FontSize="12" Padding="7,4" Margin="0,0,0,4"/>
+       <PasswordBox x:Name="ApiKey" AutomationProperties.Name="Ключ API" MaxLength="4096"/>
        <TextBlock x:Name="KeyInfo" Style="{StaticResource Small}" Margin="0,4,0,0"/>
       </StackPanel>
      </StackPanel>

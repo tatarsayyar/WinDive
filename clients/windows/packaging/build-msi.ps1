@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.7.1",
+  [string] $Version = "0.8.0",
   [string] $WixVersion = "5.0.2"
 )
 
@@ -78,6 +78,9 @@ try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path $Manifest --target $Target -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  $AudioManifest = Join-Path $Root 'clients\windows\audio-native\Cargo.toml'
+  cargo build --locked --release --manifest-path $AudioManifest --target $Target --target-dir $CargoTargetDir
+  if ($LASTEXITCODE) { throw "Native audio build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
@@ -240,6 +243,9 @@ foreach ($Scripts in @((Join-Path $SitePackages "bin"), (Join-Path $PyDir "Scrip
   if (Test-Path -LiteralPath $Scripts) { Remove-Item -LiteralPath $Scripts -Recurse -Force }
 }
 Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $CargoTargetDir "$Target\release\windive_audio.dll") -Destination (Join-Path $SitePackages "freefall\live\windive_audio.dll")
+& $Python -I -B -c "from freefall.live.native_audio import available; assert available()"
+if ($LASTEXITCODE) { throw "Native audio probe failed" }
 & $Python -I -B -m compileall -f -q -j 0 --invalidation-mode unchecked-hash -s $PyDir -p "brain\python" (Join-Path $PyDir "Lib")
 if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
 & $Python -I -B -c "import freefall, sys; print('brain', freefall.__name__, sys.version)"

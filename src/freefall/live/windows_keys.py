@@ -3,7 +3,6 @@
 import asyncio
 import ctypes as C
 import json
-import math
 import re
 import sys
 import threading
@@ -12,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..commands import quote
+from .native_audio import rms
 
 _KEYS = {word: str(i) for i, word in enumerate(
     "ноль один два три четыре пять шесть семь восемь девять".split())}
@@ -80,9 +80,7 @@ _MODEL_CACHE: dict[Path, tuple[C.CDLL, int]] = {}
 def _rms(pcm: bytes) -> float:
     if len(pcm) < 8:
         return 0.0
-    samples = memoryview(pcm).cast("h")
-    sub = samples[::4]
-    return math.sqrt(sum(x * x for x in sub) / len(sub)) / 32768.0 if sub else 0.0
+    return rms(pcm)
 
 
 def _text(result, minimum, max_words=7, *, last_minimum=0.92):

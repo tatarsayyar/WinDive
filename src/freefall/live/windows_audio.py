@@ -14,6 +14,8 @@ import time
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
 
+from . import native_audio
+
 _RATE = 24000
 _CHUNK = _RATE * 2 // 50  # 20 ms
 _DONE = 1
@@ -109,11 +111,7 @@ def _level_percent(pcm: bytes) -> int:
     """Fast 0..100 visual voice level from a 20 ms PCM16 chunk."""
     if len(pcm) < 8:
         return 0
-    samples = memoryview(pcm).cast("h")
-    sub = samples[::4]
-    if not sub:
-        return 0
-    rms = math.sqrt(sum(x * x for x in sub) / len(sub)) / 32768.0
+    rms = native_audio.rms(pcm)
     if rms <= 0.002:
         return 0
     # Logarithmic perceptual curve so quiet speech is clearly visible.
@@ -192,6 +190,9 @@ class _EchoGuard:
     def filter(self, pcm):
         if time.monotonic() > self.until or len(pcm) != _CHUNK or not self.history:
             return pcm
+        matched = native_audio.echo(pcm, self.history)
+        if matched is not None:
+            return bytes(len(pcm)) if matched else pcm
         x = self.envelope(pcm)
         n = len(x)
         sx = sum(x)
@@ -399,7 +400,10 @@ class WindowsAudio:
                 self._emit_level(chunk)
                 on_pcm(chunk)
                 next_at += 0.020
-                self._stop.wait(max(0, next_at - time.monotonic()))
+                # Windows events can wake a tick early. Do not emit the next frame early.
+                while (remaining := next_at - time.monotonic()) > 0:
+                    if self._stop.wait(remaining):
+                        return
 
     def _stream(self, on_pcm):
         api = _driver()

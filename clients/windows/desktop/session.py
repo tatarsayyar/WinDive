@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parent
 CLIENT = ROOT / 'bin' / 'freefall-windows.exe'
 HIDDEN = subprocess.CREATE_NO_WINDOW
 KEYS = {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
+        "deepseek": "DEEPSEEK_API_KEY", "gigachat": "GIGACHAT_API_KEY",
+        "openai-compatible": "OPENAI_COMPATIBLE_API_KEY", "chatgpt-plan": None,
         "openrouter": "OPENROUTER_API_KEY", "ollama": None, "lmstudio": None, "vllm": None}
 LIVE = {"openai": ("openai-realtime:gpt-realtime-2.1", "openai:gpt-6.2-sol"),
         "gemini": ("gemini-live:gemini-3.8-live", "gemini:gemini-3.8-flash")}
@@ -40,6 +42,13 @@ def provider_env(job):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FREEFALL_")
            and not k.upper().endswith(("_API_KEY", "_BASE_URL", "_API_BASE"))}
     key = job.pop("key")
+    if vendor == "openai-compatible":
+        from freefall.providers.openai_compatible import validate_endpoint
+        env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = validate_endpoint(job.get("endpoint") or "")
+    if vendor == "chatgpt-plan":
+        if key or job.get("sheet"):
+            raise ValueError("Use Sign in with ChatGPT")
+        env["FREEFALL_CHATGPT_PLAN"] = "1"
     if field:
         if not key:
             raise ValueError("missing provider key")
@@ -312,7 +321,10 @@ def _prewarm():
         import freefall.config  # noqa: F401
         import freefall.server  # noqa: F401
         import freefall.live.windows_session  # noqa: F401
-        from freefall.live.windows_keys import preload_model
+        if "--gigaam" in sys.argv:
+            from freefall.live.gigaam import preload_model
+        else:
+            from freefall.live.windows_keys import preload_model
         preload_model()
 
 
@@ -335,6 +347,9 @@ def main():
             cancelled.set()
 
     threading.Thread(target=watch, daemon=True).start()
+    if job.get("live") and job.get("liveModel") == "GigaAM v4":
+        from freefall.live.local_voice import listen
+        return listen(job, cancelled, run)
     with tempfile.TemporaryDirectory(prefix="freefall-", ignore_cleanup_errors=True) as tmp:
         return run(job, cancelled, Path(tmp))
 

@@ -32,6 +32,7 @@ def inputs(messages, images):
 class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
+    plan = False
 
     def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
         self.model = model
@@ -65,6 +66,19 @@ class OpenAIResponses:
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if self.plan:
+            from ..windive_auth import API, access_token
+
+            if self.base_url != API or tools:
+                raise ProviderError("ChatGPT plan requires the public Responses endpoint and text actions")
+            body.pop("max_output_tokens", None)
+            for item in body["input"]:
+                if item["role"] == "system":
+                    item["role"] = "developer"
+            try:
+                key = await asyncio.to_thread(access_token)
+            except Exception:
+                raise ProviderError("Войдите в ChatGPT заново в настройках WinDive.") from None
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         client = self._client()
@@ -84,6 +98,9 @@ class OpenAIResponses:
                     await asyncio.sleep(0.25 if attempt == 0 else 2 ** (attempt - 1))
             self.timing.mark_headers()
             host = httpx.URL(self.base_url).host
+            if self.plan and not response.is_success:
+                hint = "Проверьте лимиты подписки в настройках ChatGPT." if response.status_code == 429 else "Проверьте вход и доступность модели."
+                raise ProviderError(f"ChatGPT HTTP {response.status_code}. {hint}")
             if not response.is_success:
                 # The body says why (invalid_api_key, model_not_found,
                 # rate_limit_exceeded); keys are scrubbed from it.
@@ -95,6 +112,8 @@ class OpenAIResponses:
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
+                if self.plan and data == "[DONE]":
+                    raise ProviderError("ChatGPT stream ended before response.completed")
                 if data == "[DONE]":
                     self.timing.mark_done()
                     return

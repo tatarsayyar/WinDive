@@ -6,6 +6,8 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
+import httpx
+
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
@@ -18,6 +20,36 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+
+
+def validate_endpoint(url: str) -> str:
+    """Accept a base URL, never credentials, query strings or remote HTTP.
+
+    Validate using both the stdlib and our actual network transport. Never
+    include a rejected URL in an error, since the user may have pasted a key.
+    """
+    try:
+        parts = urlsplit(url)
+        target = httpx.URL(url)
+        if (
+            not parts.hostname
+            or not target.host
+            or any(c in url for c in ("\\", "?", "#"))
+            or any(c.isspace() or not c.isprintable() for c in url)
+            or any(c in parts.netloc for c in ("@", "%"))
+            or target.userinfo
+            or parts.port == 0
+            or parts.netloc.endswith(":")
+            or parts.scheme != target.scheme
+            or not (
+                target.scheme == "https"
+                or (target.scheme == "http" and _is_loopback(parts.hostname) and _is_loopback(target.host))
+            )
+        ):
+            raise ValueError
+    except (ValueError, httpx.InvalidURL, UnicodeError):
+        raise ValueError("Use an HTTPS or loopback API base URL without credentials, query or fragment") from None
+    return url.rstrip("/")
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -129,12 +161,13 @@ def is_ollama(vendor: str, base_url: str) -> bool:
 
 
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
-    key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
+    if vendor == "openai-compatible":
+        base_url = validate_endpoint(base_url)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
     return OpenAICompatibleProvider(
         model,
-        config.api_key(key_vendor),
+        config.api_key(vendor),
         base_url,
         vendor=vendor,
         think_off=think_off,

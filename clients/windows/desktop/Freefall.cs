@@ -26,11 +26,11 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
 
-internal sealed class Freefall {
+internal sealed partial class Freefall {
     static readonly string Home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Freefall","Desktop");
     static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
-    static readonly string[] Vendors={"openai","gemini","anthropic","openrouter","ollama","lmstudio","vllm"};
-    static readonly string[] Labels={"OpenAI","Gemini","Anthropic","OpenRouter","Ollama","LM Studio","vLLM"};
+    static readonly string[] Vendors={"openai","gemini","anthropic","openrouter","ollama","lmstudio","vllm","deepseek","gigachat","openai-compatible","chatgpt-plan"};
+    static readonly string[] Labels={"OpenAI","Gemini","Anthropic","OpenRouter","Ollama","LM Studio","vLLM","DeepSeek","GigaChat","Совместимый API","ChatGPT · подписка"};
     static readonly string[] Modes={"drive","background","dry-run","guide","drive"};
     static readonly string[] Names={"Drive","Single","Plan","Guide","Live"};
     static readonly string[] OpenAILiveModels={"gpt-realtime-2.1","gpt-realtime-2.1-mini"};
@@ -79,24 +79,24 @@ internal sealed class Freefall {
     static string KeyFile(int id){return Path.Combine(Home,Vendors[id]+".dpapi");}
     static string ModelFile(int id){return Path.Combine(Home,Vendors[id]+".model");}
     static string LiveModelFile(int id){return Path.Combine(Home,Vendors[id]+".livemodel");}
-    static bool Local(int id){return id>=4;}
+    static bool Local(int id){return id>=4&&id<=6;}
     static string Read(string path,string fallback=""){return File.Exists(path)?File.ReadAllText(path,Utf).Trim():fallback;}
 
     static string DefaultLiveModel(int id){
         if(id==0)return OpenAILiveModels[0];
         if(id==1)return GeminiLiveModels[0];
-        return "";
+        return Speech;
     }
 
     static string[] LiveChoices(int id){
-        if(id==0)return OpenAILiveModels;
-        if(id==1)return GeminiLiveModels;
-        return new[]{"Недоступно для этого сервиса"};
+        if(id==0)return OpenAILiveModels.Concat(new[]{Speech}).ToArray();
+        if(id==1)return GeminiLiveModels.Concat(new[]{Speech}).ToArray();
+        return new[]{Speech};
     }
 
     static string GetModel(int id){
         if(id==1)return Read(ModelFile(id),GeminiDefault);
-        if(id!=0)return Read(ModelFile(id),"");
+        if(id!=0)return Read(ModelFile(id),id==DeepSeek?"deepseek-flash":id==GigaChat?"GigaChat-2-Pro":"");
         string saved=Read(ModelFile(id));
         if(saved.Length>0)return saved;
         string legacy=Read(Path.Combine(Home,"model.txt"));
@@ -112,6 +112,7 @@ internal sealed class Freefall {
     }
 
     static string ServiceLabel(int id,string lm){
+        if(lm==Speech)return "GigaAM v4 · "+Labels[id];
         if(id==0)return lm=="gpt-realtime-2.1-mini"?"Realtime 2.1 Mini":"Realtime 2.1";
         if(id==1)return "Gemini 3.8 Live";
         return "Нужен OpenAI или Gemini";
@@ -403,7 +404,7 @@ internal sealed class Freefall {
                     standbyProc=null;
                 }
                 try{
-                    var info=new ProcessStartInfo(py,"-I -B -u session.py"){
+                    var info=new ProcessStartInfo(py,"-I -B -u session.py"+(LocalVoice?" --gigaam":"")){
                         WorkingDirectory=Root,CreateNoWindow=true,UseShellExecute=false,
                         RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
                         StandardOutputEncoding=Utf,StandardErrorEncoding=Utf
@@ -512,7 +513,7 @@ internal sealed class Freefall {
 
     async void ToggleHotkeyAction(){
         if(active!=null){Cancel();return;}
-        if(Live && Ready() && vendor<2 && !Find<Grid>("Prefs").IsVisible){
+        if(Live && Ready() && (vendor<2||LocalVoice) && !Find<Grid>("Prefs").IsVisible){
             await Run();
             return;
         }
@@ -544,6 +545,7 @@ internal sealed class Freefall {
         if(!mock){
             isLight=Read(Path.Combine(Home,"theme.txt"),"dark")=="light";
             isPinned=Read(Path.Combine(Home,"pin.txt"),"0")=="1";
+            endpoint=Read(EndpointFile);
             vendor=Math.Max(0,Array.IndexOf(Vendors,Read(Path.Combine(Home,"provider.txt"),"openai")));
             model=GetModel(vendor);
             liveModel=GetLiveModel(vendor);
@@ -601,6 +603,7 @@ internal sealed class Freefall {
             try{Write(Path.Combine(Home,"pin.txt"),Utf.GetBytes(isPinned?"1":"0"));}catch(Exception){}
             Status(isPinned?"Окно закреплено поверх остальных":"Обычный режим окна");
         };
+        WireConnections();
         Btn("RefreshMic").Click+=(s,e)=>{RefreshMics(true);Status("Список микрофонов обновлён");};
         Btn("Save").Click+=(s,e)=>Save();
         Btn("Back").Click+=(s,e)=>Prefs(false);
@@ -681,7 +684,7 @@ internal sealed class Freefall {
             InitTray();
             WindowsApps.WarmUpAsync();
             PrewarmWorker();
-            if(!Ready()){Prefs(true);Status("Выберите сервис и сохраните ключ API.");}else FocusInput();
+            if(!Ready()){Prefs(true);Status("Выберите подписку, ключ API или локальную модель.");}else FocusInput();
             await UpdatesCheck(true);
         };
     }
@@ -691,14 +694,14 @@ internal sealed class Freefall {
     [DllImport("user32.dll")]static extern bool UnregisterHotKey(IntPtr hWnd,int id);
     [DllImport("user32.dll")]static extern bool DestroyIcon(IntPtr hIcon);
 
-    bool Ready(){return model.Length>0 && (Local(vendor)||File.Exists(KeyFile(vendor)));}
+    bool Ready(){return model.Length>0 && (Local(vendor)||File.Exists(Credential(vendor,endpoint)));}
 
     void Badge(bool mock=false){
         string screenShort=model==OpenAIDefault?"Sol":model==GeminiDefault?"3.8 Flash":model;
         string caption=Live?ServiceLabel(vendor,liveModel)+(vendor<2?" · "+screenShort:""):Labels[vendor]+(model.Length>0?" · "+screenShort:"");
         Txt("ModelName").Text=caption;
         Btn("ModelBadge").ToolTip=caption+Environment.NewLine+"Нажмите для настройки моделей";
-        bool ok=mock||(Ready()&&(!Live||vendor<2));
+        bool ok=mock||(Ready()&&(!Live||vendor<2||LocalVoice));
         Find<System.Windows.Shapes.Ellipse>("Dot").Fill=(System.Windows.Media.Brush)view.Resources[ok?"InkPrimary":"Accent"];
     }
 
@@ -708,21 +711,19 @@ internal sealed class Freefall {
         var lmBox=Combo("LiveModel");
         var choices=LiveChoices(id);
         lmBox.ItemsSource=choices;
-        lmBox.IsEnabled=id<2;
+        lmBox.IsEnabled=true;
         string savedLm=GetLiveModel(id);
         int idx=Array.IndexOf(choices,savedLm);
         lmBox.SelectedIndex=idx>=0?idx:0;
-        Txt("LiveHelp").Text=id==0?"gpt-realtime-2.1 — рекомендуется для точного понимания русской речи. Mini — упрощённая версия. Модель экрана ищет элементы и планирует шаги.":
-            id==1?"Голосовой поток идёт через Gemini 3.8 Live. Модель экрана ищет элементы и планирует шаги.":
-            "Голосовой режим Live поддерживается для OpenAI и Gemini.";
         var key=Find<PasswordBox>("ApiKey");key.Clear();key.IsEnabled=!Local(id);
         Txt("KeyInfo").Text=Local(id)?"Укажите имя загруженной модели на локальном сервере. Ключ не требуется.":
-            File.Exists(KeyFile(id))?"Ключ сохранён и зашифрован Windows DPAPI. Оставьте поле пустым, чтобы не менять его.":
+            File.Exists(Credential(id,endpoint))?"Ключ сохранён и зашифрован Windows DPAPI. Оставьте поле пустым, чтобы не менять его.":
             "Ключ будет зашифрован для вашей учётной записи Windows. У каждого сервиса свой ключ.";
+        ConnectionFields(id);
     }
 
     void Prefs(bool on){
-        if(active!=null)return;EndVoice();
+        if(active!=null||connecting)return;EndVoice();
         Show("Prefs",on);Show("Work",!on);Show("StopInfo",!on);
         if(on){
             loadingPrefs=true;
@@ -745,26 +746,32 @@ internal sealed class Freefall {
             Status("Укажите корректное имя модели.",true);return;
         }
         try{
-            if(!Local(id)){
+            string address=id==Custom?Normalize(Box("Endpoint").Text):endpoint;
+            if(id==Plan&&!File.Exists(KeyFile(Plan))){Status("Войдите в ChatGPT.",true);return;}
+            if(!Local(id)&&id!=Plan){
                 if(k.Length>0){
                     if(k.Length<12||k.Any(char.IsWhiteSpace)){Status("Проверьте ключ API.",true);return;}
-                    Write(KeyFile(id),ProtectedData.Protect(Utf.GetBytes(k),null,DataProtectionScope.CurrentUser));
+                    Write(Credential(id,address),ProtectedData.Protect(Utf.GetBytes(k),null,DataProtectionScope.CurrentUser));
                 }
-                if(!File.Exists(KeyFile(id))){Status("Введите ключ выбранного сервиса.",true);return;}
+                if(!File.Exists(Credential(id,address))){Status("Введите ключ выбранного сервиса.",true);return;}
             }
-            string lm=id<2?(Combo("LiveModel").SelectedItem as string??DefaultLiveModel(id)):"";
+            if(id==Custom){Write(EndpointFile,Utf.GetBytes(address));endpoint=address;}
+            string lm=Combo("LiveModel").SelectedItem as string??DefaultLiveModel(id);
             var chosenMic=Combo("MicDevice").SelectedItem as MicOption;
             micDevice=chosenMic!=null?chosenMic.Id:-1;
             Write(ModelFile(id),Utf.GetBytes(m));
-            if(id<2&&lm.Length>0)Write(LiveModelFile(id),Utf.GetBytes(lm));
+            if(lm.Length>0)Write(LiveModelFile(id),Utf.GetBytes(lm));
             Write(Path.Combine(Home,"provider.txt"),Utf.GetBytes(Vendors[id]));
             Write(Path.Combine(Home,"mic.txt"),Utf.GetBytes(micDevice.ToString(CultureInfo.InvariantCulture)));
             Write(Path.Combine(Home,"speak.txt"),Utf.GetBytes(Check("Speak").IsChecked==true?"1":"0"));
+            bool rewarm=LocalVoice!=(lm==Speech);
             model=m;vendor=id;liveModel=lm;liveError=null;
+            if(rewarm||LocalVoice){DisposeStandby();PrewarmWorker();}
             UpdateMicTag();
             Latest("Нажмите «Запустить Live» или Ctrl+Shift+Space и говорите свободно.");
             Choose(mode);Prefs(false);Status("Настройки сохранены");
-        }catch(Exception){Status("Ошибка сохранения. Проверьте доступ к профилю.",true);}
+        }catch(ArgumentException){Status("Укажите HTTPS-адрес API без пароля и параметров.",true);}
+        catch(Exception){Status("Ошибка сохранения. Проверьте доступ к профилю.",true);}
     }
 
     async Task UpdatesCheck(bool automatic){
@@ -802,17 +809,17 @@ internal sealed class Freefall {
         Show("Target",!Drive);Show("Full",drive);
         Show("Task",!Live);Show("Hint",!Live&&Box("Task").Text.Length==0);
         Show("LivePanel",Live);Show("LiveMicBtn",Live);Show("Mic",!Live);Show("Tools",!Live);
-        Show("LiveVoice",Live&&vendor<2);
+        Show("LiveVoice",Live&&!LocalVoice&&vendor<2);
         var startBtn=Btn("Start");
         startBtn.Style=(Style)view.Resources[Live?"AccentBtn":"PrimaryBtn"];
         if(Live){
-            Txt("Scope").Text=vendor<2?
+            Txt("Scope").Text=LocalVoice?"Локальная речь · "+Labels[vendor]:vendor<2?
                 "Экран + микрофон ("+ServiceLabel(vendor,liveModel)+")":
                 "Выберите OpenAI или Gemini в настройках для Live";
             Txt("Scope").ToolTip=Txt("Scope").Text;
             Txt("StopInfo").Text="Esc × 2";
             Txt("Hotkey").Text="Ctrl+Shift+Space";
-            startBtn.Content=vendor<2?"Запустить Live":"Выбрать сервис";
+            startBtn.Content=vendor<2||LocalVoice?"Запустить Live":"Выбрать сервис";
             return;
         }
         string who=Local(vendor)?"Локальная модель":Labels[vendor];
@@ -956,7 +963,7 @@ internal sealed class Freefall {
         var apps=which=="drive"?WindowsApps.DiscoverCached():null;
         if(cancel.IsCancellationRequested)return 2;
         byte[] bytes=Utf.GetBytes(new JavaScriptSerializer{MaxJsonLength=8388608}.Serialize(new {
-            live=Live,liveVoice=liveVoice,liveModel=lm,micDevice=micDevice,mode=which,consent=which=="drive",afterType=afterType,
+            live=Live,endpoint=service==Custom?endpoint:"",liveVoice=liveVoice,liveModel=lm,micDevice=micDevice,mode=which,consent=which=="drive",afterType=afterType,
             task=content,target=target,key=token,model=m,vendor=Vendors[service],full=full,apps=apps,sheet=resultPath
         })+"\n");
         using(var proc=TakeStandbyOrSpawn())
@@ -980,16 +987,20 @@ internal sealed class Freefall {
         if(Local(vendor))return true;
         string scope=office?"office":Live?"live":Drive?"drive":"window";
         string service=Vendors[vendor];
+        if(vendor==Custom)service+="-"+ServerId(endpoint);
+        if(Live&&LocalVoice)scope="localvoice";
         string approval=Path.Combine(Home,"share-v1-"+service+"-"+scope+".txt");
         string data=office?"Введённое задание для подготовки таблицы":
+            Live&&LocalVoice?"Распознанная команда, снимки экрана и текст интерфейса":
             Live?"Звук микрофона, снимки основного экрана, текст интерфейса и команды":
             Drive?"Задание, снимки основного экрана и текст интерфейса":
             "Задание, снимки выбранного окна и текст интерфейса";
         askingShare=true;
         try{
             if(Read(approval)=="yes")return true;
-            string notice=data+" будут передаваться в "+service+". Закройте конфиденциальные данные. "+
-                "Сервис может взимать плату за API. Разрешить передачу для этого режима и сервиса на этом компьютере?";
+            string notice=data+" будут передаваться в "+(vendor==Custom?endpoint:Labels[vendor])+". Закройте конфиденциальные данные. "+
+                (vendor==GigaChat?"Снимки загружаются в хранилище GigaChat и могут остаться там при сбое удаления. ":"")+
+                (vendor==Plan?"Используются лимиты подписки ChatGPT. ":"Сервис может взимать плату за API. ")+"Разрешить передачу для этого режима и сервиса на этом компьютере?";
             if(MessageBox.Show(win,notice,"WinDive · Передача данных",MessageBoxButton.YesNo,
                                 MessageBoxImage.Information,MessageBoxResult.No)!=MessageBoxResult.Yes)return false;
             Write(approval,Utf.GetBytes("yes"));
@@ -1004,8 +1015,9 @@ internal sealed class Freefall {
             try{speaker.SpeakAsyncCancelAll();}catch(Exception){}
             try{speaker.Dispose();}catch(Exception){}speaker=null;
         }
-        bool liveVoice=Check("LiveVoice").IsChecked==true;
-        if(Live&&vendor>1){Prefs(true);Status("Выберите OpenAI или Gemini для Live.");return;}
+        bool liveVoice=!LocalVoice&&Check("LiveVoice").IsChecked==true;
+        if(connecting)return;
+        if(Live&&vendor>1&&!LocalVoice){Prefs(true);Status("Выберите OpenAI или Gemini для Live.");return;}
         string content=Live?"":Box("Task").Text.Trim(),target=Drive?"":Combo("Target").Text.Trim();
         if(!Live&&content.Length==0){Status("Введите задачу.",true);Box("Task").Focus();return;}
         if(!Drive && target==""){Status("Выберите открытое приложение.",true);return;}
@@ -1023,7 +1035,7 @@ internal sealed class Freefall {
         string token="";
         try{
             if(!Ready())throw new InvalidDataException();
-            if(!Local(vendor))token=Utf.GetString(ProtectedData.Unprotect(File.ReadAllBytes(KeyFile(vendor)),null,DataProtectionScope.CurrentUser));
+            if(!Local(vendor)&&vendor!=Plan)token=Utf.GetString(ProtectedData.Unprotect(File.ReadAllBytes(Credential(vendor,endpoint)),null,DataProtectionScope.CurrentUser));
         }catch(Exception){Prefs(true);Status("Сохраните настройки и ключ API.",true);return;}
 
         if(!AcceptSharing())return;

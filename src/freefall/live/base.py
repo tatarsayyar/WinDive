@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Protocol, Sequence
 
 from ..types import Frame, ToolSpec
+from .native_audio import resample
 
 # $ per 1M tokens, from research/08-pricing.md (paid tier, 2026-12-14).
 # Keys: in_text, in_audio, in_image, out_text, out_audio.
@@ -94,6 +95,9 @@ def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
     """Linear resample of mono PCM16LE. Cheap and good enough for speech."""
     if src == dst or not pcm:
         return pcm
+    fast = resample(pcm, src, dst)
+    if fast is not None:
+        return fast
     import array
 
     a = array.array("h")
