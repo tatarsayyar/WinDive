@@ -1,5 +1,6 @@
 //! Native WinDive window. The UI thread owns every HWND. Workers exchange
 //! status strings and cancellation flags, never handles or borrowed UI state.
+mod tray;
 use super::{Settings, load, save, work};
 use std::{
     cell::{Cell, RefCell},
@@ -400,7 +401,7 @@ fn paint(hwnd: HWND) {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
         }
         line([80, 14, 153, 44], "windive", 3, p.ink);
-        line([212, 20, 160, 36], "1.0.4   /   Русский", 0, p.muted);
+        line([212, 20, 160, 36], "1.0.5   /   Русский", 0, p.muted);
         rounded(dc, rect([32, 68, 534, 1]), 0, p.edge);
         let prefs = PREFS.get();
         for &(id, _, [x, y, w, h]) in CONTROLS {
@@ -458,7 +459,7 @@ fn paint(hwnd: HWND) {
             );
             line(
                 [32, 219, 534, 25],
-                "В окне WinDive команда «Напечатай…» откроет новый Блокнот.",
+                "Live управляет активным окном. × не останавливает Live.",
                 0,
                 p.muted,
             );
@@ -532,7 +533,11 @@ fn set(hwnd: HWND, value: &str) {
 }
 
 fn status(hwnd: HWND, message: &str, error: bool) {
+    let changed = MODE.get() == Mode::Live && STATUS.with_borrow(|s| tray::phase(&s.0) != tray::phase(message));
     STATUS.with_borrow_mut(|s| *s = (message.to_owned(), error));
+    if changed {
+        tray::sync(hwnd);
+    }
     let area = rect([0, 520, WIDTH, HEIGHT - 520]);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), Some(&area), false);
@@ -560,6 +565,7 @@ fn page(hwnd: HWND, prefs: bool) {
 
 fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
+    tray::sync(hwnd);
     let idle = next == Mode::Idle;
     unsafe {
         for &(id, _, _) in CONTROLS {
@@ -619,7 +625,7 @@ fn updates(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Проверить сейчас"));
         let flags = if enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flags, 2, w!("Автоматически обновлять при закрытии"));
+        let _ = AppendMenuW(menu, flags, 2, w!("Автоматически обновлять при выходе"));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, UPDATE), &mut r);
         let idx = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
@@ -853,7 +859,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }));
     mode(hwnd, next);
     status(hwnd, "Запускаю…", false);
-    if next == Mode::Task {
+    if next == Mode::Live {
+        tray::hide_live(hwnd);
+    } else if next == Mode::Task {
         // Minimize before handing off to the worker. No SetForegroundWindow
         // or automatic restore on a successful action: keep the target focused.
         unsafe {
@@ -1052,6 +1060,9 @@ fn command(hwnd: HWND, id: i32) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: Win32 invokes this procedure for our own registered window.
     unsafe {
+        if tray::handle(hwnd, msg, wp, lp) {
+            return LRESULT(0);
+        }
         match msg {
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
@@ -1079,10 +1090,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
             WM_TIMER if wp.0 == 1 => receive(hwnd),
             WM_TIMER if wp.0 == 2 && MODE.get() == Mode::Idle => {
-                let _ = KillTimer(Some(hwnd), 2);
+                let _ = SetTimer(Some(hwnd), 2, 86_400_000, None);
                 super::update::background();
             }
             WM_DESTROY => {
+                tray::remove(hwnd);
                 if let Some(job) = JOB.take() {
                     freefall_windows::win::monitor::interrupt_typing();
                     job.stop.store(true, Ordering::Release);
@@ -1149,12 +1161,12 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn window() -> windows::core::Result<()> {
+fn window(class: PCWSTR) -> windows::core::Result<()> {
     // SAFETY: this thread owns the window, controls, and all associated GDI state.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let instance = GetModuleHandleW(None)?;
-        let class = w!("WinDiveLiveRust");
+
         let mut work_area = RECT::default();
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -1226,6 +1238,7 @@ fn window() -> windows::core::Result<()> {
             },
             false,
         );
+        tray::install(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 15000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(child(hwnd, if first { KEY } else { TASK })));
@@ -1237,6 +1250,13 @@ fn window() -> windows::core::Result<()> {
                 _ => {}
             }
             if msg.message == WM_KEYDOWN {
+                if msg.wParam.0 == VK_Q.0 as usize
+                    && GetKeyState(VK_CONTROL.0 as i32) < 0
+                    && GetKeyState(VK_MENU.0 as i32) >= 0
+                {
+                    DestroyWindow(hwnd)?;
+                    continue;
+                }
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
                     if MODE.get() != Mode::Idle {
                         stop(hwnd)
@@ -1272,8 +1292,12 @@ fn window() -> windows::core::Result<()> {
 pub fn run() -> Result<(), String> {
     // SAFETY: the shell folder picker requires an initialized STA.
     unsafe {
+        let class = w!("WinDiveLiveRust.Tray");
+        let Some(_instance) = tray::claim(class).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
         OleInitialize(None).map_err(|e| e.to_string())?;
-        let result = window().map_err(|e| e.to_string());
+        let result = window(class).map_err(|e| e.to_string());
         OleUninitialize();
         result.and_then(|_| super::update::on_exit())
     }

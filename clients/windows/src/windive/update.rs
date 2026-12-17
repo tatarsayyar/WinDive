@@ -304,7 +304,7 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> R
     }
     let _guard = Guard;
     if PENDING.lock().map_err(|_| INVALID)?.is_some() {
-        emit("Обновление уже готово. Закройте WinDive для установки.".into());
+        emit("Обновление уже готово. Для установки выберите «Выйти из WinDive» в трее.".into());
         return Ok(true);
     }
     emit("Проверяю подписанный выпуск…".into());
@@ -338,7 +338,7 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> R
         original,
         automatic,
     });
-    emit(format!("Версия {v} проверена. Установится при закрытии WinDive."));
+    emit(format!("Версия {v} проверена. Для установки выйдите через трей или Ctrl+Q."));
     Ok(true)
 }
 fn install(path: &Path, p: Prepared) -> Result<(), String> {
