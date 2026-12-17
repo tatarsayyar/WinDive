@@ -89,7 +89,7 @@ pub(super) fn buttons(hwnd: HWND) {
     };
     set(
         child(hwnd, HOME_TYPE),
-        if using_type() {
+        if using_type() || SHARED_ACTIVE.get() {
             "✓ GigaAM из Type"
         } else {
             "GigaAM из Type"
@@ -101,9 +101,9 @@ pub(super) fn buttons(hwnd: HWND) {
         set(child(hwnd, HOME_DOWNLOAD), caption);
     }
     set(child(hwnd, DOWNLOAD), caption);
-    for id in [LIVE, LOCAL_LIVE] {
+    for id in [LIVE, LOCAL_LIVE, TYPE_LIVE] {
         unsafe {
-            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready()));
+            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready() || id == TYPE_LIVE && has_type()));
         }
     }
 }
@@ -135,6 +135,8 @@ pub(super) fn home(hwnd: HWND) {
         "Нажмите «Скачать GigaAM». Нужно 2 ГБ свободного места."
     } else if !speech_ready() {
         "Нажмите «Выбрать GigaAM v4». Загружать пакет заново не нужно."
+    } else if !tray::enabled() {
+        "Кнопка × закрывает WinDive. Включить трей можно в «Установка и трей»."
     } else if !tray::available() {
         "Значок недоступен. Окно останется на панели задач."
     } else {
@@ -170,6 +172,7 @@ pub(super) fn labels(hwnd: HWND) {
             "Открыть без установки"
         },
     );
+    set(child(hwnd, TRAY_SETTINGS), tray_caption(tray::enabled()));
     buttons(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -204,7 +207,27 @@ pub(super) fn install(hwnd: HWND) {
         Err(err) => status(hwnd, &err, true),
     }
 }
+fn tray_caption(enabled: bool) -> &'static str {
+    if enabled {
+        "Открыть настройки панели задач"
+    } else {
+        "Включить трей"
+    }
+}
 pub(super) fn taskbar(hwnd: HWND) {
+    if !tray::enabled() {
+        let visible = tray::enable(hwnd);
+        set(child(hwnd, TRAY_SETTINGS), tray_caption(true));
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        if visible {
+            status(hwnd, "Трей включён до выхода. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.", false);
+        } else {
+            status(hwnd, "Значок пока недоступен. WinDive повторит попытку автоматически.", true);
+        }
+        return;
+    }
     // Only open the system personalization page. Windows owns promotion of icons.
     let action = unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(
@@ -265,7 +288,15 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     heading(368, "Значок рядом с часами");
     line(
         [32, 401, 534, 26],
-        "Откройте стрелку у часов и перетащите значок W на панель задач.",
+        if !tray::enabled() {
+            "Без установки трей можно включить до выхода из WinDive."
+        } else if !tray::available() && installed() {
+            "× сворачивает окно на панель задач. Для выхода нажмите Ctrl + Q."
+        } else if !tray::available() {
+            "Пока значок недоступен, кнопка × закрывает WinDive."
+        } else {
+            "Откройте стрелку у часов и перетащите значок W на панель задач."
+        },
         0,
         p.muted,
     );
@@ -274,6 +305,11 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_tray_opt_in_precedes_taskbar_settings() {
+        assert_eq!(tray_caption(false), "Включить трей");
+        assert_eq!(tray_caption(true), "Открыть настройки панели задач");
+    }
     #[test]
     fn download_action_matches_local_packages_and_worker() {
         assert_eq!(caption(Mode::Idle, false, false), "Скачать GigaAM · 486 МБ");

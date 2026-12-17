@@ -233,16 +233,101 @@ pub fn continuation(prefix: &str, tail: &str) -> bool {
 
 fn accessory_name(name: &str) -> Option<&'static str> {
     match name {
-        "колкулятор" | "калкулятор" | "калькулятор" => Some("калькулятор"),
-        "блокнот" | "блок нот" | "блок-нот" | "блог нот" | "блогнот" | "блакнот" | "блок нод" => {
+        "колкулятор" | "калкулятор" | "калькулятор" | "calculator" | "calc" => Some("калькулятор"),
+        "блокнот" | "блок нот" | "блок-нот" | "блог нот" | "блогнот" | "блакнот" | "блок нод" | "notepad" => {
             Some("блокнот")
         }
+        "ворд" | "word" | "winword" | "microsoft word" => Some("ворд"),
+        "эксель" | "excel" | "microsoft excel" => Some("эксель"),
+        "пейнт" | "рисование" | "paint" | "mspaint" => Some("paint"),
         "браузер" | "браузере" | "браузёр" | "browser" => Some("браузер"),
         "хром" | "гугл хром" | "хроме" | "chrome" => Some("хром"),
         "эдж" | "эджи" | "edge" => Some("эдж"),
         "проводник" | "проводнике" | "explorer" => Some("проводник"),
         "телеграм" | "телеграмм" | "телеграме" | "telegram" => Some("телеграм"),
         _ => None,
+    }
+}
+
+// Strip conversational fillers only if the entire remaining name is known.
+// Never reinterpret literal dictation, an arbitrary path or a compound task.
+fn named_app(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    let s = s.strip_prefix("мне ").unwrap_or(s).trim_start();
+    let s = s.strip_prefix("приложение ").unwrap_or(s).trim_start();
+    let s = s.strip_suffix(", пожалуйста")
+        .or_else(|| s.strip_suffix(" пожалуйста"))
+        .unwrap_or(s).trim_end();
+    accessory_name(s)
+}
+
+// Reuse is deliberate only for a plain "open <app>". Explicit launches,
+// "new", document creation and compound dictation keep the original path.
+fn reopen_target(task: &str) -> Option<&'static str> {
+    let lower = task.trim().to_lowercase();
+    let s = lower.trim_end_matches(['.', '!', '?']).trim_end();
+    ["открой ", "откройте ", "открыть "]
+        .into_iter()
+        .find_map(|prefix| s.strip_prefix(prefix).and_then(named_app))
+}
+
+fn package_family(pid: u32) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPackageFamilyName(process: HANDLE, length: *mut u32, name: *mut u16) -> i32;
+    }
+    let mut name = [0u16; 128];
+    let mut length = name.len() as u32;
+    // SAFETY: read-only query on the owning process. Windows supplies the
+    // installed package identity independently of the user's install drive.
+    let result = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = GetPackageFamilyName(process, &mut length, name.as_mut_ptr());
+        let _ = CloseHandle(process);
+        result
+    };
+    if result != 0 {
+        return None;
+    }
+    String::from_utf16(&name[..name.iter().position(|&c| c == 0)?]).ok()
+}
+
+fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
+    let Some(file) = std::path::Path::new(image).file_name().and_then(|f| f.to_str()) else { return false };
+    let expected = match (target, file.to_ascii_lowercase().as_str()) {
+        ("блокнот", "notepad.exe") => "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+        ("калькулятор", "win32calc.exe" | "calc.exe" | "calculator.exe" | "calculatorapp.exe") => {
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
+        }
+        ("paint", "mspaint.exe") => "Microsoft.Paint_8wekyb3d8bbwe",
+        ("ворд", "winword.exe") | ("эксель", "excel.exe") | ("хром", "chrome.exe")
+        | ("эдж", "msedge.exe") | ("телеграм", "telegram.exe") => return true,
+        _ => return false,
+    };
+    if let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        && root.is_absolute()
+        && (root.join("System32").join(file).to_string_lossy().eq_ignore_ascii_case(image)
+            || target == "блокнот" && root.join(file).to_string_lossy().eq_ignore_ascii_case(image))
+    {
+        return true;
+    }
+    family().is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+fn window_visible(h: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::{
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+        UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
+    };
+    // SAFETY: query placement only. A positive rectangle alone is insufficient
+    // after the RDP desktop has shrunk. Do not relocate an existing document.
+    unsafe {
+        IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            && !MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0.is_null()
     }
 }
 // Strict local shortcuts: multi-intent phrases go to the planner as a single task.
@@ -412,7 +497,7 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     }
     for prefix in ["переключись в ", "переключи на ", "переключиться на ", "перейди на "]
     {
-        if let Some(target) = s.strip_prefix(prefix).and_then(|v| accessory_name(v.trim())) {
+        if let Some(target) = s.strip_prefix(prefix).and_then(named_app) {
             return Some(vec![action("switch", target)]);
         }
     }
@@ -425,15 +510,17 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         ("откройте ", "open"),
         ("запустить ", "open"),
     ] {
-        if let Some(name) = s.strip_prefix(prefix)
-            && !name.is_empty()
+        let Some(name) = s.strip_prefix(prefix) else { continue };
+        if let Some(known) = named_app(name) {
+            return Some(vec![action(kind, known)]);
+        }
+        if !name.is_empty()
             && name.chars().all(|c| c.is_alphanumeric() || " _-.".contains(c))
             && !name.contains(" в ")
             && !name.contains(" на ")
             && !name.contains(".ру")
             && !name.contains(".com")
         {
-            let name = accessory_name(name.trim()).unwrap_or(name);
             return Some(vec![action(kind, name)]);
         }
     }
@@ -541,6 +628,7 @@ pub struct Drive {
     pub sequence: Arc<AtomicU64>,
     pub current: u64,
     pub verified_note: bool,
+    pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
     remote: bool,
     input: WinInput,
@@ -561,6 +649,7 @@ impl Drive {
             sequence: Arc::new(AtomicU64::new(0)),
             current: 0,
             verified_note: false,
+            origin: None,
             local_only: false,
             remote: false,
             input: WinInput::default(),
@@ -588,6 +677,9 @@ impl Drive {
                 Decision::Interrupt => interrupted = true,
                 _ => (),
             }
+        }
+        if busy && self.origin.as_ref().is_some_and(|origin| !origin.valid()) {
+            return Err("Окно, ввод или микрофон изменились. Повторите команду в нужном окне.".into());
         }
         if self.stop.load(SeqCst)
             || busy
@@ -627,6 +719,63 @@ impl Drive {
             .any(|s| p.to_lowercase().ends_with(s))
         })
     }
+    fn reuse_window(&mut self, target: &str) -> Result<bool, String> {
+        use freefall_windows::win::{input::activate_window, monitor::user_input_count, probe};
+        // Explorer also owns the shell. The generic browser depends on the
+        // registered default. Let Windows resolve both via the normal launcher.
+        if matches!(target, "проводник" | "браузер") {
+            return Ok(false);
+        }
+        let before = user_input_count();
+        // SAFETY: read-only foreground snapshot, checked again before activation.
+        let front = unsafe { GetForegroundWindow() };
+        let mut best = None;
+        for w in probe::raw_windows().into_iter().filter(|w| w.visible && !w.cloaked && !w.tool) {
+            if (!w.iconic && !w.on_screen()) || w.class == "#32770"
+                || target == "блокнот" && !w.class.eq_ignore_ascii_case("Notepad") && w.class != "ApplicationFrameWindow"
+            {
+                continue;
+            }
+            let h = probe::hwnd(w.hwnd);
+            let pid = probe::owner_of(h).0;
+            if !probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)))
+                || !w.iconic && !window_visible(h)
+            {
+                continue;
+            }
+            let Some(created) = probe::start_time(pid) else { continue };
+            if best.is_none() || h == front {
+                best = Some((h, pid, created));
+            }
+            if h == front {
+                break;
+            }
+        }
+        let Some((h, pid, created)) = best else { return Ok(false) };
+        let valid = || before != u64::MAX && before == user_input_count()
+            && probe::owner_of(h).0 == pid && probe::start_time(pid) == Some(created)
+            && probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)));
+        self.check(true)?;
+        if !valid() || unsafe { GetForegroundWindow() } != front {
+            return Err("Окно или ввод изменились. Повторите команду.".into());
+        }
+        if front == h && window_visible(h) {
+            return Ok(true);
+        }
+        // One activation, no title matching, Alt+Tab or launch on failure.
+        activate_window(h);
+        let until = std::time::Instant::now() + Duration::from_millis(220);
+        while std::time::Instant::now() < until && (unsafe { GetForegroundWindow() } != h || !window_visible(h)) {
+            if self.stop.load(SeqCst) || before != user_input_count() {
+                return Err("Действие прервано".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if unsafe { GetForegroundWindow() } != h || !window_visible(h) || !valid() {
+            return Err("Не удалось подтвердить переход в открытое окно.".into());
+        }
+        Ok(true)
+    }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch")) {
             apps::init()
@@ -637,7 +786,8 @@ impl Drive {
             && a["value"] == "ctrl+a"
             && self
                 .input
-                .select_classic_notepad(|| self.stop.load(SeqCst) || self.epoch != self.generation.load(SeqCst))?
+                .select_classic_notepad(|| self.stop.load(SeqCst) || self.epoch != self.generation.load(SeqCst)
+                    || self.origin.as_ref().is_some_and(|origin| !origin.valid()))?
         {
             return Ok(());
         }
@@ -645,6 +795,7 @@ impl Drive {
             && let Some(text) = a["value"].as_str()
             && self.input.type_classic_notepad(text, || {
                 self.stop.load(SeqCst)
+                    || self.origin.as_ref().is_some_and(|origin| !origin.valid())
                     || superseded(
                         self.remote,
                         self.current,
@@ -663,6 +814,11 @@ impl Drive {
         self.check(false)?;
         self.remote = false;
         self.verified_note = false;
+        if let Some(target) = reopen_target(task)
+            && self.reuse_window(target)?
+        {
+            return Ok(());
+        }
         let mut steps = local(task);
         let foreground = unsafe { GetForegroundWindow() };
         let own = freefall_windows::win::probe::pid_of(foreground) == std::process::id();
@@ -691,10 +847,14 @@ impl Drive {
             }
             if !text.is_empty() {
                 // Require an empty, newly opened classic Edit. Never fall back to typing into another app.
+                if let Some(origin) = self.origin.as_mut() {
+                    origin.retarget(top.0 as isize);
+                }
                 self.check(true)?;
                 if unsafe { GetForegroundWindow() } != top
                     || !self.input.type_new_note(&text, top, || {
                         self.stop.load(SeqCst) || self.epoch != self.generation.load(SeqCst)
+                            || self.origin.as_ref().is_some_and(|origin| !origin.valid())
                     })?
                 {
                     return Err("Новый Блокнот открыт. Выберите пустую строку и повторите диктовку.".into());
@@ -861,6 +1021,56 @@ impl Drive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_gently_normalizes_only_recognized_targets() {
+        for (phrase, kind, name) in [
+            ("Открой мне браузер", "open", "браузер"),
+            ("Открой калькулятор, пожалуйста.", "open", "калькулятор"),
+            ("Переключи на Эксель", "switch", "эксель"),
+            ("Перейди на Word", "switch", "ворд"),
+            ("Переключись в Microsoft Excel", "switch", "эксель"),
+            ("Открой приложение Paint", "open", "paint"),
+        ] {
+            assert_eq!(local(phrase), Some(vec![action(kind, name)]), "{phrase}");
+        }
+        for phrase in ["Открой калькулятор и Проводник", "Открой мне cmd, пожалуйста", "Перейди на настройки сети"] {
+            assert!(local(phrase).is_none(), "{phrase}");
+        }
+    }
+    #[test]
+    fn reopen_is_never_used_for_creation_or_dictation() {
+        assert_eq!(reopen_target("Открой блокнот."), Some("блокнот"));
+        assert_eq!(reopen_target("Откройте мне Калькулятор, пожалуйста!"), Some("калькулятор"));
+        for phrase in [
+            "Запусти Блокнот", "Создай Блокнот", "Открой новый Блокнот",
+            "Открой блокнот и напечатай слово Маяк", "Напечатай текст открой блокнот",
+            "Открой Блокнот и закрой окно", "Открой какой-то Блокнот",
+        ] {
+            assert!(reopen_target(phrase).is_none(), "{phrase}");
+        }
+    }
+    #[test]
+    fn reuse_matches_exact_images_not_substrings() {
+        let root = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        for (app, exe) in [("блокнот", "NOTEPAD.EXE"), ("калькулятор", "win32calc.exe"), ("paint", "mspaint.exe")] {
+            assert!(target_image(app, &root.join(exe).to_string_lossy(), || None));
+            assert!(!target_image(app, &format!(r"C:\Temp\{exe}"), || None));
+        }
+        assert!(!target_image("калькулятор", r"C:\Apps\OtherCalculatorApp.exe", || None));
+        assert!(!target_image("блокнот", r"C:\Apps\notepad.exe.bak", || None));
+        assert!(!target_image("браузер", r"C:\Apps\chrome.exe", || None));
+    }
+    #[test]
+    fn store_accessories_need_the_expected_windows_identity() {
+        let calc = || Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe".to_owned());
+        let note = || Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe".to_owned());
+        let image = r"D:\WindowsApps\Package\CalculatorApp.exe";
+        assert!(target_image("калькулятор", image, calc));
+        assert!(!target_image("калькулятор", image, note));
+        assert!(!target_image("калькулятор", image, || None));
+        assert!(target_image("блокнот", r"D:\WindowsApps\Package\Notepad.exe", note));
+        assert!(!target_image("блокнот", r"D:\WindowsApps\Package\Notepad.exe", calc));
+    }
     #[test]
     fn select_does_not_change_content() {
         let s = local("Выдели всё").unwrap();

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod addressed;
 mod apps;
 mod brain;
 mod drive;
@@ -32,7 +33,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.7";
+const VERSION: &str = "1.0.8";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -89,9 +90,9 @@ fn health(args: std::fmt::Arguments<'_>) {
         let _ = writeln!(f, "{time} {args}");
     }
 }
-fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String)) -> Result<(), String> {
+fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     let _health = HealthRun::begin();
-    health(format_args!("starting local_only={}", engine.local_only));
+    health(format_args!("starting local_only={} shared={parallel_type}", engine.local_only));
     let stop = engine.stop.clone();
     let generation = engine.generation.clone();
     let sequence = engine.sequence.clone();
@@ -108,13 +109,13 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
     enum Event {
         Ready,
         Paused,
-        Text(u64, u64, u64, String, Instant),
+        Text(u64, u64, u64, String, Instant, Option<voice::Origin>),
         Exit(Result<(), String>),
     }
     std::thread::scope(|scope| {
         let flag = stop.clone();
         scope.spawn(move || {
-            let result = voice::timed(Path::new(&cfg.speech), &flag, |text, end| {
+            let result = voice::timed_with_type(Path::new(&cfg.speech), &flag, parallel_type, |text, end, origin| {
                 if text.trim().is_empty() {
                     let _ = tx.send(if text.is_empty() {
                         Event::Ready
@@ -125,9 +126,13 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     });
                     return;
                 }
-                let text = drive::spoken(&text);
+                let Some(text) = addressed::command(&text, parallel_type) else {
+                    health(format_args!("ignored_unaddressed"));
+                    return;
+                };
                 let control = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
                 if matches!(control.as_str(), "стоп" | "остановись" | "стоп виндайв") {
+                    health(format_args!("voice_stop ms={}", end.elapsed().as_millis()));
                     flag.store(true, SeqCst);
                     win::monitor::interrupt_typing();
                     return;
@@ -143,6 +148,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     win::monitor::user_input_count(),
                     text,
                     end,
+                    origin,
                 ));
             });
             let _ = tx.send(Event::Exit(result));
@@ -162,7 +168,9 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     health(format_args!("ready"));
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
-                        if engine.local_only {
+                        if parallel_type {
+                            "С Type · обращение «Компьютер» · слушаю"
+                        } else if engine.local_only {
                             "Live без облака · слушаю"
                         } else {
                             "Live · слушаю"
@@ -179,12 +187,19 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     println!("live paused t={}", began.elapsed().as_millis());
                     emit("Пауза · жду микрофон или подключение RDP".into())
                 }
-                Ok(Event::Text(n, id, physical, mut task, start)) => {
+                Ok(Event::Text(n, id, physical, mut task, start, origin)) => {
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
                         pending = None;
                         health(format_args!("stale"));
                         println!("live skipped stale");
+                        continue;
+                    }
+                    if parallel_type && !origin.as_ref().is_some_and(voice::Origin::valid) {
+                        errors += 1;
+                        pending = None;
+                        health(format_args!("skipped changed_origin"));
+                        emit("Окно или ввод изменились. Повторите команду в нужном окне.".into());
                         continue;
                     }
                     if physical != win::monitor::user_input_count() {
@@ -195,6 +210,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                         emit("Вы изменили ввод. Повторите команду в нужном окне.".into());
                         continue;
                     }
+                    engine.origin = origin;
                     engine.current = id;
                     engine.epoch = n;
                     if matches!(
@@ -241,7 +257,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, emit: &mut impl FnMut(String))
                     match engine.execute_task(cfg, &task, emit) {
                         Ok(()) => {
                             let ms = start.elapsed().as_millis();
-                            health(format_args!("sent route={route} ms={ms}"));
+                            health(format_args!("sent route={route} ms={ms} confirmed={}", engine.verified_note));
                             dispatched += 1;
                             if engine.verified_note {
                                 confirmed += 1
@@ -343,9 +359,10 @@ pub fn work(
         return Ok(());
     }
     let mut engine = drive::Drive::new(stop.clone())?;
-    if task.trim().is_empty() {
-        engine.local_only = local_only;
-        live(engine, &cfg, &mut emit)
+    let parallel_type = task == "::live-type";
+    if task.trim().is_empty() || parallel_type {
+        engine.local_only = local_only || parallel_type;
+        live(engine, &cfg, parallel_type, &mut emit)
     } else {
         let start = Instant::now();
         engine.execute_task(&cfg, &task, &mut emit)?;

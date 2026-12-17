@@ -10,13 +10,108 @@ const NIN_KEYSELECT: u32 = shell::NIN_SELECT | 1;
 const EVENT: u32 = WM_APP + 51;
 const RESTORE: u32 = WM_APP + 52;
 const RETRY: usize = 3;
+const MENU_TIMER: usize = 4;
 const ICON_ID: u32 = 1;
+const CHECK_MS: u32 = 30_000;
 thread_local! {
     static CREATED: Cell<u32> = const { Cell::new(0) };
     static ICON: Cell<HICON> = Cell::new(HICON::default());
+    // Explorer remembers each EXE path even after NIM_DELETE. Do not register
+    // a portable download or a test binary unless explicitly requested.
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
     static PRESENT: Cell<bool> = const { Cell::new(false) };
     static WAITING: Cell<bool> = const { Cell::new(false) };
     static V4: Cell<bool> = const { Cell::new(false) };
+    static POPUP: Cell<bool> = const { Cell::new(false) };
+    static PENDING_MENU: Cell<bool> = const { Cell::new(false) };
+}
+
+fn icon_rect(hwnd: HWND) -> windows::core::Result<RECT> {
+    let id = shell::NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<shell::NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        ..Default::default()
+    };
+    unsafe { shell::Shell_NotifyIconGetRect(&id) }
+}
+
+fn geometry(hwnd: HWND) -> Option<(RECT, RECT)> {
+    let mut frame = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetWindowRect(hwnd, &mut frame).ok()?;
+        let monitor = MonitorFromRect(&frame, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some((frame, info.rcWork))
+    }
+}
+
+fn overlaps(frame: RECT, area: RECT) -> bool {
+    frame.left.max(area.left) < frame.right.min(area.right)
+        && frame.top.max(area.top) < frame.bottom.min(area.bottom)
+}
+
+fn fit_position(frame: RECT, area: RECT) -> (i32, i32) {
+    let x = frame.left.clamp(area.left, (area.right - (frame.right - frame.left)).max(area.left));
+    let y = frame.top.clamp(area.top, (area.bottom - (frame.bottom - frame.top)).max(area.top));
+    (x, y)
+}
+
+fn keep_in_view(hwnd: HWND) {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        if let Some((frame, area)) = geometry(hwnd) {
+            let (x, y) = fit_position(frame, area);
+            if (x, y) != (frame.left, frame.top) {
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
+// Read-only: do not claim the mutex, send messages, open or modify any window.
+// Explorer may return an overflow anchor. This does not prove user pinning.
+pub(crate) fn tray_status() -> serde_json::Value {
+    use freefall_windows::win::probe::{image_path, pid_of};
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("WinDiveLiveRust.Tray"), PCWSTR::null()) }) else {
+        return serde_json::json!({
+            "running": false, "icon_rect_found": false,
+            "window_rect": null, "work_area": null, "on_screen": false,
+        });
+    };
+    let pid = pid_of(hwnd);
+    let exe = image_path(pid).and_then(|p| std::fs::canonicalize(p).ok());
+    let target = super::super::install::target().ok().and_then(|p| p.canonicalize().ok());
+    let installed = exe.zip(target).map(|(a, b)| a == b);
+    let result = icon_rect(hwnd);
+    let rect = result.as_ref().ok()
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .map(|r| [r.left, r.top, r.right, r.bottom]);
+    let code = result.err().map(|e| format!("0x{:08X}", e.code().0));
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+    let layout = geometry(hwnd);
+    let bounds = |r: RECT| [r.left, r.top, r.right, r.bottom];
+    let on_screen = visible && !minimized && layout.is_some_and(|(frame, area)| overlaps(frame, area));
+    serde_json::json!({
+        "running": pid != 0,
+        "pid": pid,
+        "installed": installed,
+        "window_visible": visible,
+        "minimized": minimized,
+        "window_rect": layout.map(|(frame, _)| bounds(frame)),
+        "work_area": layout.map(|(_, area)| bounds(area)),
+        "on_screen": on_screen,
+        "foreground": unsafe { GetForegroundWindow() == hwnd },
+        "icon_rect_found": rect.is_some(),
+        "rect": rect,
+        "hresult": code,
+    })
 }
 
 pub(super) struct Instance(HANDLE);
@@ -28,27 +123,48 @@ impl Drop for Instance {
     }
 }
 pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(12);
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\WinDive.Live.Tray"))?;
-        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-        let guard = Instance(handle);
-        if !existing {
-            return Ok(Some(guard));
-        }
-        // The other process may still be constructing its window.
-        for _ in 0..60 {
+        while Instant::now() < deadline {
+            let handle = CreateMutexW(None, false, w!("Local\\WinDive.Live.Tray"))?;
+            let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+            let guard = Instance(handle);
+            if !existing {
+                return Ok(Some(guard));
+            }
+            // Do not keep the old instance alive if it exits while we wait.
+            drop(guard);
             if let Ok(hwnd) = FindWindowW(class, PCWSTR::null()) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 {
+                    continue;
+                }
                 let _ = AllowSetForegroundWindow(pid);
-                PostMessageW(Some(hwnd), RESTORE, WPARAM(0), LPARAM(0))?;
-                return Ok(None);
+                // Preserve the posted request even if the first process is
+                // still loading its profile and has no message pump yet.
+                let launched_installed = super::super::install::installed_here();
+                if let Err(error) = PostMessageW(Some(hwnd), RESTORE, WPARAM(launched_installed as usize), LPARAM(0)) {
+                    // The previous instance may have destroyed its window
+                    // after FindWindowW. Retry ownership, not a stale HWND.
+                    if freefall_windows::win::probe::pid_of(hwnd) != pid {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                while Instant::now() < deadline && freefall_windows::win::probe::pid_of(hwnd) == pid {
+                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                        return Ok(None);
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
             }
-            thread::sleep(std::time::Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(60));
         }
         Err(windows::core::Error::new(
             windows::core::HRESULT(0x800705B4u32 as i32),
-            "WinDive уже запускается.",
+            "Открытая копия WinDive пока не отвечает. Повторите запуск через несколько секунд.",
         ))
     }
 }
@@ -74,6 +190,11 @@ fn tip(mode: Mode, backup: bool) -> String {
             STATUS.with_borrow(|s| phase(&s.0))
         } else {
             "Задача"
+        };
+        let current = if SHARED_ACTIVE.get() && current == "Слушаю" {
+            "С Type · скажите «Компьютер»"
+        } else {
+            current
         };
         let key = if backup { "F10" } else { "Space" };
         return format!("WinDive · {current} · Остановить Ctrl + Shift + {key}");
@@ -116,16 +237,25 @@ pub(super) fn available() -> bool {
 pub(super) fn set_icon(icon: HICON) {
     ICON.set(icon);
 }
-pub(super) fn install(hwnd: HWND, icon: HICON) {
+pub(super) fn enabled() -> bool {
+    ENABLED.get()
+}
+pub(super) fn prepare(hwnd: HWND, icon: HICON, installed: bool) {
     if ICON.get().is_invalid() {
         set_icon(icon);
     }
+    if installed {
+        enable(hwnd);
+    }
+}
+pub(super) fn enable(hwnd: HWND) -> bool {
+    ENABLED.set(true);
     CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
-    sync(hwnd);
+    sync(hwnd)
 }
 
 pub(super) fn sync(hwnd: HWND) -> bool {
-    if ICON.get().is_invalid() {
+    if !enabled() || ICON.get().is_invalid() {
         return false;
     }
     if PRESENT.get() && notify(hwnd, shell::NIM_MODIFY) {
@@ -137,7 +267,9 @@ pub(super) fn sync(hwnd: HWND) -> bool {
     unsafe {
         if ok {
             V4.set(notify(hwnd, shell::NIM_SETVERSION));
-            let _ = KillTimer(Some(hwnd), RETRY);
+            // TaskbarCreated can be missed during shell startup/reconnection.
+            // Query the icon infrequently without redrawing the taskbar.
+            let _ = SetTimer(Some(hwnd), RETRY, CHECK_MS, None);
         } else {
             let _ = SetTimer(Some(hwnd), RETRY, 10000, None);
             if !IsWindowVisible(hwnd).as_bool() {
@@ -148,9 +280,15 @@ pub(super) fn sync(hwnd: HWND) -> bool {
     ok
 }
 pub(super) fn remove(hwnd: HWND) {
+    if !ENABLED.replace(false) {
+        ICON.set(HICON::default());
+        return;
+    }
     unsafe {
         let _ = KillTimer(Some(hwnd), RETRY);
+        let _ = KillTimer(Some(hwnd), MENU_TIMER);
     }
+    PENDING_MENU.set(false);
     ICON.set(HICON::default());
     PRESENT.set(false);
     notify(hwnd, shell::NIM_DELETE);
@@ -158,8 +296,16 @@ pub(super) fn remove(hwnd: HWND) {
 fn show(hwnd: HWND) {
     WAITING.set(false);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        keep_in_view(hwnd);
+        let popup = GetLastActivePopup(hwnd);
+        let target = if popup != hwnd && IsWindowVisible(popup).as_bool() { popup } else { hwnd };
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
     }
 }
 fn hide(hwnd: HWND) {
@@ -176,7 +322,7 @@ pub(super) fn ready(hwnd: HWND) {
     // A user who restored the window explicitly must never lose it on a
     // later Type hand-off or a reconnect.
     if WAITING.replace(false) && MODE.get() == Mode::Live {
-        if PRESENT.get() {
+        if sync(hwnd) {
             hide(hwnd);
         } else {
             unsafe {
@@ -186,7 +332,7 @@ pub(super) fn ready(hwnd: HWND) {
     }
 }
 
-fn popup(hwnd: HWND, wp: WPARAM) {
+fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
     let choice = unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             show(hwnd);
@@ -198,6 +344,9 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             Mode::Idle => {
                 let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live"));
                 let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live без облака"));
+                if setup::has_type() {
+                    let _ = AppendMenuW(menu, MF_STRING, 7, w!("Live с Type · обращение «Компьютер»"));
+                }
                 append_restart(menu);
             }
             Mode::Live => {
@@ -216,7 +365,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             x: wp.0 as i16 as i32,
             y: (wp.0 >> 16) as i16 as i32,
         };
-        if !V4.get() || (pt.x == -1 && pt.y == -1) {
+        if !modern || (pt.x == -1 && pt.y == -1) {
             let _ = GetCursorPos(&mut pt);
         }
         let _ = SetForegroundWindow(hwnd);
@@ -239,7 +388,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             notify(hwnd, shell::NIM_SETFOCUS);
         }
         1 => show(hwnd),
-        2 | 3 if MODE.get() == Mode::Idle => {
+        2 | 3 | 7 if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
@@ -253,7 +402,7 @@ fn popup(hwnd: HWND, wp: WPARAM) {
             if SETUP.get() {
                 page(hwnd, false);
             }
-            command(hwnd, if choice == 2 { LIVE } else { LOCAL_LIVE });
+            command(hwnd, match choice { 2 => LIVE, 7 => TYPE_LIVE, _ => LOCAL_LIVE });
             if MODE.get() == Mode::Idle {
                 show(hwnd);
             }
@@ -265,24 +414,78 @@ fn popup(hwnd: HWND, wp: WPARAM) {
     }
 }
 
+fn callback(wp: WPARAM, lp: LPARAM) -> Option<(u32, bool)> {
+    // Explorer can still deliver a legacy callback immediately after a
+    // restart. Only accept messages carrying our icon ID in either layout.
+    let packed = lp.0 as u32;
+    let id = packed >> 16;
+    if id == ICON_ID {
+        Some((packed & 0xffff, true))
+    } else if id == 0 && wp.0 == ICON_ID as usize {
+        Some((packed, false))
+    } else {
+        None
+    }
+}
+
+fn open_menu(hwnd: HWND, wp: WPARAM, modern: bool) {
+    PENDING_MENU.set(false);
+    unsafe {
+        let _ = KillTimer(Some(hwnd), MENU_TIMER);
+    }
+    if !POPUP.replace(true) {
+        popup(hwnd, wp, modern);
+        POPUP.set(false);
+    }
+}
+
 pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     match msg {
-        RESTORE => show(hwnd),
-        WM_CLOSE if sync(hwnd) => hide(hwnd),
-        WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize && sync(hwnd) => hide(hwnd),
-        WM_TIMER if wp.0 == RETRY => {
+        RESTORE => {
+            show(hwnd);
             sync(hwnd);
+            if wp.0 == 1 && !enabled() && MODE.get() == Mode::Idle {
+                status(hwnd, "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска».", false);
+            }
         }
+        WM_DISPLAYCHANGE => {
+            keep_in_view(hwnd);
+            return false;
+        }
+        WM_CLOSE if sync(hwnd) => hide(hwnd),
+        WM_CLOSE if setup::installed() => {
+            WAITING.set(false);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        WM_CLOSE => quit(hwnd),
+        WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize && sync(hwnd) => hide(hwnd),
+        WM_TIMER if wp.0 == RETRY && enabled() => {
+            // A closed overflow flyout may not have a rectangle. NIM_MODIFY
+            // distinguishes that case from a genuinely missing registration.
+            if !available() || !icon_rect(hwnd).is_ok_and(|r| r.right > r.left && r.bottom > r.top) {
+                sync(hwnd);
+            }
+        }
+        WM_TIMER if wp.0 == MENU_TIMER && PENDING_MENU.get() => open_menu(hwnd, WPARAM(0), false),
         id if id != 0 && id == CREATED.get() => {
+            PRESENT.set(false);
             sync(hwnd);
         }
         EVENT if PRESENT.get() => {
-            let event = lp.0 as u32 & 0xffff;
-            let id = if V4.get() { lp.0 as u32 >> 16 } else { wp.0 as u32 };
-            if id == ICON_ID {
-                match (V4.get(), event) {
-                    (true, shell::NIN_SELECT | NIN_KEYSELECT) | (false, WM_LBUTTONUP) => show(hwnd),
-                    (true, WM_CONTEXTMENU) | (false, WM_RBUTTONUP) => popup(hwnd, wp),
+            if let Some((event, modern)) = callback(wp, lp) {
+                match event {
+                    shell::NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hwnd),
+                    WM_RBUTTONUP if modern && !POPUP.get() => {
+                        // V4 normally follows with WM_CONTEXTMENU. Fall back
+                        // once if only the raw mouse callback arrives.
+                        PENDING_MENU.set(true);
+                        if unsafe { SetTimer(Some(hwnd), MENU_TIMER, 120, None) } == 0 {
+                            open_menu(hwnd, WPARAM(0), false);
+                        }
+                    }
+                    WM_CONTEXTMENU | WM_RBUTTONUP => open_menu(hwnd, wp, modern),
                     _ => {}
                 }
             }
@@ -295,6 +498,40 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_position_keeps_title_bar_on_the_nearest_work_area() {
+        let area = RECT { left: -800, top: 0, right: 0, bottom: 560 };
+        let lost = RECT { left: 0, top: 22, right: 400, bottom: 322 };
+        assert!(!overlaps(lost, area));
+        assert_eq!(fit_position(lost, area), (-400, 22));
+        let inside = RECT { left: -650, top: 8, right: -250, bottom: 308 };
+        assert!(overlaps(inside, area));
+        assert_eq!(fit_position(inside, area), (-650, 8));
+        let oversized = RECT { left: -900, top: -50, right: 100, bottom: 650 };
+        assert_eq!(fit_position(oversized, area), (-800, 0));
+    }
+
+    #[test]
+    fn shell_callback_uses_the_id_from_the_actual_message_layout() {
+        let wp = WPARAM(0x0002fffc);
+        for event in [shell::NIN_SELECT, NIN_KEYSELECT, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_CONTEXTMENU] {
+            let packed = LPARAM(((ICON_ID << 16) | event) as isize);
+            assert_eq!(callback(wp, packed), Some((event, true)));
+        }
+        assert_eq!(callback(WPARAM(1), LPARAM(WM_LBUTTONUP as isize)), Some((WM_LBUTTONUP, false)));
+        assert_eq!(callback(WPARAM(1), LPARAM(((2 << 16) | WM_LBUTTONUP) as isize)), None);
+        assert_eq!(callback(WPARAM(2), LPARAM(WM_RBUTTONUP as isize)), None);
+    }
+    #[test]
+    fn portable_sync_and_minimize_leave_tray_disabled() {
+        let hwnd = HWND::default();
+        prepare(hwnd, HICON::default(), false);
+        assert!(!enabled());
+        assert!(!sync(hwnd));
+        assert!(!handle(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)));
+        assert!(!available());
+        assert!(!enabled());
+    }
     #[test]
     fn tooltip_matches_stop_shortcut() {
         assert_eq!(phase("Пауза · жду микрофон или подключение RDP"), "Пауза");
@@ -324,7 +561,10 @@ mod tests {
             )
             .unwrap();
             let icon = LoadIconW(None, IDI_APPLICATION).unwrap();
-            install(hwnd, icon);
+            prepare(hwnd, icon, false);
+            assert!(!sync(hwnd));
+            assert!(!notify(hwnd, shell::NIM_MODIFY));
+            assert!(enable(hwnd));
             assert!(PRESENT.get());
             assert!(notify(hwnd, shell::NIM_MODIFY));
             let (wp, lp) = if V4.get() {
@@ -345,6 +585,10 @@ mod tests {
             assert!(notify(hwnd, shell::NIM_MODIFY));
             remove(hwnd);
             assert!(!notify(hwnd, shell::NIM_MODIFY));
+            assert!(!enabled());
+            prepare(hwnd, icon, true);
+            assert!(available());
+            remove(hwnd);
             DestroyWindow(hwnd).unwrap();
         }
     }

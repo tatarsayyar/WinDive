@@ -100,8 +100,91 @@ const END_FRAMES: u32 = 16;
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
 
+// A wake name and a very short stop can be split by endpointing. Retain
+// at most three seconds locally and only until the next segment or expiry.
+// The extra decode is allowed to stop the session, never to issue input.
+const MAX_STOP_AUDIO: usize = 3 * RATE as usize;
+#[derive(Default)]
+struct StopAudio {
+    pcm: Vec<i16>,
+    overflow: bool,
+}
+impl StopAudio {
+    fn push(&mut self, frame: &[i16]) {
+        if !self.overflow && self.pcm.len().saturating_add(frame.len()) <= MAX_STOP_AUDIO {
+            self.pcm.extend_from_slice(frame);
+        } else if !self.overflow {
+            self.clear();
+            self.overflow = true;
+        }
+    }
+    fn clear(&mut self) {
+        self.pcm.fill(0);
+        self.pcm.clear();
+        self.overflow = false;
+    }
+    // GigaAM sometimes normalizes the final syllable to a number. Only
+    // re-evaluate an explicit name + isolated ambiguous word. Changing
+    // cadence on the full clip preserves context; a bare number cannot stop
+    // Live without a separate, explicit transcription of the full request.
+    fn retry_cadence(&self, decoder: &mut Decoder<'_>, end: Instant) -> Result<bool, String> {
+        if self.overflow || self.pcm.is_empty() || !matches!(decoder, Decoder::Local(_)) {
+            return Ok(false);
+        }
+        for speed in [105, 125] {
+            if end.elapsed() >= Duration::from_millis(720) {
+                break;
+            }
+            decoder.reset()?;
+            let mut block = [0i16; FRAME];
+            let speech = self.pcm.len().saturating_sub(END_FRAMES as usize * FRAME);
+            let frames = (speech * 100).div_ceil(FRAME * speed);
+            for i in 0..frames {
+                for (j, out) in block.iter_mut().enumerate() {
+                    let pos = (i * FRAME + j) * speed;
+                    let k = pos / 100;
+                    let rem = (pos % 100) as i32;
+                    let a = i32::from(self.pcm[k]);
+                    let b = i32::from(self.pcm[k + 1]);
+                    *out = ((a * (100 - rem) + b * rem) / 100) as i16;
+                }
+                decoder.accept(&block)?;
+            }
+            block.fill(0);
+            for _ in 0..END_FRAMES {
+                decoder.accept(&block)?;
+            }
+            let check = decoder.finish()?;
+            if super::addressed::stop_request(&check) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn retry(&self, decoder: &mut Decoder<'_>) -> Result<bool, String> {
+        if self.pcm.is_empty() || self.overflow || !matches!(decoder, Decoder::Local(_)) {
+            return Ok(false);
+        }
+        decoder.reset()?;
+        for f in self.pcm.chunks_exact(FRAME) {
+            decoder.accept(f)?;
+        }
+        let combined = decoder.finish()?;
+        Ok(super::addressed::stop_request(&combined))
+    }
+}
+impl Drop for StopAudio {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 #[derive(Default)]
 struct Gate {
+    stop_audio: StopAudio,
+    addressed: bool,
+    wake: Option<super::addressed::Wake>,
+    onset: Option<super::addressed::Focus>,
     frames: u32,
     peak_rms: u32,
     voiced_frames: u32,
@@ -113,6 +196,9 @@ struct Gate {
     last_voice: Option<Instant>,
 }
 impl Gate {
+    fn new(addressed: bool) -> Self {
+        Self { addressed, ..Default::default() }
+    }
     // Estimate the low end of the last 800 ms without training on loud
     // syllables. A steady background can start while the gate is open.
     fn talking(&mut self, level: f32) -> bool {
@@ -170,6 +256,14 @@ impl Gate {
         if talking {
             self.last_voice = Some(at);
         }
+        let joint = self.addressed && matches!(decoder, Decoder::Local(_));
+        if self.voiced < 2 && self.wake.is_some_and(|w| w.expired(at)) {
+            self.wake = None;
+            self.stop_audio.clear();
+        }
+        if joint && (self.voiced >= 2 || self.wake.is_some()) {
+            self.stop_audio.push(frame);
+        }
         if self.voiced < 2 {
             if self.pre.len() >= 10 {
                 self.pre.pop_front();
@@ -179,11 +273,19 @@ impl Gate {
                 self.voiced = 0;
                 return Ok(None);
             }
+            if self.voiced == 0 && self.addressed {
+                // Snapshot on speech onset, before the silence timer and ASR.
+                // No desktop contents are queried. Capture stays on its own thread.
+                self.onset = Some(super::addressed::focus());
+            }
             self.voiced += 1;
             if self.voiced < 2 {
                 return Ok(None);
             }
             for data in self.pre.drain(..) {
+                if joint && self.wake.is_none() {
+                    self.stop_audio.push(&data);
+                }
                 decoder.accept(&data)?;
             }
         } else {
@@ -199,12 +301,16 @@ impl Gate {
             return Ok(None);
         }
         let keep = self.voiced >= 5;
+        let short_reply = self.voiced <= 60 && joint
+            && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         self.voiced = 0;
         self.quiet = 0;
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
-        if !keep && !matches!(decoder, Decoder::Vosk(_)) {
+        if !keep && !short_reply && !matches!(decoder, Decoder::Vosk(_)) {
+            self.wake = None;
+            self.stop_audio.clear();
             decoder.reset()?;
             return Ok(None);
         }
@@ -218,7 +324,48 @@ impl Gate {
         }
         let text = decoder.finish()?;
         super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
-        Ok((keep && !text.is_empty()).then_some((text, end)))
+        let wake = self.wake.take();
+        if keep && self.addressed && super::addressed::name_only(&text) {
+            if wake.is_some() {
+                self.stop_audio.clear();
+            }
+            self.wake = self.onset.map(|focus| super::addressed::Wake::new(end, focus));
+            // Keep up to 200 ms of low-energy consonants around the split
+            // for the immediate next pass. VAD already counted these frames.
+            for f in self.stop_audio.pcm.chunks_exact(FRAME).rev().take(10) {
+                self.pre.push_front(f.to_vec());
+            }
+            super::health(format_args!("wake_only"));
+            return Ok(None);
+        }
+        if keep && joint && wake.is_none() && super::addressed::needs_stop_check(&text)
+            && self.stop_audio.retry_cadence(decoder, end)?
+        {
+            self.stop_audio.clear();
+            super::health(format_args!("stop_confirmed full_phrase"));
+            return Ok(Some(("Компьютер, стоп".into(), end)));
+        }
+        if short_reply && wake.is_some_and(|w| w.current(self.onset)) {
+            let direct = super::addressed::stop_word(&text) || super::addressed::stop_request(&text);
+            // Do not let a second interpretation replace a valid action.
+            let task = super::drive::spoken(&text);
+            let uncertain = task.split_whitespace().count() <= 2 && super::drive::local(&task).is_none()
+                && !super::drive::partial(&task) && super::drive::note_request(&task).is_none();
+            let recovered = !direct && uncertain && self.stop_audio.retry(decoder)?;
+            if direct || recovered {
+                self.stop_audio.clear();
+                super::health(format_args!("split_stop recovered={recovered}"));
+                return Ok(Some(("Компьютер, стоп".into(), end)));
+            }
+        }
+        self.stop_audio.clear();
+        if !keep || text.is_empty() {
+            return Ok(None);
+        }
+        if wake.is_some_and(|name| name.current(self.onset)) && super::addressed::addressed(&text).is_none() {
+            return Ok(Some((format!("Компьютер, {text}"), end)));
+        }
+        Ok(Some((text, end)))
     }
 }
 
@@ -226,15 +373,39 @@ impl Gate {
 // session can release the device. A generation change discards incomplete speech.
 #[cfg(test)]
 pub fn listen(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String)) -> Result<(), String> {
-    timed(pack, stop, |text, _| emit(text))
+    timed_with_type(pack, stop, false, |text, _, _| emit(text))
 }
 
 // Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
 // unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
 const MODEL_IDLE: Duration = Duration::from_secs(1800);
 const NO_WORKER: &str = "Модуль речи завершил работу. Перезапустите Live.";
-type VoiceEvent = Result<(u64, String, Instant), String>;
+/// Guard the small gap between transcription and actual input. The capture
+/// generation changes immediately, before the asynchronous pause is delivered.
+pub(super) struct Origin {
+    focus: super::addressed::Focus,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+}
+impl Origin {
+    fn matches(&self, now: super::addressed::Focus) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.generation
+            && super::addressed::valid_focus(self.focus, now)
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.matches(super::addressed::focus())
+    }
+
+    pub(super) fn retarget(&mut self, window: isize) {
+        // Only after the explicit "new note" action verified the target.
+        // Keep the original physical-input counter and microphone generation.
+        self.focus.0 = window;
+    }
+}
+type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>), String>;
 struct Listening {
+    parallel_type: bool,
     cancel: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     events: mpsc::Sender<VoiceEvent>,
@@ -338,15 +509,15 @@ fn owner(rx: mpsc::Receiver<Request>) {
         // Keep speech decoding at normal priority so it never preempts Windows
         // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
         let result = if let Some((paths, ack)) = live.playback {
-            play_frames(&mut decoder, &paths, &live.cancel, |file, text, end| {
+            play_frames(&mut decoder, &paths, &live.cancel, live.parallel_type, |file, text, end, focus| {
                 live.events
-                    .send(Ok((file as u64, text.to_owned(), end)))
+                    .send(Ok((file as u64, text.to_owned(), end, focus)))
                     .map_err(|_| NO_WORKER)?;
                 ack.recv().map_err(|_| NO_WORKER.to_string())
             })
         } else {
-            stream(&mut decoder, &live.cancel, &live.epoch, |generation, text, end| {
-                if live.events.send(Ok((generation, text, end))).is_err() {
+            stream(&mut decoder, &live.cancel, &live.epoch, live.parallel_type, |generation, text, end, focus| {
+                if live.events.send(Ok((generation, text, end, focus))).is_err() {
                     live.cancel.store(true, Ordering::Release)
                 }
             })
@@ -423,7 +594,12 @@ fn forward_event(
     }
 }
 
-pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instant)) -> Result<(), String> {
+pub fn timed_with_type(
+    pack: &Path,
+    stop: &AtomicBool,
+    parallel_type: bool,
+    mut emit: impl FnMut(String, Instant, Option<Origin>),
+) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -441,6 +617,7 @@ pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instan
         ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
+            parallel_type,
             playback: None,
             cancel,
             events,
@@ -452,7 +629,12 @@ pub fn timed(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String, Instan
             guard.0.store(true, Ordering::Release);
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Ok(Ok((generation, text, end))) => forward_event(generation, text, end, &epoch, stop, &mut emit),
+            Ok(Ok((generation, text, end, focus))) => {
+                forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
+                    let origin = focus.map(|focus| Origin { focus, generation, epoch: epoch.clone() });
+                    emit(text, end, origin)
+                });
+            }
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -470,16 +652,17 @@ fn stream(
     decoder: &mut Decoder<'_>,
     stop: &AtomicBool,
     epoch: &AtomicU64,
-    mut emit: impl FnMut(u64, String, Instant),
+    parallel_type: bool,
+    mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut gate = Gate::default();
+    let mut gate = Gate::new(parallel_type);
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
     thread::scope(|scope| {
-        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send));
+        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send, parallel_type));
         struct StopOnExit<'a>(&'a AtomicBool);
         impl Drop for StopOnExit<'_> {
             fn drop(&mut self) {
@@ -506,23 +689,23 @@ fn stream(
             let Some((at, pcm)) = pcm else {
                 // A single space signals microphone handoff; no recognized sentence
                 // can consist solely of whitespace.
-                emit(generation, " ".to_string(), std::time::Instant::now());
+                emit(generation, " ".to_string(), std::time::Instant::now(), None);
                 continue;
             };
             if current != Some(generation) {
                 if current.is_some() {
-                    gate = Gate::default();
+                    gate = Gate::new(parallel_type);
                     decoder.reset()?;
                 }
                 current = Some(generation);
                 // Readiness is signalled by actual PCM, including a fresh lease after Type.
-                emit(generation, String::new(), at);
+                emit(generation, String::new(), at, None);
             }
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
                 continue;
             };
             if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                emit(generation, text, last_voice);
+                emit(generation, text, last_voice, gate.onset);
             }
         }
         drop(guard);
@@ -595,6 +778,23 @@ pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_stop_audio_is_bounded_expires_and_does_not_reuse_fragments() {
+        let mut b = StopAudio::default();
+        for _ in 0..150 {
+            b.push(&[7; FRAME]);
+        }
+        assert_eq!(b.pcm.len(), MAX_STOP_AUDIO);
+        b.push(&[9; FRAME]);
+        assert!(b.overflow && b.pcm.is_empty());
+        b.push(&[9; FRAME]);
+        assert!(b.pcm.is_empty());
+        b.clear();
+        b.push(&[9; FRAME]);
+        assert_eq!(b.pcm.len(), FRAME);
+        b.clear();
+        assert!(b.pcm.is_empty() && !b.overflow);
+    }
     #[test]
     fn loud_steady_noise_can_end_an_utterance_and_does_not_reopen_it() {
         let mut gate = Gate::default();
@@ -669,6 +869,22 @@ mod tests {
         assert_eq!(delivered, [" ", "", "first"]);
     }
     #[test]
+    fn shared_commands_stay_bound_across_decode_and_dispatch() {
+        let epoch = Arc::new(AtomicU64::new(4));
+        let mut origin = Origin { focus: (55, 7), generation: 4, epoch: epoch.clone() };
+        assert!(origin.matches((55, 7)));
+        assert!(!origin.matches((44, 7)));
+        assert!(!origin.matches((55, 8)));
+        origin.retarget(66);
+        assert!(!origin.matches((66, 8)));
+        assert!(origin.matches((66, 7)));
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!origin.matches((66, 7)));
+        assert!(!super::super::addressed::valid_focus((0, 3), (0, 3)));
+        assert!(!super::super::addressed::valid_focus((55, u64::MAX), (55, u64::MAX)));
+    }
+
+    #[test]
     fn queued_stop_skips_loader_and_audio() {
         let (tx, rx) = mpsc::channel();
         let (events, output) = mpsc::channel();
@@ -676,6 +892,7 @@ mod tests {
             ready: None,
             pack: PathBuf::from("absent"),
             live: Some(Listening {
+                parallel_type: false,
                 playback: None,
                 cancel: Arc::new(AtomicBool::new(true)),
                 epoch: Arc::new(AtomicU64::new(0)),
@@ -709,6 +926,16 @@ pub fn replay_pcm(
     stop: &AtomicBool,
     mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
 ) -> Result<(), String> {
+    replay_mode(pack, paths, stop, false, |file, text, end, _| accept(file, text, end))
+}
+
+pub fn replay_mode(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    parallel_type: bool,
+    mut accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
+) -> Result<(), String> {
     if paths.is_empty() {
         return Err("Укажите хотя бы один WAV.".into());
     }
@@ -716,6 +943,7 @@ pub fn replay_pcm(
     // replaying the next independent clip. No audio capture or cloud path.
     let (events, rx) = mpsc::channel();
     let (ack, acks) = mpsc::channel();
+    let epoch = Arc::new(AtomicU64::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     struct Cancel(Arc<AtomicBool>);
     impl Drop for Cancel {
@@ -728,8 +956,9 @@ pub fn replay_pcm(
         ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
+            parallel_type,
             cancel,
-            epoch: Arc::new(AtomicU64::new(0)),
+            epoch: epoch.clone(),
             events,
             playback: Some((paths.to_vec(), acks)),
         }),
@@ -739,8 +968,9 @@ pub fn replay_pcm(
             return Err("Остановлено".into());
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok((file, text, end))) => {
-                accept(file as usize, &text, end)?;
+            Ok(Ok((file, text, end, focus))) => {
+                let origin = focus.map(|focus| Origin { focus, generation: 0, epoch: epoch.clone() });
+                accept(file as usize, &text, end, origin)?;
                 ack.send(()).map_err(|_| NO_WORKER)?;
             }
             Ok(Err(e)) => return Err(e),
@@ -753,7 +983,8 @@ fn play_frames(
     decoder: &mut Decoder<'_>,
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
-    mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
+    parallel_type: bool,
+    mut accept: impl FnMut(usize, &str, Instant, Option<super::addressed::Focus>) -> Result<(), String>,
 ) -> Result<(), String> {
     use serde_json::json;
     for (file, path) in paths.iter().enumerate() {
@@ -768,7 +999,7 @@ fn play_frames(
             return Err("Для замера нужен WAV PCM 24 кГц, моно, 16 бит.".into());
         }
         decoder.reset()?;
-        let mut gate = Gate::default();
+        let mut gate = Gate::new(parallel_type);
         let mut count = 0usize;
         let start = Instant::now();
         let frames = raw
@@ -789,7 +1020,7 @@ fn play_frames(
             }
             if let Some((text, end)) = gate.feed(decoder, &frame, at)? {
                 let elapsed_ms = end.elapsed().as_millis();
-                accept(file, &text, end)?;
+                accept(file, &text, end, gate.onset)?;
                 count += 1;
                 println!(
                     "{}",

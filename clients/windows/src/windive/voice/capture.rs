@@ -443,17 +443,55 @@ impl Connection {
         self.disconnected
     }
 }
+// Only the installed Type process in this Windows session can share the
+// microphone. Check process lifetime around the path and session queries on
+// every observation; neither an executable basename nor a cached PID suffices.
+fn type_image() -> Option<String> {
+    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    if !root.is_absolute() {
+        return None;
+    }
+    root.join(r"Programs\Type\Type.exe").into_os_string().into_string().ok()
+}
+fn verified_type(
+    expected: Option<&str>,
+    actual: Option<&str>,
+    own: u32,
+    owner: Option<u32>,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> bool {
+    owner == Some(own)
+        && before.is_some_and(|t| t != 0)
+        && before == after
+        && expected.zip(actual).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+fn blocks_recorder(parallel_type: bool, is_type: bool) -> bool {
+    !(parallel_type && is_type)
+}
+fn type_transition(last: &mut Option<bool>, active: bool, complete: bool) -> Option<bool> {
+    // A partial scan can prove presence but cannot establish absence.
+    if (!active && !complete) || *last == Some(active) {
+        return None;
+    }
+    *last = Some(active);
+    Some(active)
+}
 struct Monitor {
     devices: IMMDeviceEnumerator,
     managers: Vec<IAudioSessionManager2>,
     managers_at: Option<Instant>,
     own: u32,
+    parallel_type: bool,
+    expected_type: Option<String>,
+    last_type: Option<bool>,
+    inventory_complete: bool,
     warm_hosts: std::collections::HashMap<u32, u64>,
     initial: Option<Instant>,
     _com: ComGuard,
 }
 impl Monitor {
-    fn new(started: Instant) -> Option<Self> {
+    fn new(started: Instant, parallel_type: bool) -> Option<Self> {
         let com = ComGuard::enter_mta().ok()?;
         // SAFETY: dedicated watcher thread owns the COM apartment and cached session managers.
         unsafe {
@@ -462,6 +500,10 @@ impl Monitor {
                 managers: Vec::new(),
                 managers_at: None,
                 own: session(std::process::id())?,
+                parallel_type,
+                expected_type: type_image(),
+                last_type: None,
+                inventory_complete: false,
                 warm_hosts: Default::default(),
                 initial: Some(started),
                 _com: com,
@@ -488,6 +530,7 @@ impl Monitor {
                     self.managers.push(mgr);
                 }
             }
+            self.inventory_complete = self.managers.len() == count as usize;
         }
         self.managers_at = Some(Instant::now());
         !self.managers.is_empty()
@@ -505,6 +548,8 @@ impl Monitor {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
         let mut unknown = false;
         let mut busy = false;
+        let mut type_active = false;
+        let mut complete = self.inventory_complete && self.expected_type.is_some();
         let mut failed_mgr = false;
         // SAFETY: cached IAudioSessionManager2 proxies live exclusively on this thread.
         unsafe {
@@ -527,12 +572,31 @@ impl Monitor {
                                 // Complete the inventory even if Type is enumerated first.
                                 // Never short-circuit the initial scan on another owner.
                                 use freefall_windows::win::probe::{image_path, start_time};
-                                if initial || self.warm_hosts.contains_key(&id) {
-                                    let host = initial && image_path(id).is_some_and(|p| is_host(&p));
-                                    busy |= foreign_owner(&mut self.warm_hosts, id, start_time(id), host);
-                                } else {
-                                    busy = true;
+                                let created = start_time(id);
+                                if !initial && self.warm_hosts.get(&id).is_some_and(|&t| created == Some(t)) {
+                                    continue;
                                 }
+                                let path = image_path(id);
+                                let host = initial && path.as_deref().is_some_and(is_host);
+                                if !foreign_owner(&mut self.warm_hosts, id, created, host) {
+                                    continue;
+                                }
+                                let observed_owner = session(id);
+                                let after = start_time(id);
+                                let is_type = verified_type(
+                                    self.expected_type.as_deref(),
+                                    path.as_deref(),
+                                    self.own,
+                                    observed_owner,
+                                    created,
+                                    after,
+                                );
+                                complete &= path.is_some()
+                                    && created.is_some()
+                                    && created == after
+                                    && observed_owner == Some(self.own);
+                                type_active |= is_type;
+                                busy |= blocks_recorder(self.parallel_type, is_type);
                             }
                         } else {
                             unknown = true;
@@ -550,6 +614,9 @@ impl Monitor {
             // Endpoint probably re-enumerated (e.g. RDP reconnect); refresh on next poll.
             self.managers.clear();
             self.managers_at = None;
+        }
+        if let Some(active) = type_transition(&mut self.last_type, type_active, complete && !unknown) {
+            super::super::health(format_args!("type_active={}", u8::from(active)));
         }
         if busy { Some(true) } else { (!unknown).then_some(false) }
     }
@@ -645,6 +712,7 @@ pub(super) fn run(
     quit: &AtomicBool,
     epoch: &AtomicU64,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
+    parallel_type: bool,
 ) -> Result<(), String> {
     let started = Instant::now();
     // Publish the sequence and observation together. A single idle observation
@@ -661,11 +729,11 @@ pub(super) fn run(
         let w_fast = watch_fast.clone();
         let w_done = watch_done.clone();
         let watcher = scope.spawn(move || {
-            let mut monitor = Monitor::new(started);
+            let mut monitor = Monitor::new(started, parallel_type);
 
             while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
                 if monitor.is_none() {
-                    monitor = Monitor::new(started);
+                    monitor = Monitor::new(started, parallel_type);
                 }
                 // A monotonic poll timestamp is also a unique sequence number.
                 // Reserve zero for "no observation yet".
@@ -716,7 +784,9 @@ pub(super) fn run(
                     watch_fast.store(true, Ordering::Release);
                     return true;
                 }
-                let chord_down = chord();
+                // Only the explicitly wake-word-gated mode shares Type's chord.
+                // Other recorder sessions and RDP disconnects still suspend it.
+                let chord_down = !parallel_type && chord();
                 let sample = watch_sample.load(Ordering::Acquire);
                 let seq = sample & !3;
                 if seq != last_seq {
@@ -927,6 +997,57 @@ fn capture_loop<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_installed_type_in_this_session_can_share() {
+        let expected = Some(r"C:\Users\Test\AppData\Local\Programs\Type\Type.exe");
+        let matches = |path, owner, before, after| verified_type(expected, path, 2, owner, before, after);
+        let actual = Some(r"c:\users\Test\AppData\Local\Programs\TYPE\type.EXE");
+        assert!(matches(actual, Some(2), Some(5), Some(5)));
+        for path in [
+            None,
+            Some("Type.exe"),
+            Some(r"C:\Temp\Type.exe"),
+            Some(r"C:\Users\Test\AppData\Local\Programs\Type\Type.exe.bak"),
+        ] {
+            assert!(!matches(path, Some(2), Some(5), Some(5)));
+        }
+        assert!(!verified_type(None, actual, 2, Some(2), Some(5), Some(5)));
+        for (owner, before, after) in [
+            (None, Some(5), Some(5)),
+            (Some(1), Some(5), Some(5)),
+            (Some(2), None, None),
+            (Some(2), Some(0), Some(0)),
+            (Some(2), Some(5), None),
+            (Some(2), Some(5), Some(6)),
+        ] {
+            assert!(!matches(actual, owner, before, after));
+        }
+    }
+    #[test]
+    fn ordinary_live_always_yields_and_parallel_still_yields_to_other_recorders() {
+        assert!(blocks_recorder(false, true));
+        assert!(blocks_recorder(false, false));
+        assert!(!blocks_recorder(true, true));
+        assert!(blocks_recorder(true, false));
+        for order in [[true, false], [false, true]] {
+            let mut busy = false;
+            for is_type in order {
+                busy |= blocks_recorder(true, is_type);
+            }
+            assert!(busy);
+        }
+    }
+    #[test]
+    fn type_health_emits_transitions_without_inventing_release_on_an_incomplete_scan() {
+        let mut last = None;
+        assert_eq!(type_transition(&mut last, false, false), None);
+        assert_eq!(type_transition(&mut last, false, true), Some(false));
+        assert_eq!(type_transition(&mut last, false, true), None);
+        assert_eq!(type_transition(&mut last, true, false), Some(true));
+        assert_eq!(type_transition(&mut last, true, true), None);
+        assert_eq!(type_transition(&mut last, false, false), None);
+        assert_eq!(type_transition(&mut last, false, true), Some(false));
+    }
     #[test]
     fn startup_type_before_host_does_not_permanently_pause() {
         for order in [[1, 2], [2, 1]] {
@@ -1332,7 +1453,7 @@ mod device_test {
         }
         thread::scope(|scope| {
             let started = Instant::now();
-            let reader = scope.spawn(|| run(&stop, &quit, &epoch, tx));
+            let reader = scope.spawn(|| run(&stop, &quit, &epoch, tx, false));
             let guard = Cancel(&stop);
             let first = loop {
                 let (generation, frame) = rx

@@ -1,4 +1,4 @@
-//! Headless checks. These commands have no access to desktop capture, input or microphones.
+//! Offline checks plus explicit, isolated desktop and live microphone acceptance runs.
 use super::{Apartment, Settings, brain, drive, load, settings, sha256, update, voice};
 use freefall_client_core::{backend::Input, plan::PlannedEvent as E, privacy::TargetBinding, protocol::Mode};
 use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
@@ -181,6 +181,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
+        (Some("--tray-status"), []) => println!("{}", super::ui::tray_status()),
         (Some("--self-test"), []) => self_test()?,
         (Some("--use-type-gigaam"), []) => {
             voice::prepare_local(&false.into(), |s| println!("{s}"))?;
@@ -204,7 +205,12 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 println!("GigaAM v4 · SHA-256 OK");
             }
         }
-        (Some("--live-check"), []) => super::livecheck::run()?,
+        (Some("--check-desktop" | "--check-type-desktop"), []) => {
+            let addressed = args[0] == "--check-type-desktop";
+            super::livecheck::desktop(load(), &mut |s| println!("{s}"), addressed)?;
+        }
+        (Some("--live-check"), []) => super::livecheck::run(false)?,
+        (Some("--live-check-type"), []) => super::livecheck::run(true)?,
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
         (Some("--probe-codex"), []) => {
             let mut cfg = load();
@@ -231,14 +237,23 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
             println!("Signature OK {version}");
         }
-        (Some("--check-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
-            voice::replay_pcm(
+        (Some("--check-wav" | "--check-type-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
+            let shared = args[0] == "--check-type-wav";
+            voice::replay_mode(
                 Path::new(pack),
                 paths,
                 &std::sync::atomic::AtomicBool::new(false),
-                |file, text, end| {
-                    let command = drive::spoken(text);
-                    let plan = replay(&command)?;
+                shared,
+                |file, text, end, _| {
+                    let Some(command) = super::addressed::command(text, shared) else {
+                        println!("{}", json!({"sample":file+1,"ignored":true}));
+                        return Ok(());
+                    };
+                    let plan = if shared && matches!(command.trim_end_matches(['.', '!', '?']).to_lowercase().as_str(), "стоп" | "остановись" | "стоп виндайв") {
+                        json!({"stop":true})
+                    } else {
+                        replay(&command)?
+                    };
                     println!(
                         "{}",
                         json!({"sample":file+1,"command":command,"plan":plan,"planned_ms":end.elapsed().as_millis()})
