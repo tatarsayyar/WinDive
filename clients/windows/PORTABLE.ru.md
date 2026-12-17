@@ -39,6 +39,10 @@ speech/
 
 ## Если у вас уже есть GigaAM v4
 
+[Официальный проект GigaAM](https://github.com/salute-developers/GigaAM) · [Как разработчики экспортируют модели](https://github.com/salute-developers/GigaAM#onnx-export-and-inference)
+
+Исходные веса .ckpt и совместимый с WinDive пакет имеют разные форматы. Для первого запуска без готового пакета используйте Vosk.
+
 Можно использовать совместимый пакет GigaAM v4 для WinDive. В «Настройках» нажмите «GigaAM v4» или «Папка…», выберите каталог с файлом `manifest.json` и папкой `network`, нажмите «Сохранить». Требуются также библиотеки ONNX Runtime из этого пакета. Произвольная модель в формате ONNX не подойдёт.
 
 ## Live без мыши

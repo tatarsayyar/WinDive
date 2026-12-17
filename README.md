@@ -4,10 +4,27 @@
 
 **[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/download/v1.0.1/WinDive.exe)** · [Выпуск и SHA-256](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.1) · [Руководство](clients/windows/PORTABLE.ru.md)
 
+## Голосовые модели для Live
+
+Для управления текстом достаточно WinDive.exe. Для голоса на новом компьютере скачайте **оба файла Vosk** с сайтов разработчиков. Устанавливать Python не нужно.
+
+| Что скачать | Прямая ссылка | Куда поместить |
+| --- | --- | --- |
+| 1. Русская модель Vosk | [**Скачать ZIP · 44,1 МиБ**](https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip) | Папку `vosk-model-small-ru-0.22` из архива в `speech` рядом с EXE |
+| 2. Движок Vosk для Windows x64 | [**Скачать WHL · 13,3 МиБ**](https://files.pythonhosted.org/packages/c0/4c/deb0861f7da9696f8a255f1731bb73e9412cca29c4b3888a3fcb2a930a59/vosk-0.3.45-py3-none-win_amd64.whl) | Смените расширение на .zip и извлеките четыре DLL из папки vosk в ту же папку speech |
+
+**[Как проверить папку и включить Live](https://github.com/tatarsayyar/WinDive/blob/main/clients/windows/PORTABLE.ru.md)**
+
+### GigaAM v4 отдельно
+
+[Официальный проект GigaAM](https://github.com/salute-developers/GigaAM) · [Экспорт ONNX](https://github.com/salute-developers/GigaAM#onnx-export-and-inference)
+
+Если у вас уже есть совместимый комплект GigaAM v4 для WinDive, выберите его в настройках. В нём должны быть manifest.json, network и runtime. Исходные веса .ckpt напрямую в 1.0.1 не открываются. Готовый комплект в выпуск не входит.
+
 ## Первый запуск
 
 1. Сохраните `WinDive.exe` в отдельную папку с правом записи. Сверьте SHA-256 файла с указанной на [странице выпуска](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.1). Для текстовых команд достаточно одного EXE. Файл `WinDive-Rust.json` нужен механизму обновлений. Права администратора и инструменты разработки не требуются.
-2. Для Live **модель и библиотеки скачиваются отдельно**. Создайте папку `speech` рядом с EXE. Распакуйте в неё [русскую модель с сайта Alpha Cephei](https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip). Скачайте [Vosk 0.3.45 для Windows x64 с PyPI](https://files.pythonhosted.org/packages/c0/4c/deb0861f7da9696f8a255f1731bb73e9412cca29c4b3888a3fcb2a930a59/vosk-0.3.45-py3-none-win_amd64.whl), замените расширение `.whl` на `.zip` и скопируйте из папки `vosk` все четыре DLL прямо в `speech`. [Пошаговая инструкция и проверка файлов](clients/windows/PORTABLE.ru.md).
+2. Для Live подготовьте папку речи по инструкции выше. Пропустите этот шаг, если собираетесь вводить задания только с клавиатуры.
 3. Откройте WinDive и выберите «Настройки» → «Vosk» → «Сохранить». Если уже есть совместимый пакет GigaAM v4 для WinDive, можно выбрать его вместо Vosk. Для встроенных команд ключ не нужен.
 4. Нажмите «Начать Live» и дождитесь «Live · слушаю». Скажите «Открой Калькулятор». Когда появится его окно, скажите «Умножь шесть на семь». Проверьте результат 42.
 
