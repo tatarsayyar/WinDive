@@ -45,11 +45,32 @@ internal sealed partial class Freefall {
     const string RouterAddress="https://routerai.ru/api/v1";
     const string OpenRouterAddress="https://openrouter.ai/api/v1";
     const string OpenAIAddress="https://api.openai.com/v1";
-    const string FastVision="qwen/qwen3-vl-8b-instruct";
+    const string FastVision="deepseek/deepseek-v4.1-flash-1214";
+    // Dates for screen model recommendations. Never infer age from a version number
+    // or silently route an expired profile to another billable model.
+    static bool RecentVision(string name,DateTime today,bool manual){
+        DateTime released;
+        switch((name??"").ToLowerInvariant()){
+            case FastVision: case "deepseek-flash": released=new DateTime(2026,12,14);break;
+            case "qwen/qwen4-35b-a3b": released=new DateTime(2026,12,4);break;
+            case "gpt-6.3-astra": case "openai/gpt-6.3-astra": released=new DateTime(2026,12,11);break;
+            case "gpt-6.2-astra": case "openai/gpt-6.2-astra":
+            case OpenAIDefault: case "openai/gpt-6.2-sol": released=new DateTime(2026,11,17);break;
+            case GeminiDefault: case "google/gemini-3.8-flash": released=new DateTime(2026,9,2);break;
+            case "qwen/qwen3-vl-8b-instruct": case "qwen3-vl-8b-instruct":
+            case "google/gemini-3.1-flash-lite": case "gemini-3.1-flash-lite":
+            case "google/gemini-2.5-flash-lite": case "gemini-2.5-flash-lite":
+            case "gigachat-2-pro": case "gpt-6-luna": return false;
+            default: return manual&&!string.IsNullOrWhiteSpace(name);
+        }
+        return released<=today.Date && today.Date<=released.AddMonths(4);
+    }
+    static string Suggested(string name){return RecentVision(name,DateTime.UtcNow,false)?name:"";}
+    const string ExpiredModel="Модель старше четырёх месяцев. Укажите свежую модель с поддержкой изображений.";
     static string ProfileModel(string address){
         if(address=="")return "";
         string fallback=address==RouterAddress||address==OpenRouterAddress?FastVision:address==OpenAIAddress?OpenAIDefault:"";
-        return Read(Path.Combine(Home,"custom-"+ServerId(address)+".model"),fallback);
+        return Read(Path.Combine(Home,"custom-"+ServerId(address)+".model"),Suggested(fallback));
     }
     static byte[] TestFrame(){
         using(var canvas=new System.Drawing.Bitmap(512,164))
@@ -68,6 +89,7 @@ internal sealed partial class Freefall {
         try{
             string addr=Normalize(Box("Endpoint").Text);
             string name=Box("Model").Text.Trim();
+            if(name!=""&&!RecentVision(name,DateTime.UtcNow,true)){label.Text=ExpiredModel;return;}
             string key=Find<PasswordBox>("ApiKey").Password.Trim();
             if(!Regex.IsMatch(name,@"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$")||name.Contains("..")){
                 label.Text="Введите имя модели с поддержкой изображений.";return;
@@ -216,7 +238,8 @@ internal sealed partial class Freefall {
                 var options=new JavaScriptSerializer().Deserialize<ModelOption[]>(data);
                 var list=Combo("PlanModels");
                 list.ItemsSource=options;
-                list.SelectedIndex=Math.Max(0,Array.FindIndex(options,x=>x.slug==GetModel(Plan)));
+                int selected=Array.FindIndex(options,x=>x.slug==GetModel(Plan)&&RecentVision(x.slug,DateTime.UtcNow,true));
+                list.SelectedIndex=selected>=0?selected:Array.FindIndex(options,x=>Suggested(x.slug)!="");
                 output.Text="Подписка ChatGPT подключена. Выберите модель и сохраните настройки.";
             }
         }catch(Exception){

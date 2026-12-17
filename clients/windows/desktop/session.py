@@ -58,7 +58,8 @@ async def check_vision(job):
         provider = get_provider(model_vendor(probe) + ":" + model, Config())
         text = Message("user", "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.")
         frame = Frame(raw, 512, 164, 0)
-        reply = "".join([s async for s in provider.stream([text], images=[frame], max_tokens=48)])
+        # Some providers count reasoning against this limit before emitting digits.
+        reply = "".join([s async for s in provider.stream([text], images=[frame], max_tokens=512)])
         return "ok" if reply.strip() == "3168" else "mismatch"
     except Exception as exc:
         status = re.search(r"HTTP (\d{3})", str(exc))

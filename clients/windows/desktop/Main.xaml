@@ -588,7 +588,7 @@
        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
        <StackPanel Grid.Column="0">
         <TextBlock Style="{StaticResource Label}" Text="МОДЕЛЬ ЭКРАНА И ЗАДАЧ"/>
-        <TextBox x:Name="Model" MaxLength="128" AutomationProperties.Name="Модель"/>
+        <TextBox x:Name="Model" MaxLength="128" AutomationProperties.Name="Модель" ToolTip="Автовыбор моделей до четырёх месяцев. Для своего сервера проверьте дату выпуска модели самостоятельно."/>
         <ComboBox x:Name="PlanModels" Visibility="Collapsed" AutomationProperties.Name="Модель подписки"/>
        </StackPanel>
        <StackPanel Grid.Column="2">

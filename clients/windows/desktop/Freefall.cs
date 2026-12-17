@@ -95,13 +95,13 @@ internal sealed partial class Freefall {
     }
 
     static string GetModel(int id){
-        if(id==1)return Read(ModelFile(id),GeminiDefault);
-        if(id==3)return Read(ModelFile(id),"google/gemini-3.1-flash-lite");
-        if(id!=0)return Read(ModelFile(id),id==DeepSeek?"deepseek-flash":id==GigaChat?"GigaChat-2-Pro":"");
+        if(id==1)return Read(ModelFile(id),Suggested(GeminiDefault));
+        if(id==3)return Read(ModelFile(id),Suggested(FastVision));
+        if(id!=0)return Read(ModelFile(id),id==DeepSeek?Suggested("deepseek-flash"):"");
         string saved=Read(ModelFile(id));
         if(saved.Length>0)return saved;
         string legacy=Read(Path.Combine(Home,"model.txt"));
-        return legacy.Length==0||legacy=="gpt-6-luna"?OpenAIDefault:legacy;
+        return legacy.Length==0||legacy=="gpt-6-luna"?Suggested(OpenAIDefault):legacy;
     }
 
     static string GetLiveModel(int id){
@@ -685,7 +685,7 @@ internal sealed partial class Freefall {
             InitTray();
             WindowsApps.WarmUpAsync();
             PrewarmWorker();
-            if(!Ready()){Prefs(true);Status("Выберите подписку, ключ API или локальную модель.");}else FocusInput();
+            if(!Ready()){Prefs(true);Status(model.Length>0&&!Local(vendor)&&!RecentVision(model,DateTime.UtcNow,true)?ExpiredModel:"Выберите подписку, ключ API или локальную модель.");}else FocusInput();
             await UpdatesCheck(true);
         };
     }
@@ -695,7 +695,7 @@ internal sealed partial class Freefall {
     [DllImport("user32.dll")]static extern bool UnregisterHotKey(IntPtr hWnd,int id);
     [DllImport("user32.dll")]static extern bool DestroyIcon(IntPtr hIcon);
 
-    bool Ready(){return model.Length>0 && (Local(vendor)||File.Exists(Credential(vendor,endpoint)));}
+    bool Ready(){return model.Length>0 && (Local(vendor)||(RecentVision(model,DateTime.UtcNow,true)&&File.Exists(Credential(vendor,endpoint))));}
 
     void Badge(bool mock=false){
         string screenShort=model==OpenAIDefault?"Sol":model==GeminiDefault?"3.8 Flash":model;
@@ -743,6 +743,7 @@ internal sealed partial class Freefall {
     void Save(){
         int id=ProviderSelection;if(id<0)return;
         string m=Box("Model").Text.Trim(),k=Find<PasswordBox>("ApiKey").Password.Trim();
+        if(m!=""&&!Local(id)&&!RecentVision(m,DateTime.UtcNow,true)){Status(ExpiredModel,true);return;}
         if(!Regex.IsMatch(m,@"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$")||m.Contains("..")){
             Status("Укажите корректное имя модели.",true);return;
         }
