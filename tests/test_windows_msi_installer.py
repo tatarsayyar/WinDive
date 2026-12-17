@@ -37,7 +37,14 @@ def test_the_package_keeps_its_identity():
     legacy = pkg.find(f"{W}Upgrade")
     assert legacy.get("Id") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
     assert legacy.find(f"{W}UpgradeVersion").get("OnlyDetect") == "yes"
-    assert "LEGACYFREEFALL" in pkg.find(f"{W}Launch").get("Condition")
+    condition = pkg.find(f"{W}Launch").get("Condition")
+    assert "LEGACYFREEFALL ~= LEGACYWINDIVE" in condition
+    assert condition.count('LEGACYWINDIVE ~= "{') == 16
+    assert "{0ECD151D-75EE-48EC-9340-1F59E8CAA8FE}" in condition
+    migration = legacy.find(f"{W}UpgradeVersion[@Property='LEGACYWINDIVE']")
+    assert migration.get("OnlyDetect") == "no"
+    assert migration.get("Minimum") == "0.5.0" and migration.get("Maximum") == "0.7.0"
+    assert pkg.find(f"{W}MajorUpgrade").get("Schedule") == "afterInstallInitialize"
     assert pkg.get("UpgradeCode") == "75BBDAC5-0A72-4EEA-9E43-C9E828C71010"
     assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "WinDive"
     assert pkg.find(f"{W}MajorUpgrade") is not None

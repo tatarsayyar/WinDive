@@ -108,11 +108,17 @@ def test_the_brain_starts_isolated():
     assert '"%~dp0brain\\python\\python.exe" -I -B -m freefall.cli serve %*' in LAUNCHER
 
 
-def test_ci_and_release_build_the_msi_with_a_host_python_of_the_same_minor():
+def test_ci_builds_with_matching_python_and_release_verifies_published_msi():
     minor = ".".join(default("PythonVersion").split(".")[:2])
     for name, text in WORKFLOWS.items():
         assert "FREEFALL_PY_URL" not in text and "FREEFALL_PY_SHA256" not in text, name
         job = msi_job(text)
+        if name == "release.yml":
+            assert "gh release download" in job and "build-msi.ps1" not in job
+            assert job.index("check-feed.ps1") < job.index("check-msi.ps1")
+            assert "check_msi.py tables" in job
+            assert "-PreviousMsi baseline/WinDive-0.7.0-x64.msi" in job
+            continue
         assert "actions/setup-python@" in job, name
         assert f'python-version: "{minor}"' in job, name
         assert "build-msi.ps1 -HostPython python" in job, name

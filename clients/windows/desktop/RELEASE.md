@@ -10,7 +10,7 @@ Use Windows x64, Visual Studio Build Tools with C++ and Windows SDK, Rust MSVC w
 
 ```powershell
 $env:WINDIVE_RELEASE_REPOSITORY = 'tatarsayyar/WinDive'
-./clients/windows/packaging/build-msi.ps1 -Version 0.7.0
+./clients/windows/packaging/build-msi.ps1 -Version 0.7.1
 ./clients/windows/desktop/soak-handoff.ps1 -Seconds 300
 ```
 
@@ -21,8 +21,8 @@ Run check-msi.ps1 -Msi <absolute MSI path> on disposable clean hosts only. It in
 Use the publisher's trusted Windows code-signing certificate and timestamping on the desktop and native executables before WiX, and on the final MSI before generating the manifest. Without a certificate disclose the unsigned status. The separate update-signing private key is stored under DPAPI on the publishing machine. Never commit private keys, profile settings or captures.
 
 ```powershell
-./clients/windows/desktop/sign-feed.ps1 -Version 0.7.0
-./clients/windows/desktop/check-feed.ps1 -Version 0.7.0
+./clients/windows/desktop/sign-feed.ps1 -Version 0.7.1
+./clients/windows/desktop/check-feed.ps1 -Version 0.7.1
 ```
 
-Publish WinDive-0.7.0-x64.msi and WinDive-Windows.json together. Check both assets after download. A rebuild has a new digest and needs a new version after publication. Retain the previous package for manual rollback. Do not point clients at the upstream release feed.
+Publish WinDive-0.7.1-x64.msi and WinDive-Windows.json together. Check both assets after download. A rebuild has a new digest and needs a new version after publication. Retain the previous package for manual rollback. Do not point clients at the upstream release feed.

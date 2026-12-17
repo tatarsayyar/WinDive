@@ -7,7 +7,7 @@ on:
       tag:
         description: Published tag to verify
         required: true
-        default: v0.7.0
+        default: v0.7.1
 permissions:
   contents: read
 jobs:
@@ -36,9 +36,18 @@ jobs:
           ./clients/windows/desktop/check-feed.ps1 -OutputDirectory . -Version $version
           python scripts/ci/check_msi.py tables $msi
           if ($LASTEXITCODE) { throw 'Invalid package' }
+          if ([version]$version -gt [version]'0.7.0') {
+            New-Item -ItemType Directory -Path baseline | Out-Null
+            gh release download v0.7.0 --repo "$env:GITHUB_REPOSITORY" -D baseline -p WinDive-0.7.0-x64.msi -p WinDive-Windows.json
+            if ($LASTEXITCODE) { throw 'Baseline download failed' }
+            ./clients/windows/desktop/check-feed.ps1 -OutputDirectory baseline -Version 0.7.0
+          }
       - name: Check deployment on a fresh machine
         shell: pwsh
         run: |
           $msi = (Get-ChildItem -Filter 'WinDive-*-x64.msi').FullName
           ./clients/windows/packaging/check-msi.ps1 -Msi $msi
+          if (Test-Path baseline) {
+            ./clients/windows/packaging/check-msi.ps1 -Msi $msi -PreviousMsi baseline/WinDive-0.7.0-x64.msi
+          }
           ./clients/windows/desktop/soak-handoff.ps1 -Seconds 90

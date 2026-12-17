@@ -22,7 +22,8 @@
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
   # Default: the version in the file name build-msi.ps1 gives it.
-  [string] $Version = ""
+  [string] $Version = "",
+  [string] $PreviousMsi = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +55,13 @@ function Invoke-Msiexec([string[]] $Arguments) {
 
 if (Get-AppsEntry) { throw "WinDive is already installed on this machine; this check needs a clean one" }
 
+if ($PreviousMsi) {
+  $PreviousMsi = (Resolve-Path -LiteralPath $PreviousMsi).Path
+  Invoke-Msiexec @("/i", "`"$PreviousMsi`"", "/qn", "/norestart")
+  $Before = @(Get-AppsEntry)
+  if ($Before.Count -ne 1 -or $Before[0].DisplayVersion -ne '0.7.0') { throw "Missing baseline" }
+  Write-Host "Upgrading installed WinDive 0.7.0 to $Version"
+}
 Write-Host "install"
 Invoke-Msiexec @("/i", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'install.log')`"")
 
