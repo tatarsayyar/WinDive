@@ -108,6 +108,12 @@ def test_desktop_route(monkeypatch):
     env = worker.provider_env(local)
     assert not local["live"] and "key" not in local
     assert "OPENAI_API_KEY" not in env and "FREEFALL_LIVE_PROVIDER" not in env
+    official = dict(local, key="test", endpoint="https://api.openai.com/v1")
+    assert worker.model_vendor(official) == "openai"
+    assert worker.provider_env(official)["OPENAI_API_KEY"] == "test"
+    other = dict(local, key="test", endpoint="https://api.openai.com.example.test/v1")
+    assert worker.model_vendor(other) == "openai-compatible"
+    assert "OPENAI_API_KEY" not in worker.provider_env(other)
     assert env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] == job["endpoint"]
     assert env["OPENAI_COMPATIBLE_API_KEY"] == "fixture"
     plan = worker.provider_env(dict(job, live=False, vendor="chatgpt-plan", key=""))

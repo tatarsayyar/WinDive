@@ -11,6 +11,11 @@ using System.Windows.Controls;
 
 internal sealed partial class Freefall {
     const int DeepSeek=7,GigaChat=8,Custom=9,Plan=10;
+    static readonly int[] ProviderOrder={Custom,Plan,0,1,2,3,DeepSeek,GigaChat,4,5,6};
+    int ProviderSelection {get{
+        int i=Combo("Vendor").SelectedIndex;
+        return i<0?-1:ProviderOrder[i];
+    }}
     const string Speech="GigaAM v4";
     const string BuiltInVoice="Vosk";
     static bool IsLocalVoice(string modelName){return modelName==Speech||modelName==BuiltInVoice;}
@@ -37,8 +42,71 @@ internal sealed partial class Freefall {
     static void Visit(string url){
         try{Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}catch(Exception){}
     }
+    const string RouterAddress="https://routerai.ru/api/v1";
+    const string OpenRouterAddress="https://openrouter.ai/api/v1";
+    const string OpenAIAddress="https://api.openai.com/v1";
+    const string FastVision="qwen/qwen3-vl-8b-instruct";
+    static string ProfileModel(string address){
+        if(address=="")return "";
+        string fallback=address==RouterAddress||address==OpenRouterAddress?FastVision:address==OpenAIAddress?OpenAIDefault:"";
+        return Read(Path.Combine(Home,"custom-"+ServerId(address)+".model"),fallback);
+    }
+    static byte[] TestFrame(){
+        using(var canvas=new System.Drawing.Bitmap(512,164))
+        using(var g=System.Drawing.Graphics.FromImage(canvas))
+        using(var font=new System.Drawing.Font("Arial",62,System.Drawing.FontStyle.Bold))
+        using(var image=new MemoryStream()){
+            g.Clear(System.Drawing.Color.White);
+            g.DrawString("3168",font,System.Drawing.Brushes.Black,124,30);
+            canvas.Save(image,System.Drawing.Imaging.ImageFormat.Jpeg);
+            return image.ToArray();
+        }
+    }
+    async Task TestEndpoint(){
+        if(connecting||active!=null)return;
+        var label=Txt("KeyInfo");
+        try{
+            string addr=Normalize(Box("Endpoint").Text);
+            string name=Box("Model").Text.Trim();
+            string key=Find<PasswordBox>("ApiKey").Password.Trim();
+            if(!Regex.IsMatch(name,@"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$")||name.Contains("..")){
+                label.Text="Введите имя модели с поддержкой изображений.";return;
+            }
+            if(key.Length==0&&File.Exists(Credential(Custom,addr)))
+                key=Utf.GetString(ProtectedData.Unprotect(File.ReadAllBytes(Credential(Custom,addr)),null,DataProtectionScope.CurrentUser));
+            if(key.Length==0||key.Any(char.IsWhiteSpace)){label.Text="Введите собственный ключ API.";return;}
+            connecting=true;
+            Find<Grid>("Prefs").IsEnabled=false;
+            label.Text="Проверяю ответ модели…";
+            var info=new ProcessStartInfo(PythonExe(),"-I -B -u session.py --check-vision"){
+                WorkingDirectory=Root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,
+                RedirectStandardError=true,RedirectStandardOutput=true,StandardOutputEncoding=Utf
+            };
+            using(var p=Process.Start(info)){
+                accessory=p;
+                byte[] bytes=Utf.GetBytes(new JavaScriptSerializer().Serialize(new {endpoint=addr,model=name,key=key,
+                    image=Convert.ToBase64String(TestFrame())})+"\n");
+                var output=p.StandardOutput.ReadToEndAsync();var errors=p.StandardError.ReadToEndAsync();
+                try{await p.StandardInput.BaseStream.WriteAsync(bytes,0,bytes.Length);}
+                finally{Array.Clear(bytes,0,bytes.Length);p.StandardInput.Close();}
+                bool done=await Task.Run(()=>p.WaitForExit(30000));
+                if(!done){try{p.Kill();}catch(Exception){}label.Text="Нет ответа за 30 секунд.";return;}
+                string result=(await output).Trim();await errors;
+                label.Text=result=="ok"?"Модель верно прочитала цифры. Нажмите «Сохранить».":
+                    result=="auth"?"Сервер отклонил ключ. Проверьте адрес и права.":
+                    result=="funds"?"Проверьте баланс и лимит API.":
+                    result=="mismatch"?"Ответ получен, но цифры не совпали. Выберите другую модель.":
+                    "Проверьте адрес, модель, поддержку изображений и потоковых ответов.";
+            }
+        }catch(Exception){label.Text="Проверьте адрес API и ключ этого сервера.";}
+        finally{accessory=null;connecting=false;Find<Grid>("Prefs").IsEnabled=true;}
+    }
     void WireConnections(){
         endpoint=Read(EndpointFile);
+        Btn("ServerOpenAI").Click+=(s,e)=>Box("Endpoint").Text=OpenAIAddress;
+        Btn("ServerRouter").Click+=(s,e)=>Box("Endpoint").Text=RouterAddress;
+        Btn("ServerOpenRouter").Click+=(s,e)=>Box("Endpoint").Text=OpenRouterAddress;
+        Btn("ProbeKey").Click+=async(s,e)=>await TestEndpoint();
         Btn("SignIn").Click+=async(s,e)=>await Connect("login");
         Btn("SignOut").Click+=async(s,e)=>await Connect("logout");
         Btn("RefreshModels").Click+=async(s,e)=>await Connect("models");
@@ -56,10 +124,11 @@ internal sealed partial class Freefall {
         };
         Combo("LiveModel").SelectionChanged+=(s,e)=>VoiceHelp();
         Box("Endpoint").TextChanged+=(s,e)=>{
-            if(Combo("Vendor").SelectedIndex!=Custom)return;
+            if(ProviderSelection!=Custom)return;
             Find<PasswordBox>("ApiKey").Clear();
             string addr="";
             try{addr=Normalize(Box("Endpoint").Text);}catch(Exception){}
+            Box("Model").Text=ProfileModel(addr);
             Txt("KeyInfo").Text=addr!=""&&File.Exists(Credential(Custom,addr))?
                 "Ключ для этого адреса сохранён.":"Укажите новый ключ для этого адреса. Проверьте, кому принадлежит сервер.";
         };
@@ -69,7 +138,7 @@ internal sealed partial class Freefall {
     void VoiceHelp(){
         var choice=Combo("LiveModel").SelectedItem as string;
         Show("VoicePack",choice==Speech);
-        int id=Combo("Vendor").SelectedIndex;
+        int id=ProviderSelection;
         Txt("LiveHelp").Text=IsLocalVoice(choice)?
             (choice==Speech?"GigaAM v4 · дополнительный пакет 559 МБ. ":"Vosk · встроенное распознавание. Возможны ошибки в словах. ")+
             "Звук остаётся на компьютере. Выбранная модель получает текст и снимки экрана.":
@@ -78,8 +147,16 @@ internal sealed partial class Freefall {
     void ConnectionFields(int id){
         Show("PlanPanel",id==Plan);Show("ApiPanel",id!=Plan&&!Local(id));
         Show("Model",id!=Plan);Show("PlanModels",id==Plan);
-        Show("EndpointPanel",id==Custom);Show("GoogleCredit",id==1);
-        if(id==Custom)Box("Endpoint").Text=endpoint;
+        Show("ProbeKey",id==Custom);Show("EndpointPanel",id==Custom);Show("GoogleCredit",id==1);
+        if(id==Custom){
+            string address=endpoint==""?OpenAIAddress:endpoint;
+            Box("Endpoint").Text=address;
+            Box("Model").Text=ProfileModel(address);
+            if(address==endpoint&&!File.Exists(Path.Combine(Home,"custom-"+ServerId(address)+".model"))){
+                string old=Read(ModelFile(id));
+                if(old!="")Box("Model").Text=old;
+            }
+        }
         if(id==GigaChat)Txt("KeyInfo").Text="Ключ авторизации GigaChat для физлиц. Для TLS нужна доверенная цепочка сертификатов.";
         if(id==Plan){
             bool connected=File.Exists(KeyFile(Plan));

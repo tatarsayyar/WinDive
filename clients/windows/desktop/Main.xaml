@@ -575,7 +575,7 @@
       <Grid>
        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
        <StackPanel Grid.Column="0">
-        <TextBlock Style="{StaticResource Label}" Text="СЕРВИС"/>
+        <TextBlock Style="{StaticResource Label}" Text="ПОДКЛЮЧЕНИЕ"/>
         <ComboBox x:Name="Vendor" AutomationProperties.Name="Сервис"/>
        </StackPanel>
        <StackPanel Grid.Column="2">
@@ -622,13 +622,22 @@
        <TextBlock x:Name="PlanInfo" Style="{StaticResource Small}" Margin="0,4,0,0"/>
       </StackPanel>
       <StackPanel x:Name="EndpointPanel" Visibility="Collapsed" Margin="0,9,0,0">
-       <TextBlock Style="{StaticResource Label}" Text="АДРЕС API ВКЛЮЧАЯ /v1"/>
+       <WrapPanel Margin="0,0,0,5">
+        <TextBlock Style="{StaticResource Label}" Text="АДРЕС API" VerticalAlignment="Center" Margin="0,0,10,0"/>
+        <Button x:Name="ServerOpenAI" Content="OpenAI" FontSize="12" Padding="9,4" Margin="0,0,4,0"/>
+        <Button x:Name="ServerRouter" Content="RouterAI" FontSize="12" Padding="9,4" Margin="0,0,4,0"/>
+        <Button x:Name="ServerOpenRouter" Content="OpenRouter" FontSize="12" Padding="9,4"/>
+       </WrapPanel>
        <TextBox x:Name="Endpoint" MaxLength="512" AutomationProperties.Name="Адрес сервера"/>
+       <TextBlock Style="{StaticResource Small}" Margin="0,4,0,0" Text="Выберите сервер или введите свой адрес API. Выпустите ключ на сайте сервиса. Ключ подходит только для своего сервера."/>
       </StackPanel>
       <StackPanel x:Name="ApiPanel" Margin="0,9,0,0">
-       <TextBlock Style="{StaticResource Label}" Text="КЛЮЧ API (ЗАШИФРОВАН DPAPI)"/>
+       <TextBlock Style="{StaticResource Label}" Text="ВАШ КЛЮЧ API · ХРАНИТСЯ В ЗАШИФРОВАННОМ ВИДЕ"/>
        <Button x:Name="GoogleCredit" Visibility="Collapsed" Content="Google AI Pro / Ultra · как использовать кредиты с ключом API" FontSize="12" Padding="7,4" Margin="0,0,0,4"/>
-       <PasswordBox x:Name="ApiKey" AutomationProperties.Name="Ключ API" MaxLength="4096"/>
+       <DockPanel>
+        <Button x:Name="ProbeKey" DockPanel.Dock="Right" Content="Проверить модель" FontSize="12" Padding="10,5" Margin="6,0,0,0" ToolTip="Один запрос с тестовыми цифрами. Ваш экран не передаётся. Возможна плата за API."/>
+        <PasswordBox x:Name="ApiKey" AutomationProperties.Name="Ключ API" MaxLength="4096"/>
+       </DockPanel>
        <TextBlock x:Name="KeyInfo" Style="{StaticResource Small}" Margin="0,4,0,0"/>
       </StackPanel>
      </StackPanel>

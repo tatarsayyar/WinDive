@@ -30,7 +30,7 @@ internal sealed partial class Freefall {
     static readonly string Home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Freefall","Desktop");
     static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     static readonly string[] Vendors={"openai","gemini","anthropic","openrouter","ollama","lmstudio","vllm","deepseek","gigachat","openai-compatible","chatgpt-plan"};
-    static readonly string[] Labels={"OpenAI","Gemini","Anthropic","OpenRouter","Ollama","LM Studio","vLLM","DeepSeek","GigaChat","Совместимый API","ChatGPT · подписка"};
+    static readonly string[] Labels={"OpenAI","Gemini","Anthropic","OpenRouter","Ollama","LM Studio","vLLM","DeepSeek","GigaChat","API-ключ · формат OpenAI","ChatGPT · подписка"};
     static readonly string[] Modes={"drive","background","dry-run","guide","drive"};
     static readonly string[] Names={"Drive","Single","Plan","Guide","Live"};
     static readonly string[] OpenAILiveModels={"gpt-realtime-2.1","gpt-realtime-2.1-mini"};
@@ -541,13 +541,13 @@ internal sealed partial class Freefall {
     Freefall(Window window,bool mock=false,bool previewLight=false){
         win=window;view=Layout();
         Txt("Version").Text="v"+Updates.VersionText;
-        Combo("Vendor").ItemsSource=Labels;
+        Combo("Vendor").ItemsSource=ProviderOrder.Select(i=>Labels[i]).ToArray();
         Combo("Vendor").SelectionChanged+=(s,e)=>{if(!loadingPrefs)LoadFields();};
         if(!mock){
             isLight=Read(Path.Combine(Home,"theme.txt"),"dark")=="light";
             isPinned=Read(Path.Combine(Home,"pin.txt"),"0")=="1";
             endpoint=Read(EndpointFile);
-            vendor=Math.Max(0,Array.IndexOf(Vendors,Read(Path.Combine(Home,"provider.txt"),"openai")));
+            vendor=Math.Max(0,Array.IndexOf(Vendors,Read(Path.Combine(Home,"provider.txt"),File.Exists(KeyFile(0))?"openai":"openai-compatible")));
             model=GetModel(vendor);
             liveModel=GetLiveModel(vendor);
             int parsedMic;
@@ -707,7 +707,7 @@ internal sealed partial class Freefall {
     }
 
     void LoadFields(){
-        int id=Combo("Vendor").SelectedIndex;if(id<0)return;
+        int id=ProviderSelection;if(id<0)return;
         Box("Model").Text=GetModel(id);
         var lmBox=Combo("LiveModel");
         var choices=LiveChoices(id);
@@ -728,7 +728,7 @@ internal sealed partial class Freefall {
         Show("Prefs",on);Show("Work",!on);Show("StopInfo",!on);
         if(on){
             loadingPrefs=true;
-            Combo("Vendor").SelectedIndex=vendor;
+            Combo("Vendor").SelectedIndex=Array.IndexOf(ProviderOrder,vendor);
             LoadFields();
             RefreshMics(true);
             Check("Speak").IsChecked=Read(Path.Combine(Home,"speak.txt"))=="1";
@@ -741,7 +741,7 @@ internal sealed partial class Freefall {
     }
 
     void Save(){
-        int id=Combo("Vendor").SelectedIndex;if(id<0)return;
+        int id=ProviderSelection;if(id<0)return;
         string m=Box("Model").Text.Trim(),k=Find<PasswordBox>("ApiKey").Password.Trim();
         if(!Regex.IsMatch(m,@"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$")||m.Contains("..")){
             Status("Укажите корректное имя модели.",true);return;
@@ -751,12 +751,15 @@ internal sealed partial class Freefall {
             if(id==Plan&&!File.Exists(KeyFile(Plan))){Status("Войдите в ChatGPT.",true);return;}
             if(!Local(id)&&id!=Plan){
                 if(k.Length>0){
-                    if(k.Length<12||k.Any(char.IsWhiteSpace)){Status("Проверьте ключ API.",true);return;}
+                    if((id!=Custom&&k.Length<12)||k.Any(char.IsWhiteSpace)){Status("Проверьте ключ API.",true);return;}
                     Write(Credential(id,address),ProtectedData.Protect(Utf.GetBytes(k),null,DataProtectionScope.CurrentUser));
                 }
                 if(!File.Exists(Credential(id,address))){Status("Введите ключ выбранного сервиса.",true);return;}
             }
-            if(id==Custom){Write(EndpointFile,Utf.GetBytes(address));endpoint=address;}
+            if(id==Custom){
+                Write(Path.Combine(Home,"custom-"+ServerId(address)+".model"),Utf.GetBytes(m));
+                Write(EndpointFile,Utf.GetBytes(address));endpoint=address;
+            }
             string lm=Combo("LiveModel").SelectedItem as string??DefaultLiveModel(id);
             var chosenMic=Combo("MicDevice").SelectedItem as MicOption;
             micDevice=chosenMic!=null?chosenMic.Id:-1;

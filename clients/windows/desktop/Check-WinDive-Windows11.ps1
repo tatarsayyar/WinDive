@@ -4,7 +4,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$expected = '0.8.0'
+$expected = '0.8.2'
 
 function Test-WinDiveCommand {
     param([string] $File, [string] $Arguments, [string] $Marker)
@@ -101,19 +101,21 @@ $cli = Test-WinDiveCommand $client '--help' 'usage'
 $brain = Test-WinDiveCommand $python '-I -B -m freefall.cli --help' 'usage'
 $probe = '-I -B -c "from freefall.live.native_audio import available,rms_absolute; print(available() and rms_absolute(bytes([0,128])*480)==32768)"'
 $rust = Test-WinDiveCommand $python $probe '(?m)^True\s*$'
+$vosk = Test-WinDiveCommand $python '-I -B -c "from freefall.live.windows_keys import preload_model; print(preload_model())"' '(?m)^True\s*$'
+Write-Output "Встроенная речь Vosk | $vosk"
 $giga = Test-WinDiveCommand $python '-I -B -m freefall.live.gigaam check' 'GigaAM v4 .*ready'
 Write-Output "Клиент Windows | $cli"
 Write-Output "Движок WinDive | $brain"
 Write-Output "Rust, обработка тестового сигнала | $rust"
-Write-Output "GigaAM v4, распознавание тишины | $giga"
+Write-Output "GigaAM v4 (по выбору), распознавание тишины | $giga"
 
 $passed = $windows11 -and $version -eq $expected -and $shortcut -and
-          $cli -eq 'ОК' -and $brain -eq 'ОК' -and $rust -eq 'ОК' -and $giga -eq 'ОК'
+          $cli -eq 'ОК' -and $brain -eq 'ОК' -and $rust -eq 'ОК' -and $vosk -eq 'ОК'
 if ($passed) { Write-Output 'Локальные проверки на Windows 11 x64 пройдены.' }
 else { Write-Output "Полная проверка WinDive $expected на Windows 11 x64 не подтверждена." }
 Write-Output ''
 Write-Output 'Проверьте вручную на пустых тестовых окнах'
-Write-Output '1. Запустите WinDive из меню «Пуск». Выберите GigaAM и нужный микрофон.'
+Write-Output '1. Запустите WinDive из меню «Пуск». Выберите Vosk или GigaAM и нужный микрофон.'
 Write-Output '2. Закройте приватные окна. Включите Live, произнесите команду в Блокноте и проверьте результат.'
 Write-Output '3. Проверьте переход в Калькулятор и обратно, паузу при диктовке Type и возврат микрофона.'
 Write-Output '4. Остановите Live. Перезапустите программу и проверьте сохранение настроек.'

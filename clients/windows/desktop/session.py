@@ -36,6 +36,46 @@ LIVE = {"openai": ("openai-realtime:gpt-realtime-2.1", "openai:gpt-6.2-sol"),
 _MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$")
 
 
+async def check_vision(job):
+    """Run a fixed one-image probe. No desktop, user-supplied prompt, or fallback target."""
+    import base64
+    from freefall.config import Config
+    from freefall.providers import get_provider
+    from freefall.types import Frame, Message
+
+    model = job["model"]
+    if not _MODEL_RE.fullmatch(model) or ".." in model:
+        return "invalid"
+    raw = base64.b64decode(job["image"], validate=True)
+    if len(raw) > 131072 or not raw.startswith(b"\xff\xd8"):
+        return "invalid"
+    probe = dict(vendor="openai-compatible", key=job["key"], endpoint=job["endpoint"])
+    original = dict(os.environ)
+    try:
+        env = provider_env(probe)
+        os.environ.clear()
+        os.environ.update(env)
+        provider = get_provider(model_vendor(probe) + ":" + model, Config())
+        text = Message("user", "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.")
+        frame = Frame(raw, 512, 164, 0)
+        reply = "".join([s async for s in provider.stream([text], images=[frame], max_tokens=48)])
+        return "ok" if reply.strip() == "3168" else "mismatch"
+    except Exception as exc:
+        status = re.search(r"HTTP (\d{3})", str(exc))
+        return {"401": "auth", "403": "auth", "402": "funds", "429": "funds"}.get(
+            status[1] if status else "", "error")
+    finally:
+        os.environ.clear()
+        os.environ.update(original)
+
+
+def model_vendor(job):
+    vendor = job.get("vendor", "openai")
+    if vendor == "openai-compatible" and job.get("endpoint", "").rstrip("/") == "https://api.openai.com/v1":
+        return "openai"
+    return vendor
+
+
 def provider_env(job):
     vendor = job.get("vendor", "openai")
     field = KEYS[vendor]
@@ -45,6 +85,8 @@ def provider_env(job):
     if vendor == "openai-compatible":
         from freefall.providers.openai_compatible import validate_endpoint
         env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = validate_endpoint(job.get("endpoint") or "")
+        if model_vendor(job) == "openai":
+            field = "OPENAI_API_KEY"
     if vendor == "chatgpt-plan":
         if key or job.get("sheet"):
             raise ValueError("Use Sign in with ChatGPT")
@@ -213,7 +255,7 @@ def run(job, cancelled, folder):
         port = sock.getsockname()[1]
     data = request(job, port, token)
     model = job["model"]
-    vendor = job.get("vendor", "openai")
+    vendor = model_vendor(job)
     # Capture the real user environment BEFORE overriding USERPROFILE for the
     # in-process brain's temporary control directory, so freefall-windows.exe
     # and any apps/browsers it launches inherit the real Windows user profile!
@@ -329,6 +371,13 @@ def _prewarm():
 
 
 def main():
+    if sys.argv[1:] == ["--check-vision"]:
+        try:
+            request_data = json.loads(sys.stdin.buffer.readline(262144))
+            print(asyncio.run(check_vision(request_data)))
+        except Exception:
+            print("error")
+        return 0
     # Start warming Python modules and local speech model immediately while
     # waiting for the JSON job line on stdin (zero credentials in standby).
     threading.Thread(target=_prewarm, name="WinDiveWarmup", daemon=True).start()
