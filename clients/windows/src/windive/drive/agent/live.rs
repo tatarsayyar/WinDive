@@ -206,7 +206,7 @@ impl Snapshot {
             generation: d.generation.clone(),
             epoch: d.epoch,
         };
-        let targets = Targets::read(&mut d.nav, &scene, &view, &guard, false);
+        let targets = Targets::read(&mut d.nav, &scene, &view, &guard, false, "");
         let jpeg = panorama::preview(&frame)?;
         d.active()?;
         if !guard.valid() || !scene.current() {
@@ -226,7 +226,7 @@ impl Snapshot {
         }))
     }
     fn context(&self) -> Value {
-        json!({"revision":self.revision,"UIA":self.targets.map()})
+        json!({"revision":self.revision,"UIA":brain::compact(&self.targets.map())})
     }
     fn apply(
         &mut self,
@@ -237,7 +237,12 @@ impl Snapshot {
         turn: &AtomicU64,
         expected: u64,
     ) -> ResultOf<usize> {
-        if args["revision"] != self.revision || !self.guard.valid() {
+        // Some tool APIs encode an integer as a JSON double (e.g. 2.0).
+        // u32 revisions are exactly representable. Never round a stale value.
+        if args["revision"].as_f64() != Some(f64::from(self.revision)) || !self.guard.valid() {
+            if d.trace {
+                println!("live revision_mismatch");
+            }
             return Err(STALE.into());
         }
         let plan = args["plan"].as_str().ok_or("Нет плана")?;
@@ -258,6 +263,7 @@ impl Snapshot {
                 return Err(STALE.into());
             }
             d.apply(&a, &self.targets, &self.guard)?;
+            crate::overlay::finish(scene::window(), t);
             count += 1;
             if d.trace {
                 println!("live action={} ms={}", a["action"], t.elapsed().as_millis());
@@ -283,6 +289,7 @@ fn desktop(
     emit: &mut impl FnMut(String),
 ) -> ResultOf<()> {
     let mut cap = WinCapture::new(None)?;
+    crate::overlay::show(scene::window(), "Слушаю…", None);
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
     let mut last = Instant::now();
     let mut progress = Progress::default();
@@ -358,6 +365,9 @@ fn desktop(
                 }
                 "act" => {
                     if stamp != turn.load(SeqCst) || allow.take() != Some((snapshot.revision, stamp)) {
+                        if d.trace {
+                            println!("live stale_observation");
+                        }
                         live.reply(id, name, json!({"error":"Call observe_ui first. Stale revision."}))?;
                         continue;
                     }
@@ -438,6 +448,7 @@ fn loop_io(
             || kind == "input_audio_buffer.speech_started"
             || msg.get("toolCallCancellation").is_some();
         if interrupted {
+            crate::overlay::hide();
             if crate::lab::LIVE_WAV.get().is_some() {
                 println!("live interrupted");
             }
@@ -553,6 +564,7 @@ impl Drive {
             })
         })();
         self.remote = false;
+        crate::overlay::hide();
         let release = self.input.release_all();
         if self.trace {
             println!("live release_all={} held={}", release.is_ok(), self.input.held().len());

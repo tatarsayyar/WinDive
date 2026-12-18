@@ -112,22 +112,28 @@ fn decode(frame: &Frame) -> Result<Vec<u8>, String> {
 
 /// Always derive the small model image from the exact same validated frame.
 pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
+    scaled(frame, 768)
+}
+
+// Rescale the entire masked frame, never crop it. Hit testing continues to
+// use the original monitor bounds and the original full resolution JPEG.
+pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
     use freefall_windows::{
         frame::{Bgra, downscale},
         win::jpeg::Jpeg,
     };
     let side = frame.width.max(frame.height);
-    if side <= 768 {
+    if side <= limit {
         return Ok(frame.jpeg.clone());
     }
-    let w = (frame.width * 768 / side).max(1);
+    let w = (frame.width * limit / side).max(1);
     let bgr = decode(frame)?;
     let mut pixels = Bgra::black(frame.width, frame.height);
     for (dst, src) in pixels.data.chunks_exact_mut(4).zip(bgr.chunks_exact(3)) {
         dst[..3].copy_from_slice(src);
     }
     let small = downscale(pixels, w);
-    if small.width.max(small.height) > 768 {
+    if small.width.max(small.height) > limit {
         return Err(CHANGED.into());
     }
     Jpeg::new()?.encode(&small)

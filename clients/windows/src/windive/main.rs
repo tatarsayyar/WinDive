@@ -16,6 +16,7 @@ mod install;
 mod lab;
 mod livecheck;
 mod navigator;
+mod overlay;
 mod panorama;
 mod scene;
 mod settings;
@@ -42,7 +43,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.11";
+const VERSION: &str = "1.0.12";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
 const READY_LOCAL: &str = "Управление голосом · слушаю";
@@ -279,6 +280,7 @@ fn live(
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("ready");
                     health(format_args!("ready"));
+                    overlay::show(scene::window(), "Слушаю…", None);
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if dictate {
@@ -294,6 +296,7 @@ fn live(
                     )
                 }
                 Ok(Event::Paused) => {
+                    overlay::hide();
                     engine.nav.cancel();
                     duplex.suspend();
                     paused = true;
@@ -546,6 +549,7 @@ fn live(
             }
         };
         stop.store(true, SeqCst);
+        overlay::hide();
         duplex.cancel();
         engine.nav.cancel();
         if outcome.is_ok() {

@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     ptr::null,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -24,9 +24,15 @@ struct Channel {
 // are retained through the last pending call, including on cancellation.
 unsafe impl Send for Channel {}
 unsafe impl Sync for Channel {}
+#[derive(Default)]
+struct LatestFrame {
+    bytes: Option<Vec<u8>>,
+    // If the queue was full it already guarantees a wake-up for the writer.
+    overflow: bool,
+}
 pub(crate) struct Socket {
     tx: mpsc::SyncSender<Option<Vec<u8>>>,
-    frame: mpsc::SyncSender<Vec<u8>>,
+    frame: Arc<Mutex<LatestFrame>>,
     closed: Arc<AtomicBool>,
     rx: std::sync::Mutex<mpsc::Receiver<Result<Value, String>>>,
 }
@@ -127,21 +133,34 @@ impl Socket {
         // A single writer preserves protocol order. An image occupies one
         // slot, and a slow TCP send never stalls capture or audio playback.
         let (tx, queue) = mpsc::sync_channel::<Option<Vec<u8>>>(64);
-        let (frame, images) = mpsc::sync_channel(1);
+        let frame = Arc::new(Mutex::new(LatestFrame::default()));
+        let images = Arc::clone(&frame);
         let closed = Arc::new(AtomicBool::new(false));
         let cancelled = closed.clone();
         std::thread::spawn(move || {
-            while let Ok(packet) = queue.recv() {
-                if cancelled.load(Ordering::Acquire) {
-                    break;
-                }
-                let bytes = match packet {
+            loop {
+                let overflow = {
+                    let mut frame = images.lock().unwrap_or_else(|e| e.into_inner());
+                    if std::mem::take(&mut frame.overflow) {
+                        frame.bytes.take()
+                    } else {
+                        None
+                    }
+                };
+                let bytes = match overflow {
                     Some(data) => data,
-                    None => match images.recv() {
-                        Ok(data) => data,
+                    None => match queue.recv() {
+                        Ok(Some(data)) => data,
+                        Ok(None) => match images.lock().unwrap_or_else(|e| e.into_inner()).bytes.take() {
+                            Some(data) => data,
+                            None => continue,
+                        },
                         Err(_) => break,
                     },
                 };
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
                 let code = unsafe {
                     WinHttpWebSocketSend(
                         channel.socket.0,
@@ -177,12 +196,20 @@ impl Socket {
     }
     pub fn image(&self, value: Value) -> Result<(), String> {
         let data = serde_json::to_vec(&value).map_err(|_| "Live JSON")?;
-        self.frame
-            .try_send(data)
-            .map_err(|_| "Live WS · предыдущий снимок ещё не отправлен.")?;
-        self.tx
-            .try_send(None)
-            .map_err(|_| "Live WS · очередь снимков недоступна.".into())
+        // Serialize replacement and notification. A full queue cannot strand
+        // an image: the writer checks overflow before blocking on recv again.
+        let mut frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if frame.bytes.replace(data).is_none() {
+            match self.tx.try_send(None) {
+                Ok(()) => (),
+                Err(mpsc::TrySendError::Full(_)) => frame.overflow = true,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    frame.bytes = None;
+                    return Err("Live WS · очередь снимков недоступна.".into());
+                }
+            }
+        }
+        Ok(())
     }
 }
 impl Drop for Socket {

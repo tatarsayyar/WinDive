@@ -99,74 +99,83 @@ impl Cascade {
             return Ok(c);
         }
         let profile = Routes::load(cfg)?;
-        let endpoint = cfg.endpoint.trim_end_matches('/');
-        let direct = matches!(endpoint, settings::GOOGLE | REST);
-        let relay = endpoint == settings::ROUTER;
-        // A Google decisions profile may supply its key only to the same Google origin.
-        let google = if direct && matches!(cfg.model.as_str(), HELIUM | LIGHT | STRONG | "gemini-3.8-flash") {
-            Some(cfg.clone())
+        let direct = origin(&cfg.endpoint) == REST;
+        let relay = origin(&cfg.endpoint) == settings::ROUTER;
+        // The explicit selection is always slot zero. Do not silently replace
+        // the user's model with one inferred from an auxiliary credential.
+        c.plans.push(Planner {
+            cfg: cfg.clone(),
+            native: profile.native,
+            level: if relay && cfg.model == settings::DEFAULT_MODEL {
+                "none".into()
+            } else {
+                profile.level
+            },
+        });
+        if direct && settings::GOOGLE_MODELS.contains(&cfg.model.as_str()) {
+            let backup = settings::for_endpoint(settings::ROUTER);
+            c.reserves(cfg, &backup, true);
         } else if relay
             && matches!(
                 cfg.model.as_str(),
-                "google/gemini-helium" | "google/gemini-3.5-flash-lite" | settings::DEFAULT_MODEL
+                settings::DEFAULT_MODEL
+                    | "google/gemini-helium"
+                    | "google/gemini-3.5-flash-lite"
+                    | "google/gemini-4-hydrogen"
             )
         {
-            c.decision
-                .as_ref()
-                .filter(|s| s.protocol == "google-decisions" && s.url.trim_end_matches('/') == REST)
-                .map(|s| Settings {
-                    endpoint: REST.into(),
-                    key: s.key.clone(),
-                    model: HELIUM.into(),
-                    ..cfg.clone()
-                })
-        } else {
-            None
-        };
-        if let Some(main) = google {
-            for name in [main.model.as_str(), HELIUM, LIGHT, STRONG] {
-                if c.plans.iter().any(|p| p.cfg.model == name) {
-                    continue;
-                }
-                let level = if direct && name == main.model && profile.level != "minimal" {
-                    profile.level.clone()
-                } else {
-                    "low".into()
-                };
-                c.plans.push(Planner {
-                    cfg: Settings {
-                        model: name.into(),
-                        ..main.clone()
-                    },
-                    native: true,
-                    level,
-                });
+            let mut google = settings::for_endpoint(settings::GOOGLE);
+            if google.key.is_empty() {
+                google = settings::for_endpoint(REST);
             }
-            let backup = if relay {
-                cfg.clone()
-            } else {
-                settings::for_endpoint(settings::ROUTER)
-            };
-            if !backup.key.is_empty() && backup.endpoint.trim_end_matches('/') == settings::ROUTER {
-                for name in ["google/gemini-helium", settings::DEFAULT_MODEL] {
-                    c.plans.push(Planner {
-                        cfg: Settings {
-                            model: name.into(),
-                            ..backup.clone()
-                        },
-                        native: false,
-                        level: "low".into(),
-                    });
-                }
+            if google.key.is_empty()
+                && let Some(slot) = c
+                    .decision
+                    .as_ref()
+                    .filter(|s| s.protocol == "google-decisions" && origin(&s.url) == REST)
+            {
+                google.endpoint = REST.into();
+                google.key = slot.key.clone();
             }
-        } else {
-            c.plans.push(Planner {
-                cfg: cfg.clone(),
-                native: profile.native,
-                level: profile.level,
-            });
+            c.reserves(&google, cfg, false);
         }
         Ok(c)
+    }
+
+    fn reserves(&mut self, google: &Settings, relay: &Settings, direct: bool) {
+        let mut add = |cfg: &Settings, model: &str, native: bool| {
+            if cfg.key.is_empty()
+                || origin(&cfg.endpoint) != if native { REST } else { settings::ROUTER }
+                || self
+                    .plans
+                    .iter()
+                    .any(|p| origin(&p.cfg.endpoint) == origin(&cfg.endpoint) && p.cfg.model == model)
+            {
+                return;
+            }
+            self.plans.push(Planner {
+                cfg: Settings {
+                    model: model.into(),
+                    ..cfg.clone()
+                },
+                native,
+                level: if model == settings::DEFAULT_MODEL {
+                    "none"
+                } else {
+                    "low"
+                }
+                .into(),
+            });
+        };
+        add(google, LIGHT, true);
+        add(relay, settings::DEFAULT_MODEL, false);
+        if direct {
+            add(google, STRONG, true);
+            add(google, HELIUM, true);
+        } else {
+            add(relay, "google/gemini-helium", false);
+            add(google, STRONG, true);
+        }
     }
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
@@ -177,6 +186,9 @@ impl Cascade {
             .as_ref()
             .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model))
             .cloned()
+    }
+    pub fn detailed(&self) -> bool {
+        self.escalate
     }
     pub fn pick(&self) -> Option<(usize, Planner)> {
         self.plans
@@ -247,7 +259,39 @@ fn failover_and_cancel() {
         escalate: false,
         committed: Vec::new(),
     };
-    c.commit(0, [1; 32]);
+    let google = Settings {
+        endpoint: REST.into(),
+        model: LIGHT.into(),
+        key: "local".into(),
+        ..cfg.clone()
+    };
+    let relay = Settings {
+        endpoint: settings::ROUTER.into(),
+        model: settings::DEFAULT_MODEL.into(),
+        key: "local".into(),
+        ..cfg.clone()
+    };
+    let mut trial = Cascade::new(&relay).unwrap();
+    assert_eq!(trial.plans[0].cfg.model, settings::DEFAULT_MODEL);
+    assert_eq!(trial.plans[0].level, "none");
+    // Keep the actual selection. Supply both backup credentials independently
+    // of which profiles happen to be installed on this test machine.
+    trial.plans.truncate(1);
+    trial.reserves(&google, &relay, false);
+    assert_eq!(
+        trial.plans.iter().map(|p| p.cfg.model.as_str()).collect::<Vec<_>>(),
+        [settings::DEFAULT_MODEL, LIGHT, "google/gemini-helium", STRONG]
+    );
+    let (first, second) = crate::drive::agent::edit_keys();
+    assert_eq!(trial.pick().unwrap().0, 0);
+    trial.commit(0, first);
+    assert!(trial.failed(0, "WinHTTP 12002"));
+    let (backup, model) = trial.pick().unwrap();
+    assert_eq!(model.cfg.model, LIGHT);
+    assert!(trial.replay(backup, first) && !trial.replay(backup, second));
+    record(settings::ROUTER, "", None);
+    println!("slot0=deepseek timeout_fallback=flash-lite distinct_fields=true");
+    c.commit(0, first);
     thread::scope(|scope| {
         let listener = &server;
         let stopped = &stop;
@@ -305,10 +349,10 @@ fn failover_and_cancel() {
         assert!(e.contains("429") && c.failed(0, &e));
         let (i, p) = c.pick().unwrap();
         assert_eq!(p.cfg.model, LIGHT);
-        assert!(c.replay(i, [1; 32]) && !c.replay(i, [2; 32]));
+        assert!(c.replay(i, first) && !c.replay(i, second));
         assert_eq!(call().unwrap(), b"ok");
-        c.commit(i, [2; 32]);
-        assert!(c.replay(i, [1; 32]) && c.replay(0, [2; 32]));
+        c.commit(i, second);
+        assert!(c.replay(i, first) && c.replay(0, second));
         assert_eq!(c.pick().unwrap().0, i);
         for slot in FAILURES.lock().unwrap().iter_mut().filter(|s| s.endpoint == url) {
             slot.until = Instant::now();

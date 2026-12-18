@@ -22,8 +22,37 @@ type ResultOf<T> = Result<T, String>;
 type Point = (i32, i32);
 
 struct Targets {
+    window: isize,
     nodes: Vec<LiveControl>,
     bounds: [f64; 4],
+}
+#[cfg(test)]
+pub(crate) fn edit_keys() -> ([u8; 32], [u8; 32]) {
+    let field = |x| LiveControl {
+        kind: freefall_windows::uia::control::EDIT,
+        rect: [x, 20, x + 100, 60],
+        ..Default::default()
+    };
+    let t = Targets {
+        window: 1,
+        nodes: vec![field(10), field(170)],
+        bounds: [0., 0., 400., 200.],
+    };
+    for (x, y) in [(0, 0), (500, 500), (1000, 1000)] {
+        let a = json!({"action":"click","x":x,"y":y});
+        let point = t.point(&a, false).unwrap();
+        assert_eq!(point, ((399 * x + 500) / 1000, (199 * y + 500) / 1000));
+    }
+    let key = |i| {
+        t.signature(&json!({"action":"ax","id":format!("@{i}"),"value":"Москва"}), None)
+            .unwrap()
+    };
+    assert_eq!(
+        key(1),
+        t.signature(&json!({"action":"type","value":"Москва"}), Some(&t.nodes[0]))
+            .unwrap()
+    );
+    (key(1), key(2))
 }
 impl Targets {
     fn read(
@@ -32,6 +61,7 @@ impl Targets {
         view: &panorama::View,
         guard: &scene::Guard,
         opening: bool,
+        task: &str,
     ) -> Self {
         let deadline = Instant::now() + Duration::from_millis(900);
         let mut nodes = Vec::new();
@@ -56,15 +86,29 @@ impl Targets {
                 thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
-        nodes.sort_by_key(|n| {
+        let original = crate::lab::baseline();
+        let task = task.to_lowercase();
+        let words: Vec<_> = task
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 2)
+            .take(64)
+            .collect();
+        nodes.sort_by_cached_key(|n| {
             let primary = matches!(
                 freefall_windows::uia::role(n.kind),
                 "button" | "field" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox"
             );
-            (!n.focus, !primary, n.name.trim().is_empty())
+            let score = if original || words.is_empty() {
+                0
+            } else {
+                let label = n.name.to_lowercase();
+                words.iter().filter(|w| label.contains(**w)).count()
+            };
+            (!n.focus, std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
         });
-        nodes.truncate(200);
+        // Keep all visible controls for sensitive hit tests. Only expose the ranked prefix.
         Self {
+            window: guard.window,
             nodes,
             bounds: scene.bounds,
         }
@@ -75,16 +119,21 @@ impl Targets {
             |x: i32, o: f64, s: f64| (((f64::from(x) - o) * 1000. / (s - 1.).max(1.)).round() as i64).clamp(0, 1000);
         [axis(x, l, w), axis(y, t, h)]
     }
+    fn limit(&self) -> usize {
+        if crate::lab::baseline() { 200 } else { 96 }
+    }
     fn map(&self) -> Vec<Value> {
+        let name_limit = if crate::lab::baseline() { 96 } else { 56 };
         self.nodes
             .iter()
+            .take(self.limit())
             .enumerate()
             .map(|(i, n)| {
                 let [l, t, r, b] = n.rect;
                 let [x, y] = self.coords((l, t));
                 let [x2, y2] = self.coords((r, b));
                 json!({"id":format!("@{}",i+1),"role":freefall_windows::uia::role(n.kind),
-                "name":n.name.chars().take(96).collect::<String>(),"bounds":[x,y,x2,y2]})
+                "name":n.name.chars().take(name_limit).collect::<String>(),"bounds":[x,y,x2,y2]})
             })
             .collect()
     }
@@ -93,6 +142,7 @@ impl Targets {
             .and_then(|s| s.strip_prefix('@'))
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|i| i.checked_sub(1))
+            .filter(|i| *i < self.limit())
             .and_then(|i| self.nodes.get(i))
             .ok_or_else(|| "Нет такого элемента на текущем экране".into())
     }
@@ -116,12 +166,63 @@ impl Targets {
             axis(if end { "y2" } else { "y" }, 1)?,
         ))
     }
+    // Coordinate clicks and UIA Invoke can activate the same button.
+    fn button(&self, a: &Value) -> Option<&LiveControl> {
+        let is_button = |n: &LiveControl| n.kind == freefall_windows::uia::control::BUTTON;
+        match a["action"].as_str()? {
+            "ax" if a["op"] == "activate" => self.get(&a["id"]).ok().filter(|n| is_button(n)),
+            "click" => {
+                let (x, y) = self.point(a, false).ok()?;
+                self.nodes.iter().find(|n| {
+                    let [l, t, r, b] = n.rect;
+                    is_button(n) && (l..r).contains(&x) && (t..b).contains(&y)
+                })
+            }
+            _ => None,
+        }
+    }
+    fn indicate(&self, a: &Value) {
+        let action = a["action"].as_str().unwrap_or_default();
+        let id = if action == "drag" { "from_id" } else { "id" };
+        if let Some(n) = a.get(id).and_then(|id| self.get(id).ok()) {
+            crate::overlay::target(
+                self.window,
+                &n.name,
+                n.rect,
+                a["value"].as_str().is_some_and(|v| !v.is_empty()) || a["op"] == "focus",
+            );
+            return;
+        }
+        let label = match action {
+            "type" => "Ввожу текст…",
+            "open" | "open_url" | "open_path" => "Открываю…",
+            "switch" => "Переключаю окно…",
+            "scroll" => "Прокручиваю…",
+            "move" | "drag" => "Перемещаю…",
+            _ => "Нажимаю…",
+        };
+        crate::overlay::show(self.window, label, self.point(a, false).ok().map(crate::overlay::point));
+    }
     // UIA @numbers are local to one frame. Remember the target, not its number.
-    fn signature(&self, a: &Value) -> ResultOf<[u8; 32]> {
+    fn signature(&self, a: &Value, focused: Option<&LiveControl>) -> ResultOf<[u8; 32]> {
         // A fallback can express the same edit as ax+value or a separate type.
         let value = a["value"].as_str().unwrap_or_default();
         if (a["action"] == "type" || a["action"] == "ax") && !value.is_empty() {
-            return settings::digest(value.as_bytes());
+            let field = if a["action"] == "ax" {
+                Some(self.get(&a["id"])?)
+            } else {
+                focused.or_else(|| self.nodes.iter().find(|n| n.focus))
+            };
+            let key = field.map(|n| {
+                json!([
+                    n.kind,
+                    n.id,
+                    n.name,
+                    n.runtime_id,
+                    if n.runtime_id.is_empty() { Some(n.rect) } else { None }
+                ])
+            });
+            return settings::digest(json!(["edit", self.window, key, value]).to_string().as_bytes());
         }
         let mut stable = a.clone();
         if let Some(obj) = stable.as_object_mut() {
@@ -449,6 +550,7 @@ impl Drive {
         if !g.valid() {
             return Err(STALE.into());
         }
+        targets.indicate(a);
         let value = a["value"].as_str().unwrap_or_default();
         match a["action"].as_str().unwrap_or_default() {
             "open_url" | "open_path" => {
@@ -568,6 +670,7 @@ impl Drive {
         let mut retries = 0;
         let mut turns = 0;
         let mut malformed = false;
+        let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
         'observe: loop {
             self.active()?;
@@ -604,7 +707,7 @@ impl Drive {
                     Some("open" | "open_url" | "open_path" | "switch")
                 )
             });
-            let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening);
+            let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening, task);
             self.active()?;
             if !scene.current() {
                 continue;
@@ -614,6 +717,7 @@ impl Drive {
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
             let decision = cascade.decision(task, &history, !ax.nodes.is_empty());
             let hash = settings::digest(&frame.jpeg)?;
+            let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
             let input = brain::Observation {
                 task: task.to_owned(),
                 history: history.clone(),
@@ -623,17 +727,22 @@ impl Drive {
                 } else {
                     None
                 },
-                jpeg: frame.jpeg,
+                jpeg: if crate::lab::baseline() {
+                    frame.jpeg
+                } else {
+                    panorama::scaled(&frame, if detail { 1440 } else { 1024 })?
+                },
             };
             if self.trace {
                 println!(
                     "capture_ms={} ui={} preview={} total_ms={}",
                     turn.elapsed().as_millis(),
-                    ax.nodes.len(),
+                    input.ui.len(),
                     input.preview.is_some(),
                     started.elapsed().as_millis()
                 );
             }
+            crate::overlay::show(window, "Анализирую…", None);
             emit(format!("Анализирую экран {}…", scene.display));
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
@@ -672,7 +781,7 @@ impl Drive {
                     // Re-observe instead of passing a stale image to a reserve.
                     continue;
                 }
-                Err(e) if e == brain::INVALID_ACTION && !malformed => {
+                Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) && !malformed => {
                     malformed = true;
                     if self.trace {
                         println!("invalid_plan recapture");
@@ -696,12 +805,39 @@ impl Drive {
                     continue 'observe;
                 }
                 ax.check(a)?;
-                if cascade.replay(slot, ax.signature(a)?) {
-                    return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
-                }
             }
+            // An asynchronous Invoke can return before the compositor presents
+            // the result. Re-observe once before permitting an intentional second
+            // press in another batch. Never inject that speculative repeat.
+            if let Some((owner, button)) = last_button.as_ref()
+                && *owner == window
+                && steps.first().and_then(|a| ax.button(a)).is_some_and(|n| n.same(button))
+                && let Some(last) = history.last_mut()
+                && last.get("effect").is_none()
+            {
+                last["effect"] =
+                    json!("Button already pressed. Inspect the new screen. Do not repeat unless requested.");
+                if self.trace {
+                    println!("button_recheck");
+                }
+                continue 'observe;
+            }
+            let mut field = None;
             for mut a in steps {
                 self.active()?;
+                // An ax focus or click earlier in this batch can change the
+                // destination of a subsequent type without changing the window.
+                if a["action"] == "type" && field.is_none() {
+                    let now = self.nav.observer().read(180)?;
+                    if !guard.valid() || !now.valid() || now.window != window {
+                        return Err(STALE.into());
+                    }
+                    field = now.nodes.into_iter().find(|n| n.focus);
+                }
+                let fingerprint = ax.signature(&a, field.as_ref())?;
+                if cascade.replay(slot, fingerprint) {
+                    return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
+                }
                 if !scene.current() {
                     continue 'observe;
                 }
@@ -756,7 +892,13 @@ impl Drive {
                 }
                 retries = 0;
                 if kind != "wait" {
-                    cascade.commit(slot, ax.signature(&a)?);
+                    cascade.commit(slot, fingerprint);
+                    last_button = ax.button(&a).map(|n| (window, n.clone()));
+                    field = if kind == "ax" && a["op"] == "focus" {
+                        Some(ax.get(&a["id"])?.clone())
+                    } else {
+                        None
+                    };
                 }
                 if v.len() > 512 {
                     a["value"] = json!(v.chars().take(128).collect::<String>());
@@ -777,6 +919,12 @@ impl Drive {
                 }
                 if !scene.current() {
                     continue 'observe;
+                }
+            }
+            if last_button.is_some() {
+                // Synchronize the next WGC read with presentation, without a fixed sleep.
+                unsafe {
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                 }
             }
         }

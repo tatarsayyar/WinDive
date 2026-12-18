@@ -121,12 +121,25 @@ fn self_test() -> Result<(), String> {
 fn packaged_self_test() {
     let _com = Apartment::new().unwrap();
     self_test().unwrap();
+    for (task, key) in [
+        ("Громче", "volumeup"),
+        ("Поиск на странице", "ctrl+f"),
+        ("Прокрути вниз", "-5"),
+        ("Открой сайт example.org/Help", "https://example.org/Help"),
+    ] {
+        assert_eq!(drive::local(task).unwrap()[0]["value"], key);
+    }
+    assert!(drive::local("Открой сайт example.org и закрой вкладку").is_none());
 }
 
 // A/B diagnostics pin one planner for this process only. No profile writes,
 // credentials in arguments, or automatic failover masking an unsuccessful run.
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn baseline() -> bool {
+    MEASURE.get().is_some() && std::env::var_os("WINDIVE_MEASURE_ORIGINAL").is_some_and(|v| v == "1")
+}
 
 fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     let task = task.to_str().filter(|t| !t.trim().is_empty()).ok_or("Нужна команда")?;
@@ -194,6 +207,67 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     result
 }
 
+fn overlay_check() -> Result<(), String> {
+    use crate::{overlay, panorama::Scene};
+    use windows::{
+        Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Dwm::DwmFlush,
+            UI::WindowsAndMessaging::*,
+        },
+        core::w,
+    };
+    let title = std::env::var("WINDIVE_BOUND_WINDOW").map_err(|_| "Нет окна проверки")?;
+    let mut cap = freefall_windows::win::capture::WinCapture::new(None)?;
+    // SAFETY: use only an explicitly bound foreground window. No pixels leave the process.
+    unsafe {
+        let front = GetForegroundWindow();
+        if title.is_empty() || !drive::agent::title_matches(front, &title) {
+            return Err("Окно проверки сменилось".into());
+        }
+        let (scene, before) = Scene::capture(&mut cap, 0)?;
+        if scene.window != front {
+            return Err("Окно проверки сменилось".into());
+        }
+        let mut r = RECT::default();
+        GetWindowRect(front, &mut r).map_err(|_| "Нет границ окна")?;
+        let x = (r.left + r.right) / 2;
+        let y = (r.top + r.bottom) / 2;
+        let point = POINT { x, y: r.top + 25 };
+        let under = WindowFromPoint(point);
+        overlay::show(front.0 as isize, "Проверка…", Some([x - 100, y - 60, x + 100, y + 60]));
+        let start = Instant::now();
+        let h = loop {
+            if let Ok(h) = FindWindowW(w!("WinDive.ActionOverlay"), None)
+                && freefall_windows::win::probe::pid_of(h) == std::process::id()
+                && IsWindowVisible(h).as_bool()
+            {
+                break h;
+            }
+            if start.elapsed().as_secs() >= 2 {
+                return Err("Оверлей отключён".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        };
+        let _ = DwmFlush();
+        let _ = DwmFlush();
+        let (_, during) = Scene::capture(&mut cap, 0)?;
+        let wda = overlay::excluded(h);
+        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let styles = GetWindowLongW(h, GWL_EXSTYLE) as u32 & flags.0 == flags.0;
+        let focus = GetForegroundWindow() == front;
+        let through = WindowFromPoint(point) == under && under != h;
+        let visible = IsWindowVisible(h).as_bool();
+        let equal = before.jpeg == during.jpeg;
+        overlay::hide();
+        println!("wda={wda} styles={styles} focus={focus} clickthrough={through} visible={visible} jpeg_equal={equal}");
+        if !(wda && styles && focus && through && visible && equal) {
+            return Err("Проверка слоя не подтверждена".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
@@ -204,6 +278,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--check-voice"), [owner]) => check_voice(owner)?,
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
         (Some("--tray-status"), []) => println!("{}", super::ui::tray_status()),
+        (Some("--overlay-check"), []) => overlay_check()?,
         (Some("--self-test"), []) => self_test()?,
         (Some("--full-test"), clips) if clips.is_empty() || clips.len() == 3 => {
             let now = Instant::now();

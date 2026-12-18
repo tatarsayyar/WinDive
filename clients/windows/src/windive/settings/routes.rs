@@ -3,11 +3,11 @@ use super::*;
 pub const WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const REST: &str = "https://generativelanguage.googleapis.com";
 pub const PRESETS: &[&str] = &[
-    "gemini-helium",
+    super::DEFAULT_MODEL,
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-3.8-flash",
-    "deepseek/deepseek-v4.1-flash-1214",
     "openai/gpt-6.1-terra",
     "glm-5.3-flash-free",
 ];

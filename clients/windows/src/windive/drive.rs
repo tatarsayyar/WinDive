@@ -440,6 +440,70 @@ pub fn note_request(raw: &str) -> Option<String> {
     }
     None
 }
+// Accept a complete, literal web address. Never invent a domain from speech,
+// run a shell protocol or treat an ambiguous sentence as navigation.
+fn web_address(raw: &str) -> Option<String> {
+    let lower = raw.to_lowercase();
+    let url = [
+        "открой адрес ",
+        "открой сайт ",
+        "перейди по адресу ",
+        "открой ",
+        "перейди на ",
+    ]
+    .iter()
+    .find_map(|p| lower.starts_with(p).then(|| raw.get(p.len()..)).flatten())
+    .unwrap_or(raw);
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else if url.len() < raw.len() {
+        ("https", url)
+    } else {
+        return None;
+    };
+    let host = rest.split(['/', '?', '#']).next()?;
+    let domain = if let Some((name, port)) = host.split_once(':') {
+        if !port.parse::<u16>().is_ok_and(|n| n > 0) {
+            return None;
+        }
+        name
+    } else {
+        host
+    };
+    if scheme == "https"
+        && !url.starts_with("https://")
+        && !lower.starts_with("открой сайт ")
+        && !lower.starts_with("открой адрес ")
+        && !lower.starts_with("перейди по адресу ")
+        && !matches!(
+            domain.rsplit('.').next(),
+            Some("ru" | "рф" | "com" | "net" | "org" | "io" | "dev" | "edu" | "gov")
+        )
+    {
+        return None;
+    }
+    if !domain.contains('.')
+        || domain.split('.').any(|part| {
+            part.is_empty()
+                || part.starts_with('-')
+                || part.ends_with('-')
+                || !part.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        || !domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|s| s.chars().count() >= 2 && (s.chars().all(char::is_alphabetic) || s.starts_with("xn--")))
+        || domain.to_lowercase().ends_with(".exe")
+        || url.contains(['\\', '"', '<', '>'])
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}"))
+}
+
 pub fn local(task: &str) -> Option<Vec<Value>> {
     let raw = task.trim();
     let lower = raw.to_lowercase();
@@ -451,7 +515,13 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "выдели всё" | "выдели все" | "выделить всё" | "выделить все" => {
             "ctrl+a"
         }
-        "скопируй" | "копировать" => "ctrl+c",
+        "скопируй" | "копировать" | "скопируй выделенное" => "ctrl+c",
+        "громче" | "сделай громче" | "увеличь громкость" => "volumeup",
+        "тише" | "сделай тише" | "уменьши громкость" => "volumedown",
+        "переключи звук" => "mute",
+        "открой параметры windows" | "открой параметры виндовс" | "открой настройки windows" => {
+            "win+i"
+        }
         "вставь" | "вставить" => "ctrl+v",
         "сохрани" | "сохранить" => "ctrl+s",
         "отмени действие" | "отмени последнее действие" => "ctrl+z",
@@ -483,7 +553,9 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         }
         "сверни окно" => "win+down",
         "разверни окно" => "win+up",
-        "найти" => "ctrl+f",
+        "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => {
+            "ctrl+f"
+        }
         "перейди в адресную строку" | "адресная строка" => "ctrl+l",
         _ => "",
     };
@@ -493,7 +565,15 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     if let Some(n) = number(s) {
         return Some(vec![action("type", &n.to_string())]);
     }
-    if s == "прокрути вниз" || s == "прокрути вверх" {
+    if matches!(
+        s,
+        "прокрути вниз"
+            | "прокрути вверх"
+            | "пролистай вниз"
+            | "пролистай вверх"
+            | "скролл вверх"
+            | "скролл вниз"
+    ) {
         return Some(vec![action("scroll", if s.ends_with("вниз") { "-5" } else { "5" })]);
     }
     for prefix in [
@@ -526,6 +606,9 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
                 return Some(vec![action("type", text)]);
             }
         }
+    }
+    if let Some(url) = web_address(raw) {
+        return Some(vec![action("open_url", &url)]);
     }
     if s.contains(" и ") || s.contains(" затем ") || s.contains(" потом ") {
         return None;
@@ -897,6 +980,9 @@ impl Drive {
         {
             return Ok(());
         }
+        if !self.remote && a["action"] == "open_url" {
+            return agent::start_url(a["value"].as_str().ok_or("Неверный адрес")?);
+        }
         let text = a["value"].as_str().filter(|_| a["action"] == "type");
         let witness = text.map(super::duplex::TextWitness::begin).transpose()?;
         if witness.as_ref().is_some_and(|w| !w.valid()) {
@@ -957,6 +1043,16 @@ impl Drive {
         self.execute(&action("type", text), [0.; 4])
     }
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        let result = self.execute_inner(cfg, task, emit);
+        if result.is_ok() && self.physical == freefall_windows::win::monitor::user_input_count() {
+            crate::overlay::finish(crate::scene::window(), start);
+        } else {
+            crate::overlay::hide();
+        }
+        result
+    }
+    fn execute_inner(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         self.physical = freefall_windows::win::monitor::user_input_count();
         self.check(false)?;
         self.remote = false;
@@ -1068,7 +1164,7 @@ impl Drive {
             if let Some(ref list) = steps {
                 if !list
                     .iter()
-                    .all(|a| matches!(a["action"].as_str(), Some("open" | "switch")))
+                    .all(|a| matches!(a["action"].as_str(), Some("open" | "switch" | "open_url")))
                 {
                     return Err("Выберите окно приложения и повторите команду.".into());
                 }

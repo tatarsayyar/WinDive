@@ -141,9 +141,9 @@ const OPENAI: &str = "https://api.openai.com/v1";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const GOOGLE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const GOOGLE_MODELS: [&str; 4] = [
-    "gemini-helium",
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-3.8-flash",
 ];
 pub const DECISION: &str = "gemini-decision-2";

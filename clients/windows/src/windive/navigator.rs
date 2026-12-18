@@ -587,6 +587,7 @@ impl Navigator {
             .into());
         }
         // Never act on new coordinates of an element selected earlier by number.
+        crate::overlay::target(g.window, &selected.name, selected.rect, focus);
         let handled = match self.observer().act(selected.clone(), focus, g.clone()) {
             Err(err) if err == "Проверьте состояние после задержки" => {
                 if !g.valid() || !before.valid() {
