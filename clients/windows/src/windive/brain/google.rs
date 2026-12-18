@@ -6,7 +6,15 @@ use std::sync::atomic::AtomicBool;
 
 pub(super) fn fast(model: &str) -> bool {
     let name = model.strip_prefix("google/").unwrap_or(model);
-    name == "gemini-helium" || name.starts_with("gemini-4")
+    matches!(name, "gemini-helium" | "gemini-3.5-flash-lite")
+}
+
+pub(super) fn thinking<'a>(model: &str, level: &'a str) -> &'a str {
+    if level == "minimal" && !fast(model) {
+        "low"
+    } else {
+        level
+    }
 }
 
 fn post(
@@ -49,7 +57,7 @@ pub(super) fn generate(
     let mut body = json!({
         "systemInstruction":{"parts":[{"text":instruction}]},
         "contents":[{"role":"user","parts":[{"text":prompt},{"inlineData":{"mimeType":"image/jpeg","data":BASE64.encode(jpeg)}}]}],
-        "generationConfig":{"thinkingConfig":{"thinkingLevel":level}}
+        "generationConfig":{"maxOutputTokens":1024,"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
     });
     if instruction == super::RULES {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
@@ -84,6 +92,62 @@ pub(super) struct Decision {
     pub checked: Option<bool>,
     pub blocked: bool,
     pub action: Option<Value>,
+}
+
+// Reserve Decision for a short activation, its confirmation, or a danger check.
+// A general plan already sees the current screenshot and the complete history.
+pub(super) fn shortcut(task: &str, history: &[Value], has_controls: bool) -> bool {
+    if let Some(last) = history.last() {
+        return last["single"] == true;
+    }
+    let lower = task.trim().to_lowercase();
+    let text = lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']);
+    if crate::drive::sensitive(text)
+        || ["удали", "отправь", "оплати", "переведи", "купи", "разреши", "пароль"]
+            .iter()
+            .any(|w| text.split_whitespace().any(|t| t == *w))
+    {
+        return true;
+    }
+    has_controls
+        && text.split_whitespace().count() <= 9
+        && !text.contains(['?', ',', ';', '\n'])
+        && ![" и ", " затем ", " потом ", " после "]
+            .iter()
+            .any(|w| text.contains(w))
+        && matches!(
+            text.split_whitespace().next(),
+            Some("нажми" | "выбери" | "кликни" | "отметь" | "покажи" | "click" | "select")
+        )
+}
+
+fn rank(task: &str, a: &Value) -> (std::cmp::Reverse<usize>, bool, bool) {
+    let name = a["name"].as_str().unwrap_or("").trim().to_lowercase();
+    let words = |c: char| !c.is_alphanumeric();
+    let score = name
+        .split(words)
+        .filter(|w| !w.is_empty())
+        .map(|word| {
+            task.split(words)
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    if w == word {
+                        4
+                    } else if w.chars().count() >= 4 && word.starts_with(w) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .sum();
+    let primary = matches!(
+        a["role"].as_str(),
+        Some("field" | "button" | "link" | "tab" | "menuitem")
+    );
+    (std::cmp::Reverse(score), !primary, name.is_empty())
 }
 
 // A multiple choice question is only a shortcut for one clear, reversible activation.
@@ -123,18 +187,8 @@ pub(super) fn decide(slot: &Slot, v: &Observation, preview: &[u8], stop: &Atomic
     if last.is_none() && !v.ui.is_empty() {
         let mut options = json!({"other":"Unclear, no match, risky, needs multiple steps, typing or an answer."});
         let task = v.task.to_lowercase();
-        let mut candidates: Vec<_> =
-            v.ui.iter()
-                .filter(|a| a["name"] != "" && a["role"] != "field")
-                .collect();
-        candidates.sort_by_key(|a| {
-            let label = a["name"].as_str().unwrap_or("").to_lowercase();
-            std::cmp::Reverse(
-                task.split_whitespace()
-                    .filter(|w| w.len() > 2 && label.contains(w))
-                    .count(),
-            )
-        });
+        let mut candidates: Vec<_> = v.ui.iter().collect();
+        candidates.sort_by_cached_key(|a| rank(&task, a));
         for a in candidates.into_iter().take(30) {
             let id = a["id"].as_str().ok_or(BAD_REPLY)?;
             options[format!("ref{}", &id[1..])] = json!(format!("{id} {} {}", a["role"], a["name"]));
@@ -167,6 +221,7 @@ pub(super) fn decide(slot: &Slot, v: &Observation, preview: &[u8], stop: &Atomic
         && answers["single"]["noul"].as_f64().is_some_and(|n| n >= 0.95)
         && answers["target"]["confidence"].as_f64().is_some_and(|n| n >= 0.92)
         && let Some(n) = answers["target"]["choice"].as_str().and_then(|s| s.strip_prefix("ref"))
+        && questions["target"]["criteria"].get(format!("ref{n}")).is_some()
         && let Some(a) = v.ui.iter().find(|a| a["id"] == format!("@{n}"))
     {
         Some(json!({"action":"ax","op":"activate","id":a["id"]}))

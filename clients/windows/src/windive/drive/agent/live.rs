@@ -73,7 +73,7 @@ impl Session {
         }
         let t = Instant::now();
         while !stop.load(SeqCst) && t.elapsed() < Duration::from_secs(12) {
-            match socket.rx.recv_timeout(Duration::from_millis(50)) {
+            match socket.recv(Duration::from_millis(50)) {
                 Ok(reply) => {
                     let reply = reply?;
                     provider_error(&reply)?;
@@ -132,7 +132,7 @@ impl Session {
     }
     fn image(&self, bytes: &[u8]) -> ResultOf<()> {
         let data = BASE64.encode(bytes);
-        self.send(if self.google{json!({"realtimeInput":{"video":{"data":data,"mimeType":"image/jpeg"}}})}
+        self.socket.image(if self.google{json!({"realtimeInput":{"video":{"data":data,"mimeType":"image/jpeg"}}})}
             else{json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":format!("data:image/jpeg;base64,{data}")}]}})})
     }
     fn text(&self, task: &str) -> ResultOf<()> {
@@ -198,7 +198,6 @@ impl Snapshot {
             return Ok(None);
         }
         let window = scene.window.0 as isize;
-        let targets = Targets::read(&mut d.nav, &scene, &view);
         let guard = scene::Guard {
             window,
             view: Some(view),
@@ -207,11 +206,13 @@ impl Snapshot {
             generation: d.generation.clone(),
             epoch: d.epoch,
         };
+        let targets = Targets::read(&mut d.nav, &scene, &view, &guard, false);
+        let jpeg = panorama::preview(&frame)?;
         d.active()?;
         if !guard.valid() || !scene.current() {
             return Err(STALE.into());
         }
-        live.image(&panorama::preview(&frame)?)?;
+        live.image(&jpeg)?;
         let revision = old.map_or(1, |s| {
             s.revision + u32::from(s.hash != hash || !s.scene.current() || s.targets.nodes != targets.nodes)
         });
@@ -227,7 +228,15 @@ impl Snapshot {
     fn context(&self) -> Value {
         json!({"revision":self.revision,"UIA":self.targets.map()})
     }
-    fn apply(&mut self, d: &mut Drive, cap: &mut WinCapture, args: &Value, progress: &mut Progress) -> ResultOf<usize> {
+    fn apply(
+        &mut self,
+        d: &mut Drive,
+        cap: &mut WinCapture,
+        args: &Value,
+        progress: &mut Progress,
+        turn: &AtomicU64,
+        expected: u64,
+    ) -> ResultOf<usize> {
         if args["revision"] != self.revision || !self.guard.valid() {
             return Err(STALE.into());
         }
@@ -245,6 +254,9 @@ impl Snapshot {
             }
             validate(&mut self.scene, cap, &self.targets, &a)?;
             let t = Instant::now();
+            if turn.load(SeqCst) != expected {
+                return Err(STALE.into());
+            }
             d.apply(&a, &self.targets, &self.guard)?;
             count += 1;
             if d.trace {
@@ -255,23 +267,28 @@ impl Snapshot {
     }
 }
 
-fn loop_io(
+enum Event {
+    Text(String),
+    Call(u64, Value),
+}
+
+// COM capture, UIA and input stay on the desktop thread. No window or
+// apartment-bound object crosses into the duplex audio thread.
+fn desktop(
     d: &mut Drive,
     live: &Session,
     task: Option<&str>,
-    rx: &mpsc::Receiver<voice::LiveAudio>,
-    epoch: &AtomicU64,
+    events: mpsc::Receiver<Event>,
+    turn: &AtomicU64,
     emit: &mut impl FnMut(String),
 ) -> ResultOf<()> {
     let mut cap = WinCapture::new(None)?;
-    let mut out = feedback::Stream::default();
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
     let mut last = Instant::now();
     let mut progress = Progress::default();
     let start = Instant::now();
     let mut allow = None;
     let mut called = false;
-    let mut transcript = String::new();
     if let Some(task) = task {
         live.text(task)?;
     }
@@ -280,87 +297,22 @@ fn loop_io(
         if task.is_some() && start.elapsed() > Duration::from_secs(65) {
             return Err("Live WS · время проверки вышло.".into());
         }
-        out.pump()?;
-        if task.is_none() {
-            for _ in 0..12 {
-                match rx.try_recv() {
-                    Ok((generation, Some((time, samples))))
-                        if generation == epoch.load(SeqCst) && time.elapsed() < Duration::from_millis(500) =>
-                    {
-                        live.pcm(&samples)?
-                    }
-                    Ok((_, None)) => {
-                        allow = None;
-                        out.clear();
-                        emit("Микрофон занят. Поток приостановлен.".into());
-                    }
-                    Ok(_) => (),
-                    Err(mpsc::TryRecvError::Disconnected) => return Err("Остановлен микрофон Live".into()),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-        }
         if last.elapsed() >= Duration::from_millis(900) {
             if let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), false)? {
                 snapshot = new;
             }
             last = Instant::now();
         }
-        let msg = match live.socket.rx.recv_timeout(Duration::from_millis(6)) {
-            Ok(item) => item?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Err("Live WS разорван".into()),
+        let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
+            Ok(Event::Text(text)) => {
+                emit(text);
+                continue;
+            }
+            Ok(Event::Call(stamp, msg)) if stamp == turn.load(SeqCst) => (stamp, msg),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Ok(()),
         };
-        provider_error(&msg)?;
-        let content = &msg["serverContent"];
         let kind = msg["type"].as_str().unwrap_or("");
-        if content["interrupted"] == true
-            || kind == "input_audio_buffer.speech_started"
-            || msg.get("toolCallCancellation").is_some()
-        {
-            out.clear();
-            allow = None;
-            transcript.clear();
-            continue;
-        }
-        if let Some(text) = content["inputTranscription"]["text"].as_str() {
-            let control = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-            if matches!(
-                control.as_str(),
-                "стоп" | "отмена" | "остановись" | "компьютер, остановись" | "компьютер остановись"
-            ) {
-                return Ok(());
-            }
-        }
-        if let Some(text) = content["outputTranscription"]["text"].as_str().or_else(|| {
-            if matches!(
-                kind,
-                "response.output_audio_transcript.delta"
-                    | "response.audio_transcript.delta"
-                    | "response.output_text.delta"
-            ) {
-                msg["delta"].as_str()
-            } else {
-                None
-            }
-        }) {
-            if transcript.len() < 65536 {
-                transcript.push_str(text);
-            }
-        }
-        if task.is_none() {
-            let mut pcm = |b64: &str| out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?);
-            if matches!(kind, "response.output_audio.delta" | "response.audio.delta")
-                && let Some(b64) = msg["delta"].as_str()
-            {
-                pcm(b64)?;
-            }
-            for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
-                if let Some(b64) = part["inlineData"]["data"].as_str() {
-                    pcm(b64)?;
-                }
-            }
-        }
         let calls = if kind == "response.function_call_arguments.done" {
             vec![&msg]
         } else {
@@ -401,15 +353,15 @@ fn loop_io(
                     if let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), true)? {
                         snapshot = new;
                     }
-                    allow = Some(snapshot.revision);
+                    allow = Some((snapshot.revision, stamp));
                     live.reply(id, name, snapshot.context())?;
                 }
                 "act" => {
-                    if allow.take() != Some(snapshot.revision) {
+                    if stamp != turn.load(SeqCst) || allow.take() != Some((snapshot.revision, stamp)) {
                         live.reply(id, name, json!({"error":"Call observe_ui first. Stale revision."}))?;
                         continue;
                     }
-                    let done = match snapshot.apply(d, &mut cap, &args, &mut progress) {
+                    let done = match snapshot.apply(d, &mut cap, &args, &mut progress, turn, stamp) {
                         Err(e) if e == STALE => {
                             d.active()?;
                             live.reply(
@@ -432,10 +384,125 @@ fn loop_io(
                 _ => return Err("Неизвестный инструмент Live".into()),
             }
         }
+    }
+}
+
+fn loop_io(
+    live: &Session,
+    task: Option<&str>,
+    rx: mpsc::Receiver<voice::LiveAudio>,
+    epoch: &AtomicU64,
+    turn: &AtomicU64,
+    quit: &AtomicBool,
+    events: mpsc::SyncSender<Event>,
+) -> ResultOf<()> {
+    let _com = crate::Apartment::new()?;
+    let mut out = feedback::Stream::default();
+    let mut transcript = String::new();
+    let send = |event| {
+        events
+            .try_send(event)
+            .map_err(|_| "Live WS · очередь команд недоступна.")
+    };
+    while !quit.load(SeqCst) {
+        out.pump()?;
+        if task.is_none() {
+            for _ in 0..12 {
+                match rx.try_recv() {
+                    Ok((generation, Some((time, samples))))
+                        if generation == epoch.load(SeqCst) && time.elapsed() < Duration::from_millis(500) =>
+                    {
+                        live.pcm(&samples)?
+                    }
+                    Ok((_, None)) => {
+                        turn.fetch_add(1, SeqCst);
+                        out.clear();
+                        send(Event::Text("Микрофон занят. Поток приостановлен.".into()))?;
+                    }
+                    Ok(_) if crate::lab::LIVE_WAV.get().is_some() => return Err("Потерян кадр Live".into()),
+                    Ok(_) => (),
+                    Err(mpsc::TryRecvError::Disconnected) => return Err("Остановлен микрофон Live".into()),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        let msg = match live.socket.recv(Duration::from_millis(6)) {
+            Ok(item) => item?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err("Live WS разорван".into()),
+        };
+        provider_error(&msg)?;
+        let content = &msg["serverContent"];
+        let kind = msg["type"].as_str().unwrap_or("");
+        let interrupted = content["interrupted"] == true
+            || kind == "input_audio_buffer.speech_started"
+            || msg.get("toolCallCancellation").is_some();
+        if interrupted {
+            if crate::lab::LIVE_WAV.get().is_some() {
+                println!("live interrupted");
+            }
+            out.clear();
+            turn.fetch_add(1, SeqCst);
+            transcript.clear();
+        }
+        if let Some(text) = content["inputTranscription"]["text"].as_str().or_else(|| {
+            (kind == "conversation.item.input_audio_transcription.completed")
+                .then(|| msg["transcript"].as_str())
+                .flatten()
+        }) {
+            let control = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+            if matches!(
+                control.as_str(),
+                "стоп" | "отмена" | "остановись" | "компьютер, остановись" | "компьютер остановись"
+            ) {
+                turn.fetch_add(1, SeqCst);
+                if crate::lab::LIVE_WAV.get().is_some() {
+                    println!("live voice_stop");
+                }
+                out.clear();
+                return Ok(());
+            }
+        }
+        if interrupted {
+            continue;
+        }
+        if let Some(text) = content["outputTranscription"]["text"].as_str().or_else(|| {
+            if matches!(
+                kind,
+                "response.output_audio_transcript.delta"
+                    | "response.audio_transcript.delta"
+                    | "response.output_text.delta"
+            ) {
+                msg["delta"].as_str()
+            } else {
+                None
+            }
+        }) {
+            if transcript.len() < 65536 {
+                transcript.push_str(text);
+            }
+        }
+        if task.is_none() {
+            let mut pcm = |b64: &str| out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?);
+            if matches!(kind, "response.output_audio.delta" | "response.audio.delta")
+                && let Some(b64) = msg["delta"].as_str()
+            {
+                pcm(b64)?;
+            }
+            for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                if let Some(b64) = part["inlineData"]["data"].as_str() {
+                    pcm(b64)?;
+                }
+            }
+        }
         if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
-            emit(format!("Ответ · {}", std::mem::take(&mut transcript)));
+            send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
+        }
+        if kind == "response.function_call_arguments.done" || msg.get("toolCall").is_some() {
+            send(Event::Call(turn.load(SeqCst), msg))?;
         }
     }
+    Ok(())
 }
 
 impl Drive {
@@ -456,6 +523,8 @@ impl Drive {
             let epoch = AtomicU64::new(0);
             let quit = AtomicBool::new(false);
             let stop = self.stop.clone();
+            let turn = AtomicU64::new(0);
+            let (events, commands) = mpsc::sync_channel(16);
             thread::scope(|scope| {
                 let mic = if task.is_none() {
                     Some(scope.spawn(|| voice::live_audio(&stop, &quit, &epoch, tx)))
@@ -469,8 +538,14 @@ impl Drive {
                     }
                 }
                 let finish = Finish(&quit);
-                let result = loop_io(self, &live, task, &rx, &epoch, emit);
+                let audio = scope.spawn(|| {
+                    let result = loop_io(&live, task, rx, &epoch, &turn, &quit, events);
+                    turn.fetch_add(1, SeqCst);
+                    result
+                });
+                let result = desktop(self, &live, task, commands, &turn, emit);
                 drop(finish);
+                audio.join().map_err(|_| "Сбой аудиопотока Live")??;
                 if let Some(mic) = mic {
                     mic.join().map_err(|_| "Сбой микрофона Live")??;
                 }

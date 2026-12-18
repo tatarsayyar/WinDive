@@ -1,0 +1,320 @@
+//! Fail over only between explicitly configured Google and RouterAI credentials.
+use super::{
+    BAD_REPLY, INVALID_ACTION, Routes, Slot,
+    settings::{self, Provider, Settings, routes::REST},
+};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const HELIUM: &str = "gemini-helium";
+const LIGHT: &str = "gemini-3.5-flash-lite";
+const STRONG: &str = "gemini-4-hydrogen";
+const COOLDOWN: Duration = Duration::from_secs(90);
+
+struct Failure {
+    endpoint: String,
+    model: String,
+    until: Instant,
+    open: bool,
+}
+static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+
+fn origin(endpoint: &str) -> &str {
+    match endpoint.trim_end_matches('/') {
+        settings::GOOGLE => REST,
+        other => other,
+    }
+}
+fn available(endpoint: &str, model: &str) -> bool {
+    let endpoint = origin(endpoint);
+    let now = Instant::now();
+    let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|s| s.until > now);
+    !slots
+        .iter()
+        .any(|s| s.open && s.endpoint == endpoint && (s.model.is_empty() || s.model == model))
+}
+
+fn network(e: &str) -> bool {
+    e.contains("WinHTTP") || e.starts_with("Истекло время") || e.contains("HTTP 408")
+}
+pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
+    let endpoint = origin(endpoint);
+    let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let whole = error
+        .is_some_and(|e| network(e) || e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("HTTP 429 key"));
+    let repeated = slots
+        .iter()
+        .any(|s| s.endpoint == endpoint && s.model == model && s.until > now);
+    slots.retain(|s| s.until > now && !(s.endpoint == endpoint && (s.model == model || whole)));
+    if let Some(e) = error {
+        slots.push(Failure {
+            endpoint: endpoint.into(),
+            model: if whole { String::new() } else { model.into() },
+            until: now + COOLDOWN,
+            open: whole || repeated || e.contains("HTTP 429") || e.contains("HTTP 5"),
+        });
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Planner {
+    pub cfg: Settings,
+    pub native: bool,
+    pub level: String,
+}
+pub(crate) struct Cascade {
+    plans: Vec<Planner>,
+    decision: Option<Slot>,
+    attempted: Vec<usize>,
+    escalate: bool,
+    committed: Vec<(usize, [u8; 32])>,
+}
+impl Cascade {
+    pub fn new(cfg: &Settings) -> Result<Self, String> {
+        let mut c = Self {
+            plans: Vec::new(),
+            decision: super::router(cfg),
+            attempted: Vec::new(),
+            escalate: false,
+            committed: Vec::new(),
+        };
+        if let Some(level) = crate::lab::MEASURE.get() {
+            c.decision = None;
+            c.plans.push(Planner {
+                cfg: cfg.clone(),
+                native: cfg.endpoint == settings::GOOGLE,
+                level: level.clone(),
+            });
+            return Ok(c);
+        }
+        if cfg.provider != Provider::Api {
+            c.plans.push(Planner {
+                cfg: cfg.clone(),
+                native: false,
+                level: String::new(),
+            });
+            return Ok(c);
+        }
+        let profile = Routes::load(cfg)?;
+        let endpoint = cfg.endpoint.trim_end_matches('/');
+        let direct = matches!(endpoint, settings::GOOGLE | REST);
+        let relay = endpoint == settings::ROUTER;
+        // A Google decisions profile may supply its key only to the same Google origin.
+        let google = if direct && matches!(cfg.model.as_str(), HELIUM | LIGHT | STRONG | "gemini-3.8-flash") {
+            Some(cfg.clone())
+        } else if relay
+            && matches!(
+                cfg.model.as_str(),
+                "google/gemini-helium" | "google/gemini-3.5-flash-lite" | settings::DEFAULT_MODEL
+            )
+        {
+            c.decision
+                .as_ref()
+                .filter(|s| s.protocol == "google-decisions" && s.url.trim_end_matches('/') == REST)
+                .map(|s| Settings {
+                    endpoint: REST.into(),
+                    key: s.key.clone(),
+                    model: HELIUM.into(),
+                    ..cfg.clone()
+                })
+        } else {
+            None
+        };
+        if let Some(main) = google {
+            for name in [main.model.as_str(), HELIUM, LIGHT, STRONG] {
+                if c.plans.iter().any(|p| p.cfg.model == name) {
+                    continue;
+                }
+                let level = if direct && name == main.model && profile.level != "minimal" {
+                    profile.level.clone()
+                } else {
+                    "low".into()
+                };
+                c.plans.push(Planner {
+                    cfg: Settings {
+                        model: name.into(),
+                        ..main.clone()
+                    },
+                    native: true,
+                    level,
+                });
+            }
+            let backup = if relay {
+                cfg.clone()
+            } else {
+                settings::for_endpoint(settings::ROUTER)
+            };
+            if !backup.key.is_empty() && backup.endpoint.trim_end_matches('/') == settings::ROUTER {
+                for name in ["google/gemini-helium", settings::DEFAULT_MODEL] {
+                    c.plans.push(Planner {
+                        cfg: Settings {
+                            model: name.into(),
+                            ..backup.clone()
+                        },
+                        native: false,
+                        level: "low".into(),
+                    });
+                }
+            }
+        } else {
+            c.plans.push(Planner {
+                cfg: cfg.clone(),
+                native: profile.native,
+                level: profile.level,
+            });
+        }
+        Ok(c)
+    }
+
+    pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
+        if !super::google::shortcut(task, history, has_controls) {
+            return None;
+        }
+        self.decision
+            .as_ref()
+            .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model))
+            .cloned()
+    }
+    pub fn pick(&self) -> Option<(usize, Planner)> {
+        self.plans
+            .iter()
+            .enumerate()
+            .find(|(i, p)| {
+                !self.attempted.contains(i)
+                    && (*i == 0 || p.cfg.model != STRONG || self.escalate)
+                    && available(&p.cfg.endpoint, &p.cfg.model)
+            })
+            .map(|(i, p)| (i, p.clone()))
+    }
+    pub fn failed(&mut self, i: usize, e: &str) -> bool {
+        let p = &self.plans[i].cfg;
+        if p.provider != Provider::Api
+            || !(network(e) || e.contains("HTTP ") || matches!(e, BAD_REPLY | INVALID_ACTION))
+        {
+            return false;
+        }
+        record(&p.endpoint, &p.model, Some(e));
+        self.attempted.push(i);
+        self.escalate |= matches!(e, BAD_REPLY | INVALID_ACTION);
+        self.pick().is_some()
+    }
+    pub fn replay(&self, i: usize, key: [u8; 32]) -> bool {
+        self.committed.iter().any(|(slot, step)| *slot != i && *step == key)
+    }
+    pub fn commit(&mut self, i: usize, key: [u8; 32]) {
+        self.committed.push((i, key));
+        self.accepted(i);
+    }
+    pub fn accepted(&mut self, i: usize) {
+        let p = &self.plans[i].cfg;
+        record(&p.endpoint, &p.model, None);
+        self.attempted.clear();
+        self.escalate = false;
+    }
+}
+
+#[test]
+fn failover_and_cancel() {
+    use super::{Endpoint, request};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+    // Only the loopback peer participates. No external account or desktop.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let ep = Endpoint::parse(&url).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut cfg = settings::for_endpoint(&url);
+    cfg.model = HELIUM.into();
+    let slot = |name: &str| Planner {
+        cfg: Settings {
+            model: name.into(),
+            ..cfg.clone()
+        },
+        level: "low".into(),
+        native: false,
+    };
+    let mut c = Cascade {
+        plans: vec![slot(HELIUM), slot(LIGHT)],
+        decision: None,
+        attempted: vec![],
+        escalate: false,
+        committed: Vec::new(),
+    };
+    c.commit(0, [1; 32]);
+    thread::scope(|scope| {
+        let listener = &server;
+        let stopped = &stop;
+        let peer = scope.spawn(move || {
+            for i in 0..3 {
+                listener.set_nonblocking(true).unwrap();
+                let limit = Instant::now() + Duration::from_secs(4);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(s) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < limit => {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        _ => panic!("Missing loopback request"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut bytes = [0; 4096];
+                let mut n = 0;
+                while !bytes[..n].ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut bytes[n..]).unwrap();
+                    assert_ne!(read, 0);
+                    n += read;
+                }
+                if i == 2 {
+                    let t = Instant::now();
+                    stopped.store(true, Ordering::Release);
+                    match stream.read(&mut bytes) {
+                        Ok(0) => (),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            ()
+                        }
+                        _ => panic!("Pending HTTP request survived cancellation"),
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(1));
+                    println!("cancel_tcp_ms={}", t.elapsed().as_millis());
+                } else {
+                    let status = if i == 0 { "429 Too Many Requests" } else { "200 OK" };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let call = || request(&ep, "/test", "", None, &stop, false, false);
+        let e = call().unwrap_err();
+        assert!(e.contains("429") && c.failed(0, &e));
+        let (i, p) = c.pick().unwrap();
+        assert_eq!(p.cfg.model, LIGHT);
+        assert!(c.replay(i, [1; 32]) && !c.replay(i, [2; 32]));
+        assert_eq!(call().unwrap(), b"ok");
+        c.commit(i, [2; 32]);
+        assert!(c.replay(i, [1; 32]) && c.replay(0, [2; 32]));
+        assert_eq!(c.pick().unwrap().0, i);
+        for slot in FAILURES.lock().unwrap().iter_mut().filter(|s| s.endpoint == url) {
+            slot.until = Instant::now();
+        }
+        assert_eq!(c.pick().unwrap().0, 0);
+        assert!(call().unwrap_err().contains("отменён"));
+        peer.join().unwrap();
+    });
+}

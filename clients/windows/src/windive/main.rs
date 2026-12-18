@@ -42,7 +42,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.10";
+const VERSION: &str = "1.0.11";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
 const READY_LOCAL: &str = "Управление голосом · слушаю";

@@ -6,7 +6,11 @@ use super::{
 use serde_json::Value;
 use std::{
     ptr::null,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 use windows::Win32::Networking::WinHttp::*;
 
@@ -21,8 +25,10 @@ struct Channel {
 unsafe impl Send for Channel {}
 unsafe impl Sync for Channel {}
 pub(crate) struct Socket {
-    channel: Arc<Channel>,
-    pub rx: mpsc::Receiver<Result<Value, String>>,
+    tx: mpsc::SyncSender<Option<Vec<u8>>>,
+    frame: mpsc::SyncSender<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+    rx: std::sync::Mutex<mpsc::Receiver<Result<Value, String>>>,
 }
 impl Socket {
     pub fn connect(slot: &Slot) -> Result<Self, String> {
@@ -48,7 +54,7 @@ impl Socket {
         if slot.key.is_empty() || !slot.key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Проверьте ключ Live".into());
         }
-        let session = lease_session(ep.is_local())?;
+        let session = lease_session(ep.is_local(), false)?;
         // SAFETY: all W strings and header buffers live through the synchronous calls.
         let channel = unsafe {
             let conn = handle(WinHttpConnect(session.http.0, wide(ep.host).as_ptr(), ep.port, 0))?;
@@ -107,6 +113,7 @@ impl Socket {
             })
         };
         let (tx, rx) = mpsc::sync_channel(64);
+        let errors = tx.clone();
         let reader = channel.clone();
         std::thread::spawn(move || {
             loop {
@@ -117,29 +124,71 @@ impl Socket {
                 }
             }
         });
-        Ok(Self { channel, rx })
+        // A single writer preserves protocol order. An image occupies one
+        // slot, and a slow TCP send never stalls capture or audio playback.
+        let (tx, queue) = mpsc::sync_channel::<Option<Vec<u8>>>(64);
+        let (frame, images) = mpsc::sync_channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancelled = closed.clone();
+        std::thread::spawn(move || {
+            while let Ok(packet) = queue.recv() {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let bytes = match packet {
+                    Some(data) => data,
+                    None => match images.recv() {
+                        Ok(data) => data,
+                        Err(_) => break,
+                    },
+                };
+                let code = unsafe {
+                    WinHttpWebSocketSend(
+                        channel.socket.0,
+                        WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                        Some(&bytes),
+                    )
+                };
+                if code != 0 {
+                    let _ = errors.try_send(Err(format!("Live WS Send {code}")));
+                    break;
+                }
+            }
+            unsafe { WinHttpWebSocketClose(channel.socket.0, 1000, None, 0) };
+        });
+        Ok(Self {
+            tx,
+            frame,
+            closed,
+            rx: std::sync::Mutex::new(rx),
+        })
+    }
+    pub fn recv(&self, timeout: std::time::Duration) -> Result<Result<Value, String>, mpsc::RecvTimeoutError> {
+        self.rx
+            .lock()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?
+            .recv_timeout(timeout)
     }
     pub fn send(&self, value: Value) -> Result<(), String> {
         let data = serde_json::to_vec(&value).map_err(|_| "Live JSON")?;
-        let code = unsafe {
-            WinHttpWebSocketSend(
-                self.channel.socket.0,
-                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                Some(&data),
-            )
-        };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(format!("Live WS Send {code}"))
-        }
+        self.tx
+            .try_send(Some(data))
+            .map_err(|_| "Live WS · очередь отправки недоступна.".into())
+    }
+    pub fn image(&self, value: Value) -> Result<(), String> {
+        let data = serde_json::to_vec(&value).map_err(|_| "Live JSON")?;
+        self.frame
+            .try_send(data)
+            .map_err(|_| "Live WS · предыдущий снимок ещё не отправлен.")?;
+        self.tx
+            .try_send(None)
+            .map_err(|_| "Live WS · очередь снимков недоступна.".into())
     }
 }
 impl Drop for Socket {
     fn drop(&mut self) {
-        // Stop capture and playback independently of a slow peer's close acknowledgement.
-        let channel = self.channel.clone();
-        std::thread::spawn(move || unsafe { WinHttpWebSocketClose(channel.socket.0, 1000, None, 0) });
+        // Discard queued screenshots and audio on stop, even if the peer is slow.
+        self.closed.store(true, Ordering::Release);
     }
 }
 impl Channel {

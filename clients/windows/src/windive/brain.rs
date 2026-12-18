@@ -1,17 +1,25 @@
 //! A single model turn. Only the caller owns desktop capture and dispatch.
 //! Never send the key to a redirect or print a provider response on failure.
+mod cascade;
 mod google;
+pub(super) use cascade::Cascade;
 pub(super) mod socket;
 use super::settings;
 use serde_json::{Value, json};
 use settings::routes::{Routes, Slot};
 use std::ffi::c_void;
 use std::ptr::null;
+use std::sync::mpsc;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING as CLOSED, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE as HEADERS,
+    WINHTTP_CALLBACK_STATUS_READ_COMPLETE as READ, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR as FAILED,
+    WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE as SENT, WINHTTP_FLAG_ASYNC, WINHTTP_OPTION_CONTEXT_VALUE,
+};
 
 const INVALID_URL: &str = "Укажите базовый HTTPS-адрес API без параметров и пароля.";
 pub(crate) const INVALID_ACTION: &str = "Модель не вернула однозначную команду. Действие отменено.";
@@ -153,9 +161,6 @@ fn payload(ep: &Endpoint<'_>, model: &str, instruction: &str, prompt: &str, jpeg
                 {"type":"image_url","image_url":{"url":data}}
             ]}]
         });
-        if google::fast(model) {
-            req["reasoning_effort"] = json!("minimal");
-        }
         if matches!(ep.host, "routerapi.ru" | "routerai.ru" | "openrouter.ai") {
             if matches!(model, "deepseek/deepseek-v4.1-flash-1214" | "qwen/qwen4-35b-a3b") {
                 req["reasoning"] = json!({"effort":"none"});
@@ -201,6 +206,8 @@ fn extract(response: &[u8], responses: bool) -> Result<String, String> {
 
 fn query(
     cfg: &super::Settings,
+    native: bool,
+    level: &str,
     instruction: &str,
     prompt: &str,
     jpeg: &[u8],
@@ -212,7 +219,6 @@ fn query(
     let endpoint = cfg.endpoint.as_str();
     let key = cfg.key.as_str();
     let model = cfg.model.as_str();
-    let routes = Routes::load(cfg)?;
     let ep = Endpoint::parse(endpoint)?;
     if key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) || (ep.tls && key.is_empty()) {
         return Err("Проверьте ключ API.".into());
@@ -229,15 +235,15 @@ fn query(
     if jpeg.len() > 12 * 1024 * 1024 || !jpeg.starts_with(&[0xff, 0xd8, 0xff]) || !jpeg.ends_with(&[0xff, 0xd9]) {
         return Err("Нужен снимок в формате JPEG до 12 МиБ.".into());
     }
-    if routes.native {
-        return google::generate(cfg, &routes.level, instruction, prompt, jpeg, stop);
+    if native {
+        return google::generate(cfg, level, instruction, prompt, jpeg, stop);
     }
     let mut req = payload(&ep, model, instruction, prompt, jpeg);
     if instruction == RULES && !ep.responses() && (model.contains("gemini") || model.contains("deepseek")) {
         req["response_format"] = json!({"type":"json_object"});
     }
-    if google::fast(model) || model.contains("gemini-3.5-flash-lite") {
-        req["reasoning_effort"] = json!(routes.level);
+    if model.strip_prefix("google/").unwrap_or(model).starts_with("gemini-") {
+        req["reasoning_effort"] = json!(google::thinking(model, level));
     }
     let bytes = serde_json::to_vec(&req).map_err(|_| BAD_REPLY)?;
     let path = if ep.responses() {
@@ -254,8 +260,11 @@ pub fn probe(endpoint: &str, key: &str, model: &str, jpeg: &[u8]) -> Result<Stri
     let mut cfg = settings::for_endpoint(endpoint);
     cfg.key = key.into();
     cfg.model = model.into();
+    let routes = Routes::load(&cfg)?;
     let result = query(
         &cfg,
+        routes.native,
+        &routes.level,
         "Read the attached image. Return only the digits.",
         "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.",
         jpeg,
@@ -286,17 +295,19 @@ pub fn router(cfg: &settings::Settings) -> Option<Slot> {
     s.resolved(cfg).ok()
 }
 pub fn plan_steps(
-    cfg: &super::Settings,
+    planner: &cascade::Planner,
+    decision: Option<Slot>,
     view: Observation,
     stop: &AtomicBool,
     report: &mut impl FnMut(String),
 ) -> Result<Vec<Value>, String> {
+    let cfg = &planner.cfg;
     if view.task.trim().is_empty() || view.task.len() > 256 * 1024 {
         return Err("Проверьте текст задания.".into());
     }
     let mut verification = None;
     if let Some(ref preview) = view.preview
-        && let Some(slot) = router(cfg)
+        && let Some(slot) = decision
     {
         let start = Instant::now();
         let result = google::decide(&slot, &view, preview, stop);
@@ -304,6 +315,7 @@ pub fn plan_steps(
         if stop.load(Ordering::Acquire) {
             return Err("Запрос отменён.".into());
         }
+        cascade::record(&slot.url, &slot.model, result.as_ref().err().map(String::as_str));
         match result {
             Ok(decision) => {
                 verification = decision.checked;
@@ -336,7 +348,10 @@ pub fn plan_steps(
             super::subscription::ask(cfg, &format!("{RULES}\n{prompt}"), Some(&view.jpeg), stop),
         )
     } else {
-        (cfg.model.as_str(), query(cfg, RULES, &prompt, &view.jpeg, stop))
+        (
+            cfg.model.as_str(),
+            query(cfg, planner.native, &planner.level, RULES, &prompt, &view.jpeg, stop),
+        )
     };
     report(format!("{name} {} ms", started.elapsed().as_millis()));
     let reply = result?;
@@ -522,6 +537,12 @@ unsafe extern "system" {
     ) -> i32;
     fn WinHttpReadData(request: Handle, data: *mut c_void, len: u32, read: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: Handle) -> i32;
+    fn WinHttpSetStatusCallback(
+        request: Handle,
+        cb: unsafe extern "system" fn(Handle, usize, u32, *mut c_void, u32),
+        flags: u32,
+        reserved: usize,
+    ) -> isize;
 }
 
 struct Http(Handle);
@@ -549,20 +570,19 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-// A cancelled turn may still be waiting on the network while another runs.
-// Lease one idle session without holding a lock across I/O. A request handle
-// and its headers are never reused, even if the endpoint has not changed.
+// Each worker exclusively owns the request. Only completed REST sessions
+// return to the pool. WebSockets use a separate synchronous session.
 struct IdleSession {
     local: bool,
     http: Http,
 }
-// SAFETY: a synchronous WinHTTP session has no thread affinity. Only the
+// SAFETY: a WinHTTP session has no thread affinity. Only the
 // session handle moves between threads, after dropping all child handles.
 unsafe impl Send for IdleSession {}
 static IDLE: Mutex<Option<IdleSession>> = Mutex::new(None);
 
-fn lease_session(local: bool) -> Result<IdleSession, String> {
-    if let Some(session) = IDLE.lock().map_err(|_| BAD_REPLY)?.take().filter(|s| s.local == local) {
+fn lease_session(local: bool, asynchronous: bool) -> Result<IdleSession, String> {
+    if asynchronous && let Some(session) = IDLE.lock().map_err(|_| BAD_REPLY)?.take().filter(|s| s.local == local) {
         return Ok(session);
     }
     // Use WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (4) for remote APIs so Windows
@@ -570,8 +590,14 @@ fn lease_session(local: bool) -> Result<IdleSession, String> {
     // loopback/local servers direct (WINHTTP_ACCESS_TYPE_NO_PROXY = 1).
     let access = if local { 1 } else { 4 };
     unsafe {
-        let session = handle(WinHttpOpen(wide("WinDive/1.0").as_ptr(), access, null(), null(), 0))?;
-        check(WinHttpSetTimeouts(session.0, 5000, 8000, 15000, 45000))?;
+        let session = handle(WinHttpOpen(
+            wide("WinDive/1.0").as_ptr(),
+            access,
+            null(),
+            null(),
+            if asynchronous { WINHTTP_FLAG_ASYNC } else { 0 },
+        ))?;
+        check(WinHttpSetTimeouts(session.0, 3000, 4000, 5000, 12500))?;
         Ok(IdleSession { local, http: session })
     }
 }
@@ -621,6 +647,30 @@ pub fn list_models(endpoint: &str, key: &str, stop: &AtomicBool) -> Result<Vec<S
     }
     Ok(ids.into_iter().map(|(id, _)| id).collect())
 }
+// WinHTTP retains the body and the pending read buffer after a cancelled
+// operation. HANDLE_CLOSING is the last callback, after all others returned.
+struct Transfer {
+    tx: mpsc::Sender<(u32, u32)>,
+    body: Vec<u8>,
+    buffer: std::cell::UnsafeCell<[u8; 8192]>,
+}
+
+unsafe extern "system" fn completed(_: Handle, context: usize, event: u32, _: *mut c_void, n: u32) {
+    if context == 0 {
+        return;
+    }
+    let ptr = context as *mut Transfer;
+    // SAFETY: the request owns this allocation from callback installation
+    // through HANDLE_CLOSING. Only the channel is accessed by notifications.
+    unsafe {
+        if event == CLOSED {
+            drop(Box::from_raw(ptr));
+        } else {
+            let _ = (*ptr).tx.send((event, n));
+        }
+    }
+}
+
 fn request(
     ep: &Endpoint<'_>,
     path: &str,
@@ -641,9 +691,9 @@ fn request(
     }
     let size = u32::try_from(bytes.len()).map_err(|_| "Слишком большой запрос.")?;
     let started = Instant::now();
-    let session = lease_session(ep.is_local())?;
-    // SAFETY: synchronous WinHTTP. All buffers outlive the calls and the
-    // request is dropped before its parent connection and session.
+    let session = lease_session(ep.is_local(), true)?;
+    // SAFETY: only this worker calls WinHTTP on this handle. A cancelled
+    // wait drops the request immediately, even during connect/receive/read.
     unsafe {
         let connection = handle(WinHttpConnect(session.http.0, wide(ep.host).as_ptr(), ep.port, 0))?;
         let flags = if ep.tls { 0x0080_0000 } else { 0 };
@@ -675,25 +725,62 @@ fn request(
             headers.extend(key.encode_utf16());
             headers.extend([13, 10, 0]);
         }
+        let (tx, rx) = mpsc::channel();
+        let transfer = Box::new(Transfer {
+            tx,
+            body: bytes.to_vec(),
+            buffer: std::cell::UnsafeCell::new([0; 8192]),
+        });
+        let ptr = Box::into_raw(transfer);
+        let context = ptr as usize;
+        if let Err(e) = check(WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_CONTEXT_VALUE,
+            (&raw const context).cast(),
+            std::mem::size_of::<usize>() as u32,
+        ))
+        .and_then(|_| {
+            check(
+                (WinHttpSetStatusCallback(request.0, completed, SENT | HEADERS | READ | FAILED | CLOSED, 0) != -1)
+                    as i32,
+            )
+        }) {
+            drop(Box::from_raw(ptr));
+            return Err(e);
+        }
+        let deadline = started + Duration::from_secs(if quick { 4 } else { 15 });
+        let wait = |expected| -> Result<u32, String> {
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err("Запрос отменён.".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("Истекло время ответа модели.".into());
+                }
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok((event, n)) if event == expected => return Ok(n),
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    _ => return Err("Ошибка сети WinHTTP. Запрос прерван.".into()),
+                }
+            }
+        };
+        if stop.load(Ordering::Acquire) {
+            return Err("Запрос отменён.".into());
+        }
         let result = check(WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
             u32::MAX,
-            if bytes.is_empty() {
-                null()
-            } else {
-                bytes.as_ptr().cast()
-            },
+            if size == 0 { null() } else { (*ptr).body.as_ptr().cast() },
             size,
             size,
-            0,
+            context,
         ));
         headers.fill(0);
         result?;
-        if stop.load(Ordering::Acquire) {
-            return Err("Запрос отменён.".into());
-        }
+        wait(SENT)?;
         check(WinHttpReceiveResponse(request.0, null()))?;
+        wait(HEADERS)?;
         let mut status = 0u32;
         let mut len = 4u32;
         check(WinHttpQueryHeaders(
@@ -708,32 +795,46 @@ fn request(
             200 => (),
             300..=399 => return Err("Перенаправление API запрещено. Проверьте адрес сервера.".into()),
             401 | 403 => return Err(format!("HTTP {status}. Проверьте ключ API и доступ к модели.")),
-            402 | 429 => return Err(format!("HTTP {status}. Проверьте баланс и лимиты API.")),
+            429 => (),
+            402 => return Err("HTTP 402. Проверьте баланс API.".into()),
             _ => return Err(format!("Сервер API вернул HTTP {status}. Проверьте модель и адрес.")),
         }
         let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
+        let buf = (*ptr).buffer.get().cast::<u8>();
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Err("Запрос отменён.".into());
-            }
-            if started.elapsed() > Duration::from_secs(60) {
-                return Err("Истекло время ответа модели.".into());
-            }
-            let mut count = 0u32;
-            check(WinHttpReadData(
-                request.0,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut count,
-            ))?;
+            check(WinHttpReadData(request.0, buf.cast(), 8192, std::ptr::null_mut()))?;
+            let count = wait(READ)? as usize;
             if count == 0 {
                 break;
             }
-            if out.len() + count as usize > limit {
+            if count > 8192 || out.len() + count > limit {
                 return Err(BAD_REPLY.into());
             }
-            out.extend_from_slice(&buf[..count as usize]);
+            // READ_COMPLETE hands the buffer back until the next read.
+            out.extend_from_slice(std::slice::from_raw_parts(buf, count));
+        }
+        if status == 429 {
+            // Do not propagate the response body (it can contain identifying data).
+            let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+            let scope = if [
+                "per_key",
+                "perkey",
+                "api key",
+                "api_key",
+                "per_project",
+                "perproject",
+                "key quota",
+            ]
+            .iter()
+            .any(|s| text.contains(s))
+                && !text.contains("permodel")
+                && !text.contains("per_model")
+            {
+                "key"
+            } else {
+                "model"
+            };
+            return Err(format!("HTTP 429 {scope}. Превышен лимит API."));
         }
         drop(request);
         drop(connection);

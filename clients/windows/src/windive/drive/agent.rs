@@ -26,17 +26,43 @@ struct Targets {
     bounds: [f64; 4],
 }
 impl Targets {
-    fn read(nav: &mut navigator::Navigator, scene: &panorama::Scene, view: &panorama::View) -> Self {
-        let mut nodes = nav
-            .observer()
-            .read(350)
-            .ok()
-            .filter(|f| f.window == scene.window.0 as isize && f.valid())
-            .map(|f| f.nodes)
-            .unwrap_or_default();
-        view.filter(&mut nodes);
-        nodes.retain(|n| n.actionable());
-        nodes.sort_by_key(|n| (!n.focus, n.name.is_empty()));
+    fn read(
+        nav: &mut navigator::Navigator,
+        scene: &panorama::Scene,
+        view: &panorama::View,
+        guard: &scene::Guard,
+        opening: bool,
+    ) -> Self {
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let mut nodes = Vec::new();
+        let watcher = nav.observer();
+        for (attempt, ms) in [350, 230, 230].into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if remaining == 0 || !guard.valid() || !scene.current() {
+                break;
+            }
+            if let Ok(f) = watcher.read(ms.min(remaining))
+                && f.window == guard.window
+                && f.valid()
+            {
+                nodes = f.nodes;
+                view.filter(&mut nodes);
+                nodes.retain(|n| n.actionable() && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]);
+                if nodes.len() >= if opening { 12 } else { 5 } {
+                    break;
+                }
+            }
+            if attempt < 2 && guard.valid() {
+                thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
+            }
+        }
+        nodes.sort_by_key(|n| {
+            let primary = matches!(
+                freefall_windows::uia::role(n.kind),
+                "button" | "field" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox"
+            );
+            (!n.focus, !primary, n.name.trim().is_empty())
+        });
         nodes.truncate(200);
         Self {
             nodes,
@@ -89,6 +115,25 @@ impl Targets {
             axis(if end { "x2" } else { "x" }, 0)?,
             axis(if end { "y2" } else { "y" }, 1)?,
         ))
+    }
+    // UIA @numbers are local to one frame. Remember the target, not its number.
+    fn signature(&self, a: &Value) -> ResultOf<[u8; 32]> {
+        // A fallback can express the same edit as ax+value or a separate type.
+        let value = a["value"].as_str().unwrap_or_default();
+        if (a["action"] == "type" || a["action"] == "ax") && !value.is_empty() {
+            return settings::digest(value.as_bytes());
+        }
+        let mut stable = a.clone();
+        if let Some(obj) = stable.as_object_mut() {
+            obj.remove("single");
+            for key in ["id", "from_id", "to_id"] {
+                if let Some(id) = obj.get_mut(key) {
+                    let node = self.get(id)?;
+                    *id = json!([node.kind, node.name, node.id]);
+                }
+            }
+        }
+        settings::digest(stable.to_string().as_bytes())
     }
     fn check(&self, a: &Value) -> ResultOf<()> {
         let v = a["value"].as_str().unwrap_or("");
@@ -365,6 +410,13 @@ impl Drive {
     fn active(&mut self) -> ResultOf<()> {
         self.check(true)?;
         let w = unsafe { GetForegroundWindow() };
+        if self.trace
+            && let Ok(title) = std::env::var("WINDIVE_BOUND_WINDOW")
+            && !title.is_empty()
+            && !title_matches(w, &title)
+        {
+            return Err("Окно проверки сменилось.".into());
+        }
         if !w.is_invalid() && probe::pid_of(w) == std::process::id() {
             return Err("Фокус вернулся в WinDive. Действие остановлено".into());
         }
@@ -438,9 +490,26 @@ impl Drive {
                     navigator::click(&mut self.input, g, n.center())?;
                 }
                 if typing {
-                    let now = watcher.read(350)?;
-                    if !g.valid() || !now.valid() || !now.nodes.iter().any(|m| m.focus && m.same(n)) {
+                    let mut focused = false;
+                    for ms in [350, 175, 175] {
+                        if !g.valid() {
+                            return Err(STALE.into());
+                        }
+                        if let Ok(now) = watcher.read(ms)
+                            && now.window == g.window
+                            && now.valid()
+                            && now.nodes.iter().any(|m| m.focus && m.same(n))
+                        {
+                            focused = true;
+                            break;
+                        }
+                    }
+                    if !focused || !g.valid() {
                         return Err("Новое поле не подтвердило фокус. Ввод отменён.".into());
+                    }
+                    self.active()?;
+                    if !g.valid() {
+                        return Err(STALE.into());
                     }
                     self.execute(&action("type", value), targets.bounds)?;
                 }
@@ -499,7 +568,7 @@ impl Drive {
         let mut retries = 0;
         let mut turns = 0;
         let mut malformed = false;
-        let mut watch = brain::router(cfg).is_some();
+        let mut cascade = brain::Cascade::new(cfg)?;
         'observe: loop {
             self.active()?;
             let turn = Instant::now();
@@ -529,17 +598,31 @@ impl Drive {
                 generation: self.generation.clone(),
                 epoch: self.epoch,
             };
-            let ax = Targets::read(&mut self.nav, &scene, &view);
+            let opening = history.last().is_some_and(|last: &Value| {
+                matches!(
+                    last["action"].as_str(),
+                    Some("open" | "open_url" | "open_path" | "switch")
+                )
+            });
+            let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening);
             self.active()?;
             if !scene.current() {
                 continue;
             }
+            let (slot, planner) = cascade
+                .pick()
+                .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
+            let decision = cascade.decision(task, &history, !ax.nodes.is_empty());
             let hash = settings::digest(&frame.jpeg)?;
             let input = brain::Observation {
                 task: task.to_owned(),
                 history: history.clone(),
                 ui: ax.map(),
-                preview: if watch { panorama::preview(&frame).ok() } else { None },
+                preview: if decision.is_some() {
+                    panorama::preview(&frame).ok()
+                } else {
+                    None
+                },
                 jpeg: frame.jpeg,
             };
             if self.trace {
@@ -554,16 +637,15 @@ impl Drive {
             emit(format!("Анализирую экран {}…", scene.display));
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
-            let c = cfg.clone();
             let (tx, rx) = mpsc::sync_channel(1);
             thread::spawn(move || {
                 let mut log = Vec::new();
-                let plan = brain::plan_steps(&c, input, &stop, &mut |line| log.push(line));
+                let plan = brain::plan_steps(&planner, decision, input, &stop, &mut |line| log.push(line));
                 let _ = tx.send((plan, log));
             });
             let (result, log) = loop {
                 self.active()?;
-                if !scene.current() || scene.poll(&mut cap).is_err() {
+                if !scene.current() {
                     continue 'observe;
                 }
                 match rx.recv_timeout(Duration::from_millis(15)) {
@@ -574,9 +656,6 @@ impl Drive {
             };
             drop(cancel);
             for line in log {
-                if line.contains("fallback") && line.contains("429") {
-                    watch = false;
-                }
                 if self.trace {
                     println!("{line}");
                 }
@@ -586,6 +665,13 @@ impl Drive {
                 continue;
             }
             let steps = match result {
+                Err(e) if cascade.failed(slot, &e) => {
+                    if self.trace {
+                        println!("planner slot={} fallback", slot + 1);
+                    }
+                    // Re-observe instead of passing a stale image to a reserve.
+                    continue;
+                }
                 Err(e) if e == brain::INVALID_ACTION && !malformed => {
                     malformed = true;
                     if self.trace {
@@ -602,7 +688,17 @@ impl Drive {
                 steps.iter().all(|a| a["action"] == "wait"),
             )?;
             for a in &steps {
+                if ["id", "from_id", "to_id"]
+                    .iter()
+                    .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
+                    && cascade.failed(slot, brain::INVALID_ACTION)
+                {
+                    continue 'observe;
+                }
                 ax.check(a)?;
+                if cascade.replay(slot, ax.signature(a)?) {
+                    return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
+                }
             }
             for mut a in steps {
                 self.active()?;
@@ -659,6 +755,9 @@ impl Drive {
                     _ => self.apply(&a, &ax, &guard)?,
                 }
                 retries = 0;
+                if kind != "wait" {
+                    cascade.commit(slot, ax.signature(&a)?);
+                }
                 if v.len() > 512 {
                     a["value"] = json!(v.chars().take(128).collect::<String>());
                 }

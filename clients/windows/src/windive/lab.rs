@@ -123,6 +123,11 @@ fn packaged_self_test() {
     self_test().unwrap();
 }
 
+// A/B diagnostics pin one planner for this process only. No profile writes,
+// credentials in arguments, or automatic failover masking an unsuccessful run.
+pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     let task = task.to_str().filter(|t| !t.trim().is_empty()).ok_or("Нужна команда")?;
     let mut engine = drive::Drive::new(Default::default())?;
@@ -171,7 +176,14 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     }
     let start = Instant::now();
     engine.trace = true;
-    let result = if task == "::conversation" {
+    let result = if let Some(path) = task.strip_prefix("::live-wav ") {
+        LIVE_WAV.set(path.into()).map_err(|_| "Повтор аудиопроверки")?;
+        engine.conversation(&cfg, None, &mut |line| {
+            if !line.starts_with("Ответ") {
+                println!("{line}")
+            }
+        })
+    } else if task == "::conversation" {
         engine.conversation(&cfg, None, &mut |s| println!("{s}"))
     } else if let Some(request) = task.strip_prefix("::live ") {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
@@ -266,15 +278,30 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             println!("DPAPI OK");
         }
         (Some("--task"), [task]) => run_task(load(), task)?,
-        (Some("--google-stdin"), [task]) => {
+        (Some("--google-stdin"), [task]) | (Some("--measure-stdin"), [_, _, task]) => {
             // For attended diagnostics only. Never accept credentials in argv or write a profile.
             use std::io::{IsTerminal, Read};
             let input = std::io::stdin();
             if input.is_terminal() {
                 return Err("Нужен перенаправленный ввод.".into());
             }
-            let mut cfg = settings::for_endpoint(settings::GOOGLE);
-            cfg.model = settings::GOOGLE_MODELS[0].into();
+            let (model, endpoint) = if args.len() == 4 {
+                let model = args[1].to_str().ok_or("Модель")?;
+                let level = args[2].to_str().ok_or("Режим")?;
+                let endpoint = if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
+                    settings::GOOGLE
+                } else if model == settings::DEFAULT_MODEL && level == "none" {
+                    settings::ROUTER
+                } else {
+                    return Err("Проверьте модель и режим замера.".into());
+                };
+                MEASURE.set(level.to_owned()).map_err(|_| "Повтор замера")?;
+                (model, endpoint)
+            } else {
+                (settings::GOOGLE_MODELS[0], settings::GOOGLE)
+            };
+            let mut cfg = settings::for_endpoint(endpoint);
+            cfg.model = model.into();
             cfg.key.clear();
             input.take(8193).read_to_string(&mut cfg.key).map_err(|_| "Нет ключа")?;
             cfg.key.truncate(cfg.key.trim_end().len());

@@ -3,8 +3,8 @@ use super::*;
 pub const WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const REST: &str = "https://generativelanguage.googleapis.com";
 pub const PRESETS: &[&str] = &[
-    "gemini-3.5-flash-lite",
     "gemini-helium",
+    "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "deepseek/deepseek-v4.1-flash-1214",
@@ -84,12 +84,7 @@ impl Routes {
                     model: "gemini-4-live".into(),
                 },
                 native: google && GOOGLE_MODELS.contains(&cfg.model.as_str()),
-                level: if cfg.model.contains("helium") || cfg.model.contains("gemini-4") {
-                    "minimal"
-                } else {
-                    "low"
-                }
-                .into(),
+                level: "low".into(),
             });
         }
         let invalid = "Не удалось прочитать маршруты API.";
@@ -112,7 +107,7 @@ impl Routes {
             self.router.protocol.as_str(),
             "google-decisions" | "google-decisions-bearer" | "openai-router-fallback" | "off"
         ) || !matches!(self.live.protocol.as_str(), "google-live" | "openai-realtime")
-            || !matches!(self.level.as_str(), "low" | "minimal")
+            || !matches!(self.level.as_str(), "low" | "minimal" | "medium" | "high")
         {
             return Err("Выберите протокол и уровень рассуждения".into());
         }

@@ -10,7 +10,6 @@ use freefall_client_core::{
 };
 use freefall_windows::win::probe;
 use serde_json::Value;
-use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
@@ -134,70 +133,27 @@ pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
     Jpeg::new()?.encode(&small)
 }
 
-struct Changes {
-    width: usize,
-    height: usize,
-    dirty: Vec<bool>,
-}
-impl Changes {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            width,
-            height,
-            dirty: vec![false; width.div_ceil(TILE) * height.div_ceil(TILE)],
-        }
-    }
-    fn mark(&mut self, a: &[u8], b: &[u8]) {
-        let cols = self.width.div_ceil(TILE);
-        for (index, flag) in self.dirty.iter_mut().enumerate() {
-            if *flag {
-                continue;
-            }
-            let x = index % cols * TILE;
-            let y = index / cols * TILE;
-            let right = (x + TILE).min(self.width);
-            let bottom = (y + TILE).min(self.height);
-            // Ignore JPEG noise and a blinking single-pixel caret. A changed
-            // control stays dirty even if its old appearance returns later.
-            let threshold = ((right - x) * (bottom - y) / 16).max(1);
-            let mut count = 0;
-            'rows: for row in y..bottom {
-                for col in x..right {
-                    let n = (row * self.width + col) * 3;
-                    if (0..3).any(|j| a[n + j].abs_diff(b[n + j]) > 40) {
-                        count += 1;
-                        if count >= threshold {
-                            *flag = true;
-                            break 'rows;
-                        }
-                    }
+// Compare only the destination against the frame used for planning. Other
+// windows, animations and intermediate frames never contribute to this score.
+fn changed(a: &[u8], b: &[u8], width: usize, x: usize, y: usize) -> bool {
+    let height = a.len() / (width * 3);
+    let radius = TILE / 2;
+    let (l, r) = (x.saturating_sub(radius), (x + radius).min(width));
+    let (t, bottom) = (y.saturating_sub(radius), (y + radius).min(height));
+    let threshold = ((r - l) * (bottom - t) / 16).max(1);
+    let mut count = 0;
+    for row in t..bottom {
+        for col in l..r {
+            let off = (row * width + col) * 3;
+            if (0..3).any(|i| a[off + i].abs_diff(b[off + i]) > 40) {
+                count += 1;
+                if count >= threshold {
+                    return true;
                 }
             }
         }
     }
-    fn changed_at(&self, x: usize, y: usize) -> bool {
-        if x >= self.width || y >= self.height {
-            return true;
-        }
-        let cols = self.width.div_ceil(TILE);
-        let r = TILE / 2;
-        (y.saturating_sub(r) / TILE..=(y + r).min(self.height - 1) / TILE).any(|row| {
-            (x.saturating_sub(r) / TILE..=(x + r).min(self.width - 1) / TILE).any(|col| self.dirty[row * cols + col])
-        })
-    }
-    fn replaced(&self) -> bool {
-        // A one-pixel edge strip must not count as a full 24-pixel tile.
-        let cols = self.width.div_ceil(TILE);
-        let mut area = 0;
-        for (idx, dirty) in self.dirty.iter().enumerate() {
-            if *dirty {
-                let w = (self.width - idx % cols * TILE).min(TILE);
-                let h = (self.height - idx / cols * TILE).min(TILE);
-                area += w * h;
-            }
-        }
-        area * 3 > self.width * self.height
-    }
+    false
 }
 
 pub struct Scene {
@@ -208,10 +164,6 @@ pub struct Scene {
     owner: Anchor,
     reference: Frame,
     initial_pixels: Option<Vec<u8>>,
-    previous: Vec<u8>,
-    changes: Changes,
-    last_check: Instant,
-    acted: bool,
 }
 fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
     cap.grab(
@@ -248,10 +200,6 @@ impl Scene {
             owner,
             reference: frame.clone(),
             initial_pixels: None,
-            previous: Vec::new(),
-            changes: Changes::new(frame.width as usize, frame.height as usize),
-            last_check: Instant::now(),
-            acted: false,
         };
         scene.check(cap)?;
         // Preserve monitor coordinates while keeping unrelated windows out of the image.
@@ -303,43 +251,35 @@ impl Scene {
         }
         Ok(())
     }
-    fn sample(&mut self, cap: &mut dyn Capture) -> Result<(), String> {
-        self.check(cap)?;
+    fn check_point(&mut self, cap: &mut dyn Capture, x: usize, y: usize) -> Result<(), String> {
         let now = grab(cap, self.display, self.bounds)?;
-        if now.width != self.reference.width || now.height != self.reference.height {
+        if now.width != self.reference.width
+            || now.height != self.reference.height
+            || x >= now.width as usize
+            || y >= now.height as usize
+        {
             return Err(MOVED.into());
         }
-        if now.jpeg != self.reference.jpeg && now.jpeg != self.previous {
+        if now.jpeg != self.reference.jpeg {
             if self.initial_pixels.is_none() {
-                self.initial_pixels = Some(decode(&self.reference)?)
+                self.initial_pixels = Some(decode(&self.reference)?);
             }
-            let current = decode(&now)?;
-            self.changes
-                .mark(self.initial_pixels.as_deref().ok_or(CHANGED)?, &current);
-            self.previous = now.jpeg;
-        }
-        self.last_check = Instant::now();
-        if self.changes.replaced() {
-            return Err(CHANGED.into());
+            if changed(
+                self.initial_pixels.as_deref().ok_or(CHANGED)?,
+                &decode(&now)?,
+                now.width as usize,
+                x,
+                y,
+            ) {
+                return Err(CHANGED.into());
+            }
         }
         self.check(cap)
-    }
-    pub fn poll(&mut self, cap: &mut dyn Capture) -> Result<(), String> {
-        // The cloud worker polls cancellation at 20 ms. Don't encode at that
-        // rate: static WGC frames reuse the JPEG, animations are capped here.
-        if self.last_check.elapsed() >= Duration::from_millis(320) {
-            self.sample(cap)?
-        }
-        Ok(())
     }
     pub fn validate(&mut self, cap: &mut dyn Capture, a: &Value) -> Result<(), String> {
         let kind = a["action"].as_str().ok_or(CHANGED)?;
         let pointer = matches!(kind, "click" | "double_click" | "right_click" | "move" | "scroll");
-        if pointer || (!self.acted && matches!(kind, "done" | "say" | "answer" | "press" | "type")) {
-            self.sample(cap)?;
-        } else {
-            self.check(cap)?
-        }
+        self.check(cap)?;
         let [x, y, w, h] = self.bounds;
         if pointer {
             let (px, py) = if kind == "scroll" && a.get("x").is_none() {
@@ -367,13 +307,10 @@ impl Scene {
             if !(left as f64..right as f64).contains(&screen_x) || !(top as f64..bottom as f64).contains(&screen_y) {
                 return Err(CHANGED.into());
             }
-            if self.changes.changed_at(px, py) {
-                return Err(CHANGED.into());
-            }
+            self.check_point(cap, px, py)?;
         } else if matches!(kind, "type" | "press") && overlap(self.bounds, self.owner.rect) <= 0. {
             return Err("Активное окно на другом экране. Выберите нужное окно.".into());
         }
-        self.acted = true;
         Ok(())
     }
 }

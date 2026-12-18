@@ -1093,5 +1093,27 @@ pub(crate) fn live_audio(
     epoch: &AtomicU64,
     tx: mpsc::SyncSender<LiveAudio>,
 ) -> Result<(), String> {
+    if let Some(path) = crate::lab::LIVE_WAV.get() {
+        let data = std::fs::read(path).map_err(|_| "Нет тестового WAV")?;
+        let (rate, pcm) = wave(&data)?;
+        if rate != RATE || pcm.len() > RATE as usize * 2 * 90 {
+            return Err("Нужен тестовый WAV 24 кГц до 90 с.".into());
+        }
+        let start = Instant::now();
+        for (i, chunk) in pcm.chunks_exact(FRAME * 2).enumerate() {
+            if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let frame = std::array::from_fn(|n| i16::from_le_bytes([chunk[n * 2], chunk[n * 2 + 1]]));
+            if tx
+                .send((epoch.load(Ordering::Acquire), Some((Instant::now(), frame))))
+                .is_err()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20 * (i + 1) as u64).saturating_sub(start.elapsed()));
+        }
+        return Ok(());
+    }
     capture::run(stop, quit, epoch, tx, false)
 }
