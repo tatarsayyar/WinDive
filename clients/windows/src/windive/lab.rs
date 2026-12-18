@@ -235,14 +235,22 @@ fn overlay_check() -> Result<(), String> {
         let y = (r.top + r.bottom) / 2;
         let point = POINT { x, y: r.top + 25 };
         let under = WindowFromPoint(point);
-        overlay::show(front.0 as isize, "Проверка…", Some([x - 100, y - 60, x + 100, y + 60]));
+        overlay::show(
+            front.0 as isize,
+            "Проверка…",
+            Some(overlay::Mark::Rect([x - 100, y - 60, x + 100, y + 60])),
+        );
         let start = Instant::now();
-        let h = loop {
-            if let Ok(h) = FindWindowW(w!("WinDive.ActionOverlay"), None)
-                && freefall_windows::win::probe::pid_of(h) == std::process::id()
-                && IsWindowVisible(h).as_bool()
+        let layers = loop {
+            if let (Ok(bar), Ok(mark)) = (
+                FindWindowW(w!("WinDive.ActionOverlay"), None),
+                FindWindowW(w!("WinDive.TargetOverlay"), None),
+            ) && [bar, mark]
+                .into_iter()
+                .all(|h| freefall_windows::win::probe::pid_of(h) == std::process::id() && IsWindowVisible(h).as_bool())
+                && start.elapsed().as_millis() >= 180
             {
-                break h;
+                break [bar, mark];
             }
             if start.elapsed().as_secs() >= 2 {
                 return Err("Оверлей отключён".into());
@@ -252,12 +260,14 @@ fn overlay_check() -> Result<(), String> {
         let _ = DwmFlush();
         let _ = DwmFlush();
         let (_, during) = Scene::capture(&mut cap, 0)?;
-        let wda = overlay::excluded(h);
+        let wda = layers.into_iter().all(overlay::excluded);
         let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-        let styles = GetWindowLongW(h, GWL_EXSTYLE) as u32 & flags.0 == flags.0;
+        let styles = layers
+            .into_iter()
+            .all(|h| GetWindowLongW(h, GWL_EXSTYLE) as u32 & flags.0 == flags.0);
         let focus = GetForegroundWindow() == front;
-        let through = WindowFromPoint(point) == under && under != h;
-        let visible = IsWindowVisible(h).as_bool();
+        let through = WindowFromPoint(point) == under && !layers.contains(&under);
+        let visible = layers.into_iter().all(|h| IsWindowVisible(h).as_bool());
         let equal = before.jpeg == during.jpeg;
         overlay::hide();
         println!("wda={wda} styles={styles} focus={focus} clickthrough={through} visible={visible} jpeg_equal={equal}");

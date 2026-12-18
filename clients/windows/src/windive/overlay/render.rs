@@ -1,0 +1,358 @@
+//! Top-down DIB. GDI+ draws directly into the premultiplied pixels consumed by USER32.
+use super::Mark;
+use std::ptr::null_mut;
+use windows::{
+    Win32::{
+        Foundation::{HWND, POINT, SIZE},
+        Graphics::{Gdi::*, GdiPlus as gp},
+        UI::WindowsAndMessaging::*,
+    },
+    core::{PCWSTR, w},
+};
+
+pub(super) struct Runtime(usize);
+impl Runtime {
+    pub fn start() -> Option<Self> {
+        let mut token = 0;
+        let input = gp::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            SuppressExternalCodecs: true.into(),
+            ..Default::default()
+        };
+        unsafe {
+            check(gp::GdiplusStartup(&mut token, &input, null_mut()))?;
+        }
+        Some(Self(token))
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe { gp::GdiplusShutdown(self.0) }
+    }
+}
+fn check(status: gp::Status) -> Option<()> {
+    (status == gp::Ok).then_some(())
+}
+
+// Each native allocation gets its destructor before the next fallible call.
+macro_rules! resource {
+    ($name:ident, $ty:ident, $drop:ident) => {
+        struct $name(*mut gp::$ty);
+        impl Drop for $name {
+            fn drop(&mut self) {
+                unsafe {
+                    gp::$drop(self.0.cast());
+                }
+            }
+        }
+    };
+}
+resource!(Image, GpBitmap, GdipDisposeImage);
+resource!(Graphics, GpGraphics, GdipDeleteGraphics);
+resource!(Path, GpPath, GdipDeletePath);
+resource!(Brush, GpSolidFill, GdipDeleteBrush);
+resource!(Pen, GpPen, GdipDeletePen);
+resource!(Family, GpFontFamily, GdipDeleteFontFamily);
+resource!(Font, GpFont, GdipDeleteFont);
+resource!(Format, GpStringFormat, GdipDeleteStringFormat);
+
+impl Path {
+    fn new() -> Option<Self> {
+        let mut p = null_mut();
+        unsafe {
+            check(gp::GdipCreatePath(gp::FillModeWinding, &mut p))?;
+        }
+        Some(Self(p))
+    }
+    fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Self> {
+        let path = Self::new()?;
+        let d = (2. * r).min(w).min(h);
+        unsafe {
+            for (l, t, a) in [
+                (x, y, 180.),
+                (x + w - d, y, 270.),
+                (x + w - d, y + h - d, 0.),
+                (x, y + h - d, 90.),
+            ] {
+                check(gp::GdipAddPathArc(path.0, l, t, d, d, a, 90.))?;
+            }
+            check(gp::GdipClosePathFigure(path.0))?;
+        }
+        Some(path)
+    }
+}
+impl Brush {
+    fn new(color: u32) -> Option<Self> {
+        let mut b = null_mut();
+        unsafe {
+            check(gp::GdipCreateSolidFill(color, &mut b))?;
+        }
+        Some(Self(b))
+    }
+}
+impl Graphics {
+    fn fill(&self, path: &Path, color: u32) -> Option<()> {
+        let b = Brush::new(color)?;
+        unsafe { check(gp::GdipFillPath(self.0, b.0.cast(), path.0)) }
+    }
+    fn stroke(&self, path: &Path, color: u32, width: f32) -> Option<()> {
+        let mut p = null_mut();
+        unsafe {
+            check(gp::GdipCreatePen1(color, width, gp::UnitPixel, &mut p))?;
+            let pen = Pen(p);
+            check(gp::GdipSetPenLineJoin(pen.0, gp::LineJoinRound))?;
+            check(gp::GdipSetPenStartCap(pen.0, gp::LineCapRound))?;
+            check(gp::GdipSetPenEndCap(pen.0, gp::LineCapRound))?;
+            check(gp::GdipDrawPath(self.0, pen.0, path.0))
+        }
+    }
+    fn label(&self, text: &str, area: gp::RectF, size: f32) -> Option<()> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let mut family = null_mut();
+            check(gp::GdipCreateFontFamilyFromName(
+                w!("Segoe UI"),
+                null_mut(),
+                &mut family,
+            ))?;
+            let family = Family(family);
+            let mut font = null_mut();
+            check(gp::GdipCreateFont(family.0, size, 0, gp::UnitPixel, &mut font))?;
+            let font = Font(font);
+            let mut fmt = null_mut();
+            check(gp::GdipCreateStringFormat(
+                gp::StringFormatFlagsLineLimit.0,
+                0,
+                &mut fmt,
+            ))?;
+            let fmt = Format(fmt);
+            check(gp::GdipSetStringFormatAlign(fmt.0, gp::StringAlignmentCenter))?;
+            check(gp::GdipSetStringFormatLineAlign(fmt.0, gp::StringAlignmentCenter))?;
+            check(gp::GdipSetStringFormatTrimming(
+                fmt.0,
+                gp::StringTrimmingEllipsisCharacter,
+            ))?;
+            let b = Brush::new(0xfffafafa)?;
+            check(gp::GdipDrawString(
+                self.0,
+                PCWSTR(text.as_ptr()),
+                text.len() as i32,
+                font.0,
+                &area,
+                fmt.0,
+                b.0.cast(),
+            ))
+        }
+    }
+}
+
+pub(super) struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    pub size: SIZE,
+    #[cfg(test)]
+    pub pixels: *const u8,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+impl Surface {
+    fn draw(width: i32, height: i32, paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the DIB outlives both the GDI+ image and its graphics context.
+        unsafe {
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bitmap.into());
+            let surface = Self {
+                dc,
+                bitmap,
+                old,
+                size: SIZE { cx: width, cy: height },
+                #[cfg(test)]
+                pixels: bits.cast(),
+            };
+            if bits.is_null() || old.is_invalid() {
+                return None;
+            }
+            bits.cast::<u32>().write_bytes(0, (width * height) as usize);
+            let mut image = null_mut();
+            const PARGB32: i32 = 0x000e200b;
+            check(gp::GdipCreateBitmapFromScan0(
+                width,
+                height,
+                width * 4,
+                PARGB32,
+                Some(bits.cast()),
+                &mut image,
+            ))?;
+            let image = Image(image);
+            let mut graphics = null_mut();
+            check(gp::GdipGetImageGraphicsContext(image.0.cast(), &mut graphics))?;
+            let g = Graphics(graphics);
+            check(gp::GdipSetSmoothingMode(g.0, gp::SmoothingModeHighQuality))?;
+            check(gp::GdipSetTextRenderingHint(g.0, gp::TextRenderingHintAntiAliasGridFit))?;
+            paint(&g)?;
+            drop(g);
+            drop(image);
+            Some(surface)
+        }
+    }
+    pub fn capsule(text: &str, answer: bool, s: f32, max_width: i32) -> Option<Self> {
+        let width = (((if answer { 504. } else { 438. }) * s).round() as i32).min(max_width);
+        let height = ((if answer { 112. } else { 68. }) * s).round() as i32;
+        let (x, y) = (12. * s, 12. * s);
+        let (w, h) = (width as f32 - 2. * x, height as f32 - 2. * y);
+        if w < 80. * s {
+            return None;
+        }
+        Self::draw(width, height, |g| {
+            let r = 22. * s;
+            // One coverage step per physical pixel keeps large DPI shadows smooth.
+            let steps = (9. * s).ceil() as u32;
+            for i in (1..=steps).rev() {
+                let d = i as f32 - 0.5;
+                let shadow = Path::rounded(x - d, y - d + 2. * s, w + 2. * d, h + 2. * d, r + d)?;
+                let opacity = (18. * (1. - d / steps as f32) / s).round() as u32;
+                g.fill(&shadow, opacity << 24)?;
+            }
+            let body = Path::rounded(x, y, w, h, r)?;
+            g.fill(&body, 0xfa1b1c1f)?;
+            g.stroke(&body, 0x64ffffff, s)?;
+            let label = if answer {
+                text.to_owned()
+            } else {
+                format!("{text}    ·    Esc × 2  Стоп")
+            };
+            g.label(
+                &label,
+                gp::RectF {
+                    X: x + 12. * s,
+                    Y: y + 5. * s,
+                    Width: w - 24. * s,
+                    Height: h - 10. * s,
+                },
+                16. * s,
+            )
+        })
+    }
+    pub fn mark(mark: Mark, s: f32) -> Option<(POINT, Self)> {
+        let pad = (10. * s).ceil() as i32;
+        let (left, top, w, h) = match mark {
+            Mark::Rect([l, t, r, b]) if r > l && b > t => (l - 3, t - 3, r - l + 6, b - t + 6),
+            Mark::Rect(_) => return None,
+            Mark::Ring(x, y) => {
+                let r = (14. * s).round() as i32;
+                (x - r, y - r, 2 * r, 2 * r)
+            }
+            Mark::Arrow(x, y) => {
+                let n = (32. * s).round() as i32;
+                (x, y - n, n, n)
+            }
+        };
+        let pos = POINT {
+            x: left - pad,
+            y: top - pad,
+        };
+        let image = Self::draw(w + 2 * pad, h + 2 * pad, |g| {
+            let (p, w, h) = (pad as f32, w as f32, h as f32);
+            let path = match mark {
+                Mark::Arrow(..) => {
+                    let path = Path::new()?;
+                    unsafe {
+                        check(gp::GdipAddPathLine(path.0, p + w, p, p, p + h))?;
+                        check(gp::GdipAddPathLine(path.0, p, p + h, p + 13. * s, p + h - s))?;
+                        check(gp::GdipStartPathFigure(path.0))?;
+                        check(gp::GdipAddPathLine(path.0, p, p + h, p + s, p + h - 13. * s))?;
+                    }
+                    path
+                }
+                Mark::Rect(_) => Path::rounded(p, p, w, h, 8. * s)?,
+                Mark::Ring(..) => Path::rounded(p, p, w, h, w / 2.)?,
+            };
+            let steps = (6. * s).ceil() as u32;
+            for i in (1..=steps).rev() {
+                let f = i as f32 / steps as f32;
+                let opacity = ((1. - f) * 31. / s).round() as u32;
+                g.stroke(&path, opacity << 24, (4. + 10. * f) * s)?;
+            }
+            g.stroke(&path, 0xb0101114, 4. * s)?;
+            g.stroke(&path, 0xffffffff, 2. * s)?;
+            Some(())
+        })?;
+        Some((pos, image))
+    }
+    pub fn upload(&self, h: HWND, pos: POINT, opacity: u8) -> Option<()> {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                h,
+                None,
+                Some(&pos),
+                Some(&self.size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                Default::default(),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .ok()
+        }
+    }
+}
+
+#[cfg(test)]
+impl Surface {
+    pub(super) fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.pixels, (self.size.cx * self.size.cy * 4) as usize) }
+    }
+    // Only the uniform test backdrop is sampled. Desktop pixels are never written to disk.
+    pub(super) fn sample(origin: POINT, width: i32, height: i32) -> Vec<u8> {
+        let frame = Self::draw(width, height, |_| Some(())).unwrap();
+        unsafe {
+            let screen = GetDC(None);
+            let result = BitBlt(
+                frame.dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                origin.x,
+                origin.y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            ReleaseDC(None, screen);
+            result.unwrap();
+            assert!(GdiFlush().as_bool());
+        }
+        frame.bytes().to_owned()
+    }
+}

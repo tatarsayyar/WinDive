@@ -1163,7 +1163,7 @@ fn receive(hwnd: HWND) {
         }
     });
     if let Some(value) = message {
-        if value.starts_with("Ответ · ") && value.chars().count() > 80 {
+        if value.starts_with("Ответ · ") && value.chars().count() > 156 {
             show_answer(&value);
         }
         if value == super::LOADING {

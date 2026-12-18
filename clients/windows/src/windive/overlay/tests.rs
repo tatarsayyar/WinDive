@@ -1,0 +1,161 @@
+use super::*;
+use windows::Win32::{Graphics::Dwm::DwmFlush, System::Threading::*};
+
+#[test]
+fn premultiplied_surfaces() {
+    let _runtime = render::Runtime::start().unwrap();
+    for dpi in [100, 125, 150, 175, 200, 225, 250] {
+        let s = dpi as f32 / 100.;
+        for (name, frame) in [
+            ("status", Surface::capsule("Нажимаю «Поиск»…", false, s, 2000).unwrap()),
+            (
+                "answer",
+                Surface::capsule(
+                    "Поле поиска находится в верхней части окна. Введите название приложения и нажмите Enter.",
+                    true,
+                    s,
+                    2000,
+                )
+                .unwrap(),
+            ),
+            (
+                "rect",
+                Surface::mark(Mark::Rect([0, 0, (144. * s) as i32, (32. * s) as i32]), s)
+                    .unwrap()
+                    .1,
+            ),
+            ("ring", Surface::mark(Mark::Ring(0, 0), s).unwrap().1),
+            ("arrow", Surface::mark(Mark::Arrow(0, 0), s).unwrap().1),
+        ] {
+            let mut levels = [false; 256];
+            for p in frame.bytes().chunks_exact(4) {
+                assert!(p[..3].iter().all(|&v| v <= p[3]));
+                levels[p[3] as usize] = true;
+            }
+            assert!(levels[0] && levels[245..].iter().any(|&v| v) && levels.iter().filter(|&&v| v).count() > 10);
+            if let Some(dir) = std::env::var_os("WINDIVE_RENDER_DUMP") {
+                let path = std::path::PathBuf::from(dir)
+                    .join(format!("{dpi}-{name}-{}-{}.bgra", frame.size.cx, frame.size.cy));
+                std::fs::write(path, frame.bytes()).unwrap();
+            }
+        }
+    }
+}
+
+struct Backdrop(HWND);
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+fn resources() -> (u32, u32) {
+    unsafe {
+        (
+            GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+        )
+    }
+}
+
+#[test]
+#[ignore = "requires an unlocked interactive Windows desktop"]
+fn two_layers_on_desktop() {
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _runtime = render::Runtime::start().unwrap();
+        let front = GetForegroundWindow();
+        assert!(!front.is_invalid());
+        let status = Status {
+            owner: front.0 as isize,
+            anchor: owner_rect(front.0 as isize),
+            physical: user_input_count(),
+            input: None,
+            label: "Проверка…".into(),
+            target: None,
+            at: Instant::now(),
+            kind: Kind::Status,
+        };
+        let (pos, image) = capsule(&status).unwrap();
+        let (width, height) = (image.size.cx, image.size.cy + 82);
+        let start = POINT {
+            x: pos.x,
+            y: pos.y - 82,
+        };
+        let x = pos.x + width / 2;
+        let y = pos.y - 41;
+        let test = Backdrop(
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WINDOW_STYLE(0x0106), /* SS_NOTIFY | SS_WHITERECT */
+                start.x,
+                start.y,
+                width,
+                height,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(test.0);
+        let capture = || {
+            DwmFlush().unwrap();
+            DwmFlush().unwrap();
+            Surface::sample(start, width, height)
+        };
+        let before = capture();
+        assert!(
+            before
+                .chunks_exact(4)
+                .filter(|p| p[0] > 230 && p[1] > 230 && p[2] > 230)
+                .count()
+                > before.len() / 5
+        );
+        assert_eq!(
+            WindowFromPoint(POINT { x, y }),
+            test.0,
+            "backdrop must receive hit tests"
+        );
+        let mut bar = Popup::new(w!("WinDive.ActionOverlay")).unwrap();
+        let mut mark = Popup::new(w!("WinDive.TargetOverlay")).unwrap();
+        bar.replace(Some((pos, image)));
+        mark.replace(Some(
+            Surface::mark(Mark::Rect([x - 70, y - 14, x + 70, y + 14]), 1.).unwrap(),
+        ));
+        let check = |popup: &Popup, pt: POINT| {
+            assert!(excluded(popup.h) && IsWindowVisible(popup.h).as_bool());
+            assert_eq!(GetWindowLongW(popup.h, GWL_EXSTYLE) as u32 & FLAGS.0, FLAGS.0);
+            assert_eq!(WindowFromPoint(pt), test.0);
+            assert_eq!(GetForegroundWindow(), front);
+            let diff = before.iter().zip(capture()).filter(|(a, b)| **a != *b).count();
+            println!(
+                "WDA=0x11 visible=true focus=true clickthrough=true bytes={} diff={diff}",
+                before.len()
+            );
+            assert_eq!(diff, 0);
+        };
+        bar.present(0, 0, 255).unwrap();
+        check(&bar, POINT { x, y: pos.y + 32 });
+        mark.present(0, 0, 255).unwrap();
+        check(&mark, POINT { x, y: y - 17 });
+        let base = resources();
+        for i in 0..100 {
+            mark.replace(Some(Surface::mark(Mark::Ring(x, y), 1.).unwrap()));
+            mark.present(i % 2, 0, 255).unwrap();
+            bar.replace(capsule(&status));
+            bar.present(0, 0, 255).unwrap();
+        }
+        println!("GDI/USER before={base:?} after={:?}", resources());
+        assert_eq!(base, resources());
+        bar.clear();
+        check(&mark, POINT { x: x + 15, y });
+        mark.clear();
+        assert!(before == capture());
+    }
+}

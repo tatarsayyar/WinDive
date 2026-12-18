@@ -21,6 +21,67 @@ const BLOCKED: &str = "Опасное действие остановлено. �
 type ResultOf<T> = Result<T, String>;
 type Point = (i32, i32);
 
+fn guidance(task: &str) -> bool {
+    let lower = task.trim().to_lowercase();
+    let q = lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']);
+    [
+        "покажи",
+        "обведи",
+        "подсвети",
+        "укажи",
+        "куда нажать",
+        "где нажать",
+        "show me",
+        "highlight",
+    ]
+    .iter()
+    .any(|v| q.starts_with(v))
+}
+
+fn typing_field(
+    confirmed: Option<LiveControl>,
+    read: impl FnOnce() -> ResultOf<Option<LiveControl>>,
+) -> ResultOf<Option<LiveControl>> {
+    if confirmed.is_some() { Ok(confirmed) } else { read() }
+}
+
+#[test]
+fn confirmed_focus_and_annotation_coordinates() {
+    let field = LiveControl {
+        rect: [-170, 20, -70, 60],
+        ..Default::default()
+    };
+    let found = typing_field(Some(field.clone()), || panic!("unexpected second read"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.rect, field.rect);
+    assert!(typing_field(None, || Err(STALE.into())).is_err());
+    let t = Targets {
+        window: 1,
+        nodes: vec![field],
+        bounds: [-400., 0., 400., 200.],
+    };
+    for (plan, expected) in [
+        (
+            r#"{"action":"highlight","id":"@1"}"#,
+            crate::overlay::Mark::Rect([-170, 20, -70, 60]),
+        ),
+        (
+            r#"{"action":"highlight","x":1000,"y":0}"#,
+            crate::overlay::Mark::Ring(-1, 0),
+        ),
+        (
+            r#"{"action":"highlight","shape":"arrow","x":0,"y":1000}"#,
+            crate::overlay::Mark::Arrow(-400, 199),
+        ),
+    ] {
+        let a = &brain::normalize_plan(plan).unwrap()[0];
+        t.check(a).unwrap();
+        assert_eq!(t.annotation(a).unwrap(), expected);
+    }
+    assert!(guidance("Компьютер, покажи, куда нажать"));
+}
+
 struct Targets {
     window: isize,
     nodes: Vec<LiveControl>,
@@ -181,6 +242,29 @@ impl Targets {
             _ => None,
         }
     }
+    fn annotation(&self, a: &Value) -> ResultOf<crate::overlay::Mark> {
+        use crate::overlay::Mark;
+        let (x, y) = self.point(a, false)?;
+        Ok(match a["shape"].as_str() {
+            Some("arrow") => Mark::Arrow(x, y),
+            Some("ring") => Mark::Ring(x, y),
+            Some("rect") if a.get("id").is_some() => {
+                let [l, t, r, b] = self.get(&a["id"])?.rect;
+                let [left, top, w, h] = self.bounds;
+                Mark::Rect([
+                    l.max(left as i32),
+                    t.max(top as i32),
+                    r.min((left + w) as i32),
+                    b.min((top + h) as i32),
+                ])
+            }
+            Some("rect") => {
+                let (r, b) = self.point(a, true)?;
+                Mark::Rect([x, y, r, b])
+            }
+            _ => return Err(STALE.into()),
+        })
+    }
     fn indicate(&self, a: &Value) {
         let action = a["action"].as_str().unwrap_or_default();
         let id = if action == "drag" { "from_id" } else { "id" };
@@ -238,6 +322,9 @@ impl Targets {
     }
     fn check(&self, a: &Value) -> ResultOf<()> {
         let v = a["value"].as_str().unwrap_or("");
+        if let Some(h) = a.get("highlight") {
+            self.annotation(h)?;
+        }
         match a["action"].as_str().unwrap_or("") {
             "open_path" | "open_url" => {
                 destination(a)?;
@@ -255,6 +342,7 @@ impl Targets {
                 self.point(a, false)?;
                 self.point(a, true)?;
             }
+            "highlight" => return self.annotation(a).map(|_| ()),
             "done" | "say" | "answer" | "error" | "wait" | "switch" => return Ok(()),
             "open" => {
                 if matches!(
@@ -486,9 +574,12 @@ fn open(target: &str) -> ResultOf<()> {
 }
 
 fn validate(scene: &mut panorama::Scene, cap: &mut WinCapture, ax: &Targets, a: &Value) -> ResultOf<()> {
-    if matches!(a["action"].as_str(), Some("drag" | "ax")) || a.get("id").is_some() {
+    if let Some(h) = a.get("highlight") {
+        return validate(scene, cap, ax, h);
+    }
+    if matches!(a["action"].as_str(), Some("drag" | "ax" | "highlight")) || a.get("id").is_some() {
         for end in [false, true] {
-            if end && a["action"] != "drag" {
+            if end && a["action"] != "drag" && a.get("x2").is_none() {
                 break;
             }
             let [x, y] = ax.coords(ax.point(a, end)?);
@@ -549,6 +640,15 @@ impl Drive {
         self.active()?;
         if !g.valid() {
             return Err(STALE.into());
+        }
+        if a["action"] == "highlight" || a.get("highlight").is_some() {
+            let hint = a.get("highlight").unwrap_or(a);
+            crate::overlay::answer(
+                g.window,
+                a["value"].as_str().filter(|s| !s.is_empty()).unwrap_or("Здесь"),
+                Some(targets.annotation(hint)?),
+            );
+            return Ok(());
         }
         targets.indicate(a);
         let value = a["value"].as_str().unwrap_or_default();
@@ -672,6 +772,7 @@ impl Drive {
         let mut malformed = false;
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
+        let guide_only = guidance(task);
         'observe: loop {
             self.active()?;
             let turn = Instant::now();
@@ -715,7 +816,11 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            let decision = cascade.decision(task, &history, !ax.nodes.is_empty());
+            let decision = if guide_only {
+                None
+            } else {
+                cascade.decision(task, &history, !ax.nodes.is_empty())
+            };
             let hash = settings::digest(&frame.jpeg)?;
             let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
             let input = brain::Observation {
@@ -790,6 +895,16 @@ impl Drive {
                 }
                 result => result?,
             };
+            if guide_only
+                && steps.iter().any(|a| {
+                    !matches!(
+                        a["action"].as_str(),
+                        Some("answer" | "say" | "done" | "error" | "highlight")
+                    )
+                })
+            {
+                return Err("Для подсказки разрешена только подсветка без действий.".into());
+            }
             malformed = false;
             progress.observe(
                 hash,
@@ -822,18 +937,22 @@ impl Drive {
                 }
                 continue 'observe;
             }
-            let mut field = None;
+            let mut confirmed = None;
             for mut a in steps {
                 self.active()?;
-                // An ax focus or click earlier in this batch can change the
-                // destination of a subsequent type without changing the window.
-                if a["action"] == "type" && field.is_none() {
-                    let now = self.nav.observer().read(180)?;
-                    if !guard.valid() || !now.valid() || now.window != window {
-                        return Err(STALE.into());
-                    }
-                    field = now.nodes.into_iter().find(|n| n.focus);
-                }
+                // A focus witness belongs only to the immediately following step.
+                let previous = confirmed.take();
+                let field = if a["action"] == "type" {
+                    typing_field(previous, || {
+                        let now = self.nav.observer().read(180)?;
+                        if !guard.valid() || !now.valid() || now.window != window {
+                            return Err(STALE.into());
+                        }
+                        Ok(now.nodes.into_iter().find(|n| n.focus))
+                    })?
+                } else {
+                    None
+                };
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 if cascade.replay(slot, fingerprint) {
                     return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
@@ -848,8 +967,9 @@ impl Drive {
                     continue 'observe;
                 }
                 self.active()?;
-                if kind == "ax"
-                    && let Some(id) = a.get("id")
+                let subject = a.get("highlight").unwrap_or(&a);
+                if matches!(subject["action"].as_str(), Some("ax" | "highlight"))
+                    && let Some(id) = subject.get("id")
                 {
                     let target = ax.get(id)?;
                     if self.nav.observer().verify(target, &guard).is_err() {
@@ -869,9 +989,26 @@ impl Drive {
                 }
                 match kind.as_str() {
                     "error" => return Err(v.to_owned()),
-                    "done" | "say" | "answer" => {
-                        let answer = if v.is_empty() { "Готово." } else { v };
-                        if answer.chars().count() <= 180 && !answer.chars().any(|c| c.is_ascii_alphabetic()) {
+                    "done" | "say" | "answer" | "highlight" => {
+                        let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
+                        let mark = hint.map(|h| ax.annotation(h)).transpose()?;
+                        if !guard.valid() || !scene.current() {
+                            continue 'observe;
+                        }
+                        let answer = if !v.is_empty() {
+                            v
+                        } else if mark.is_some() {
+                            "Здесь"
+                        } else {
+                            "Готово."
+                        };
+                        if self.origin.is_none() || mark.is_some() {
+                            self.caption = Some((window, answer.to_owned(), mark));
+                        }
+                        if self.origin.is_some()
+                            && answer.chars().count() <= 180
+                            && !answer.chars().any(|c| c.is_ascii_alphabetic())
+                        {
                             self.nav.respond(answer);
                         }
                         let text = format!("Ответ · {answer}");
@@ -894,11 +1031,10 @@ impl Drive {
                 if kind != "wait" {
                     cascade.commit(slot, fingerprint);
                     last_button = ax.button(&a).map(|n| (window, n.clone()));
-                    field = if kind == "ax" && a["op"] == "focus" {
-                        Some(ax.get(&a["id"])?.clone())
-                    } else {
-                        None
-                    };
+                    if kind == "ax" && (a["op"] == "focus" || !v.is_empty()) {
+                        // apply also confirms the focused field after ax+value.
+                        confirmed = Some(ax.get(&a["id"])?.clone());
+                    }
                 }
                 if v.len() > 512 {
                     a["value"] = json!(v.chars().take(128).collect::<String>());

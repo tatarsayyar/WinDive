@@ -19,6 +19,7 @@ pub struct Navigator {
     watcher: Option<Watcher>,
     spoken: bool,
     context: Option<Context>,
+    pub(super) hint: Option<(isize, Rect)>,
     last: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -306,7 +307,12 @@ impl Navigator {
         if !g.valid() {
             return Err(CHANGED.into());
         }
-        hints::show(g.window, rects, numbered, false)?;
+        if numbered {
+            hints::show(g.window, rects, true, false)?;
+        } else {
+            hints::hide();
+            self.hint = Some((g.window, rects[0]));
+        }
         let note = if numbered {
             format!("Видно номеров — {}. Скажите «Нажми номер два»", choices.len().min(99))
         } else {
@@ -339,6 +345,7 @@ impl Navigator {
         Ok(choices)
     }
     pub fn run(&mut self, intent: Intent, mut g: Guard, input: &mut WinInput) -> R<String> {
+        self.hint = None;
         if !g.valid() {
             return Err(CHANGED.into());
         }

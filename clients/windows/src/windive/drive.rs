@@ -755,6 +755,7 @@ pub struct Drive {
     arbiter: InputArbiter,
     pub nav: super::navigator::Navigator,
     pub result: Option<String>,
+    caption: Option<(isize, String, Option<crate::overlay::Mark>)>,
     pub trace: bool,
     physical: u64,
 }
@@ -781,6 +782,7 @@ impl Drive {
             arbiter: InputArbiter::new(),
             nav: Default::default(),
             result: None,
+            caption: None,
             trace: false,
             physical: 0,
         })
@@ -1044,9 +1046,14 @@ impl Drive {
     }
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         let start = std::time::Instant::now();
+        self.caption = None;
         let result = self.execute_inner(cfg, task, emit);
         if result.is_ok() && self.physical == freefall_windows::win::monitor::user_input_count() {
-            crate::overlay::finish(crate::scene::window(), start);
+            if let Some((owner, label, mark)) = self.caption.take() {
+                crate::overlay::answer(owner, &label, mark);
+            } else {
+                crate::overlay::finish(crate::scene::window(), start);
+            }
         } else {
             crate::overlay::hide();
         }
@@ -1085,10 +1092,16 @@ impl Drive {
             };
             use super::commands::Intent;
             let can_plan = !self.local_only
-                && matches!(&intent, Intent::Focus(_) | Intent::Set(_, _) | Intent::Press(_))
+                && matches!(
+                    &intent,
+                    Intent::See(_) | Intent::Focus(_) | Intent::Set(_, _) | Intent::Press(_)
+                )
                 && !matches!(&intent,Intent::Press(q) if q.starts_with("номер "));
             match self.nav.run(intent, guard, &mut self.input) {
                 Ok(result) => {
+                    if let Some((window, rect)) = self.nav.hint.take() {
+                        self.caption = Some((window, result.clone(), Some(crate::overlay::Mark::Rect(rect))));
+                    }
                     emit(result.clone());
                     self.result = Some(result);
                     return Ok(());
