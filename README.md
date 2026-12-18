@@ -1,12 +1,12 @@
-# WinDive 1.0.9-rc12 для Windows x64
+# WinDive 1.0.10 для Windows x64
 
 WinDive управляет окнами и вводит текст по-русски. Для голосовых команд и диктовки скачайте в приложении GigaAM v4. Для озвучки действий можно отдельно скачать GigaEdge TTS. Оба режима работают локально без Type. Если подключить ИИ для сложных задач, выбранный сервис может получить команду и снимок экрана.
 
-[Руководство RC12](clients/windows/PORTABLE.ru.md) · [Исходники WinDive](clients/windows/src/windive/) · [Проверка девяти функций](clients/windows/WINDIVE-ACCEPTANCE.ru.md)
+[Руководство 1.0.10](clients/windows/PORTABLE.ru.md) · [Исходники WinDive](clients/windows/src/windive/) · [Проверка девяти функций](clients/windows/WINDIVE-ACCEPTANCE.ru.md)
 
 ## Где смотреть изменения
 
-Ветка `codex/windive` содержит локальную разработку. История начинается с `v1.0.8`. Тег `v1.0.9-rc10` отмечает управление элементами интерфейса и озвучку, `v1.0.9-rc11` — установку в Program Files и выбор модели, `v1.0.9-rc12` — отдельную диктовку, RouterAPI и OpenCode. Сравнить две последние версии можно командой `git diff v1.0.9-rc11 v1.0.9-rc12 -- clients/windows`.
+[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/download/v1.0.10/WinDive.exe) · [Выпуск 1.0.10](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.10) · [Изменения с 1.0.8](https://github.com/tatarsayyar/WinDive/compare/v1.0.8...v1.0.10)
 
 ## Сборка из корня репозитория
 
@@ -19,7 +19,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc -p freefall-windo
 .\target\x86_64-pc-windows-msvc\release\WinDive.exe --self-test | Out-String
 ```
 
-Встроенная самопроверка не измеряет задержку живой речи. При работе с RC12 учитывайте, что после смены поля диктовка приостанавливается. Для продолжения выберите новое поле и скажите «Компьютер, включи диктовку».
+Встроенная самопроверка не измеряет задержку живой речи. После смены поля диктовка приостанавливается. Для продолжения выберите новое поле и скажите «Компьютер, включи диктовку».
 
 <details>
 <summary>Архив инструкции для 1.0.8. Ссылки на скачивание ниже ведут к старой версии.</summary>
