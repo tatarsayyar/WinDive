@@ -149,6 +149,19 @@ pub(super) fn assemble(
     let network = pack.join("network");
     std::fs::create_dir(&network).map_err(|e| e.to_string())?;
     materialize::assemble(input, &network, stop, emit)?;
+    // The verified v4 checkpoint stores the two fp32 arrays in separate ZIP entries.
+    use std::io::{Read, Seek, SeekFrom};
+    let mut head = vec![0; 449096];
+    input
+        .seek(SeekFrom::Start(471924736))
+        .and_then(|_| input.read_exact(&mut head[..448512]))
+        .and_then(|_| input.seek(SeekFrom::Start(472373376)))
+        .and_then(|_| input.read_exact(&mut head[448512..]))
+        .map_err(|_| INVALID)?;
+    if super::sha256(&head)? != E2E_HASH {
+        return Err(INVALID.into());
+    }
+    std::fs::write(network.join("e2e.f32"), head).map_err(|_| INVALID)?;
     for (name, data) in [
         ("GigaAM-LICENSE", &include_bytes!("giga/GigaAM-LICENSE")[..]),
         ("manifest.json", NATIVE_INDEX),
@@ -493,7 +506,12 @@ impl Fft320 {
 
 pub(crate) mod local_asr;
 
+const E2E_HASH: &str = "6cac74681f939aebd7d97988ec10ed49ce27cba2800c3b67c400d0b0037ce22f";
+const E2E: &str = r#" !"%&'+,-./0123456789:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё—№"#;
+
 pub struct Giga {
+    pub dictation: bool,
+    e2e: Vec<f32>,
     front: Vec<Obj>,
     cache: Vec<Obj>,
     frontend: Session,
@@ -544,8 +562,20 @@ impl Giga {
         let mel = npy(&load("network/mel.npy", 65536)?.1, 161 * 64)?;
         let fft = Fft320::new(&window)?;
         let cfg = serde_json::from_slice(&load("network/streaming.json", 65536)?.1).map_err(|_| INVALID)?;
+        let e2e_file = pack.join("network/e2e.f32");
+        let e2e = if e2e_file.is_file() {
+            let (_, bytes) = verified(&e2e_file, E2E_HASH, 449096)?;
+            bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let vocab = serde_json::from_slice(&load("network/raw.json", 4096)?.1).map_err(|_| INVALID)?;
         Ok(Self {
+            dictation: false,
+            e2e,
             frontend: session("network/v4_ctc_160ms_stream_frontend.onnx")?,
             encoder: session("network/v4_ctc_160ms_stream_step.onnx")?,
             head: session("network/v4_ctc_160ms_raw_ctc.onnx")?,
@@ -630,6 +660,37 @@ impl Giga {
         let mut enc = self.encoder.run(&front)?;
         self.cache = enc.split_off(2);
         let rows = enc[1].read::<i64>()?[0] as usize;
+        if self.dictation && !self.e2e.is_empty() {
+            // GigaAM v4 CTC head is a 1x1 convolution over [1,768,T].
+            // Greedy decoding needs only argmax, which is unchanged by log-softmax.
+            let src = enc[0].read::<f32>()?;
+            let stride = src.len() / 768;
+            if stride < rows || src.len() != stride * 768 {
+                return Err(INVALID.into());
+            }
+            let (weight, bias) = self.e2e.split_at(146 * 768);
+            for t in 0..rows {
+                let mut best = 0;
+                let mut high = f32::NEG_INFINITY;
+                for (k, w) in weight.chunks_exact(768).enumerate() {
+                    let score = w
+                        .iter()
+                        .enumerate()
+                        .fold(bias[k], |acc, (j, v)| acc + v * src[j * stride + t]);
+                    if score > high {
+                        best = k;
+                        high = score;
+                    }
+                }
+                if self.last != Some(best)
+                    && let Some(c) = E2E.chars().nth(best)
+                {
+                    self.text.push(c);
+                }
+                self.last = Some(best);
+            }
+            return Ok(());
+        }
         let scores = self.head.run(&enc[..1])?;
         for row in scores[0].read::<f32>()?.chunks_exact(self.vocab.len() + 1).take(rows) {
             let best = row

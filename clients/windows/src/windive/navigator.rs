@@ -9,7 +9,7 @@ use freefall_windows::win::{ax::LiveControl as Node, input::WinInput};
 use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
 const CHANGED: &str = "Окно или элемент изменились. Покажите номера заново.";
-const MISSING: &str = "Элемент не найден. Скажите «Покажи номера» или «Покажи сетку».";
+pub(super) const MISSING: &str = "Элемент не найден. Скажите «Покажи номера» или «Покажи сетку».";
 type R<T> = Result<T, String>;
 type Rect = [i32; 4];
 
@@ -94,7 +94,7 @@ fn owns(g: &Guard, (x, y): (i32, i32)) -> bool {
 fn send(input: &mut WinInput, events: &[E]) -> R<()> {
     input.post(events, Mode::Drive, None).map(|_| ())
 }
-fn click(input: &mut WinInput, g: &Guard, p: (i32, i32)) -> R<()> {
+pub(super) fn click(input: &mut WinInput, g: &Guard, p: (i32, i32)) -> R<()> {
     if !owns(g, p) {
         return Err(CHANGED.into());
     }
@@ -115,9 +115,20 @@ fn click(input: &mut WinInput, g: &Guard, p: (i32, i32)) -> R<()> {
     release?;
     Ok(())
 }
-fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: &Node, destination: &Node) -> R<()> {
+pub(super) fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: &Node, destination: &Node) -> R<()> {
     let (a, b) = (source.center(), destination.center());
-    observer.verify(destination, g)?;
+    drag_points(input, g, a, b, |end| {
+        observer.verify(if end { destination } else { source }, g)
+    })
+}
+pub(super) fn drag_points(
+    input: &mut WinInput,
+    g: &Guard,
+    a: (i32, i32),
+    b: (i32, i32),
+    verify: impl Fn(bool) -> R<()>,
+) -> R<()> {
+    verify(true)?;
     if a == b || !owns(g, a) || !owns(g, b) {
         return Err(CHANGED.into());
     }
@@ -133,7 +144,7 @@ fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: &Node, dest
         if !owns(g, a) {
             return Err(CHANGED.into());
         }
-        observer.verify(source, g)?;
+        verify(false)?;
         send(input, &[E::MouseDown { button }])?;
         let began = Instant::now();
         for i in 1..=12 {
@@ -151,7 +162,7 @@ fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: &Node, dest
         if !g.valid() {
             return Err(CHANGED.into());
         }
-        observer.verify(destination, g)?;
+        verify(true)?;
         send(input, &[E::MouseUp { button }])
     })();
     let release = input.release_all();
@@ -563,6 +574,9 @@ impl Navigator {
         self.context = None;
         if !g.valid() || !before.valid() {
             return Err(CHANGED.into());
+        }
+        if !focus && super::drive::sensitive(&selected.name) {
+            return Err("Для этого действия требуется подтверждение вручную.".into());
         }
         if pending.satisfied(&selected)? {
             return Ok(if focus {

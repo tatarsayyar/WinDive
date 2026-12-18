@@ -71,7 +71,7 @@ enum Decoder<'a> {
 
 // Both paths receive complete 20 ms blocks; each block is exactly 320 samples
 // at the native GigaAM input rate. Area averaging also suppresses high frequencies.
-fn resample(pcm: &[i16]) -> [i16; 320] {
+pub(crate) fn resample(pcm: &[i16]) -> [i16; 320] {
     let mut output = [0; 320];
     let n = pcm.len();
     for (i, sample) in output.iter_mut().enumerate() {
@@ -425,6 +425,12 @@ impl Origin {
         self.matches(super::addressed::focus())
     }
 
+    pub(super) fn input_valid(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.generation
+            && self.focus.1 != u64::MAX
+            && self.focus.1 == freefall_windows::win::monitor::user_input_count()
+    }
+
     pub(super) fn retarget(&mut self, window: isize) {
         // Only after the explicit "new note" action verified the target.
         // Keep the original physical-input counter and microphone generation.
@@ -433,6 +439,7 @@ impl Origin {
 }
 type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool), String>;
 struct Listening {
+    dictate: bool,
     parallel_type: bool,
     wake: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -528,6 +535,9 @@ fn owner(rx: mpsc::Receiver<Request>) {
             continue;
         }
         let Some((_, weights)) = cached.as_mut() else { continue };
+        if let Weights::Giga(g) = weights {
+            g.dictation = live.dictate;
+        }
         let mut decoder = match weights.decoder(RATE) {
             Ok(d) => d,
             Err(e) => {
@@ -653,6 +663,7 @@ pub fn timed_with_type(
         stop,
         parallel_type,
         Arc::new(AtomicBool::new(parallel_type)),
+        false,
         emit,
     )
 }
@@ -675,6 +686,7 @@ pub fn timed_with_wake(
     stop: &AtomicBool,
     parallel_type: bool,
     wake: Arc<AtomicBool>,
+    dictate: bool,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
@@ -694,6 +706,7 @@ pub fn timed_with_wake(
         ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
+            dictate,
             parallel_type,
             wake: wake.clone(),
             playback: None,
@@ -983,6 +996,7 @@ pub fn replay_mode(
         ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
+            dictate: false,
             parallel_type,
             wake: Arc::new(AtomicBool::new(parallel_type)),
             cancel,
@@ -1070,4 +1084,14 @@ fn play_frames(
         }
     }
     Ok(())
+}
+
+pub(crate) type LiveAudio = (u64, Option<(Instant, [i16; FRAME])>);
+pub(crate) fn live_audio(
+    stop: &AtomicBool,
+    quit: &AtomicBool,
+    epoch: &AtomicU64,
+    tx: mpsc::SyncSender<LiveAudio>,
+) -> Result<(), String> {
+    capture::run(stop, quit, epoch, tx, false)
 }

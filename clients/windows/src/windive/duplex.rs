@@ -294,10 +294,23 @@ impl Session {
         self.suspend();
         self.active = false;
     }
+    fn pause_reason(&self) -> &'static str {
+        if dictation::watching() {
+            return EXTERNAL;
+        }
+        if let Some(r) = &self.recipient
+            && probe::owner_of(probe::hwnd(addressed::focus().0)).0 == r.pid
+            && probe::start_time(r.pid) == Some(r.birth)
+        {
+            return "Поле или ввод изменились. Для подтверждения нового поля скажите «Компьютер, включи диктовку».";
+        }
+        CHANGED
+    }
     pub fn update(&mut self) -> Option<&'static str> {
         if self.recipient.as_ref().is_some_and(|r| !r.live()) {
+            let reason = self.pause_reason();
             self.suspend();
-            return Some(if dictation::watching() { EXTERNAL } else { CHANGED });
+            return Some(reason);
         }
         None
     }
@@ -336,8 +349,9 @@ impl Session {
             return Err(CHANGED.into());
         };
         if !recipient.current() {
+            let reason = self.pause_reason();
             self.suspend();
-            return Err(CHANGED.into());
+            return Err(reason.into());
         }
         let Some(literal) = recipient
             .stream

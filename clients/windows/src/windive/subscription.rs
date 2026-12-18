@@ -269,12 +269,18 @@ fn opencode_answer(output: impl Read) -> Result<String, String> {
     let mut text = String::new();
     let mut complete = false;
     for line in BufReader::new(output.take(1_048_576)).lines() {
-        let item: Value = serde_json::from_str(&line.map_err(|_| OC_ERROR)?).map_err(|_| OC_ERROR)?;
+        let line = line.map_err(|_| OC_ERROR)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item: Value = serde_json::from_str(&line).map_err(|_| OC_ERROR)?;
         match item["type"].as_str() {
-            Some("step_start") if !complete => {}
+            Some("error" | "tool_use" | "tool_call" | "permission" | "permission.asked") => return Err(OC_ERROR.into()),
             Some("text") if !complete => text.push_str(item["part"]["text"].as_str().ok_or(OC_ERROR)?),
             Some("step_finish") if !complete && item["part"]["reason"] == "stop" => complete = true,
-            _ => return Err(OC_ERROR.into()),
+            Some("step_finish" | "text") | None => return Err(OC_ERROR.into()),
+            // Ignore progress, usage, session, reasoning and future metadata events.
+            Some(_) => {}
         }
     }
     if !complete || text.trim().is_empty() || text.len() > 32768 {

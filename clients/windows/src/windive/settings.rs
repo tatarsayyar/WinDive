@@ -1,3 +1,4 @@
+pub mod routes;
 use data_encoding::HEXLOWER;
 use serde_json::{Value, json};
 use std::{
@@ -138,16 +139,20 @@ fn encode(s: &Settings) -> Result<Vec<u8>, String> {
 }
 const OPENAI: &str = "https://api.openai.com/v1";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub const GOOGLE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const GOOGLE_MODELS: [&str; 4] = [
+    "gemini-3.5-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+];
+pub const DECISION: &str = "gemini-decision-2";
 const PRESETS: &[(&str, &str, &str)] = &[
     ("RouterAPI · routerapi.ru", ROUTER_API, ""),
     ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
     ("OpenAI", OPENAI, "gpt-6.3-astra"),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
-    (
-        "Google Gemini",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        "gemini-3.8-flash",
-    ),
+    ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
     ("DeepSeek", "https://api.deepseek.com/v1", ""),
     ("LM Studio", "http://127.0.0.1:1234/v1", ""),
 ];
@@ -417,7 +422,9 @@ pub fn save_theme(light: bool) {
     let _ = write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state);
 }
 fn write_profile(path: &Path, s: &Settings) -> Result<(), String> {
-    let bytes = encode(s)?;
+    write_bytes(path, encode(s)?)
+}
+fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let id = SERIAL.fetch_add(1, Ordering::Relaxed);

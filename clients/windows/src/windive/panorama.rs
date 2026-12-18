@@ -22,7 +22,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowRect},
 };
 
-const MOVED: &str = "Изменилось окно или расположение экранов. Повторите команду.";
+pub(super) const MOVED: &str = "Изменилось окно или расположение экранов. Повторите команду.";
 const CHANGED: &str = "Область действия изменилась. Повторите команду.";
 const NO_SCREEN: &str = "Этот экран недоступен. Выберите другой экран.";
 const TILE: usize = 24;
@@ -109,6 +109,29 @@ fn decode(frame: &Frame) -> Result<Vec<u8>, String> {
             .map_err(|_| CHANGED)?;
     }
     Ok(out)
+}
+
+/// Always derive the small model image from the exact same validated frame.
+pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
+    use freefall_windows::{
+        frame::{Bgra, downscale},
+        win::jpeg::Jpeg,
+    };
+    let side = frame.width.max(frame.height);
+    if side <= 768 {
+        return Ok(frame.jpeg.clone());
+    }
+    let w = (frame.width * 768 / side).max(1);
+    let bgr = decode(frame)?;
+    let mut pixels = Bgra::black(frame.width, frame.height);
+    for (dst, src) in pixels.data.chunks_exact_mut(4).zip(bgr.chunks_exact(3)) {
+        dst[..3].copy_from_slice(src);
+    }
+    let small = downscale(pixels, w);
+    if small.width.max(small.height) > 768 {
+        return Err(CHANGED.into());
+    }
+    Jpeg::new()?.encode(&small)
 }
 
 struct Changes {
@@ -217,7 +240,7 @@ impl Scene {
         if frame.width == 0 || frame.height == 0 || frame.width as u64 * frame.height as u64 > 22_000_000 {
             return Err(NO_SCREEN.into());
         }
-        let scene = Self {
+        let mut scene = Self {
             bounds,
             window,
             display,
@@ -231,7 +254,44 @@ impl Scene {
             acted: false,
         };
         scene.check(cap)?;
+        // Preserve monitor coordinates while keeping unrelated windows out of the image.
+        let mut frame = frame;
+        let [ox, oy, w, h] = bounds;
+        let [l, t, r, b] = scene.owner.rect;
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let col = |x: i32| ((x as f64 - ox) * width as f64 / w).clamp(0., width as f64);
+        let row = |y: i32| ((y as f64 - oy) * height as f64 / h).clamp(0., height as f64);
+        let (left, top, right, bottom) = (
+            col(l).ceil() as usize,
+            row(t).ceil() as usize,
+            col(r) as usize,
+            row(b) as usize,
+        );
+        if left >= right || top >= bottom {
+            return Err(NO_SCREEN.into());
+        }
+        if (left, top, right, bottom) != (0, 0, width, height) {
+            use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
+            let src = decode(&frame)?;
+            let mut dst = Bgra::black(frame.width, frame.height);
+            for y in top..bottom {
+                let start = y * width + left;
+                let end = y * width + right;
+                for (pixel, bgr) in dst.data[start * 4..end * 4]
+                    .chunks_exact_mut(4)
+                    .zip(src[start * 3..end * 3].chunks_exact(3))
+                {
+                    pixel[..3].copy_from_slice(bgr);
+                }
+            }
+            frame.jpeg = Jpeg::new()?.encode(&dst)?;
+            scene.initial_pixels = Some(src);
+        }
         Ok((scene, frame))
+    }
+    pub fn current(&self) -> bool {
+        anchor(self.window).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
     }
     fn check(&self, cap: &mut dyn Capture) -> Result<(), String> {
         cap.refresh();
@@ -275,14 +335,14 @@ impl Scene {
     pub fn validate(&mut self, cap: &mut dyn Capture, a: &Value) -> Result<(), String> {
         let kind = a["action"].as_str().ok_or(CHANGED)?;
         let pointer = matches!(kind, "click" | "double_click" | "right_click" | "move" | "scroll");
-        if pointer || (!self.acted && matches!(kind, "done" | "press" | "type")) {
+        if pointer || (!self.acted && matches!(kind, "done" | "say" | "answer" | "press" | "type")) {
             self.sample(cap)?;
         } else {
             self.check(cap)?
         }
         let [x, y, w, h] = self.bounds;
         if pointer {
-            let (px, py) = if kind == "scroll" {
+            let (px, py) = if kind == "scroll" && a.get("x").is_none() {
                 let mut p = POINT::default();
                 // SAFETY: read the physical cursor, never reposition it.
                 unsafe { GetCursorPos(&mut p) }.map_err(|_| MOVED)?;
@@ -300,6 +360,13 @@ impl Scene {
                 };
                 (axis("x", self.reference.width)?, axis("y", self.reference.height)?)
             };
+            // Pixels hidden outside the owner can never be action targets.
+            let [left, top, right, bottom] = self.owner.rect;
+            let screen_x = x + (px as f64 + 0.5) * w / self.reference.width as f64;
+            let screen_y = y + (py as f64 + 0.5) * h / self.reference.height as f64;
+            if !(left as f64..right as f64).contains(&screen_x) || !(top as f64..bottom as f64).contains(&screen_y) {
+                return Err(CHANGED.into());
+            }
             if self.changes.changed_at(px, py) {
                 return Err(CHANGED.into());
             }

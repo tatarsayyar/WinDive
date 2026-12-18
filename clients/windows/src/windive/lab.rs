@@ -123,6 +123,65 @@ fn packaged_self_test() {
     self_test().unwrap();
 }
 
+fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
+    let task = task.to_str().filter(|t| !t.trim().is_empty()).ok_or("Нужна команда")?;
+    let mut engine = drive::Drive::new(Default::default())?;
+    // An attended run may wait for its designated starting window. Never capture another one while waiting.
+    if let Ok(allowed) = std::env::var("WINDIVE_START_WINDOW")
+        && !allowed.is_empty()
+    {
+        use freefall_windows::win::monitor::{user_input_count, watch_motion};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let _motion = watch_motion();
+        let input = user_input_count();
+        let mut activated = false;
+        let waiting = Instant::now();
+        let limit = if let Ok(url) = std::env::var("WINDIVE_START_URL") {
+            drive::agent::start_url(&url)?;
+            15
+        } else {
+            100
+        };
+        let until = waiting + std::time::Duration::from_secs(limit);
+        let mut stable = None;
+        loop {
+            if input == u64::MAX || limit == 15 && input != user_input_count() {
+                return Err("Старт отменён пользователем.".into());
+            }
+            let window = unsafe { GetForegroundWindow() };
+            if drive::agent::title_matches(window, &allowed) {
+                let (w, when) = *stable.get_or_insert((window, Instant::now()));
+                if w != window {
+                    stable = None;
+                } else if when.elapsed().as_millis() >= 350 {
+                    println!("start_window_ms={}", waiting.elapsed().as_millis());
+                    break;
+                }
+            } else {
+                stable = None;
+            }
+            if limit == 15 && !activated && stable.is_none() && waiting.elapsed().as_millis() >= 850 {
+                activated = drive::agent::activate_named(&allowed, false, || input == user_input_count());
+            }
+            if Instant::now() > until {
+                return Err("Выбранное начальное окно неактивно. Экран не отправлялся.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    let start = Instant::now();
+    engine.trace = true;
+    let result = if task == "::conversation" {
+        engine.conversation(&cfg, None, &mut |s| println!("{s}"))
+    } else if let Some(request) = task.strip_prefix("::live ") {
+        engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
+    } else {
+        engine.execute_task(&cfg, task, &mut |s| println!("{s}"))
+    };
+    println!("total_ms={}", start.elapsed().as_millis());
+    result
+}
+
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
@@ -196,6 +255,41 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--live-check"), []) => super::livecheck::run(false)?,
         (Some("--live-check-type"), []) => super::livecheck::run(true)?,
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
+        (Some("--routes-stdin"), []) => {
+            use std::io::{IsTerminal, Read};
+            let input = std::io::stdin();
+            if input.is_terminal() {
+                return Err("Нужен перенаправленный ввод.".into());
+            }
+            let profile: Value = serde_json::from_reader(input.take(65536)).map_err(|_| "Неверный профиль")?;
+            settings::routes::import(&profile)?;
+            println!("DPAPI OK");
+        }
+        (Some("--task"), [task]) => run_task(load(), task)?,
+        (Some("--google-stdin"), [task]) => {
+            // For attended diagnostics only. Never accept credentials in argv or write a profile.
+            use std::io::{IsTerminal, Read};
+            let input = std::io::stdin();
+            if input.is_terminal() {
+                return Err("Нужен перенаправленный ввод.".into());
+            }
+            let mut cfg = settings::for_endpoint(settings::GOOGLE);
+            cfg.model = settings::GOOGLE_MODELS[0].into();
+            cfg.key.clear();
+            input.take(8193).read_to_string(&mut cfg.key).map_err(|_| "Нет ключа")?;
+            cfg.key.truncate(cfg.key.trim_end().len());
+            settings::validate(&cfg)?;
+            if cfg.key.is_empty() {
+                return Err("Нет ключа".into());
+            }
+            if task == "--probe" {
+                probe(&cfg, &false.into(), &mut |v| println!("{v}"))?;
+            } else if task == "--live-probe" {
+                drive::agent::live::probe(&cfg)?;
+            } else {
+                run_task(cfg, task)?;
+            }
+        }
         (Some("--probe-opencode"), [model]) => {
             let mut cfg = load();
             cfg.provider = settings::Provider::OpenCode;

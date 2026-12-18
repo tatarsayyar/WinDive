@@ -483,6 +483,13 @@ fn plain(s: &str) -> String {
 
 pub fn say(message: &str) -> Result<(), String> {
     REQUESTED.set(None);
+    if message.chars().count() > 180
+        || message
+            .chars()
+            .any(|c| c.is_alphabetic() && !matches!(c, 'А'..='я' | 'ё' | 'Ё'))
+    {
+        return Ok(());
+    }
     let text = plain(message);
     if text.is_empty() {
         return Err("Нет сообщения для озвучки.".into());
@@ -528,5 +535,54 @@ pub fn quiet() {
         {
             v.error = Some(STOPPED)
         }
+    }
+}
+
+// Nonblocking WASAPI output for Live. Same 24 kHz mono PCM as the local voice.
+#[derive(Default)]
+pub(crate) struct Stream {
+    audio: Option<Audio>,
+    pending: VecDeque<i16>,
+}
+impl Stream {
+    pub fn clear(&mut self) {
+        self.audio = None;
+        self.pending.clear();
+    }
+    pub fn push(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.len() % 2 != 0 || self.pending.len() + pcm.len() / 2 > 24_000 * 45 {
+            return Err("Неверный буфер Live PCM".into());
+        }
+        self.pending
+            .extend(pcm.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])));
+        self.pump()
+    }
+    pub fn pump(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.audio.is_none() {
+            self.audio = Some(Audio::open().map_err(|_| FAILED)?);
+        }
+        let a = self.audio.as_mut().ok_or(FAILED)?;
+        // SAFETY: the endpoint and its buffers are only accessed on the owning COM thread.
+        unsafe {
+            let n = (a
+                .capacity
+                .min(6000)
+                .saturating_sub(a.client.GetCurrentPadding().map_err(|_| FAILED)?) as usize)
+                .min(self.pending.len());
+            if n > 0 {
+                let dst = a.render.GetBuffer(n as u32).map_err(|_| FAILED)?;
+                std::ptr::copy_nonoverlapping(self.pending.make_contiguous().as_ptr().cast::<u8>(), dst, n * 2);
+                a.render.ReleaseBuffer(n as u32, 0).map_err(|_| FAILED)?;
+                self.pending.drain(..n);
+                if !a.started {
+                    a.client.Start().map_err(|_| FAILED)?;
+                    a.started = true;
+                }
+            }
+        }
+        Ok(())
     }
 }

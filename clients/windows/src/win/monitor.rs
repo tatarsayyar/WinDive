@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
@@ -59,12 +61,38 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
+// During a remote turn even one physical move cancels blocking app activation,
+// typing, drag and pending UIA commits via the same input generation.
+static WATCH_MOTION: AtomicBool = AtomicBool::new(false);
+static TAKEOVER_US: AtomicU64 = AtomicU64::new(0);
+pub fn takeover_delay_us() -> Option<u64> {
+    let first = TAKEOVER_US.load(Ordering::Acquire);
+    (first != 0).then(|| ((now() * 1_000_000.) as u64).saturating_sub(first))
+}
+pub struct WatchMotion;
+pub fn watch_motion() -> WatchMotion {
+    TAKEOVER_US.store(0, Ordering::Release);
+    WATCH_MOTION.store(true, Ordering::SeqCst);
+    WatchMotion
+}
+impl Drop for WatchMotion {
+    fn drop(&mut self) {
+        WATCH_MOTION.store(false, Ordering::SeqCst);
+    }
+}
+
 fn forward(e: Option<UserEvent>) {
     let Some(e) = e else {
         return;
     };
-    if hooks::counts_as_user_input(&e) {
-        USER_INPUT.fetch_add(1, Ordering::SeqCst);
+    let watching = WATCH_MOTION.load(Ordering::SeqCst);
+    let moved =
+        watching && matches!(e.kind, UserEventKind::MouseMove) && e.tag != freefall_client_core::safety::EVENT_TAG;
+    if moved || hooks::counts_as_user_input(&e) {
+        if watching {
+            let _ = TAKEOVER_US.compare_exchange(0, (e.t * 1_000_000.) as u64, Ordering::Release, Ordering::Relaxed);
+        }
+        interrupt_typing();
     }
     // InputArbiter ignores releases completely; skip locking/sending them inside LL hooks.
     if matches!(e.kind, UserEventKind::KeyUp | UserEventKind::MouseUp) {

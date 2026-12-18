@@ -1,10 +1,12 @@
+pub(crate) mod agent;
 use super::{Settings, apps, brain, settings};
+pub(super) use agent::sensitive;
 use freefall_client_core::{
     backend::Input,
     lines::Button,
     plan::PlannedEvent as E,
     protocol::Mode,
-    safety::{Decision, InputArbiter, UserEventKind},
+    safety::{Decision, InputArbiter},
 };
 use freefall_windows::{
     keys,
@@ -45,7 +47,7 @@ impl Progress {
         if self.waiting >= 8 || (!waiting && self.recent.iter().filter(|t| **t == item).count() >= 2) {
             return Err("Действия повторяются без результата. Уточните команду.".into());
         }
-        if self.recent.len() == 12 {
+        if self.recent.len() == 20 {
             self.recent.pop_front();
         }
         self.recent.push_back(item);
@@ -670,6 +672,8 @@ pub struct Drive {
     arbiter: InputArbiter,
     pub nav: super::navigator::Navigator,
     pub result: Option<String>,
+    pub trace: bool,
+    physical: u64,
 }
 impl Drop for Drive {
     fn drop(&mut self) {
@@ -694,30 +698,34 @@ impl Drive {
             arbiter: InputArbiter::new(),
             nav: Default::default(),
             result: None,
+            trace: false,
+            physical: 0,
         })
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
-        self.check_internal(busy, false)
-    }
-    fn check_waiting(&mut self) -> Result<(), String> {
-        // While awaiting a cloud reply, ignore stray RDP pointer jitter so the
-        // turn is not needlessly aborted; clicks, keys, scrolls, Esc x2 and
-        // voice "стоп"/"отмена" still interrupt immediately.
-        self.check_internal(true, true)
-    }
-    fn check_internal(&mut self, busy: bool, ignore_mouse_move: bool) -> Result<(), String> {
         let mut interrupted = false;
         for event in self.monitor.drain() {
-            if ignore_mouse_move && matches!(event.kind, UserEventKind::MouseMove) {
-                continue;
-            }
             match self.arbiter.observe(event, busy) {
                 Decision::KillAll => self.stop.store(true, SeqCst),
                 Decision::Interrupt => interrupted = true,
                 _ => (),
             }
         }
-        if busy && self.origin.as_ref().is_some_and(|origin| !origin.valid()) {
+        if busy
+            && self.remote
+            && (self.physical == u64::MAX || freefall_windows::win::monitor::user_input_count() != self.physical)
+        {
+            interrupted = true;
+        }
+        if busy
+            && self.origin.as_ref().is_some_and(|origin| {
+                if self.remote {
+                    !origin.input_valid()
+                } else {
+                    !origin.valid()
+                }
+            })
+        {
             return Err("Окно, ввод или микрофон изменились. Повторите команду в нужном окне.".into());
         }
         if self.stop.load(SeqCst)
@@ -949,6 +957,7 @@ impl Drive {
         self.execute(&action("type", text), [0.; 4])
     }
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
+        self.physical = freefall_windows::win::monitor::user_input_count();
         self.check(false)?;
         self.remote = false;
         self.verified_note = false;
@@ -978,10 +987,19 @@ impl Drive {
                 window: super::scene::window(),
                 view: None,
             };
-            let result = self.nav.run(intent, guard, &mut self.input)?;
-            emit(result.clone());
-            self.result = Some(result);
-            return Ok(());
+            use super::commands::Intent;
+            let can_plan = !self.local_only
+                && matches!(&intent, Intent::Focus(_) | Intent::Set(_, _) | Intent::Press(_))
+                && !matches!(&intent,Intent::Press(q) if q.starts_with("номер "));
+            match self.nav.run(intent, guard, &mut self.input) {
+                Ok(result) => {
+                    emit(result.clone());
+                    self.result = Some(result);
+                    return Ok(());
+                }
+                Err(e) if can_plan && matches!(e.as_str(), super::navigator::MISSING | super::scene::BUSY) => (),
+                Err(e) => return Err(e),
+            }
         }
         if let Some(target) = reopen_target(task)
             && self.reuse_window(target)?
@@ -1063,123 +1081,42 @@ impl Drive {
             }
         }
         if let Some(steps) = steps {
-            for a in steps {
-                self.execute(&a, [0.; 4])?
+            // An unresolved app name is safe to replan. Never replay a failed input.
+            let mut unresolved = false;
+            for a in &steps {
+                match self.execute(a, [0.; 4]) {
+                    Err(e)
+                        if !self.local_only
+                            && steps.len() == 1
+                            && e.starts_with("open_not_found:")
+                            && matches!(a["action"].as_str(), Some("open" | "switch")) =>
+                    {
+                        unresolved = true
+                    }
+                    result => result?,
+                }
             }
-            return Ok(());
+            if !unresolved {
+                return Ok(());
+            }
         }
-        self.remote = true;
         self.check(true)?;
         settings::validate(cfg)?;
         if cfg.provider == super::settings::Provider::Api && cfg.key.is_empty() && !cfg.endpoint.starts_with("http://")
         {
             return Err("Для этой команды нужен ключ модели с изображениями".into());
         }
-        // Own WinCapture locally for the duration of this cloud task so it is
-        // automatically dropped on return/error, leaving DWM/WARP 100% idle over RDP.
-        let mut cap = WinCapture::new(None)?;
-        let mut history = Vec::<String>::new();
-        let mut progress = Progress::default();
-        loop {
-            self.check_waiting()?;
-            let (mut scene, frame) = super::panorama::Scene::capture(&mut cap, self.nav.screen.number()?)?;
-            let bounds = scene.bounds;
-            let observed = scene.window;
-            let (tx, rx) = mpsc::sync_channel(1);
-            let mut c = cfg.clone();
-            if c.provider != super::settings::Provider::Api {
-                c.key.clear();
+        self.remote = true;
+        let _motion = freefall_windows::win::monitor::watch_motion();
+        let result = self.agent(cfg, task, emit);
+        let release = self.input.release_all();
+        if self.trace {
+            if let Some(us) = freefall_windows::win::monitor::takeover_delay_us() {
+                println!("takeover_to_release_us={us}");
             }
-            // Cancellation of this command must also cancel its Codex/HTTP worker.
-            struct CancelOnDrop(Arc<AtomicBool>);
-            impl Drop for CancelOnDrop {
-                fn drop(&mut self) {
-                    self.0.store(true, SeqCst)
-                }
-            }
-            let guard = CancelOnDrop(Arc::new(AtomicBool::new(false)));
-            let canceled = guard.0.clone();
-            let task = task.to_owned();
-            let recent = history.join("\n");
-            emit(format!("Анализирую экран {}…", scene.display));
-            self.check_waiting()?;
-            let frame_hash = super::settings::digest(&frame.jpeg)?;
-            thread::spawn(move || {
-                let _ = tx.send(brain::plan_steps(&c, &task, &recent, &frame.jpeg, &canceled));
-            });
-            let actions = loop {
-                self.check_waiting()?;
-                scene.poll(&mut cap)?;
-                match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(r) => break r?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => return Err("Прерван запрос к модели".into()),
-                }
-            };
-            self.check_waiting()?;
-            let mut executed = 0;
-            let serialized = serde_json::to_string(&actions).map_err(|_| "Некорректный план")?;
-            progress.observe(frame_hash, &serialized, actions.iter().all(|a| a["action"] == "wait"))?;
-            if unsafe { GetForegroundWindow() } != observed {
-                return Err("Во время ответа модели сменилось окно. Повторите команду в нужном окне.".into());
-            }
-            // Validate all shortcuts and pointer events before sending the first.
-            for a in &actions {
-                if !matches!(
-                    a["action"].as_str(),
-                    Some("wait" | "done" | "error" | "open" | "switch")
-                ) {
-                    events(a, bounds)?;
-                }
-            }
-            for a in &actions {
-                if unsafe { GetForegroundWindow() } != observed {
-                    break;
-                }
-                executed += 1;
-                let kind = a["action"].as_str().unwrap_or_default();
-                let value = a["value"].as_str().unwrap_or_default();
-                scene.validate(&mut cap, a)?;
-                self.check(true)?;
-                match kind {
-                    "done" => {
-                        emit(if value.is_empty() {
-                            "Готово.".into()
-                        } else {
-                            value.to_owned()
-                        });
-                        return Ok(());
-                    }
-                    "error" => return Err(value.to_owned()),
-                    "wait" => self.wait(value.parse().unwrap_or(400))?,
-                    _ => {
-                        // Never execute blind input into WinDive's own window.
-                        if !matches!(kind, "open" | "switch")
-                            && freefall_windows::win::probe::pid_of(unsafe { GetForegroundWindow() })
-                                == std::process::id()
-                        {
-                            return Err("Фокус вернулся на WinDive. Команда остановлена".into());
-                        }
-                        self.execute(a, bounds)?;
-                        self.wait(if matches!(kind, "open" | "switch") {
-                            450
-                        } else if actions.len() > 1 {
-                            90
-                        } else {
-                            140
-                        })?;
-                    }
-                }
-            }
-            if history.len() == 12 {
-                history.remove(0);
-            }
-            if executed == 0 {
-                return Err("Фокус окна изменился.".into());
-            }
-            // Never report actions skipped after a window transition as completed.
-            let performed = serde_json::to_string(&actions[..executed]).map_err(|_| "Некорректная история")?;
-            history.push(performed.chars().take(320).collect());
+            println!("release_all={} held={}", release.is_ok(), self.input.held().len());
         }
+        self.remote = false;
+        result.and(release.map(|_| ()))
     }
 }

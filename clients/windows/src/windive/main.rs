@@ -142,7 +142,7 @@ fn live(
     let mut confirmed = 0usize;
     let mut inputs = 0usize;
     dictation::reset();
-    let local_session = engine.local_only;
+    let commands_offline = engine.local_only;
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.
     let addressed_only = Arc::new(AtomicBool::new(parallel_type || dictate));
@@ -242,6 +242,7 @@ fn live(
                     &flag,
                     parallel_type,
                     wake_required.clone(),
+                    dictate,
                     process,
                 ),
             };
@@ -327,7 +328,8 @@ fn live(
                         pending = None;
                         engine.nav.cancel();
                         duplex.cancel();
-                        addressed_only.store(parallel_type, SeqCst);
+                        engine.local_only = commands_offline;
+                        addressed_only.store(parallel_type || dictate, SeqCst);
                         emit("Отменено · слушаю".into());
                         continue;
                     }
@@ -394,7 +396,8 @@ fn live(
                         println!("skipped outside exercise");
                         continue;
                     }
-                    if local_session && let Some(commands::Intent::Dictate(on)) = intent.as_ref() {
+                    if let Some(commands::Intent::Dictate(on)) = intent.as_ref() {
+                        engine.local_only = commands_offline || *on;
                         addressed_only.store(parallel_type || *on, SeqCst);
                         let status = duplex.set(*on, take, engine.origin.as_ref());
                         #[cfg(feature = "desktop-lab")]
@@ -593,6 +596,9 @@ pub fn work(
         return Ok(());
     }
     let mut engine = drive::Drive::new(stop.clone())?;
+    if task == "::conversation" {
+        return engine.conversation(&cfg, None, &mut emit);
+    }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
         "::live-type" => Some(Listening::WithType),

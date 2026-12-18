@@ -68,6 +68,7 @@ impl Guard {
     pub fn valid(&self) -> bool {
         !self.stop.load(SeqCst)
             && self.generation.load(SeqCst) == self.epoch
+            && self.physical != u64::MAX
             && self.physical == user_input_count()
             && self.window == window()
             && self.view.is_none_or(|v| v.valid())
@@ -87,7 +88,7 @@ pub struct Watcher {
     channel: SyncSender<Request>,
     latest: Arc<Mutex<Option<Frame>>>,
 }
-const BUSY: &str = "Элементы окна пока недоступны. Попробуйте команду «Покажи сетку».";
+pub(super) const BUSY: &str = "Элементы окна пока недоступны. Попробуйте команду «Покажи сетку».";
 impl Watcher {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(1);

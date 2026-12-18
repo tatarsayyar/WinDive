@@ -1,0 +1,685 @@
+//! A plan is bound to one display, one foreground owner and one UIA snapshot.
+//! Only completed steps survive a recapture. No element handle crosses threads.
+pub(crate) mod live;
+use super::*;
+use crate::{navigator, panorama, scene};
+use freefall_windows::win::{ax::LiveControl, probe};
+use std::time::Instant;
+use windows::{
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::{
+            Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+const STALE: &str = "Цель устарела. Проверяю экран заново.";
+const BLOCKED: &str = "Опасное действие остановлено. Подтвердите его самостоятельно.";
+type ResultOf<T> = Result<T, String>;
+type Point = (i32, i32);
+
+struct Targets {
+    nodes: Vec<LiveControl>,
+    bounds: [f64; 4],
+}
+impl Targets {
+    fn read(nav: &mut navigator::Navigator, scene: &panorama::Scene, view: &panorama::View) -> Self {
+        let mut nodes = nav
+            .observer()
+            .read(350)
+            .ok()
+            .filter(|f| f.window == scene.window.0 as isize && f.valid())
+            .map(|f| f.nodes)
+            .unwrap_or_default();
+        view.filter(&mut nodes);
+        nodes.retain(|n| n.actionable());
+        nodes.sort_by_key(|n| (!n.focus, n.name.is_empty()));
+        nodes.truncate(200);
+        Self {
+            nodes,
+            bounds: scene.bounds,
+        }
+    }
+    fn coords(&self, (x, y): Point) -> [i64; 2] {
+        let [l, t, w, h] = self.bounds;
+        let axis =
+            |x: i32, o: f64, s: f64| (((f64::from(x) - o) * 1000. / (s - 1.).max(1.)).round() as i64).clamp(0, 1000);
+        [axis(x, l, w), axis(y, t, h)]
+    }
+    fn map(&self) -> Vec<Value> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let [l, t, r, b] = n.rect;
+                let [x, y] = self.coords((l, t));
+                let [x2, y2] = self.coords((r, b));
+                json!({"id":format!("@{}",i+1),"role":freefall_windows::uia::role(n.kind),
+                "name":n.name.chars().take(96).collect::<String>(),"bounds":[x,y,x2,y2]})
+            })
+            .collect()
+    }
+    fn get(&self, id: &Value) -> ResultOf<&LiveControl> {
+        id.as_str()
+            .and_then(|s| s.strip_prefix('@'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.nodes.get(i))
+            .ok_or_else(|| "Нет такого элемента на текущем экране".into())
+    }
+    fn point(&self, a: &Value, end: bool) -> ResultOf<Point> {
+        let id = if end {
+            "to_id"
+        } else if a["action"] == "drag" {
+            "from_id"
+        } else {
+            "id"
+        };
+        if let Some(n) = a.get(id) {
+            return Ok(self.get(n)?.center());
+        }
+        let axis = |k: &str, i: usize| -> ResultOf<i32> {
+            let n = a[k].as_u64().filter(|n| *n <= 1000).ok_or(STALE)?;
+            Ok((self.bounds[i] + (n as f64 * (self.bounds[i + 2] - 1.) / 1000.).round()) as i32)
+        };
+        Ok((
+            axis(if end { "x2" } else { "x" }, 0)?,
+            axis(if end { "y2" } else { "y" }, 1)?,
+        ))
+    }
+    fn check(&self, a: &Value) -> ResultOf<()> {
+        let v = a["value"].as_str().unwrap_or("");
+        match a["action"].as_str().unwrap_or("") {
+            "open_path" | "open_url" => {
+                destination(a)?;
+            }
+            "ax" => {
+                let n = self.get(&a["id"])?;
+                if !v.is_empty() && n.kind != freefall_windows::uia::control::EDIT {
+                    return Err("Ввод доступен только для поля".into());
+                }
+                if a["op"] == "toggle" && n.toggle.is_none() {
+                    return Err("Элемент не поддерживает переключение".into());
+                }
+            }
+            "drag" => {
+                self.point(a, false)?;
+                self.point(a, true)?;
+            }
+            "done" | "say" | "answer" | "error" | "wait" | "switch" => return Ok(()),
+            "open" => {
+                if matches!(
+                    v.trim_end_matches(".exe").to_ascii_lowercase().as_str(),
+                    "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit" | "wt" | "terminal"
+                ) {
+                    return Err(BLOCKED.into());
+                }
+            }
+            _ => {
+                events(a, self.bounds)?;
+            }
+        }
+        if a["action"] == "press"
+            && v.to_ascii_lowercase()
+                .split('+')
+                .any(|k| matches!(k, "delete" | "del" | "forwarddelete"))
+        {
+            return Err(BLOCKED.into());
+        }
+        if matches!(a["action"].as_str(), Some("click" | "double_click" | "ax" | "drag")) {
+            let (x, y) = self.point(a, false)?;
+            for n in &self.nodes {
+                let [l, t, r, b] = n.rect;
+                if (l..r).contains(&x) && (t..b).contains(&y) && sensitive(&n.name) {
+                    return Err(BLOCKED.into());
+                }
+            }
+        }
+        if let Some(id) = a.get("id") {
+            self.get(id)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn sensitive(name: &str) -> bool {
+    let s = name.trim().to_lowercase();
+    [
+        "delete",
+        "remove",
+        "send",
+        "pay",
+        "buy",
+        "purchase",
+        "post",
+        "отправить",
+        "удалить",
+        "оплатить",
+        "купить",
+        "перевести деньги",
+        "опубликовать",
+    ]
+    .iter()
+    .any(|w| {
+        s == *w
+            || s.strip_prefix(w)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    })
+}
+
+fn destination(a: &Value) -> ResultOf<String> {
+    let value = a["value"].as_str().ok_or(BLOCKED)?;
+    if value.contains(['\0', '"', '\r', '\n']) {
+        return Err(BLOCKED.into());
+    }
+    if a["action"] == "open_url" {
+        let rest = value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("http://"))
+            .ok_or(BLOCKED)?;
+        let host = rest.split(['/', '#', '?']).next().unwrap_or_default();
+        if host.is_empty()
+            || host.starts_with(['.', '-'])
+            || host.contains('@')
+            || value.contains('\\')
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(BLOCKED.into());
+        }
+        return Ok(value.into());
+    }
+    let path = if value == "Downloads" || value.starts_with("Downloads\\") {
+        // SAFETY: the Known Folder API allocates a caller-owned string.
+        unsafe {
+            let dir =
+                SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).map_err(|_| "Нет папки загрузок")?;
+            let s = dir.to_string();
+            CoTaskMemFree(Some(dir.0.cast()));
+            let mut base = s.map_err(|_| "Не удалось прочитать путь")?;
+            if let Some(tail) = value.strip_prefix("Downloads") {
+                if tail.contains("..") {
+                    return Err(BLOCKED.into());
+                }
+                base.push_str(tail);
+            }
+            base
+        }
+    } else {
+        value.to_owned()
+    };
+    let invalid = "Выберите существующий локальный файл или папку.";
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+        || path[2..].contains(':')
+    {
+        return Err(invalid.into());
+    }
+    let local_disk = |s: &str| {
+        let root = [s.as_bytes()[0] as u16, 58, 92, 0];
+        // SAFETY: the only argument is a terminated drive root.
+        matches!(
+            unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) },
+            2 | 3 | 5 | 6
+        )
+    };
+    if !local_disk(&path) {
+        return Err(invalid.into());
+    }
+    let canon = std::fs::canonicalize(&path).map_err(|_| invalid)?;
+    let s = canon.to_str().ok_or(invalid)?;
+    let local = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if local.as_bytes().get(1) != Some(&b':') || !matches!(local.as_bytes().get(2), Some(b'\\')) {
+        return Err(invalid.into());
+    }
+    if !local_disk(local) {
+        return Err(invalid.into());
+    }
+    if !canon.is_dir() {
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !canon.is_file()
+            || matches!(
+                ext.as_str(),
+                "" | "exe"
+                    | "com"
+                    | "msi"
+                    | "msp"
+                    | "cmd"
+                    | "bat"
+                    | "lnk"
+                    | "url"
+                    | "reg"
+                    | "ps1"
+                    | "vbs"
+                    | "js"
+                    | "jse"
+                    | "wsf"
+                    | "hta"
+                    | "scr"
+                    | "pif"
+                    | "cpl"
+                    | "msc"
+                    | "dll"
+                    | "scf"
+                    | "application"
+                    | "jar"
+                    | "py"
+                    | "wsh"
+                    | "vbe"
+            )
+        {
+            return Err(BLOCKED.into());
+        }
+    }
+    Ok(local.to_owned())
+}
+
+pub(crate) fn start_url(url: &str) -> ResultOf<()> {
+    open(&destination(&json!({"action":"open_url","value":url}))?)
+}
+
+pub(crate) fn title_matches(h: windows::Win32::Foundation::HWND, expected: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut name = [0u16; 512];
+    // SAFETY: Windows copies a bounded window caption. Never log the title.
+    let n = unsafe { GetWindowTextW(h, &mut name) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize])
+        .to_lowercase()
+        .contains(&expected.to_lowercase())
+}
+
+pub(crate) fn activate_named(title: &str, folder: bool, allowed: impl Fn() -> bool) -> bool {
+    let mut matches = probe::raw_windows().into_iter().filter(|w| {
+        if !w.visible || w.cloaked || w.tool || !title_matches(probe::hwnd(w.hwnd), title) {
+            return false;
+        }
+        if folder {
+            w.class == "CabinetWClass"
+                && probe::image_path(w.pid).is_some_and(|p| p.to_ascii_lowercase().ends_with(r"\explorer.exe"))
+        } else {
+            w.class.starts_with("Chrome_WidgetWin_") || w.class == "MozillaWindowClass"
+        }
+    });
+    let Some(w) = matches.next() else {
+        return false;
+    };
+    let h = probe::hwnd(w.hwnd);
+    if matches.next().is_some() || probe::pid_of(h) != w.pid || !title_matches(h, title) || !allowed() {
+        return false;
+    }
+    freefall_windows::win::input::activate_window(h);
+    true
+}
+
+fn open(target: &str) -> ResultOf<()> {
+    let path: Vec<_> = target.encode_utf16().chain([0]).collect();
+    // SAFETY: single validated file/URL, no shell, arguments or verb from the model.
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as isize <= 32 {
+        return Err("Windows не открыла адрес или путь".into());
+    }
+    Ok(())
+}
+
+fn validate(scene: &mut panorama::Scene, cap: &mut WinCapture, ax: &Targets, a: &Value) -> ResultOf<()> {
+    if matches!(a["action"].as_str(), Some("drag" | "ax")) || a.get("id").is_some() {
+        for end in [false, true] {
+            if end && a["action"] != "drag" {
+                break;
+            }
+            let [x, y] = ax.coords(ax.point(a, end)?);
+            scene.validate(cap, &json!({"action":"move","x":x,"y":y}))?;
+        }
+        Ok(())
+    } else {
+        scene.validate(cap, a)
+    }
+}
+
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst)
+    }
+}
+
+impl Drive {
+    fn active(&mut self) -> ResultOf<()> {
+        self.check(true)?;
+        let w = unsafe { GetForegroundWindow() };
+        if !w.is_invalid() && probe::pid_of(w) == std::process::id() {
+            return Err("Фокус вернулся в WinDive. Действие остановлено".into());
+        }
+        Ok(())
+    }
+    // A window can change between capture, monitor selection and UI Automation.
+    // Retry observation only. Never retry a committed action.
+    fn capture_bound(
+        &mut self,
+        cap: &mut WinCapture,
+    ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
+        let start = Instant::now();
+        loop {
+            self.active()?;
+            let result = panorama::Scene::capture(cap, self.nav.screen.number()?).and_then(|(s, f)| {
+                let view = self.nav.screen.bind(s.window.0 as isize)?;
+                if !s.current() {
+                    return Err(panorama::MOVED.into());
+                }
+                Ok((s, f, view))
+            });
+            match result {
+                Err(e) if e == panorama::MOVED && start.elapsed() < Duration::from_millis(900) => self.wait(15)?,
+                other => return other,
+            }
+        }
+    }
+    fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard) -> ResultOf<()> {
+        self.active()?;
+        if !g.valid() {
+            return Err(STALE.into());
+        }
+        let value = a["value"].as_str().unwrap_or_default();
+        match a["action"].as_str().unwrap_or_default() {
+            "open_url" | "open_path" => {
+                let target = destination(a)?;
+                self.active()?;
+                if !g.valid() {
+                    return Err(STALE.into());
+                }
+                open(&target)?;
+                // ShellExecute may return before Explorer shows a window, or reuse a background one.
+                if a["action"] == "open_path"
+                    && std::path::Path::new(&target).is_dir()
+                    && let Some(name) = std::path::Path::new(&target).file_name().and_then(|n| n.to_str())
+                {
+                    let start = Instant::now();
+                    let mut activated = false;
+                    while start.elapsed() < Duration::from_millis(1800) {
+                        self.active()?;
+                        let front = unsafe { GetForegroundWindow() };
+                        if title_matches(front, name) {
+                            break;
+                        }
+                        if !activated && start.elapsed().as_millis() >= 180 && g.valid() {
+                            activated = activate_named(name, true, || g.valid());
+                        }
+                        self.wait(20)?;
+                    }
+                }
+                Ok(())
+            }
+            "ax" => {
+                let n = targets.get(&a["id"])?;
+                let typing = !value.is_empty();
+                let focus = typing || a["op"] == "focus";
+                let watcher = self.nav.observer();
+                if !watcher.act(n.clone(), focus, g.clone())? {
+                    // Only absent patterns are a safe fallback. Never replay an ambiguous Invoke.
+                    watcher.verify(n, g)?;
+                    navigator::click(&mut self.input, g, n.center())?;
+                }
+                if typing {
+                    let now = watcher.read(350)?;
+                    if !g.valid() || !now.valid() || !now.nodes.iter().any(|m| m.focus && m.same(n)) {
+                        return Err("Новое поле не подтвердило фокус. Ввод отменён.".into());
+                    }
+                    self.execute(&action("type", value), targets.bounds)?;
+                }
+                Ok(())
+            }
+            "drag" => {
+                if let Some(id) = a.get("from_id") {
+                    navigator::drag(
+                        &mut self.input,
+                        g,
+                        self.nav.observer(),
+                        targets.get(id)?,
+                        targets.get(&a["to_id"])?,
+                    )
+                } else {
+                    navigator::drag_points(
+                        &mut self.input,
+                        g,
+                        targets.point(a, false)?,
+                        targets.point(a, true)?,
+                        |_| Ok(()),
+                    )
+                }
+            }
+            "scroll" => {
+                if let Some(id) = a.get("id") {
+                    self.nav.observer().verify(targets.get(id)?, g)?;
+                }
+                if a.get("id").is_some() || a.get("x").is_some() {
+                    let (x, y) = targets.point(a, false)?;
+                    self.input.post(
+                        &[E::MouseMove {
+                            x: x.into(),
+                            y: y.into(),
+                        }],
+                        Mode::Drive,
+                        None,
+                    )?;
+                    self.active()?;
+                    if !g.valid() {
+                        return Err(STALE.into());
+                    }
+                }
+                self.execute(a, targets.bounds)
+            }
+            "wait" => self.wait(value.parse().map_err(|_| "Неверное время ожидания")?),
+            _ => self.execute(a, targets.bounds),
+        }
+    }
+
+    pub(super) fn agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> ResultOf<()> {
+        let mut cap = WinCapture::new(None)?;
+        let mut history = Vec::new();
+        let mut progress = Progress::default();
+        let started = Instant::now();
+        let mut retries = 0;
+        let mut turns = 0;
+        let mut malformed = false;
+        let mut watch = brain::router(cfg).is_some();
+        'observe: loop {
+            self.active()?;
+            let turn = Instant::now();
+            turns += 1;
+            if turns > 32 {
+                return Err("Задача требует уточнения после 32 наблюдений.".into());
+            }
+            if retries >= 6 {
+                return Err("Экран не стабилизировался. Уточните задачу.".into());
+            }
+            retries += 1;
+            let (mut scene, frame, view) = match self.capture_bound(&mut cap) {
+                Ok(s) => s,
+                Err(_) if retries < 4 => {
+                    self.wait(35)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            self.active()?;
+            let window = scene.window.0 as isize;
+            let guard = scene::Guard {
+                window,
+                view: Some(view),
+                physical: self.physical,
+                stop: self.stop.clone(),
+                generation: self.generation.clone(),
+                epoch: self.epoch,
+            };
+            let ax = Targets::read(&mut self.nav, &scene, &view);
+            self.active()?;
+            if !scene.current() {
+                continue;
+            }
+            let hash = settings::digest(&frame.jpeg)?;
+            let input = brain::Observation {
+                task: task.to_owned(),
+                history: history.clone(),
+                ui: ax.map(),
+                preview: if watch { panorama::preview(&frame).ok() } else { None },
+                jpeg: frame.jpeg,
+            };
+            if self.trace {
+                println!(
+                    "capture_ms={} ui={} preview={} total_ms={}",
+                    turn.elapsed().as_millis(),
+                    ax.nodes.len(),
+                    input.preview.is_some(),
+                    started.elapsed().as_millis()
+                );
+            }
+            emit(format!("Анализирую экран {}…", scene.display));
+            let cancel = Cancel(Arc::new(AtomicBool::new(false)));
+            let stop = cancel.0.clone();
+            let c = cfg.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let mut log = Vec::new();
+                let plan = brain::plan_steps(&c, input, &stop, &mut |line| log.push(line));
+                let _ = tx.send((plan, log));
+            });
+            let (result, log) = loop {
+                self.active()?;
+                if !scene.current() || scene.poll(&mut cap).is_err() {
+                    continue 'observe;
+                }
+                match rx.recv_timeout(Duration::from_millis(15)) {
+                    Ok(reply) => break reply,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => return Err("Прерван запрос к модели".into()),
+                }
+            };
+            drop(cancel);
+            for line in log {
+                if line.contains("fallback") && line.contains("429") {
+                    watch = false;
+                }
+                if self.trace {
+                    println!("{line}");
+                }
+            }
+            self.active()?;
+            if !scene.current() {
+                continue;
+            }
+            let steps = match result {
+                Err(e) if e == brain::INVALID_ACTION && !malformed => {
+                    malformed = true;
+                    if self.trace {
+                        println!("invalid_plan recapture");
+                    }
+                    continue;
+                }
+                result => result?,
+            };
+            malformed = false;
+            progress.observe(
+                hash,
+                &Value::Array(steps.clone()).to_string(),
+                steps.iter().all(|a| a["action"] == "wait"),
+            )?;
+            for a in &steps {
+                ax.check(a)?;
+            }
+            for mut a in steps {
+                self.active()?;
+                if !scene.current() {
+                    continue 'observe;
+                }
+                let kind = a["action"].as_str().unwrap_or_default().to_owned();
+                let v = a["value"].as_str().unwrap_or_default();
+                let tick = Instant::now();
+                if validate(&mut scene, &mut cap, &ax, &a).is_err() {
+                    continue 'observe;
+                }
+                self.active()?;
+                if kind == "ax"
+                    && let Some(id) = a.get("id")
+                {
+                    let target = ax.get(id)?;
+                    if self.nav.observer().verify(target, &guard).is_err() {
+                        self.active()?;
+                        if history.len() == 20 {
+                            history.remove(0);
+                        }
+                        history.push(json!({"action":"unavailable","target":target.name,"effect":"no input"}));
+                        if self.trace {
+                            println!("ax unavailable: recapture");
+                        }
+                        continue 'observe;
+                    }
+                }
+                if self.trace {
+                    println!("begin={kind} t_ms={}", started.elapsed().as_millis());
+                }
+                match kind.as_str() {
+                    "error" => return Err(v.to_owned()),
+                    "done" | "say" | "answer" => {
+                        let answer = if v.is_empty() { "Готово." } else { v };
+                        if answer.chars().count() <= 180 && !answer.chars().any(|c| c.is_ascii_alphabetic()) {
+                            self.nav.respond(answer);
+                        }
+                        let text = format!("Ответ · {answer}");
+                        self.result = Some(text.clone());
+                        if self.origin.is_none() {
+                            emit(text);
+                        }
+                        if self.trace {
+                            println!(
+                                "action={kind} ms={} total_ms={}",
+                                tick.elapsed().as_millis(),
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    _ => self.apply(&a, &ax, &guard)?,
+                }
+                retries = 0;
+                if v.len() > 512 {
+                    a["value"] = json!(v.chars().take(128).collect::<String>());
+                }
+                if let Some(id) = a.get("id") {
+                    a["target"] = json!(ax.get(id)?.name);
+                }
+                if history.len() == 20 {
+                    history.remove(0);
+                }
+                history.push(a);
+                if self.trace {
+                    println!(
+                        "action={kind} ms={} total_ms={}",
+                        tick.elapsed().as_millis(),
+                        started.elapsed().as_millis()
+                    );
+                }
+                if !scene.current() {
+                    continue 'observe;
+                }
+            }
+        }
+    }
+}

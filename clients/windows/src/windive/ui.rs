@@ -2,6 +2,7 @@
 //! status strings and cancellation flags, never handles or borrowed UI state.
 mod catalog;
 mod mark;
+mod routes;
 mod setup;
 mod tips;
 mod tray;
@@ -76,6 +77,8 @@ const DICTATE: i32 = 146;
 const OPEN_CODE: i32 = 147;
 const OC_MODEL: i32 = 148;
 const OC_MODELS: i32 = 149;
+const ROUTES: i32 = 150;
+const CONVERSE: i32 = 151;
 const HOTKEY: i32 = 0x5744;
 const EM_SETLIMITTEXT: u32 = 0x00c5;
 const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
@@ -100,7 +103,9 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (API, "Ключ API", [32, 101, 142, 36]),
     (PLAN, "ChatGPT (Codex CLI)", [184, 101, 219, 36]),
     (OPEN_CODE, "OpenCode", [413, 101, 153, 36]),
-    (CHOOSE, "Выбрать провайдера   ▾", [32, 145, 534, 34]),
+    (CHOOSE, "Выбрать провайдера   ▾", [32, 145, 340, 34]),
+    (ROUTES, "Три контура", [382, 145, 184, 34]),
+    (CONVERSE, "Живой разговор", [45, 435, 252, 32]),
     (ENDPOINT, "", [32, 201, 534, 35]),
     (KEY, "", [32, 259, 534, 35]),
     (MODEL, "", [32, 317, 340, 35]),
@@ -270,15 +275,17 @@ fn visible(id: i32, settings: bool) -> bool {
         return match id {
             LOGIN => PROVIDER.get() == Provider::Codex,
             OC_MODEL | OC_MODELS => PROVIDER.get() == Provider::OpenCode,
-            ENDPOINT | KEY | MODEL | CHOOSE | MODELS => PROVIDER.get() == Provider::Api,
+            ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES => PROVIDER.get() == Provider::Api,
             _ => matches!(
                 id,
                 API | PLAN | OPEN_CODE | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE
             ),
         };
     }
-    matches!(id, HOME_DOWNLOAD | VOICE | LIVE | DICTATE | CLOUD_LIVE | TASK | RUN)
-        || (id == TYPE_LIVE && setup::has_type())
+    matches!(
+        id,
+        HOME_DOWNLOAD | VOICE | LIVE | DICTATE | CLOUD_LIVE | TASK | RUN | CONVERSE
+    ) || (id == TYPE_LIVE && setup::has_type())
 }
 fn is_edit(id: i32) -> bool {
     matches!(id, TASK | ENDPOINT | KEY | MODEL | OC_MODEL | SPEECH | SEARCH)
@@ -684,27 +691,13 @@ fn paint(hwnd: HWND) {
             line([32, 311, 534, 26], help, 0, p.ink);
             line([32, 341, 534, 28], "Текстовая команда (что нужно сделать)", 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
-            let (title, detail) = if SHARED_ACTIVE.get() {
-                (
-                    "Текст печатает Type",
-                    "Начинайте команды со слова «Компьютер». Отдельную запись Type WinDive может отменить.",
-                )
+            let detail = if SHARED_ACTIVE.get() {
+                "Начинайте команды со слова «Компьютер». Отдельную запись Type WinDive может отменить."
             } else if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
-                (
-                    match PROVIDER.get() {
-                        Provider::Api => "Помощник · ключ API",
-                        Provider::Codex => "Помощник · ChatGPT",
-                        Provider::OpenCode => "Помощник · OpenCode",
-                    },
-                    "При выборе «Команды с ИИ» и для сложной текстовой задачи сервис получит команду и снимок экрана.",
-                )
+                "ИИ получает экран и названия элементов. Живой разговор также передаёт голос."
             } else {
-                (
-                    "Без ключа и подписки",
-                    "Скажите «Компьютер, покажи номера». Чтобы закончить, скажите «Компьютер, остановись».",
-                )
+                "Настройте разговор в «Три контура». Во время разговора сервис получает микрофон и экран."
             };
-            line([47, 435, 265, 30], title, 2, p.ink);
             label(dc, rect([47, 468, 505, 39]), detail, 0, p.muted, DT_WORDBREAK);
         }
         rounded(dc, rect([32, 517, 534, 1]), 0, p.edge);
@@ -830,7 +823,9 @@ fn mode(hwnd: HWND, next: Mode) {
     }
     set(
         child(hwnd, LIVE),
-        if next == Mode::Download {
+        if matches!(next, Mode::Idle | Mode::Download) && (CLOUD.get() || PROVIDER.get() != Provider::Api) {
+            "Команды офлайн"
+        } else if next == Mode::Download {
             Mode::Idle.caption()
         } else {
             next.caption()
@@ -1000,13 +995,7 @@ fn scrub(value: &str, key: &str) -> String {
     } else {
         value.replace(key, "••••")
     };
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(500)
-        .collect()
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn quit(hwnd: HWND) {
     // Let the worker close WinHTTP handles and remove both temporary archives.
@@ -1110,6 +1099,32 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     }
 }
 
+// A read-only text window keeps long answers selectable without taking focus from Live.
+fn show_answer(text: &str) {
+    let content = wide(text);
+    // SAFETY: the system edit control copies the string during CreateWindowExW.
+    unsafe {
+        let style =
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32);
+        if let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("EDIT"),
+            PCWSTR(content.as_ptr()),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            px(640),
+            px(320),
+            None,
+            None,
+            None,
+            None,
+        ) {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 fn receive(hwnd: HWND) {
     // Only the UI thread consumes the receiver. Release its borrow before any
     // window calls, which may synchronously deliver additional notifications.
@@ -1148,6 +1163,9 @@ fn receive(hwnd: HWND) {
         }
     });
     if let Some(value) = message {
+        if value.starts_with("Ответ · ") && value.chars().count() > 80 {
+            show_answer(&value);
+        }
         if value == super::LOADING {
             status(hwnd, loading_hint(), false);
         } else {
@@ -1207,7 +1225,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, "Укажите адрес API, ключ и модель.", true);
         return;
     }
-    if next == Mode::Live && !is_pack(std::path::Path::new(&cfg.speech)) {
+    if next == Mode::Live && task != "::conversation" && !is_pack(std::path::Path::new(&cfg.speech)) {
         setup::open(hwnd);
         status(
             hwnd,
@@ -1266,7 +1284,11 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         },
         false,
     );
-    if next == Mode::Live {
+    if next == Mode::Live && task == "::conversation" {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    } else if next == Mode::Live {
         status(hwnd, loading_hint(), false);
         tray::wait_for_audio(hwnd);
     } else if next == Mode::Task {
@@ -1441,6 +1463,23 @@ fn command(hwnd: HWND, id: i32) {
                 },
                 false,
             )
+        }
+        ROUTES => {
+            if let Err(e) = routes::show(hwnd) {
+                status(hwnd, &e, true);
+            }
+        }
+        CONVERSE => {
+            let cfg = settings(hwnd);
+            if crate::settings::routes::Routes::load(&cfg)
+                .and_then(|r| r.live.resolved(&cfg))
+                .is_err()
+            {
+                page(hwnd, true);
+                status(hwnd, "Укажите адрес и ключ в «Три контура» → «Живой разговор».", true);
+            } else {
+                start(hwnd, Mode::Live, "::conversation".into());
+            }
         }
         LOGIN => start(hwnd, Mode::Login, "::login".into()),
         LIVE => start_session(hwnd, Mode::Live, String::new(), true),
