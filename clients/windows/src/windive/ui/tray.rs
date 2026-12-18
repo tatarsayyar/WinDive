@@ -92,7 +92,10 @@ pub(crate) fn tray_status() -> serde_json::Value {
     let pid = pid_of(hwnd);
     let exe = image_path(pid).and_then(|p| std::fs::canonicalize(p).ok());
     let target = super::super::install::target().ok().and_then(|p| p.canonicalize().ok());
-    let installed = exe.zip(target).map(|(a, b)| a == b);
+    let machine = super::super::install::machine_target()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    let installed = exe.map(|a| Some(&a) == target.as_ref() || Some(&a) == machine.as_ref());
     let result = icon_rect(hwnd);
     let rect = result
         .as_ref()
@@ -212,7 +215,8 @@ fn tip(mode: Mode, backup: bool) -> String {
         Mode::Login => "WinDive · Вход",
         Mode::Probe => "WinDive · Проверка",
         Mode::Update => "WinDive · Обновление",
-        Mode::Download => "WinDive · Установка GigaAM",
+        Mode::Download => "WinDive · Загрузка модели",
+        Mode::Catalog => "WinDive · Список моделей",
         Mode::Stopping => "WinDive · Останавливаю…",
     }
     .to_owned()
@@ -247,13 +251,11 @@ pub(super) fn set_icon(icon: HICON) {
 pub(super) fn enabled() -> bool {
     ENABLED.get()
 }
-pub(super) fn prepare(hwnd: HWND, icon: HICON, installed: bool) {
+pub(super) fn prepare(hwnd: HWND, icon: HICON) {
     if ICON.get().is_invalid() {
         set_icon(icon);
     }
-    if installed {
-        enable(hwnd);
-    }
+    enable(hwnd);
 }
 pub(super) fn enable(hwnd: HWND) -> bool {
     ENABLED.set(true);
@@ -356,8 +358,8 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         match MODE.get() {
             Mode::Idle => {
-                let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live"));
-                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live без облака"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live · на компьютере"));
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live с ИИ"));
                 if setup::has_type() {
                     let _ = AppendMenuW(
                         menu,
@@ -426,7 +428,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 match choice {
                     2 => LIVE,
                     TYPE_ITEM => TYPE_LIVE,
-                    _ => LOCAL_LIVE,
+                    _ => CLOUD_LIVE,
                 },
             );
             if MODE.get() == Mode::Idle {
@@ -483,13 +485,13 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             return false;
         }
         WM_CLOSE if sync(hwnd) => hide(hwnd),
-        WM_CLOSE if setup::installed() => {
+        WM_CLOSE => {
             WAITING.set(false);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
-        WM_CLOSE => quit(hwnd),
+        WM_SIZE if wp.0 == SIZE_MINIMIZED as usize && sync(hwnd) => hide(hwnd),
         WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize && sync(hwnd) => hide(hwnd),
         WM_TIMER if wp.0 == RETRY && enabled() => {
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY

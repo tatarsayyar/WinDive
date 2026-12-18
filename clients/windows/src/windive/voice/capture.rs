@@ -514,7 +514,7 @@ impl Monitor {
                 own: session(std::process::id())?,
                 parallel_type,
                 expected_type: type_image(),
-                expected_rdp: (parallel_type && !session_rdp()).then(system_mstsc).flatten(),
+                expected_rdp: (!session_rdp()).then(system_mstsc).flatten(),
                 rdp_shared: false,
                 last_type: None,
                 inventory_complete: false,
@@ -613,7 +613,7 @@ impl Monitor {
                                     && observed_owner == Some(self.own);
                                 type_active |= is_type;
                                 // A local RDP client can already be forwarding this input.
-                                // Share only the native client in explicit local Type mode.
+                                // The native local RDP client is independent of Type.
                                 // Keep scanning: another capture owner must still pause us.
                                 let rdp = verified_recorder(
                                     self.expected_rdp.as_deref(),
@@ -624,7 +624,7 @@ impl Monitor {
                                     after,
                                 );
                                 rdp_shared |= rdp;
-                                busy |= blocks_recorder(self.parallel_type, is_type || rdp);
+                                busy |= !rdp && blocks_recorder(self.parallel_type, is_type);
                             }
                         } else {
                             unknown = true;
@@ -643,11 +643,9 @@ impl Monitor {
             self.managers.clear();
             self.managers_at = None;
         }
-        if self.parallel_type {
-            if rdp_shared != self.rdp_shared {
-                self.rdp_shared = rdp_shared;
-                super::super::health(format_args!("rdp_shared={}", u8::from(rdp_shared)));
-            }
+        if rdp_shared != self.rdp_shared {
+            self.rdp_shared = rdp_shared;
+            super::super::health(format_args!("rdp_shared={}", u8::from(rdp_shared)));
         }
         super::super::dictation::observe(type_active, complete && !unknown && !busy);
         if let Some(active) = type_transition(&mut self.last_type, type_active, complete && !unknown) {

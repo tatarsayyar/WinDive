@@ -390,7 +390,7 @@ fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, c
         automatic,
         cached: false,
     };
-    if let Some(dir) = profile().filter(|_| auto_enabled()) {
+    if let Some(dir) = profile().filter(|_| auto_enabled() || super::install::machine_here()) {
         next.cached = cache::save(&dir, &feed, &next).is_ok();
     }
     let mut pending = PENDING.lock().map_err(|_| INVALID)?;
@@ -415,7 +415,18 @@ fn install(path: &Path, p: Prepared) -> Result<(), String> {
     }
     replace(path, &p.bytes, &p.hash)
 }
-pub fn on_exit() -> Result<bool, String> {
+pub fn apply_machine() -> Result<(), String> {
+    if !super::install::machine_here() {
+        return Err(INVALID.into());
+    }
+    let dir = profile().ok_or(INVALID)?;
+    let original = current_hash()?;
+    // Re-authenticate the signed feed and the image inside the elevated process.
+    let p = cache::load(&dir, super::VERSION, &original).ok_or(INVALID)?;
+    install(&super::install::machine_target()?, p)
+}
+
+pub fn on_exit(requested: bool) -> Result<bool, String> {
     // A restart can happen before the first timer fires.
     if let Some(dir) = profile() {
         restore(&dir, super::VERSION);
@@ -427,7 +438,18 @@ pub fn on_exit() -> Result<bool, String> {
         return Ok(false);
     }
     let original = p.original.clone();
-    install(&std::env::current_exe().map_err(|_| NETWORK)?, p)?;
+    if super::install::machine_here() {
+        // Background checks may stage a signed image, never prompt on ordinary exit.
+        if !requested {
+            return Ok(false);
+        }
+        if !p.cached {
+            return Err("Не удалось сохранить обновление для Program Files".into());
+        }
+        super::install::elevate(true)?;
+    } else {
+        install(&std::env::current_exe().map_err(|_| NETWORK)?, p)?;
+    }
     if let Some(dir) = profile() {
         cache::clear(&dir, &original);
         let _ = fs::remove_file(dir.join("updates.checked"));

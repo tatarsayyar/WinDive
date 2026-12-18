@@ -221,7 +221,7 @@ fn query(
     } else {
         "/chat/completions"
     };
-    let reply = post(&ep, path, key, &bytes, stop)?;
+    let reply = request(&ep, path, key, Some(&bytes), stop)?;
     extract(&reply, ep.responses())
 }
 
@@ -436,7 +436,55 @@ fn lease_session(local: bool) -> Result<IdleSession, String> {
     }
 }
 
-fn post(ep: &Endpoint<'_>, path: &str, key: &str, bytes: &[u8], stop: &AtomicBool) -> Result<Vec<u8>, String> {
+pub fn list_models(endpoint: &str, key: &str, stop: &AtomicBool) -> Result<Vec<String>, String> {
+    let ep = Endpoint::parse(endpoint)?;
+    if key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Проверьте формат ключа API.".into());
+    }
+    let raw = request(&ep, "/models", key, None, stop)?;
+    let value: Value = serde_json::from_slice(&raw).map_err(|_| BAD_REPLY)?;
+    let data = value["data"]
+        .as_array()
+        .or_else(|| value.as_array())
+        .ok_or("Сервер не вернул список моделей. ID можно ввести вручную.")?;
+    let mut ids = std::collections::BTreeMap::new();
+    for m in data.iter().take(20000) {
+        let Some(id) = m["id"].as_str() else { continue };
+        if id.is_empty()
+            || id.len() > 128
+            || id.contains("..")
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        {
+            continue;
+        }
+        let modes = m["architecture"]["input_modalities"]
+            .as_array()
+            .or_else(|| m["input_modalities"].as_array());
+        if modes.is_some_and(|items| !items.iter().any(|x| x == "image")) {
+            continue;
+        }
+        ids.insert(id.to_owned(), modes.is_some());
+    }
+    let mut ids: Vec<_> = ids.into_iter().collect();
+    ids.sort_by_key(|(_, image)| !*image);
+    if ids.is_empty() {
+        return Err("Подходящих моделей в списке нет. Укажите ID вручную.".into());
+    }
+    Ok(ids.into_iter().map(|(id, _)| id).collect())
+}
+fn request(
+    ep: &Endpoint<'_>,
+    path: &str,
+    key: &str,
+    body: Option<&[u8]>,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let bytes = body.unwrap_or_default();
+    let limit = if body.is_some() {
+        2 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
     if stop.load(Ordering::Acquire) {
         return Err("Запрос отменён.".into());
     }
@@ -451,7 +499,7 @@ fn post(ep: &Endpoint<'_>, path: &str, key: &str, bytes: &[u8], stop: &AtomicBoo
         let url = wide(&format!("{}{path}", ep.base));
         let request = handle(WinHttpOpenRequest(
             connection.0,
-            wide("POST").as_ptr(),
+            wide(if body.is_some() { "POST" } else { "GET" }).as_ptr(),
             url.as_ptr(),
             null(),
             null(),
@@ -472,7 +520,11 @@ fn post(ep: &Endpoint<'_>, path: &str, key: &str, bytes: &[u8], stop: &AtomicBoo
             request.0,
             headers.as_ptr(),
             u32::MAX,
-            bytes.as_ptr().cast(),
+            if bytes.is_empty() {
+                null()
+            } else {
+                bytes.as_ptr().cast()
+            },
             size,
             size,
             0,
@@ -519,7 +571,7 @@ fn post(ep: &Endpoint<'_>, path: &str, key: &str, bytes: &[u8], stop: &AtomicBoo
             if count == 0 {
                 break;
             }
-            if out.len() + count as usize > 2 * 1024 * 1024 {
+            if out.len() + count as usize > limit {
                 return Err(BAD_REPLY.into());
             }
             out.extend_from_slice(&buf[..count as usize]);

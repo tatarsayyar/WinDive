@@ -20,13 +20,13 @@ use windows::{
 
 use super::giga::verified_file;
 
-struct Source {
+struct Source<'a> {
     label: &'static str,
     host: &'static str,
-    path: &'static str,
-    file: &'static str,
+    path: &'a str,
+    file: &'a str,
     size: u64,
-    digest: &'static str,
+    digest: &'a str,
 }
 const MODEL: Source = Source {
     label: "GigaAM v4",
@@ -53,8 +53,8 @@ const MEMBERS: &[(&str, u64, &str)] = &[
     ("onnxruntime/ThirdPartyNotices.txt", 333_022, "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6"),
     ("onnxruntime/Privacy.md", 2_490, "bfb7712b075f3f07e3ebee5dc2a296d1de32dbf71ad28663f73d1538cb6c3b08"),
 ];
-const CANCELLED: &str = "Установка GigaAM v4 отменена.";
-const DISK: &str = "Не удалось сохранить GigaAM v4. Проверьте свободное место и доступ к папке.";
+const CANCELLED: &str = "Загрузка отменена.";
+const DISK: &str = "Не удалось сохранить модель. Проверьте свободное место и доступ к папке.";
 const UNPACK: &str = "Не удалось распаковать ONNX Runtime. Проверьте наличие tar.exe в System32.";
 
 fn check(stop: &AtomicBool) -> Result<(), String> {
@@ -102,7 +102,7 @@ fn transfer(src: &Source, file: &mut File, stop: &AtomicBool, emit: &mut impl Fn
         }
     };
     // SAFETY: all buffers live through the synchronous calls and the handles
-    // drop in reverse order. Only these two HTTPS origins are permitted.
+    // drop in reverse order. Signed CDN URLs are required for the Hugging Face assets.
     unsafe {
         active()?;
         let null = PCWSTR::null();
@@ -124,10 +124,22 @@ fn transfer(src: &Source, file: &mut File, stop: &AtomicBool, emit: &mut impl Fn
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
+        let redirects = if src.host == "huggingface.co" {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        };
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirects.to_ne_bytes()),
+        )
+        .map_err(network)?;
+        let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
         WinHttpSetOption(
             Some(req.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
+            Some(&disabled.to_ne_bytes()),
         )
         .map_err(network)?;
         active()?;
@@ -159,7 +171,7 @@ fn transfer(src: &Source, file: &mut File, stop: &AtomicBool, emit: &mut impl Fn
             }
             total += u64::from(n);
             if total > src.size {
-                return Err(Failure::Fatal("Размер загрузки GigaAM v4 превышает ожидаемый."));
+                return Err(Failure::Fatal("Получено больше данных, чем указано в описании модели."));
             }
             file.write_all(&buf[..n as usize]).map_err(|_| Failure::Fatal(DISK))?;
             let percent = total * 100 / src.size;
@@ -270,7 +282,7 @@ fn extract(tar: &Path, dir: &Path, stop: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn fetch(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<File, String> {
+pub fn runtime(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     check(stop)?;
     let tar = system_tar()?;
     let wheel = download(&RUNTIME, dir, stop, emit)?;
@@ -279,6 +291,39 @@ pub fn fetch(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Re
     extract(&tar, dir, stop)?;
     drop(wheel);
     fs::remove_file(dir.join(RUNTIME.file)).map_err(|_| DISK)?;
+    Ok(())
+}
+pub fn voice_file(
+    dir: &Path,
+    file: &str,
+    size: u64,
+    digest: &str,
+    stop: &AtomicBool,
+    emit: &mut impl FnMut(String),
+) -> Result<(), String> {
+    // This path is exclusively from the embedded, hash-pinned file list.
+    let remote = if file == "LICENSE.txt" {
+        file.to_owned()
+    } else {
+        format!("tts/{file}")
+    };
+    let path = format!("/ai-sage/GigaEdge-Models/resolve/d73a095e41605a0c943b3058d37b63e62c77fb5f/{remote}");
+    let src = Source {
+        label: "GigaEdge TTS",
+        host: "huggingface.co",
+        path: &path,
+        file,
+        size,
+        digest,
+    };
+    if let Some(parent) = dir.join(file).parent() {
+        fs::create_dir_all(parent).map_err(|_| DISK)?;
+    }
+    download(&src, dir, stop, emit)?;
+    Ok(())
+}
+pub fn fetch(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<File, String> {
+    runtime(dir, stop, emit)?;
     let checkpoint = download(&MODEL, dir, stop, emit)?;
     check(stop)?;
     Ok(checkpoint)

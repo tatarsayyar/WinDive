@@ -9,17 +9,10 @@ thread_local! {
     static SPEECH_READY: Cell<bool> = const { Cell::new(false) };
     static GIGA_SELECTED: Cell<bool> = const { Cell::new(false) };
     static TYPE_FOUND:Cell<bool>=const{Cell::new(false)};
-    static TYPE_SELECTED:Cell<bool>=const{Cell::new(false)};
     static KNOWN_GIGA: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 pub(super) fn has_type() -> bool {
     TYPE_FOUND.get()
-}
-pub(super) fn using_type() -> bool {
-    TYPE_SELECTED.get()
-}
-pub(super) fn is_type(path: &Path) -> bool {
-    path.ends_with(r"asr\model") && super::super::giga::local_asr::installed().as_deref() == Some(path)
 }
 pub(super) fn speech_ready() -> bool {
     SPEECH_READY.get()
@@ -62,7 +55,6 @@ fn find_giga() -> Option<PathBuf> {
 pub(super) fn speech_label() -> &'static str {
     match () {
         _ if MODE.get() == Mode::Download => "Установка GigaAM v4",
-        _ if using_type() => "Выбран GigaAM из Type",
         _ if GIGA_SELECTED.get() => "Выбран GigaAM v4",
         _ if speech_ready() => "Выбран Vosk",
         _ if !needs_giga() => "GigaAM v4 найден",
@@ -70,43 +62,40 @@ pub(super) fn speech_label() -> &'static str {
     }
 }
 
-fn caption(mode: Mode, selected: bool, found: bool) -> &'static str {
-    match mode {
-        Mode::Download => "Отменить загрузку",
-        Mode::Stopping => "Останавливаю…",
-        _ if selected => "Проверить GigaAM",
-        _ if found => "Выбрать GigaAM v4",
-        _ => "Скачать GigaAM · 486 МБ",
-    }
-}
-
 pub(super) fn buttons(hwnd: HWND) {
     let mode = MODE.get();
-    let caption = if mode == Mode::Download && CHECK_TYPE.get() {
-        "Отменить проверку"
+    let pending = mode == Mode::Download;
+    let asr = if pending && !VOICE_DOWNLOAD.get() {
+        "Отменить загрузку"
+    } else if GIGA_SELECTED.get() {
+        "Скачано · проверить"
+    } else if !needs_giga() {
+        "Выбрать GigaAM"
     } else {
-        caption(mode, GIGA_SELECTED.get(), !needs_giga())
+        "Скачать · 486 МБ"
     };
+    set(child(hwnd, HOME_DOWNLOAD), asr);
     set(
-        child(hwnd, HOME_TYPE),
-        if using_type() || SHARED_ACTIVE.get() {
-            "✓ GigaAM из Type"
+        child(hwnd, DOWNLOAD),
+        if pending || !GIGA_SELECTED.get() {
+            asr
         } else {
-            "GigaAM из Type"
+            "Проверить GigaAM v4"
         },
     );
-    if has_type() && GIGA_SELECTED.get() && mode == Mode::Idle {
-        set(child(hwnd, HOME_DOWNLOAD), "✓ GigaAM WinDive");
-    } else {
-        set(child(hwnd, HOME_DOWNLOAD), caption);
-    }
-    set(child(hwnd, DOWNLOAD), caption);
-    for id in [LIVE, LOCAL_LIVE, TYPE_LIVE] {
+    set(
+        child(hwnd, VOICE),
+        if pending && VOICE_DOWNLOAD.get() {
+            "Отменить загрузку"
+        } else if super::super::giga::edge::present() {
+            "Скачано · проверить"
+        } else {
+            "Скачать · 201 МБ"
+        },
+    );
+    for id in [LIVE, CLOUD_LIVE, TYPE_LIVE] {
         unsafe {
-            let _ = EnableWindow(
-                child(hwnd, id),
-                enabled(id, mode, speech_ready() || id == TYPE_LIVE && has_type()),
-            );
+            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready()));
         }
     }
 }
@@ -132,37 +121,33 @@ pub(super) fn home(hwnd: HWND) {
         return;
     }
     page(hwnd, false);
-    let state = if !speech_ready() && has_type() {
-        "В Type найден GigaAM v4. Нажмите «GigaAM из Type» для работы без загрузки."
-    } else if !speech_ready() && needs_giga() {
-        "Нажмите «Скачать GigaAM». Нужно 2 ГБ свободного места."
+    let state = if !speech_ready() && needs_giga() {
+        "Начните с распознавания речи. Для установки нужно 2 ГБ. Голосовые ответы можно скачать отдельно."
     } else if !speech_ready() {
-        "Нажмите «Выбрать GigaAM v4». Загружать пакет заново не нужно."
-    } else if !tray::enabled() {
-        "Кнопка × закрывает WinDive. Включить трей можно в «Установка и трей»."
+        "Выберите скачанную модель GigaAM. Загружать её повторно не нужно."
     } else if !tray::available() {
-        "Значок недоступен. Окно останется на панели задач."
+        "Значок пока недоступен. Окно останется на панели задач."
     } else {
-        "Значок W находится у часов или под стрелкой рядом с ними."
+        "× и «Свернуть» скрывают окно в трее. Ищите W у часов или под стрелкой. Полный выход — Ctrl + Q."
     };
     status(hwnd, state, false);
 }
 pub(super) fn labels(hwnd: HWND) {
     let path = text(child(hwnd, SPEECH));
     let speech = Path::new(&path);
-    let compatible = super::super::giga::local_asr::installed();
-    TYPE_FOUND.set(compatible.is_some());
-    TYPE_SELECTED.set(compatible.as_deref() == Some(speech));
+    TYPE_FOUND.set(
+        std::env::var_os("LOCALAPPDATA").is_some_and(|s| PathBuf::from(s).join(r"Programs\Type\Type.exe").is_file()),
+    );
     let selected = giga_present(speech);
     GIGA_SELECTED.set(selected);
     SPEECH_READY.set(selected || is_pack(speech));
     KNOWN_GIGA.replace(if selected { Some(speech.to_owned()) } else { find_giga() });
     set(
         child(hwnd, INSTALL),
-        if installed() {
-            "Добавить в «Пуск»"
+        if super::super::install::machine_here() {
+            "Обновить ярлык в «Пуске»"
         } else {
-            "Установить для меня"
+            "Установить в Program Files"
         },
     );
     set(
@@ -198,8 +183,8 @@ pub(super) fn open(hwnd: HWND) {
     );
 }
 pub(super) fn install(hwnd: HWND) {
-    match super::super::install::install() {
-        Ok(msg) if installed() || editing() => status(hwnd, &msg, false),
+    match super::super::install::install_machine() {
+        Ok(msg) if super::super::install::machine_here() || editing() => status(hwnd, &msg, false),
         Ok(_) => {
             RESTART.set(true);
             if unsafe { DestroyWindow(hwnd) }.is_err() {
@@ -275,10 +260,10 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     );
     line(
         [32, 114, 534, 26],
-        if installed() {
-            "Ярлык «WinDive Live» в меню «Пуск» вернёт окно из трея."
+        if super::super::install::machine_here() {
+            "Программа в Program Files. Модели и настройки в вашем профиле."
         } else {
-            "Программа и ярлык в меню «Пуск» появятся только в вашем профиле."
+            "Установка в Program Files требует подтверждения Windows."
         },
         0,
         p.muted,
@@ -304,7 +289,7 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         } else if !tray::available() && installed() {
             "× сворачивает окно на панель задач. Для выхода нажмите Ctrl + Q."
         } else if !tray::available() {
-            "Пока значок недоступен, кнопка × закрывает WinDive."
+            "Значок недоступен. Окно свернётся на панель задач."
         } else {
             "Откройте стрелку у часов и перетащите значок W на панель задач."
         },

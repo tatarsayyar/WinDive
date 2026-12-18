@@ -119,23 +119,46 @@ fn models() -> R<PathBuf> {
         .map(|d| d.join("WinDive").join("Models"))
         .ok_or_else(|| ERROR.to_owned())
 }
+pub(crate) fn assets() -> R<std::collections::BTreeMap<String, (u64, String)>> {
+    serde_json::from_str(FILES).map_err(|_| BAD.to_owned())
+}
+const RUNTIME: &str = "runtime/onnxruntime/capi/onnxruntime.dll";
+fn runtime(base: &Path) -> PathBuf {
+    let local = base.join("gigaedge-tts").join(RUNTIME);
+    if local.is_file() {
+        local
+    } else {
+        base.join("gigaam-v4").join(RUNTIME)
+    }
+}
+pub fn present() -> bool {
+    let Ok(base) = models() else { return false };
+    runtime(&base).is_file()
+        && assets().is_ok_and(|items| {
+            items.into_iter().all(|(name, (size, _))| {
+                base.join("gigaedge-tts")
+                    .join(name)
+                    .metadata()
+                    .is_ok_and(|m| m.len() == size)
+            })
+        })
+}
 impl Edge {
     pub fn new() -> R<Self> {
         let base = models()?;
-        let pack = base.join("gigaedge-tts/model/models");
-        let manifest: Value = serde_json::from_str(FILES).map_err(|_| BAD)?;
+        let root = base.join("gigaedge-tts");
+        let pack = root.join("model/models");
         let mut locks = Vec::new();
-        for (file, h) in manifest.as_object().ok_or(BAD)? {
+        for (file, (size, hash)) in assets()? {
             locks.push(
-                verified_file(&pack.join(file), h.as_str().ok_or(BAD)?, 150_000_000)
+                verified_file(&root.join(&file), &hash, size)
                     .map_err(|_| format!("Проверьте файлы GigaEdge TTS · {file}"))?,
             );
         }
-        let runtime = "runtime/onnxruntime/capi/onnxruntime.dll";
-        let path = base.join("gigaam-v4").join(runtime);
+        let path = runtime(&base);
         let idx: Value = serde_json::from_slice(NATIVE_INDEX).map_err(|_| BAD)?;
-        let _lock = verified_file(&path, idx[runtime].as_str().ok_or(BAD)?, 100_000_000)
-            .map_err(|_| "Для GigaEdge TTS нужен ONNX Runtime из пакета GigaAM WinDive.")?;
+        let _lock = verified_file(&path, idx[RUNTIME].as_str().ok_or(BAD)?, 100_000_000)
+            .map_err(|_| "Проверьте установку GigaEdge TTS и ONNX Runtime.")?;
         let a = Api::load(&path)?;
         let mut p = null_mut();
         ort!(a, 3, (i32, *const i8, *mut P), 3, c"WinDive".as_ptr(), &mut p);

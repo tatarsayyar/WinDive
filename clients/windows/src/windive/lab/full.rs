@@ -143,8 +143,8 @@ pub(super) fn run(
                 speak(index, Instant::now())?
             }
         } else {
-            let pack = crate::giga::local_asr::installed().ok_or("Нет локальной GigaAM Type")?;
-            voice::replay_mode(&pack, clips, &done, true, |i, text, end, _| {
+            let pack = std::path::Path::new(&cfg.speech);
+            voice::replay_mode(pack, clips, &done, true, |i, text, end, _| {
                 let cmd = addressed::command(text, true).ok_or("Нет обращения")?;
                 require(
                     i < commands.len() && commands::parse(&cmd) == commands::parse(commands[i]),

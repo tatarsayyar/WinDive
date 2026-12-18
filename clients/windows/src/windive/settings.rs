@@ -109,7 +109,7 @@ fn decode(data: &[u8]) -> Result<Settings, String> {
         model: field("model"),
         speech: field("speech"),
         codex: obj["codex"].as_bool().unwrap_or(false),
-        light: obj["light"].as_bool().unwrap_or(false),
+        light: obj["light"].as_bool().unwrap_or(true),
     })
 }
 fn encode(s: &Settings) -> Result<Vec<u8>, String> {
@@ -142,7 +142,7 @@ fn empty(endpoint: &str) -> Settings {
         model: PRESETS.iter().find(|p| p.1 == endpoint).map_or("", |p| p.2).into(),
         speech: speech().display().to_string(),
         codex: false,
-        light: false,
+        light: true,
     }
 }
 fn read(path: &Path) -> Option<Settings> {
@@ -217,7 +217,11 @@ fn load_at(root: &Path) -> Settings {
         return read_api(root, ROUTER);
     };
     let mut s = read_api(root, &state.endpoint);
-    s.speech = state.speech;
+    s.speech = if Path::new(&state.speech).ends_with(r"asr\model") {
+        speech().display().to_string()
+    } else {
+        state.speech
+    };
     s.codex = state.codex;
     s.light = state.light;
     s

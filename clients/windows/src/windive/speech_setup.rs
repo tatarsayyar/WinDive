@@ -2,13 +2,12 @@
 //! files are overwritten. The worker never opens the microphone.
 use std::{
     fs,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
-const CANCELLED: &str = "Установка GigaAM отменена.";
+use windows::Win32::Storage::FileSystem::MoveFileW;
+const CANCELLED: &str = "Установка отменена.";
 const DISK: &str = "Не удалось установить GigaAM. Проверьте доступ к папке и свободное место (2 ГБ).";
 fn check(stop: &AtomicBool) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
@@ -42,8 +41,14 @@ fn install_at(local: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) ->
     let target = parent.join("gigaam-v4");
     if target.try_exists().map_err(|_| DISK)? {
         emit("Проверяю установленный GigaAM v4…".into());
-        super::giga::verify_pack(&target, stop).map_err(|e| format!("Папка GigaAM уже существует. {e}"))?;
-        return Ok(target);
+        if super::giga::verify_pack(&target, stop).is_ok() {
+            return Ok(target);
+        }
+        check(stop)?;
+        if !target.join("manifest.json").is_file() {
+            return Err("Папка модели занята. Выберите другую папку речи.".into());
+        }
+        emit("Обновляю GigaAM, предыдущая копия сохранится.".into());
     }
     fs::create_dir_all(&parent).map_err(|_| DISK)?;
     let scratch = Scratch::new(&parent)?;
@@ -56,12 +61,7 @@ fn install_at(local: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) ->
     super::giga::assemble(&mut weights, &pack, stop, emit)?;
     drop(weights);
     check(stop)?;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let from = wide(&pack);
-    let to = wide(&target);
-    // SAFETY: both paths are NUL-terminated. MoveFileW refuses to replace a
-    // destination created by another process while we were downloading.
-    unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }.map_err(|_| DISK)?;
+    publish_model(&pack, &target)?;
     Ok(target)
 }
 pub fn selected(path: &Path) -> bool {
@@ -73,7 +73,8 @@ pub fn selected(path: &Path) -> bool {
 
 pub fn prepare(path: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     check(stop)?;
-    let pack = if selected(path) {
+    let managed = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("WinDive/Models/gigaam-v4"));
+    let pack = if selected(path) && managed.as_deref() != Some(path) {
         emit("Проверяю выбранную папку GigaAM…".into());
         super::giga::verify_pack(path, stop)?;
         path.to_owned()
@@ -84,6 +85,80 @@ pub fn prepare(path: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) ->
     super::settings::save_speech(&pack)
 }
 
+pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    use super::{
+        giga::{edge, verified_file},
+        giga_source,
+    };
+    let models = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(DISK)?
+        .join("WinDive/Models");
+    fs::create_dir_all(&models).map_err(|_| DISK)?;
+    let target = models.join("gigaedge-tts");
+    let scratch = Scratch::new(&models)?;
+    let next = scratch.0.join("gigaedge-tts");
+    fs::create_dir(&next).map_err(|_| DISK)?;
+    let list = edge::assets()?;
+    let count = list.len();
+    let mut changed = false;
+    for (i, (name, (size, hash))) in list.into_iter().enumerate() {
+        check(stop)?;
+        let current = target.join(&name);
+        let output = next.join(&name);
+        if let Ok(_lock) = verified_file(&current, &hash, size) {
+            fs::create_dir_all(output.parent().ok_or(DISK)?).map_err(|_| DISK)?;
+            if fs::hard_link(&current, &output).is_err() {
+                fs::copy(&current, &output).map_err(|_| DISK)?;
+            }
+        } else {
+            changed = true;
+            giga_source::voice_file(&next, &name, size, &hash, stop, &mut |s| {
+                emit(format!("Файл {} из {count} · {s}", i + 1))
+            })?;
+        }
+    }
+    let dll = "runtime/onnxruntime/capi/onnxruntime.dll";
+    if !models.join("gigaam-v4").join(dll).is_file() && (changed || !target.join(dll).is_file()) {
+        giga_source::runtime(&scratch.0, stop, emit)?;
+        fs::rename(scratch.0.join("runtime"), next.join("runtime")).map_err(|_| DISK)?;
+        changed = true;
+    }
+    check(stop)?;
+    if changed {
+        publish_model(&next, &target)?;
+    }
+    emit("Проверяю голос GigaEdge TTS…".to_owned());
+    super::feedback::prepare(stop)
+}
+fn publish_model(next: &Path, target: &Path) -> Result<(), String> {
+    let old = target.with_extension(format!(
+        "previous-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DISK)?
+            .as_nanos()
+    ));
+    let move_new =
+        |a: &Path, b: &Path| unsafe { MoveFileW(&windows::core::HSTRING::from(a), &windows::core::HSTRING::from(b)) };
+    let backup = target.try_exists().map_err(|_| DISK)?;
+    if backup {
+        use std::os::windows::fs::MetadataExt;
+        let m = target.symlink_metadata().map_err(|_| DISK)?;
+        if !m.is_dir() || m.file_attributes() & 0x400 != 0 {
+            return Err(DISK.into());
+        }
+        move_new(target, &old).map_err(|_| DISK)?;
+    }
+    if move_new(next, target).is_err() {
+        if backup {
+            let _ = move_new(&old, target);
+        }
+        return Err(DISK.into());
+    }
+    Ok(())
+}
 fn install(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

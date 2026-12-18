@@ -1,7 +1,9 @@
 //! Native WinDive window. The UI thread owns every HWND. Workers exchange
 //! status strings and cancellation flags, never handles or borrowed UI state.
+mod catalog;
 mod mark;
 mod setup;
+mod tips;
 mod tray;
 use super::{Settings, load, save, work};
 use std::{
@@ -40,7 +42,7 @@ const CHOOSE: i32 = 117;
 const LOGIN: i32 = 118;
 const THEME_BTN: i32 = 119;
 const LIVE: i32 = 101;
-const LOCAL_LIVE: i32 = 120;
+const CLOUD_LIVE: i32 = 120;
 const SETUP_BTN: i32 = 121;
 const INSTALL: i32 = 122;
 const OPEN_HOME: i32 = 123;
@@ -49,7 +51,14 @@ const SPEECH_DIR: i32 = 125;
 const TRAY_SETTINGS: i32 = 126;
 const QUIT: i32 = 127;
 const HOME_DOWNLOAD: i32 = 128;
-const HOME_TYPE: i32 = 129;
+const VOICE: i32 = 129;
+const MODELS: i32 = 131;
+const SEARCH: i32 = 132;
+const PREVIOUS: i32 = 133;
+const NEXT: i32 = 134;
+const FIRST: i32 = 140;
+const LAST: i32 = 145;
+const COUNT: usize = (LAST - FIRST + 1) as usize;
 const TYPE_LIVE: i32 = 130;
 const RUN: i32 = 102;
 const TASK: i32 = 103;
@@ -76,26 +85,36 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (SETUP_BTN, "Установка и трей", [254, 19, 154, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
     (TAB, "Настройки", [465, 19, 101, 38]),
-    (HOME_TYPE, "GigaAM из Type", [32, 89, 259, 46]),
-    (HOME_DOWNLOAD, "Скачать GigaAM · 486 МБ", [303, 89, 263, 46]),
-    (LIVE, "Начать Live", [32, 153, 162, 58]),
-    (LOCAL_LIVE, "Live без облака", [206, 153, 186, 58]),
-    (TYPE_LIVE, "Live с Type", [404, 153, 162, 58]),
-    (TASK, "", [32, 295, 388, 46]),
-    (RUN, "Выполнить", [432, 295, 134, 46]),
+    (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 113, 200, 42]),
+    (VOICE, "Скачать · 201 МБ", [366, 171, 200, 42]),
+    (LIVE, "Начать Live", [32, 241, 178, 50]),
+    (CLOUD_LIVE, "Live с ИИ", [222, 241, 163, 50]),
+    (TYPE_LIVE, "Live с Type", [397, 241, 169, 50]),
+    (TASK, "", [32, 368, 388, 44]),
+    (RUN, "Выполнить", [432, 368, 134, 44]),
     (API, "API-ключи", [32, 82, 256, 40]),
-    (PLAN, "Подписка ChatGPT", [300, 82, 266, 40]),
+    (PLAN, "ChatGPT (Codex CLI)", [300, 82, 266, 40]),
     (CHOOSE, "Провайдер и ключ   ▾", [32, 136, 534, 36]),
     (ENDPOINT, "", [32, 198, 534, 36]),
     (KEY, "", [32, 262, 534, 36]),
-    (MODEL, "", [32, 326, 534, 36]),
+    (MODEL, "", [32, 326, 365, 36]),
+    (MODELS, "Найти модель", [407, 326, 159, 36]),
+    (SEARCH, "", [32, 121, 534, 40]),
+    (FIRST, "", [32, 174, 534, 39]),
+    (141, "", [32, 219, 534, 39]),
+    (142, "", [32, 264, 534, 39]),
+    (143, "", [32, 309, 534, 39]),
+    (144, "", [32, 354, 534, 39]),
+    (LAST, "", [32, 399, 534, 39]),
+    (PREVIOUS, "Назад", [32, 456, 131, 40]),
+    (NEXT, "Далее", [435, 456, 131, 40]),
     (LOGIN, "Войти через Codex", [52, 260, 260, 44]),
     (SPEECH, "", [32, 394, 246, 38]),
     (BROWSE, "Папка…", [286, 394, 89, 38]),
     (GIGA, "GigaAM v4", [383, 394, 183, 38]),
-    (PROBE, "Проверить модель", [32, 456, 191, 43]),
-    (UPDATE, "Обновления", [234, 456, 150, 43]),
-    (SAVE, "Сохранить", [395, 456, 171, 43]),
+    (PROBE, "Проверить модель", [32, 463, 182, 43]),
+    (UPDATE, "Проверить сейчас", [224, 463, 181, 43]),
+    (SAVE, "Сохранить", [415, 463, 151, 43]),
     (INSTALL, "Установить для меня", [32, 151, 263, 43]),
     (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
     (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
@@ -159,6 +178,7 @@ enum Mode {
     Live,
     Task,
     Probe,
+    Catalog,
     Login,
     Update,
     Download,
@@ -180,6 +200,7 @@ impl Mode {
 
 enum Event {
     Status(String),
+    Models(Vec<String>),
     Finished(Result<(), String>),
 }
 struct Job {
@@ -194,7 +215,8 @@ thread_local! {
     static DPI: Cell<i32> = const { Cell::new(96) };
     static RESTART_UPDATED: Cell<bool> = const { Cell::new(false) };
     static EXIT_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
-    static CHECK_TYPE: Cell<bool> = const { Cell::new(false) };
+    static VOICE_DOWNLOAD: Cell<bool> = const { Cell::new(false) };
+    static OFFLINE: Cell<bool> = const {Cell::new(false)};
     static SHARED_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static SETUP: Cell<bool> = const { Cell::new(false) };
     static PREFS: Cell<bool> = const { Cell::new(false) };
@@ -226,34 +248,27 @@ fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
 fn visible(id: i32, settings: bool) -> bool {
+    if catalog::open() {
+        return matches!(id, THEME_BTN | TAB | SEARCH | NEXT | PREVIOUS)
+            || ((FIRST..=LAST).contains(&id) && catalog::row(id).is_some());
+    }
     if matches!(id, SETUP_BTN | TAB | THEME_BTN) {
         return true;
     }
     if SETUP.get() {
         return matches!(id, INSTALL | OPEN_HOME | DOWNLOAD | SPEECH_DIR | TRAY_SETTINGS | QUIT);
     }
-    if matches!(id, HOME_TYPE | TYPE_LIVE) {
-        return !settings && setup::has_type();
-    }
-    if id == HOME_DOWNLOAD {
-        return !settings;
-    }
-    if id >= INSTALL {
-        return false;
-    }
-    if !settings {
-        matches!(id, LIVE | TASK | RUN | LOCAL_LIVE)
-    } else {
-        match id {
-            LOCAL_LIVE => false,
+    if settings {
+        return match id {
             LOGIN => CODEX.get(),
-            ENDPOINT | MODEL | KEY | CHOOSE => !CODEX.get(),
-            _ => id >= ENDPOINT && id != THEME_BTN,
-        }
+            ENDPOINT | KEY | MODEL | CHOOSE | MODELS => !CODEX.get(),
+            _ => matches!(id, API | PLAN | SPEECH | BROWSE | GIGA | PROBE | UPDATE | SAVE),
+        };
     }
+    matches!(id, HOME_DOWNLOAD | VOICE | LIVE | CLOUD_LIVE | TASK | RUN) || (id == TYPE_LIVE && setup::has_type())
 }
 fn is_edit(id: i32) -> bool {
-    matches!(id, TASK | ENDPOINT | KEY | MODEL | SPEECH)
+    matches!(id, TASK | ENDPOINT | KEY | MODEL | SPEECH | SEARCH)
 }
 
 struct Theme {
@@ -382,7 +397,10 @@ fn paint_button(item: &DrawItem) {
     let mode = MODE.get();
     let p = palette();
     let is_active_tab = id == API && !CODEX.get() || id == PLAN && CODEX.get();
-    let is_stop = id == LIVE && mode != Mode::Idle || matches!(id, DOWNLOAD | HOME_DOWNLOAD) && mode == Mode::Download;
+    let is_stop = id == LIVE && mode != Mode::Idle
+        || matches!(id, DOWNLOAD | HOME_DOWNLOAD | VOICE)
+            && mode == Mode::Download
+            && (id == VOICE) == VOICE_DOWNLOAD.get();
     let (bg, fg, border) = if item.state & ODS_DISABLED != 0 {
         (p.panel, p.muted, p.edge)
     } else if item.state & ODS_SELECTED != 0 {
@@ -392,41 +410,97 @@ fn paint_button(item: &DrawItem) {
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)
     } else if matches!(id, LIVE | SAVE | LOGIN)
-        || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga() && !setup::using_type()
+        || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga()
         || id == INSTALL && !setup::installed()
     {
         (p.red, p.on_red, p.red)
     } else {
         (p.btn, p.ink, p.edge)
     };
-    // SAFETY: the owner-draw notification provides a valid DC and child handle.
-    unsafe {
-        FillRect(dc, &r, THEME.with_borrow(|t| t.bg));
-    }
-    rounded(dc, r, 8, border);
-    let pad = if bg == p.red { 0 } else { px(1) };
-    rounded(
+    let keyboard = item.state & ODS_FOCUS != 0
+        && item.state & 0x200 == 0
+        && unsafe { SendMessageW(item.hwnd, WM_QUERYUISTATE, None, None) }.0 & 1 == 0;
+    button_shape(
         dc,
-        RECT {
-            left: r.left + pad,
-            right: r.right - pad,
-            top: r.top + pad,
-            bottom: r.bottom - pad,
-        },
-        7,
+        r,
+        p.bg,
         bg,
+        if keyboard { p.red } else { border },
+        if keyboard { px(2) } else { px(1) },
     );
-    label(dc, r, &text(item.hwnd), 2, fg, DT_VCENTER | DT_SINGLELINE | DT_CENTER);
-    if item.state & ODS_FOCUS != 0 {
-        let inner = RECT {
-            left: r.left + 4,
-            right: r.right - 4,
-            top: r.top + 4,
-            bottom: r.bottom - 4,
-        };
-        unsafe {
-            let _ = DrawFocusRect(dc, &inner);
+    let mut area = r;
+    area.left += px(7);
+    area.right -= px(7);
+    let row = (FIRST..=LAST).contains(&id);
+    label(
+        dc,
+        area,
+        &text(item.hwnd),
+        if row { 1 } else { 2 },
+        fg,
+        DT_VCENTER | DT_SINGLELINE | if row { DT_LEFT } else { DT_CENTER },
+    );
+}
+
+// Draw the border and fill in one pass. Only corner pixels need antialiasing.
+fn button_shape(dc: HDC, r: RECT, canvas: u32, fill: u32, stroke: u32, edge: i32) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let radius = px(10).min(h / 2).min(w / 2);
+    let blend = |a: u32, b: u32, t: f32| {
+        let k = (t.clamp(0., 1.) * 256.) as u32;
+        let mix = |mask| (((a & mask) * (256 - k) + (b & mask) * k) >> 8) & mask;
+        mix(0xff00ffu32) | mix(0x00ff00u32)
+    };
+    let mut bitmap = vec![fill; (w * h) as usize];
+    for y in 0..h {
+        let row = &mut bitmap[(y * w) as usize..((y + 1) * w) as usize];
+        let dy = radius - 1 - y.min(h - 1 - y);
+        if dy >= radius - edge {
+            row.fill(stroke);
         }
+        for x in 0..radius {
+            let d = if dy < 0 {
+                x as f32 + 0.5
+            } else {
+                let (dx, dy) = ((radius - x) as f32 - 0.5, dy as f32 + 0.5);
+                radius as f32 - (dx * dx + dy * dy).sqrt()
+            };
+            let color = blend(canvas, blend(stroke, fill, d + 0.5 - edge as f32), d + 0.5);
+            row[x as usize] = color;
+            row[(w - 1 - x) as usize] = color;
+        }
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        StretchDIBits(
+            dc,
+            r.left,
+            r.top,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            Some(bitmap.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
     }
 }
 
@@ -442,7 +516,12 @@ fn paint(hwnd: HWND) {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
         }
         line([80, 14, 109, 44], "windive", 3, p.ink);
-        line([192, 20, 60, 36], super::VERSION, 0, p.muted);
+        line(
+            [199, 20, 50, 36],
+            super::VERSION.split_once('-').map_or(super::VERSION, |v| v.1),
+            0,
+            p.muted,
+        );
         rounded(dc, rect([32, 68, 534, 1]), 0, p.edge);
         let prefs = PREFS.get();
         for &(id, _, [x, y, w, h]) in CONTROLS {
@@ -451,15 +530,30 @@ fn paint(hwnd: HWND) {
                 rounded(dc, rect([x + 1, y + 1, w - 2, h - 2]), 6, p.input);
             }
         }
-        if SETUP.get() {
+        if catalog::open() {
+            line(
+                [32, 78, 534, 36],
+                "Поиск по ID модели или названию провайдера",
+                2,
+                p.ink,
+            );
+            label(
+                dc,
+                rect([165, 456, 268, 40]),
+                &catalog::label_text(),
+                0,
+                p.muted,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+            );
+        } else if SETUP.get() {
             setup::paint(dc, p, &line);
         } else if prefs {
             if CODEX.get() {
                 rounded(dc, rect([32, 142, 534, 216]), 10, p.panel);
-                line([52, 154, 484, 34], "ChatGPT через Codex", 2, p.ink);
+                line([52, 154, 484, 34], "ChatGPT (Codex CLI)", 2, p.ink);
                 line(
                     [52, 192, 488, 25],
-                    "Используется подписка из официального Codex CLI.",
+                    "Для сложных команд Codex CLI работает в фоне.",
                     1,
                     p.muted,
                 );
@@ -477,77 +571,81 @@ fn paint(hwnd: HWND) {
                 );
             } else {
                 for (y, name) in [
-                    (174, "Адрес API  ·  можно указать свой сервер"),
+                    (174, "Адрес API из документации провайдера или своего сервера"),
                     (
                         238,
                         "API-ключ  ·  формат OpenAI  ·  создайте ключ в кабинете провайдера",
                     ),
-                    (302, "ID модели с поддержкой изображений из каталога провайдера"),
+                    (302, "Модель для работы со снимками экрана"),
                 ] {
                     line([32, y, 534, 24], name, 0, p.muted);
                 }
             }
-            line([32, 368, 534, 24], "Распознавание речи на этом компьютере", 0, p.muted);
-        } else {
-            if !setup::has_type() {
-                line([32, 83, 261, 31], "Голосовое управление", 2, p.ink);
-                line([32, 115, 261, 26], setup::speech_label(), 0, p.muted);
-            }
-            line(
-                [32, 219, 534, 25],
-                if MODE.get() == Mode::Download && CHECK_TYPE.get() {
-                    "Проверяю файлы Type на этом компьютере. Загрузка не нужна."
-                } else if MODE.get() == Mode::Download {
-                    "Ход установки показан внизу. Для отмены нажмите Esc."
-                } else if !setup::speech_ready() && setup::has_type() && MODE.get() == Mode::Idle {
-                    "Выберите модель из Type или скачайте отдельную для WinDive."
-                } else if !setup::speech_ready() && MODE.get() == Mode::Idle {
-                    "Для Live нужен пакет речи. Текстовые команды уже доступны."
-                } else if setup::has_type() && MODE.get() == Mode::Idle {
-                    "Скажите «Компьютер, покажи номера» в нужном окне."
-                } else if !tray::available() && !setup::installed() && BACKUP.get() {
-                    "Остановить    Ctrl + Shift + F10. Кнопка × закрывает WinDive."
-                } else if !tray::available() && !setup::installed() {
-                    "Остановить    Ctrl + Shift + Space. Кнопка × закрывает WinDive."
-                } else if BACKUP.get() {
-                    "Остановить    Ctrl + Shift + F10. Кнопка × скрывает окно."
-                } else {
-                    "Остановить    Ctrl + Shift + Space. Кнопка × скрывает окно."
-                },
-                0,
-                p.muted,
-            );
-            line([32, 258, 534, 32], "Текстовая команда", 2, p.ink);
-            rounded(dc, rect([32, 372, 534, 119]), 10, p.panel);
-            rounded(dc, rect([48, 391, 4, 18]), 2, p.red);
-            line(
-                [64, 382, 485, 35],
-                if SHARED_ACTIVE.get() {
-                    "Live с Type   /   без облака"
-                } else if CODEX.get() {
-                    "ChatGPT   /   Codex"
-                } else if CLOUD.get() {
-                    "Управление через API"
-                } else {
-                    "Локальные команды"
-                },
-                2,
-                p.ink,
-            );
             label(
                 dc,
-                rect([48, 425, 503, 61]),
-                if SHARED_ACTIVE.get() {
-                    "Для отдельной команды WinDive отменит запись Type через Esc. Завершить Live — «Компьютер, остановись»."
-                } else if CODEX.get() || CLOUD.get() {
-                    "Для сложных задач выбранный сервис получает команду и снимок экрана. Закройте личные документы перед запуском."
-                } else {
-                    "«Покажи номера» → «Нажми номер два». Для графики скажите «Покажи сетку». В поле ввода — «Включи диктовку»."
-                },
+                rect([224, 435, 181, 26]),
+                "Обновления WinDive",
                 0,
                 p.muted,
-                DT_WORDBREAK,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
             );
+            line(
+                [32, 368, 534, 24],
+                "Распознавание речи на этом компьютере · GigaAM v4",
+                0,
+                p.muted,
+            );
+        } else {
+            line([32, 73, 534, 30], "Голосовое управление компьютером", 2, p.ink);
+            for (y, title, desc) in [
+                (109, "Распознавание речи", "GigaAM v4  ·  команды и диктовка"),
+                (167, "Голосовые ответы", "GigaEdge TTS  ·  озвучка действий"),
+            ] {
+                line([32, y, 326, 25], title, 1, p.ink);
+                line([32, y + 24, 326, 23], desc, 0, p.muted);
+            }
+            rounded(dc, rect([32, 226, 534, 1]), 0, p.edge);
+            let help = if MODE.get() == Mode::Download {
+                "Ход загрузки показан внизу. Отмена — Esc."
+            } else if MODE.get() != Mode::Idle {
+                if BACKUP.get() {
+                    "Остановить — Ctrl + Shift + F10 или «Компьютер, остановись»."
+                } else {
+                    "Остановить — Ctrl + Shift + Пробел или «Компьютер, остановись»."
+                }
+            } else if !setup::speech_ready() {
+                "Сначала скачайте модель распознавания речи."
+            } else if setup::has_type() {
+                "Live работает на ПК. Для диктовки в Type выберите «Live с Type»."
+            } else {
+                "Live работает на ПК. Для сложных команд выберите «Live с ИИ»."
+            };
+            line([32, 297, 534, 30], help, 0, p.muted);
+            line([32, 333, 534, 30], "Текстовая команда", 2, p.ink);
+            rounded(dc, rect([32, 428, 534, 76]), 10, p.panel);
+            rounded(dc, rect([47, 443, 4, 16]), 2, p.red);
+            let (title, detail) = if SHARED_ACTIVE.get() {
+                (
+                    "Live с Type · локально",
+                    "Начните команду со слова «Компьютер». Для разовой команды запись Type может быть отменена.",
+                )
+            } else if !OFFLINE.get() && (CODEX.get() || CLOUD.get()) {
+                (
+                    if CODEX.get() {
+                        "Для сложных команд · ChatGPT (Codex CLI)"
+                    } else {
+                        "Для сложных команд · API"
+                    },
+                    "В режиме «Live с ИИ» и для сложных текстовых команд сервис получит команду и снимок экрана.",
+                )
+            } else {
+                (
+                    "Попробуйте голосом",
+                    "«Компьютер, покажи номера». В поле ввода скажите «Компьютер, включи диктовку».",
+                )
+            };
+            line([63, 435, 490, 27], title, 2, p.ink);
+            label(dc, rect([47, 462, 505, 40]), detail, 0, p.muted, DT_WORDBREAK);
         }
         rounded(dc, rect([32, 517, 534, 1]), 0, p.edge);
         STATUS.with_borrow(|(msg, error)| {
@@ -622,7 +720,7 @@ fn render_page(hwnd: HWND, prefs: bool) {
     set(child(hwnd, TAB), if prefs { "Назад" } else { "Настройки" });
     unsafe {
         for &(id, _, area) in CONTROLS {
-            if matches!(id, LIVE | LOCAL_LIVE) {
+            if matches!(id, LIVE | CLOUD_LIVE) {
                 let [x, y, w, h] = control_bounds(id, area);
                 let _ = MoveWindow(child(hwnd, id), px(x), px(y), px(w), px(h), false);
             }
@@ -630,7 +728,9 @@ fn render_page(hwnd: HWND, prefs: bool) {
         }
         let _ = SetFocus(Some(child(
             hwnd,
-            if SETUP.get() {
+            if catalog::open() {
+                SEARCH
+            } else if SETUP.get() {
                 if setup::installed() { DOWNLOAD } else { INSTALL }
             } else if prefs {
                 if CODEX.get() { LOGIN } else { CHOOSE }
@@ -638,14 +738,20 @@ fn render_page(hwnd: HWND, prefs: bool) {
                 TASK
             },
         )));
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
 fn enabled(id: i32, next: Mode, speech: bool) -> bool {
     match next {
-        Mode::Idle => speech || !matches!(id, LIVE | LOCAL_LIVE | TYPE_LIVE),
-        Mode::Download => matches!(id, DOWNLOAD | HOME_DOWNLOAD),
+        Mode::Idle => speech || !matches!(id, LIVE | CLOUD_LIVE | TYPE_LIVE),
+        Mode::Download => {
+            if VOICE_DOWNLOAD.get() {
+                id == VOICE
+            } else {
+                matches!(id, DOWNLOAD | HOME_DOWNLOAD)
+            }
+        }
         Mode::Stopping => false,
         _ => id == LIVE,
     }
@@ -883,9 +989,10 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         return;
     }
     SHARED_ACTIVE.set(false);
+    OFFLINE.set(false);
     mode(hwnd, Mode::Idle);
     if job.downloading {
-        if result.is_ok() {
+        if result.is_ok() && !VOICE_DOWNLOAD.get() {
             let cfg = load();
             set(child(hwnd, SPEECH), &cfg.speech);
             super::voice::warm(std::path::Path::new(&cfg.speech));
@@ -895,14 +1002,12 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     if job.downloading && result.is_ok() {
         status(
             hwnd,
-            if setup::editing() {
-                "GigaAM готов. Осталось сохранить настройки подключения."
-            } else if !SETUP.get() && setup::using_type() {
-                "GigaAM из Type готов. Можно начать Live без повторной загрузки."
-            } else if !SETUP.get() {
-                "GigaAM готов. Нажмите «Live без облака» или «Начать Live»."
+            if VOICE_DOWNLOAD.get() {
+                "GigaEdge TTS готова. В Live скажите «Компьютер, включи озвучку»."
+            } else if setup::editing() {
+                "GigaAM готова. Сохраните настройки подключения."
             } else {
-                "GigaAM готов. Перейдите к командам и нажмите «Live без облака»."
+                "Модель распознавания готова. Нажмите «Начать Live»."
             },
             false,
         );
@@ -922,8 +1027,8 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         status(
             hwnd,
             if job.downloading {
-                if CHECK_TYPE.get() {
-                    "Проверка GigaAM из Type отменена."
+                if VOICE_DOWNLOAD.get() {
+                    "Загрузка GigaEdge TTS отменена."
                 } else {
                     "Установка GigaAM отменена."
                 }
@@ -947,6 +1052,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
 fn receive(hwnd: HWND) {
     // Only the UI thread consumes the receiver. Release its borrow before any
     // window calls, which may synchronously deliver additional notifications.
+    let mut models = None;
     let mut message = None;
     let mut ready = false;
     let mut done = None;
@@ -954,6 +1060,7 @@ fn receive(hwnd: HWND) {
         if let Some(job) = slot {
             for _ in 0..100 {
                 match job.rx.try_recv() {
+                    Ok(Event::Models(ids)) => models = Some(ids),
                     Ok(Event::Status(value)) => {
                         if matches!(
                             value.as_str(),
@@ -987,7 +1094,11 @@ fn receive(hwnd: HWND) {
         }
     }
     if let Some(result) = done {
-        finish(hwnd, result)
+        let show = result.is_ok() && MODE.get() == Mode::Catalog && !EXIT_AFTER_CLEANUP.get();
+        finish(hwnd, result);
+        if show && let Some(ids) = models {
+            catalog::show(hwnd, ids);
+        }
     } else if ready {
         tray::ready(hwnd);
     }
@@ -1016,21 +1127,12 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let mut cfg = settings(hwnd);
     let sharing = next == Mode::Live && task == "::live-type";
     if sharing {
-        let Some(pack) = super::giga::local_asr::installed() else {
-            status(
-                hwnd,
-                "Совместимая GigaAM из Type недоступна. Проверьте установку Type.",
-                true,
-            );
-            return;
-        };
-        // Scoped override only. Keep the user's other Live profile unchanged.
-        cfg.speech = pack.to_string_lossy().into_owned();
+        // Share audio only. The speech model belongs to WinDive.
         cfg.codex = false;
         cfg.key.clear();
         cfg.endpoint.clear();
     }
-    if next == Mode::Download {
+    if next == Mode::Download && task != "::voice" {
         // Reuse an already installed pack even if the saved selection was Vosk.
         cfg.speech = setup::giga_path().unwrap_or_default().to_string_lossy().into_owned();
     }
@@ -1091,10 +1193,19 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         hotkey: desktop,
         downloading: next == Mode::Download,
     }));
-    CHECK_TYPE.set(next == Mode::Download && task == "::use-type");
+    VOICE_DOWNLOAD.set(next == Mode::Download && task == "::voice");
+    OFFLINE.set(local_only);
     SHARED_ACTIVE.set(sharing);
     mode(hwnd, next);
-    status(hwnd, "Запускаю…", false);
+    status(
+        hwnd,
+        if next == Mode::Catalog {
+            "Запрашиваю список моделей у провайдера…"
+        } else {
+            "Запускаю…"
+        },
+        false,
+    );
     if next == Mode::Live {
         status(hwnd, loading_hint(), false);
         tray::wait_for_audio(hwnd);
@@ -1111,8 +1222,12 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             let mut emit = |value| {
                 let _ = tx.send(Event::Status(value));
             };
-            let result = if next == Mode::Download && task == "::use-type" {
-                super::voice::prepare_local(&stop, &mut emit)
+            let result = if next == Mode::Catalog {
+                super::brain::list_models(&cfg.endpoint, &cfg.key, &stop).map(|ids| {
+                    let _ = tx.send(Event::Models(ids));
+                })
+            } else if next == Mode::Download && task == "::voice" {
+                super::speech_setup::voice(&stop, &mut emit)
             } else if next == Mode::Download {
                 super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
             } else {
@@ -1145,7 +1260,6 @@ unsafe extern "system" {
 
 fn is_pack(path: &std::path::Path) -> bool {
     setup::giga_present(path)
-        || setup::is_type(path)
         || (path.is_absolute()
             && include_str!("voice/vosk.sha256")
                 .lines()
@@ -1173,9 +1287,7 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
         return;
     }
     set(child(hwnd, SPEECH), &path.to_string_lossy());
-    let name = if setup::is_type(path) {
-        "GigaAM из Type"
-    } else if path.join("network").is_dir() {
+    let name = if path.join("network").is_dir() {
         "GigaAM v4"
     } else {
         "Vosk"
@@ -1229,10 +1341,13 @@ fn pick(hwnd: HWND) {
 
 fn command(hwnd: HWND, id: i32) {
     if MODE.get() != Mode::Idle {
-        if id == LIVE || matches!(id, DOWNLOAD | HOME_DOWNLOAD) && MODE.get() == Mode::Download {
+        if id == LIVE || matches!(id, DOWNLOAD | HOME_DOWNLOAD | VOICE) && MODE.get() == Mode::Download {
             stop(hwnd)
         }
         return;
+    }
+    if catalog::open() && id != THEME_BTN {
+        return catalog::action(hwnd, id);
     }
     match id {
         SETUP_BTN => {
@@ -1244,7 +1359,8 @@ fn command(hwnd: HWND, id: i32) {
         }
         OPEN_HOME => setup::home(hwnd),
         INSTALL => setup::install(hwnd),
-        HOME_TYPE if setup::has_type() => start(hwnd, Mode::Download, "::use-type".into()),
+        VOICE => start(hwnd, Mode::Download, "::voice".into()),
+        MODELS => start(hwnd, Mode::Catalog, String::new()),
         DOWNLOAD | HOME_DOWNLOAD => start(hwnd, Mode::Download, String::new()),
         SPEECH_DIR => pick(hwnd),
         TRAY_SETTINGS => setup::taskbar(hwnd),
@@ -1261,7 +1377,7 @@ fn command(hwnd: HWND, id: i32) {
             status(
                 hwnd,
                 if id == PLAN {
-                    "Нажмите «Войти через Codex», затем «Проверить модель» и «Сохранить»."
+                    "Если вы уже вошли, нажмите «Проверить модель». Затем сохраните настройки."
                 } else {
                     "Выберите провайдера. Проверка отправляет только картинку с цифрами."
                 },
@@ -1269,8 +1385,12 @@ fn command(hwnd: HWND, id: i32) {
             )
         }
         LOGIN => start(hwnd, Mode::Login, "::login".into()),
-        LIVE => start(hwnd, Mode::Live, String::new()),
-        LOCAL_LIVE => start_session(hwnd, Mode::Live, String::new(), true),
+        LIVE => start_session(hwnd, Mode::Live, String::new(), true),
+        CLOUD_LIVE if !CODEX.get() && !CLOUD.get() => {
+            page(hwnd, true);
+            status(hwnd, "Подключите ChatGPT или API для сложных команд.", false);
+        }
+        CLOUD_LIVE => start(hwnd, Mode::Live, String::new()),
         TYPE_LIVE if setup::has_type() => start_session(hwnd, Mode::Live, "::live-type".into(), true),
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
@@ -1311,7 +1431,7 @@ fn command(hwnd: HWND, id: i32) {
             }
         }
         PROBE => start(hwnd, Mode::Probe, "::probe".into()),
-        UPDATE => updates(hwnd),
+        UPDATE => start(hwnd, Mode::Update, "::update".into()),
         BROWSE => pick(hwnd),
         GIGA => preset(hwnd),
         _ => {}
@@ -1326,6 +1446,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         match msg {
             WM_PAINT => paint(hwnd),
+            WM_NOTIFY => tips::notify(lp),
+            WM_CONTEXTMENU if wp.0 == child(hwnd, UPDATE).0 as usize && MODE.get() == Mode::Idle => updates(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = HDC(wp.0 as *mut _);
@@ -1341,9 +1463,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_COMMAND => {
                 let id = (wp.0 & 0xffff) as i32;
                 let code = (wp.0 >> 16) as u32;
-                if id == ENDPOINT && code == EN_CHANGE {
+                if id == SEARCH && code == EN_CHANGE && catalog::open() {
+                    catalog::filter(hwnd);
+                } else if id == ENDPOINT && code == EN_CHANGE {
                     clear_key(hwnd);
-                    set(child(hwnd, CHOOSE), "Выбрать провайдера и ключ    ▾");
+                    set(child(hwnd, MODEL), "");
+                    set(child(hwnd, CHOOSE), "Свой сервер    ▾");
                 } else if code == BN_CLICKED {
                     command(hwnd, id);
                 }
@@ -1388,8 +1513,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 fn control_bounds(id: i32, area: Area) -> Area {
     match id {
-        LIVE if !setup::has_type() => [32, 153, 302, 58],
-        LOCAL_LIVE if !setup::has_type() => [346, 153, 220, 58],
+        LIVE if !setup::has_type() => [32, 241, 261, 50],
+        CLOUD_LIVE if !setup::has_type() => [305, 241, 261, 50],
         _ if is_edit(id) => {
             let [x, y, w, h] = area;
             let top = (h - 22) / 2;
@@ -1552,6 +1677,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         let cfg = load();
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
+        tips::attach(hwnd);
         super::voice::warm(std::path::Path::new(&cfg.speech));
         let _ = super::feedback::warm();
         // Building the Start menu index can take longer than launching Notepad.
@@ -1566,7 +1692,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
         }
         mark::reload(hwnd);
-        tray::prepare(hwnd, wc.hIcon, setup::installed());
+        tray::prepare(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 5000, None);
         setup::home(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1577,13 +1703,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         }
         let _ = SetFocus(Some(child(
             hwnd,
-            if setup::speech_ready() {
-                TASK
-            } else if setup::has_type() {
-                HOME_TYPE
-            } else {
-                HOME_DOWNLOAD
-            },
+            if setup::speech_ready() { TASK } else { HOME_DOWNLOAD },
         )));
         let mut msg = MSG::default();
         loop {
@@ -1593,6 +1713,19 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                 _ => {}
             }
             if msg.message == WM_KEYDOWN {
+                if msg.wParam.0 == VK_A.0 as usize
+                    && is_edit(GetDlgCtrlID(msg.hwnd))
+                    && GetKeyState(VK_CONTROL.0 as i32) < 0
+                    && GetKeyState(VK_MENU.0 as i32) >= 0
+                {
+                    SendMessageW(
+                        msg.hwnd,
+                        windows::Win32::UI::Controls::EM_SETSEL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(-1)),
+                    );
+                    continue;
+                }
                 if msg.wParam.0 == VK_Q.0 as usize
                     && GetKeyState(VK_CONTROL.0 as i32) < 0
                     && GetKeyState(VK_MENU.0 as i32) >= 0
@@ -1603,6 +1736,8 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
                     if MODE.get() != Mode::Idle {
                         stop(hwnd)
+                    } else if catalog::open() {
+                        catalog::action(hwnd, TAB)
                     } else if SETUP.get() {
                         setup::home(hwnd)
                     } else if PREFS.get() {
@@ -1614,7 +1749,9 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                     let id = GetDlgCtrlID(msg.hwnd);
                     command(
                         hwnd,
-                        if id == TASK {
+                        if id == SEARCH {
+                            FIRST
+                        } else if id == TASK {
                             RUN
                         } else if is_edit(id) {
                             SAVE
@@ -1647,7 +1784,7 @@ pub fn run() -> Result<(), String> {
         OleUninitialize();
         result?;
         let restart = if setup::restart_pending() {
-            Some(super::install::target()?)
+            Some(super::install::machine_target()?)
         } else {
             // Resolve the current path before replacing the binary. The old
             // process may point at the rollback copy after the rename.
@@ -1657,7 +1794,7 @@ pub fn run() -> Result<(), String> {
             } else {
                 None
             };
-            if super::update::on_exit()? { path } else { None }
+            if super::update::on_exit(requested)? { path } else { None }
         };
         drop(_instance);
         if let Some(path) = restart {

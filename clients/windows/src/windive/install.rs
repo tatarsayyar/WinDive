@@ -1,4 +1,4 @@
-//! Optional, per-user install. The UI thread owns the shell's STA.
+//! Program Files installation with an optional per-user fallback. The UI thread owns the shell's STA.
 use std::{
     env,
     ffi::OsString,
@@ -48,7 +48,127 @@ pub fn target() -> Result<PathBuf, String> {
     Ok(directory()?.join(EXE))
 }
 
+pub fn machine_target() -> Result<PathBuf, String> {
+    use windows::Win32::UI::Shell::FOLDERID_ProgramFilesX64;
+    Ok(folder(&FOLDERID_ProgramFilesX64, false)?.join("WinDive").join(EXE))
+}
+
+pub fn machine_here() -> bool {
+    let (Ok(src), Ok(dest)) = (env::current_exe(), machine_target()) else {
+        return false;
+    };
+    same_path(&src, &dest)
+}
+
+// Elevate only an explicit install or signed update. No path arguments,
+// no shell interpreter, and no elevated GUI or persistent privileged process.
+pub fn elevate(update: bool) -> Result<(), String> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+        },
+        core::PCWSTR,
+    };
+    let exe = HSTRING::from(env::current_exe().map_err(|_| WRITE_ERR)?.as_path());
+    let mut job = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: if update {
+            w!("--apply-signed-update")
+        } else {
+            w!("--copy-program")
+        },
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut job)
+            .map_err(|_| "Установка в Program Files не подтверждена. Текущая копия продолжит работу.")?;
+        let mut code = 1;
+        let done = WaitForSingleObject(job.hProcess, 60_000) == WAIT_OBJECT_0
+            && GetExitCodeProcess(job.hProcess, &mut code).is_ok();
+        let _ = CloseHandle(job.hProcess);
+        if !done || code != 0 {
+            return Err(
+                "Не удалось обновить Program Files. Проверьте разрешения и версию установленного файла.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+pub fn copy_program() -> Result<(), String> {
+    let path = machine_target()?;
+    let dir = path.parent().ok_or(WRITE_ERR)?;
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(WRITE_ERR.into()),
+    }
+    let m = fs::symlink_metadata(dir).map_err(|_| WRITE_ERR)?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(EXE_BUSY.into());
+    }
+    let data = fs::read(env::current_exe().map_err(|_| WRITE_ERR)?).map_err(|_| WRITE_ERR)?;
+    if existing(&path, 32 * 1024 * 1024, EXE_BUSY)? {
+        return if fs::read(&path).map_err(|_| EXE_BUSY)? == data {
+            Ok(())
+        } else {
+            Err(EXE_BUSY.into())
+        };
+    }
+    publish(&path, |file| {
+        fs::write(file, &data).map_err(|_| WRITE_ERR)?;
+        if fs::read(file).map_err(|_| WRITE_ERR)? != data {
+            return Err(WRITE_ERR.into());
+        }
+        Ok(())
+    })
+}
+pub fn install_machine() -> Result<String, String> {
+    let dest = machine_target()?;
+    let link = folder(&FOLDERID_Programs, true)?.join(LINK);
+    let old = existing(&link, 1024 * 1024, LINK_BUSY)?;
+    let matches = |p: &Path| matches!(shortcut(&link, p, false), Ok(true));
+    let ready = old && matches(&dest);
+    if old && !ready && !matches(&target()?) {
+        return Err(LINK_BUSY.into());
+    }
+    let hash = super::sha256(&fs::read(env::current_exe().map_err(|_| WRITE_ERR)?).map_err(|_| WRITE_ERR)?)?;
+    if !existing(&dest, 32 * 1024 * 1024, EXE_BUSY)? {
+        elevate(false)?;
+    }
+    if super::sha256(&fs::read(&dest).map_err(|_| WRITE_ERR)?)? != hash {
+        return Err(EXE_BUSY.into());
+    }
+    if !ready {
+        let create = |p: &Path| match shortcut(p, &dest, true) {
+            Ok(true) => Ok(()),
+            _ => Err(LINK_BUSY.into()),
+        };
+        if old {
+            let temp = link.with_file_name(format!(
+                "WinDive-{:?}.lnk",
+                unsafe { CoCreateGuid() }.map_err(|_| WRITE_ERR)?
+            ));
+            publish(&temp, create)?;
+            if !matches(&target()?) || fs::rename(&temp, &link).is_err() {
+                let _ = fs::remove_file(&temp);
+                return Err(LINK_BUSY.into());
+            }
+        } else {
+            publish(&link, create)?;
+        }
+    }
+    Ok("WinDive установлен в Program Files. Откройте «WinDive Live» из меню «Пуск».".into())
+}
 pub fn installed_here() -> bool {
+    if machine_here() {
+        return true;
+    }
+
     let (Ok(src), Ok(dest)) = (env::current_exe(), target()) else {
         return false;
     };

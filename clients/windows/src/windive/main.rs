@@ -42,7 +42,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.9-rc10";
+const VERSION: &str = "1.0.9-rc11";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -460,6 +460,12 @@ fn live(
                                     "Команда отправлена"
                                 });
                             }
+                            if let Some(audio) = feedback::started_since(start) {
+                                match audio {
+                                    Ok(latency) => health(format_args!("audio_ms={}", latency.as_millis())),
+                                    Err(_) => health(format_args!("audio_failed")),
+                                }
+                            }
                             emit(if let Some(result) = engine.result.take() {
                                 format!("{result} · {ms} мс")
                             } else if engine.verified_note {
@@ -579,11 +585,19 @@ pub fn work(
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
-        let result = if args.len() == 1 && args[0] == "--install" {
-            // Same checked per-user install as the button. ShellLink needs STA.
+        let result = if args.len() == 1 && args[0] == "--copy-program" {
+            install::copy_program()
+        } else if args.len() == 1 && args[0] == "--apply-signed-update" {
+            update::apply_machine()
+        } else if args.len() == 1 && (args[0] == "--install" || args[0] == "--install-user") {
+            // ShellLink needs STA. The shortcut belongs to the initiating user.
             use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
             unsafe { OleInitialize(None) }.map_err(|e| e.to_string()).and_then(|_| {
-                let result = install::install();
+                let result = if args[0] == "--install" {
+                    install::install_machine()
+                } else {
+                    install::install()
+                };
                 unsafe {
                     OleUninitialize();
                 }

@@ -40,6 +40,7 @@ pub fn probe(
 ) -> Result<(), String> {
     settings::validate(cfg)?;
     let now = Instant::now();
+    emit("Отправляю тестовую картинку с четырьмя цифрами. Снимок экрана не нужен.".into());
     let answer = if cfg.codex {
         super::subscription::ask(
             "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.",
@@ -52,7 +53,10 @@ pub fn probe(
     if answer.trim() != "3168" {
         return Err("Модель неправильно прочитала тестовые цифры".into());
     }
-    emit(format!("Модель прочитала 3168 за {} мс", now.elapsed().as_millis()));
+    emit(format!(
+        "Модель верно распознала «3168» на тестовой картинке за {} мс",
+        now.elapsed().as_millis()
+    ));
     Ok(())
 }
 #[derive(Default)]
@@ -161,6 +165,10 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--use-type-gigaam"), []) => {
             voice::prepare_local(&false.into(), |s| println!("{s}"))?;
             println!("GigaAM из Type OK");
+        }
+        (Some("--install-voice"), []) => {
+            super::speech_setup::voice(&false.into(), &mut |s| println!("{s}"))?;
+            println!("GigaEdge TTS OK");
         }
         (Some("--install-gigaam"), []) => {
             super::speech_setup::prepare(Path::new(&load().speech), &false.into(), &mut |s| println!("{s}"))?;
@@ -471,9 +479,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
     engine.local_only = true;
     if audit {
         if !commands.is_empty() {
-            if let Some(pack) = super::giga::local_asr::installed() {
-                voice::warm(&pack);
-            }
+            voice::warm(Path::new(&cfg.speech));
         }
         super::feedback::prepare(&stop)?;
     }
