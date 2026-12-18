@@ -1,0 +1,72 @@
+<!doctype html><html lang="ru"><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline'">
+<title>WinDive Lab · ожидание</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101014;color:#fff;font:19px/1.45 'Segoe UI',sans-serif}
+main{width:min(92%,880px);margin:6vh auto}header{display:flex;align-items:center;justify-content:space-between;color:#c5c4ca;font-size:16px}
+b{letter-spacing:2px;color:#ff5262;font-size:20px}h1{font-size:clamp(28px,4vw,44px);line-height:1.22;min-height:2.6em;letter-spacing:-.7px;margin:20px 0 12px}
+section{margin-top:25px;border-radius:18px;padding:28px 32px;background:#1d1d23;border:1px solid #38383f}
+p{color:#ceced7;margin:8px 0}button{font:600 21px 'Segoe UI';padding:14px 26px;cursor:pointer;background:#e72740;border:0;color:white;border-radius:10px}
+label{display:block;margin:25px 0 10px;color:#c5c4ca}input{resize:none;width:100%;background:#15151a;color:white;padding:15px;border:1px solid #555560;border-radius:12px;font:22px/1.4 'Segoe UI'}
+input:focus{outline:2px solid #ee495b}.dot{color:#ffc072;font-weight:600}.ok{color:#69e5b1}#hint{min-height:3em}footer{font-size:16px;color:#bbbcc3;margin-top:20px}
+</style><main><header><b>WINDIVE</b><span>GigaAM v4 · локально</span></header>
+<section><div class="dot" id="light">● Микрофон ещё не включён</div>
+<h1 id="phrase">Проверим голос и диктовку</h1>
+<p id="hint">Нажмите кнопку и дождитесь зелёной отметки. По очереди произносите фразы, которые появятся здесь.</p>
+<button id="short" type="button">Проверить остановку</button> <button id="begin" style="background:#41414c" type="button">Диктовка</button> <button id="listen" style="background:#41414c" type="button">Проверить озвучку</button></section>
+<label for="search">Учебное поле</label><input type="text" id="search" aria-label="Поиск" placeholder="Здесь появятся два предложения" autocomplete="off" spellcheck="false">
+<footer>В любой момент скажите «Компьютер, остановись». Переключение окна завершает тест. Оставьте это окно активным.</footer></main>
+<script>
+const el=id=>document.getElementById(id);
+let key='',started=false,until=0,ended=false,dictateOnly=false,short=false;
+const steps={
+ wait:['Подключаю микрофон…','Пока говорить не нужно.'],
+ paused:['Пауза','Дождитесь подключения микрофона.'],
+ ready:['Компьютер, включи голосовые ответы','После ответа молчите 5 секунд. Дождитесь новой фразы на экране.'],
+ speaking:['Слушайте ответ','Проверяем, что WinDive не выполняет собственную реплику.'],
+ numbers:['Компьютер, покажи номера','Дождитесь окончания озвучки.'],
+ quiet:['Компьютер, выключи голосовые ответы','Произнесите после ответа о номерах.'],
+ hide:['Компьютер, убери подсказки','Затем проверим ввод текста.'],
+ dictate:['Компьютер, включи диктовку','Скажите команду слитно. Поле уже выбрано.'],
+ focus:['Компьютер, перейди в поле поиск','После перехода повторите включение диктовки.'],
+ first:['Ранним утром началась встреча','Продиктуйте без обращения «Компьютер».'],
+ read:['Компьютер, проверь результат','Команда между предложениями.'],
+ second:['Решили перенести доставку','Продиктуйте без обращения «Компьютер».'],
+ finish:['Компьютер, режим команд','Выключаем диктовку и оставляем голосовое управление.'],
+ stop:['Компьютер, остановись','Скажите одной фразой.'],
+ done:['Проверка завершена','Микрофон WinDive освобождён. Теперь можно вернуться в чат.']
+};
+function show(k){
+ if(k==='ready'&&dictateOnly)k='dictate';
+ if(k==='first'&&short)k='finish';
+ if(k===key||!steps[k])return;
+ key=k;const idle=['wait','paused','done','speaking'].includes(k);
+ el('light').className='dot'+(idle?'':' ok');
+ el('light').textContent=k==='done'?'● Сеанс окончен':idle?'● Подождите':'● Слушаю · произнесите фразу';
+ el('phrase').textContent=steps[k][0];el('hint').textContent=steps[k][1];
+ if(k==='done')ended=true;
+ else if(!idle)setTimeout(()=>{if(key!==k)return;
+ const other={finish:'Компьютер, выключи диктовку',dictate:'Компьютер, начни диктовку',numbers:'Компьютер, покажи кнопки',quiet:'Компьютер, без озвучки'};
+ if(other[k]){el('phrase').textContent=other[k];el('hint').textContent='Другой вариант той же команды. Скажите одной фразой.';}
+ else el('hint').textContent='Если фраза не сменилась, произнесите её целиком без долгой паузы.'
+ },8500);
+}
+function poll(){
+ if(ended)return;
+ const l=document.createElement('link');l.rel='stylesheet';l.href='stage.css?'+Date.now();
+ l.onload=()=>{const s=getComputedStyle(document.documentElement).getPropertyValue('--step').trim();l.remove();
+ if(s==='speaking'&&!until)until=Date.now()+9000;
+ show(s==='speaking'&&Date.now()>=until?'numbers':s);setTimeout(poll,250)};
+ l.onerror=()=>{l.remove();setTimeout(poll,450)};document.head.append(l)
+}
+el('search').oninput=()=>{
+ const t=el('search').value.toLowerCase().replace(/[^а-яё ]+/gu,'').trim().replace(/ +/g,' ');
+ const a='ранним утром началась встреча';
+ document.title='WinDive Lab · '+(t===a?'одна':t===a+' решили перенести доставку'?'две':'иначе');
+};
+el('short').onclick=()=>{short=true;dictateOnly=true;start()};
+el('begin').onclick=()=>{dictateOnly=true;start()};
+el('listen').onclick=()=>start();
+function start(){if(started)return;started=true;el('short').hidden=true;el('begin').hidden=true;el('listen').hidden=true;el('search').focus();document.title='WinDive Lab · старт';show('wait');poll()};
+</script></html>

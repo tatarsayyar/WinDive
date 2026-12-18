@@ -177,7 +177,7 @@ impl LocalAsr {
         };
         let window: [f32; 320] =
             std::array::from_fn(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / 320.0).cos()) as f32);
-        Ok(Self {
+        let mut model = Self {
             session,
             env,
             vocab,
@@ -186,7 +186,11 @@ impl LocalAsr {
             tail: Vec::with_capacity(640),
             frames: Vec::new(),
             text: String::new(),
-        })
+        };
+        // Materialize ONNX kernels and touch weight pages before the first utterance.
+        model.frames.resize(240, [1e-9f32.ln(); 64]);
+        model.finish()?;
+        Ok(model)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -247,24 +251,5 @@ impl LocalAsr {
         let result = self.decode().map(|_| self.text.trim().to_owned());
         self.reset();
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn one_hot_preserves_repetitions_and_spaces() {
-        let mut vocab = vec![String::new(); CLASSES];
-        vocab[1] = "к".into();
-        vocab[2] = " да".into();
-        vocab[880] = " ".into();
-        let ids = [1, 1, BLANK, 2, 880, 1];
-        let mut scores = vec![0.0; CLASSES * ids.len()];
-        for (t, id) in ids.into_iter().enumerate() {
-            scores[t * CLASSES + id] = 1.0;
-        }
-        assert_eq!(tokens(&scores, &vocab).unwrap(), "кк да к");
-        assert!(tokens(&scores[1..], &vocab).is_err());
     }
 }

@@ -23,6 +23,7 @@ pub mod control {
     pub const TAB_ITEM: i32 = 50019;
     pub const TEXT: i32 = 50020;
     pub const TREE_ITEM: i32 = 50024;
+    pub const GROUP: i32 = 50026;
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;

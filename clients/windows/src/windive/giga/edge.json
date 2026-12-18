@@ -1,0 +1,18 @@
+{
+  "bert_vocab.txt": "3cf7f243ae58831a68c28d641eadfcc108d50b87effb867c4f8cec2be765555b",
+  "bert.onnx": "68627e573b85382b287f2763e6c8fc80b57196242edf6e4edbb378e6071155a0",
+  "bert.onnx.data": "bc20ebee4ee82f74f5cb987b483e903cbcf91eb38cb0c3cfacb8e8e48d515a15",
+  "decoder.onnx": "7392cebf18c7e5b9dfcc64b82607cb0dbe7a9bac3468c9174996e534cbb4564c",
+  "decoder.onnx.data": "867f5f770ec0f08c313cc85f2ecb3213a95313b7aff7835e8bd0acef8f7c19c2",
+  "flow.onnx": "20f256426d3d81797bc7c91651739ee9d2814ad97beb33dca6f4ed96d293b113",
+  "flow.onnx.data": "3acdc492c007ea58fe37018717288adb0aad5691e8834aa8af73bd6600a96c4c",
+  "full_text.onnx": "e0648303d63940f207394556aac255f5129313441bb22b27029c6c343f00746d",
+  "full_text.onnx.data": "8c93a52c20cdf3ba2a4efb50dcd74f9316167b7544d5a71832d10e397281df11",
+  "length_regulator.onnx": "02f3b08e9da0e6a604b665f10897a3b43636d1c926a24740a1a6f90339bdc579",
+  "pause_predictor.onnx": "bac5d34356427f381745a3db2553f814eb3f60473714595afbbd8d5b581d54ee",
+  "pause_predictor.onnx.data": "5d05351e0c5b1d892433669db84876a77be9b6a1c2d94d0cc153ce10229cb79c",
+  "question_rules.json": "8eee7ad64aea54a89a79e7d50c2280541297b6eddd4a96444c79bd56a7c2f9dc",
+  "text_qf0.onnx": "3bc36da22691d21606792c245f665df05b5873e4adc207d7c4f94d1cdcdc6d06",
+  "text_qf0.onnx.data": "526ea59fe704a1a78e38ff2fc8a61631ac4752018b8a2ab0c872c56ea9ee0db3",
+  "voice.json": "8d346e01f2b2d633a777d823eb6515b33a3cb18fb056236d9e5de3dc5c20cee2"
+}

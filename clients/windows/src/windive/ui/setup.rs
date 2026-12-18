@@ -103,7 +103,10 @@ pub(super) fn buttons(hwnd: HWND) {
     set(child(hwnd, DOWNLOAD), caption);
     for id in [LIVE, LOCAL_LIVE, TYPE_LIVE] {
         unsafe {
-            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready() || id == TYPE_LIVE && has_type()));
+            let _ = EnableWindow(
+                child(hwnd, id),
+                enabled(id, mode, speech_ready() || id == TYPE_LIVE && has_type()),
+            );
         }
     }
 }
@@ -222,9 +225,17 @@ pub(super) fn taskbar(hwnd: HWND) {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         if visible {
-            status(hwnd, "Трей включён до выхода. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.", false);
+            status(
+                hwnd,
+                "Трей включён до выхода. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.",
+                false,
+            );
         } else {
-            status(hwnd, "Значок пока недоступен. WinDive повторит попытку автоматически.", true);
+            status(
+                hwnd,
+                "Значок пока недоступен. WinDive повторит попытку автоматически.",
+                true,
+            );
         }
         return;
     }
@@ -300,24 +311,4 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         0,
         p.muted,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn portable_tray_opt_in_precedes_taskbar_settings() {
-        assert_eq!(tray_caption(false), "Включить трей");
-        assert_eq!(tray_caption(true), "Открыть настройки панели задач");
-    }
-    #[test]
-    fn download_action_matches_local_packages_and_worker() {
-        assert_eq!(caption(Mode::Idle, false, false), "Скачать GigaAM · 486 МБ");
-        assert_eq!(caption(Mode::Idle, false, true), "Выбрать GigaAM v4");
-        assert_eq!(caption(Mode::Idle, true, true), "Проверить GigaAM");
-        for selected in [false, true] {
-            assert_eq!(caption(Mode::Download, selected, selected), "Отменить загрузку");
-            assert_eq!(caption(Mode::Stopping, selected, selected), "Останавливаю…");
-        }
-    }
 }

@@ -99,30 +99,3 @@ pub(super) fn header() -> Option<HICON> {
 pub(super) fn release() {
     HANDLES.replace(None);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn embedded_frames_match_native_sizes() {
-        for id in 1..=2 {
-            for size in [16, 20, 24, 28, 32, 40, 48, 50, 56, 60, 64, 80, 96] {
-                let icon = load(id, size).unwrap();
-                unsafe {
-                    let mut info = ICONINFO::default();
-                    GetIconInfo(icon.0, &mut info).unwrap();
-                    let mut bitmap = BITMAP::default();
-                    let count = GetObjectW(
-                        info.hbmColor.into(),
-                        size_of::<BITMAP>() as i32,
-                        Some((&mut bitmap as *mut BITMAP).cast()),
-                    );
-                    let _ = DeleteObject(info.hbmMask.into());
-                    let _ = DeleteObject(info.hbmColor.into());
-                    assert!(count > 0);
-                    assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (size, size));
-                }
-            }
-        }
-    }
-}

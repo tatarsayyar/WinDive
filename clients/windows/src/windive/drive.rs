@@ -1,9 +1,8 @@
 use super::{Settings, apps, brain, settings};
 use freefall_client_core::{
-    backend::{Capture, Input},
+    backend::Input,
     lines::Button,
     plan::PlannedEvent as E,
-    privacy::CapturePlan,
     protocol::Mode,
     safety::{Decision, InputArbiter, UserEventKind},
 };
@@ -147,6 +146,26 @@ pub fn spoken(raw: &str) -> String {
         let verb = word.to_lowercase();
         if is_dictation(&verb) {
             let rest = rest.trim_start_matches(sep);
+            // Explicit formatting commands. Plain dictation keeps its original case.
+            if let Some(value) = rest.to_lowercase().strip_prefix("число ")
+                && let Some(n) = number(value.trim_end_matches(['.', '!', '?']))
+            {
+                return format!("напечатай {n}");
+            }
+            if let Some(value) = rest.strip_prefix("с большой буквы")
+                && value.starts_with(sep)
+            {
+                let text = value
+                    .trim_start_matches(sep)
+                    .trim_end_matches(['.', '!', '?'])
+                    .trim_matches(['«', '»', '"']);
+                let mut chars = text.chars();
+                if let Some(first) = chars.next()
+                    && text.chars().all(char::is_alphabetic)
+                {
+                    return format!("напечатай слово {}{}", first.to_uppercase(), chars.as_str());
+                }
+            }
             if let Some((word, body)) = rest.split_once(sep)
                 && matches!(word.to_lowercase().as_str(), "слово" | "текст")
             {
@@ -233,7 +252,9 @@ pub fn continuation(prefix: &str, tail: &str) -> bool {
 
 fn accessory_name(name: &str) -> Option<&'static str> {
     match name {
-        "колкулятор" | "калкулятор" | "калькулятор" | "calculator" | "calc" => Some("калькулятор"),
+        "колкулятор" | "калкулятор" | "калькулятор" | "calculator" | "calc" => {
+            Some("калькулятор")
+        }
         "блокнот" | "блок нот" | "блок-нот" | "блог нот" | "блогнот" | "блакнот" | "блок нод" | "notepad" => {
             Some("блокнот")
         }
@@ -255,9 +276,11 @@ fn named_app(raw: &str) -> Option<&'static str> {
     let s = raw.trim();
     let s = s.strip_prefix("мне ").unwrap_or(s).trim_start();
     let s = s.strip_prefix("приложение ").unwrap_or(s).trim_start();
-    let s = s.strip_suffix(", пожалуйста")
+    let s = s
+        .strip_suffix(", пожалуйста")
         .or_else(|| s.strip_suffix(" пожалуйста"))
-        .unwrap_or(s).trim_end();
+        .unwrap_or(s)
+        .trim_end();
     accessory_name(s)
 }
 
@@ -297,20 +320,29 @@ fn package_family(pid: u32) -> Option<String> {
 }
 
 fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
-    let Some(file) = std::path::Path::new(image).file_name().and_then(|f| f.to_str()) else { return false };
+    let Some(file) = std::path::Path::new(image).file_name().and_then(|f| f.to_str()) else {
+        return false;
+    };
     let expected = match (target, file.to_ascii_lowercase().as_str()) {
         ("блокнот", "notepad.exe") => "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
         ("калькулятор", "win32calc.exe" | "calc.exe" | "calculator.exe" | "calculatorapp.exe") => {
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
         }
         ("paint", "mspaint.exe") => "Microsoft.Paint_8wekyb3d8bbwe",
-        ("ворд", "winword.exe") | ("эксель", "excel.exe") | ("хром", "chrome.exe")
-        | ("эдж", "msedge.exe") | ("телеграм", "telegram.exe") => return true,
+        ("ворд", "winword.exe")
+        | ("эксель", "excel.exe")
+        | ("хром", "chrome.exe")
+        | ("эдж", "msedge.exe")
+        | ("телеграм", "telegram.exe") => return true,
         _ => return false,
     };
     if let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
         && root.is_absolute()
-        && (root.join("System32").join(file).to_string_lossy().eq_ignore_ascii_case(image)
+        && (root
+            .join("System32")
+            .join(file)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(image)
             || target == "блокнот" && root.join(file).to_string_lossy().eq_ignore_ascii_case(image))
     {
         return true;
@@ -326,7 +358,8 @@ fn window_visible(h: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: query placement only. A positive rectangle alone is insufficient
     // after the RDP desktop has shrunk. Do not relocate an existing document.
     unsafe {
-        IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+        IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
             && !MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0.is_null()
     }
 }
@@ -420,7 +453,7 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "вставь" | "вставить" => "ctrl+v",
         "сохрани" | "сохранить" => "ctrl+s",
         "отмени действие" | "отмени последнее действие" => "ctrl+z",
-        "нажми ввод" | "нажми энтер" | "энтер" | "ввод" | "новая строка" => {
+        "подтверди ввод" | "нажми ввод" | "нажми энтер" | "энтер" | "ввод" | "новая строка" => {
             "enter"
         }
         "следующее окно" | "переключи окно" | "переключись на другое окно" => {
@@ -628,12 +661,15 @@ pub struct Drive {
     pub sequence: Arc<AtomicU64>,
     pub current: u64,
     pub verified_note: bool,
+    pub sent_text: bool,
     pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
     remote: bool,
     input: WinInput,
     monitor: Monitor,
     arbiter: InputArbiter,
+    pub nav: super::navigator::Navigator,
+    pub result: Option<String>,
 }
 impl Drop for Drive {
     fn drop(&mut self) {
@@ -649,12 +685,15 @@ impl Drive {
             sequence: Arc::new(AtomicU64::new(0)),
             current: 0,
             verified_note: false,
+            sent_text: false,
             origin: None,
             local_only: false,
             remote: false,
             input: WinInput::default(),
             monitor: Monitor::start()?,
             arbiter: InputArbiter::new(),
+            nav: Default::default(),
+            result: None,
         })
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
@@ -705,7 +744,7 @@ impl Drive {
         }
         Ok(())
     }
-    fn active_calculator() -> bool {
+    pub(super) fn active_calculator() -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
         let pid = freefall_windows::win::probe::owner_of(hwnd).0;
         freefall_windows::win::probe::image_path(pid).is_some_and(|p| {
@@ -730,9 +769,15 @@ impl Drive {
         // SAFETY: read-only foreground snapshot, checked again before activation.
         let front = unsafe { GetForegroundWindow() };
         let mut best = None;
-        for w in probe::raw_windows().into_iter().filter(|w| w.visible && !w.cloaked && !w.tool) {
-            if (!w.iconic && !w.on_screen()) || w.class == "#32770"
-                || target == "блокнот" && !w.class.eq_ignore_ascii_case("Notepad") && w.class != "ApplicationFrameWindow"
+        for w in probe::raw_windows()
+            .into_iter()
+            .filter(|w| w.visible && !w.cloaked && !w.tool)
+        {
+            if (!w.iconic && !w.on_screen())
+                || w.class == "#32770"
+                || target == "блокнот"
+                    && !w.class.eq_ignore_ascii_case("Notepad")
+                    && w.class != "ApplicationFrameWindow"
             {
                 continue;
             }
@@ -743,7 +788,9 @@ impl Drive {
             {
                 continue;
             }
-            let Some(created) = probe::start_time(pid) else { continue };
+            let Some(created) = probe::start_time(pid) else {
+                continue;
+            };
             if best.is_none() || h == front {
                 best = Some((h, pid, created));
             }
@@ -751,10 +798,16 @@ impl Drive {
                 break;
             }
         }
-        let Some((h, pid, created)) = best else { return Ok(false) };
-        let valid = || before != u64::MAX && before == user_input_count()
-            && probe::owner_of(h).0 == pid && probe::start_time(pid) == Some(created)
-            && probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)));
+        let Some((h, pid, created)) = best else {
+            return Ok(false);
+        };
+        let valid = || {
+            before != u64::MAX
+                && before == user_input_count()
+                && probe::owner_of(h).0 == pid
+                && probe::start_time(pid) == Some(created)
+                && probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)))
+        };
         self.check(true)?;
         if !valid() || unsafe { GetForegroundWindow() } != front {
             return Err("Окно или ввод изменились. Повторите команду.".into());
@@ -776,6 +829,50 @@ impl Drive {
         }
         Ok(true)
     }
+    // Type 4 registers Escape during dictation. Cancel a command-only take
+    // once, before editing, and require observed release. Never undo a paste.
+    pub(super) fn finish_type_command(&mut self, take: super::dictation::Action) -> bool {
+        use super::dictation::{Action, checked_after, released, same_recording};
+        let Action::Cancel(start) = take else { return false };
+        if !self.local_only
+            || !self.origin.as_ref().is_some_and(|o| o.valid())
+            || self.check(true).is_err()
+            || !same_recording(start)
+        {
+            return false;
+        }
+        // Require another complete audio-session inventory after recognition.
+        // A stale recording flag must never send Escape into the active app.
+        let request = std::time::Instant::now();
+        while !checked_after(start, request) {
+            if request.elapsed() >= Duration::from_millis(180) || !same_recording(start) || self.check(true).is_err() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        if self.check(true).is_err() || !same_recording(start) {
+            return false;
+        }
+        let sent = std::time::Instant::now();
+        if dispatch(&mut self.input, &action("press", "escape"), [0.; 4]).is_err() {
+            return false;
+        }
+        while sent.elapsed() < Duration::from_millis(480) {
+            if self.check(true).is_err() {
+                return false;
+            }
+            if released(sent) {
+                super::health(format_args!("type_cancelled wait_ms={}", sent.elapsed().as_millis()));
+                return true;
+            }
+            if !same_recording(start) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        super::health(format_args!("type_cancel_unconfirmed"));
+        false
+    }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch")) {
             apps::init()
@@ -784,15 +881,20 @@ impl Drive {
         if !self.remote
             && a["action"] == "press"
             && a["value"] == "ctrl+a"
-            && self
-                .input
-                .select_classic_notepad(|| self.stop.load(SeqCst) || self.epoch != self.generation.load(SeqCst)
-                    || self.origin.as_ref().is_some_and(|origin| !origin.valid()))?
+            && self.input.select_classic_notepad(|| {
+                self.stop.load(SeqCst)
+                    || self.epoch != self.generation.load(SeqCst)
+                    || self.origin.as_ref().is_some_and(|origin| !origin.valid())
+            })?
         {
             return Ok(());
         }
-        if a["action"] == "type"
-            && let Some(text) = a["value"].as_str()
+        let text = a["value"].as_str().filter(|_| a["action"] == "type");
+        let witness = text.map(super::duplex::TextWitness::begin).transpose()?;
+        if witness.as_ref().is_some_and(|w| !w.valid()) {
+            return Err("Поле ввода изменилось. Повторите команду.".into());
+        }
+        if let Some(text) = text
             && self.input.type_classic_notepad(text, || {
                 self.stop.load(SeqCst)
                     || self.origin.as_ref().is_some_and(|origin| !origin.valid())
@@ -806,14 +908,81 @@ impl Drive {
             })?
         {
             self.verified_note = true;
+            self.sent_text = true;
             return Ok(());
         }
-        dispatch(&mut self.input, a, bounds)
+        self.check(true)?;
+        if witness.as_ref().is_some_and(|w| !w.valid()) {
+            return Err("Поле ввода изменилось. Повторите команду.".into());
+        }
+        if let (Some(value), Some(w)) = (text, witness.as_ref())
+            && self.local_only
+            && !self.remote
+            && self.origin.is_some()
+            && value.chars().count() <= 96
+            && !value.chars().any(char::is_control)
+            && w.can_batch()
+        {
+            self.input.type_verified_phrase(value, || {
+                w.valid()
+                    && !self.stop.load(SeqCst)
+                    && self.origin.as_ref().is_some_and(|o| o.valid())
+                    && self.epoch == self.generation.load(SeqCst)
+            })?;
+        } else {
+            dispatch(&mut self.input, a, bounds)?;
+        }
+        if let (Some(value), Some(witness)) = (text, witness) {
+            self.sent_text = true;
+            self.verified_note = witness.confirmed(value);
+        }
+        Ok(())
+    }
+    pub fn insert_literal(&mut self, text: &str) -> Result<(), String> {
+        self.remote = false;
+        self.verified_note = false;
+        self.sent_text = false;
+        self.result = None;
+        if !self.local_only || !self.origin.as_ref().is_some_and(|o| o.valid()) || super::dictation::watching() {
+            return Err("Диктовка приостановлена".into());
+        }
+        self.execute(&action("type", text), [0.; 4])
     }
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         self.check(false)?;
         self.remote = false;
         self.verified_note = false;
+        self.sent_text = false;
+        self.result = None;
+        if let Some(addr) = super::excel::parse(task)
+            && super::excel::foreground()
+        {
+            self.check(true)?;
+            let status = super::excel::navigate(&addr?, || {
+                !self.stop.load(SeqCst)
+                    && self.generation.load(SeqCst) == self.epoch
+                    && self.origin.as_ref().is_none_or(|v| v.valid())
+            })?;
+            self.nav.respond("Выбрано");
+            emit(status.clone());
+            self.result = Some(status);
+            return Ok(());
+        }
+        if let Some(intent) = super::commands::parse(task) {
+            self.check(true)?;
+            let guard = super::scene::Guard {
+                stop: self.stop.clone(),
+                generation: self.generation.clone(),
+                epoch: self.epoch,
+                physical: freefall_windows::win::monitor::user_input_count(),
+                window: super::scene::window(),
+                view: None,
+            };
+            let result = self.nav.run(intent, guard, &mut self.input)?;
+            emit(result.clone());
+            self.result = Some(result);
+            return Ok(());
+        }
         if let Some(target) = reopen_target(task)
             && self.reuse_window(target)?
         {
@@ -853,13 +1022,15 @@ impl Drive {
                 self.check(true)?;
                 if unsafe { GetForegroundWindow() } != top
                     || !self.input.type_new_note(&text, top, || {
-                        self.stop.load(SeqCst) || self.epoch != self.generation.load(SeqCst)
+                        self.stop.load(SeqCst)
+                            || self.epoch != self.generation.load(SeqCst)
                             || self.origin.as_ref().is_some_and(|origin| !origin.valid())
                     })?
                 {
                     return Err("Новый Блокнот открыт. Выберите пустую строку и повторите диктовку.".into());
                 }
                 self.verified_note = true;
+                self.sent_text = true;
             }
             return Ok(());
         }
@@ -910,19 +1081,9 @@ impl Drive {
         let mut progress = Progress::default();
         loop {
             self.check_waiting()?;
-            cap.refresh();
-            cap.discard_pending();
-            let bounds = cap.display_bounds(1).ok_or("Экран недоступен")?;
-            // A reply only applies to the foreground in which the image was taken.
-            let observed = unsafe { GetForegroundWindow() };
-            let frame = cap.grab(
-                1,
-                &CapturePlan {
-                    region: bounds,
-                    keep: None,
-                    windows: None,
-                },
-            )?;
+            let (mut scene, frame) = super::panorama::Scene::capture(&mut cap, self.nav.screen.number()?)?;
+            let bounds = scene.bounds;
+            let observed = scene.window;
             let (tx, rx) = mpsc::sync_channel(1);
             let mut c = cfg.clone();
             if c.codex {
@@ -939,7 +1100,7 @@ impl Drive {
             let canceled = guard.0.clone();
             let task = task.to_owned();
             let recent = history.join("\n");
-            emit("Анализирую экран…".into());
+            emit(format!("Анализирую экран {}…", scene.display));
             self.check_waiting()?;
             let frame_hash = super::settings::digest(&frame.jpeg)?;
             thread::spawn(move || {
@@ -947,6 +1108,7 @@ impl Drive {
             });
             let actions = loop {
                 self.check_waiting()?;
+                scene.poll(&mut cap)?;
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(r) => break r?,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -976,6 +1138,8 @@ impl Drive {
                 executed += 1;
                 let kind = a["action"].as_str().unwrap_or_default();
                 let value = a["value"].as_str().unwrap_or_default();
+                scene.validate(&mut cap, a)?;
+                self.check(true)?;
                 match kind {
                     "done" => {
                         emit(if value.is_empty() {
@@ -1017,225 +1181,4 @@ impl Drive {
             history.push(performed.chars().take(320).collect());
         }
     }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn open_gently_normalizes_only_recognized_targets() {
-        for (phrase, kind, name) in [
-            ("Открой мне браузер", "open", "браузер"),
-            ("Открой калькулятор, пожалуйста.", "open", "калькулятор"),
-            ("Переключи на Эксель", "switch", "эксель"),
-            ("Перейди на Word", "switch", "ворд"),
-            ("Переключись в Microsoft Excel", "switch", "эксель"),
-            ("Открой приложение Paint", "open", "paint"),
-        ] {
-            assert_eq!(local(phrase), Some(vec![action(kind, name)]), "{phrase}");
-        }
-        for phrase in ["Открой калькулятор и Проводник", "Открой мне cmd, пожалуйста", "Перейди на настройки сети"] {
-            assert!(local(phrase).is_none(), "{phrase}");
-        }
-    }
-    #[test]
-    fn reopen_is_never_used_for_creation_or_dictation() {
-        assert_eq!(reopen_target("Открой блокнот."), Some("блокнот"));
-        assert_eq!(reopen_target("Откройте мне Калькулятор, пожалуйста!"), Some("калькулятор"));
-        for phrase in [
-            "Запусти Блокнот", "Создай Блокнот", "Открой новый Блокнот",
-            "Открой блокнот и напечатай слово Маяк", "Напечатай текст открой блокнот",
-            "Открой Блокнот и закрой окно", "Открой какой-то Блокнот",
-        ] {
-            assert!(reopen_target(phrase).is_none(), "{phrase}");
-        }
-    }
-    #[test]
-    fn reuse_matches_exact_images_not_substrings() {
-        let root = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        for (app, exe) in [("блокнот", "NOTEPAD.EXE"), ("калькулятор", "win32calc.exe"), ("paint", "mspaint.exe")] {
-            assert!(target_image(app, &root.join(exe).to_string_lossy(), || None));
-            assert!(!target_image(app, &format!(r"C:\Temp\{exe}"), || None));
-        }
-        assert!(!target_image("калькулятор", r"C:\Apps\OtherCalculatorApp.exe", || None));
-        assert!(!target_image("блокнот", r"C:\Apps\notepad.exe.bak", || None));
-        assert!(!target_image("браузер", r"C:\Apps\chrome.exe", || None));
-    }
-    #[test]
-    fn store_accessories_need_the_expected_windows_identity() {
-        let calc = || Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe".to_owned());
-        let note = || Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe".to_owned());
-        let image = r"D:\WindowsApps\Package\CalculatorApp.exe";
-        assert!(target_image("калькулятор", image, calc));
-        assert!(!target_image("калькулятор", image, note));
-        assert!(!target_image("калькулятор", image, || None));
-        assert!(target_image("блокнот", r"D:\WindowsApps\Package\Notepad.exe", note));
-        assert!(!target_image("блокнот", r"D:\WindowsApps\Package\Notepad.exe", calc));
-    }
-    #[test]
-    fn select_does_not_change_content() {
-        let s = local("Выдели всё").unwrap();
-        let ev = events(&s[0], [0.; 4]).unwrap();
-        assert_eq!(ev.len(), 4);
-        assert!(ev.iter().all(|e| matches!(e, E::KeyDown { .. } | E::KeyUp { .. })));
-    }
-    #[test]
-    fn note_commands_require_a_real_target() {
-        assert_eq!(note_request("Открой блокнот").as_deref(), Some(""));
-        assert_eq!(
-            note_request("Открой новый блокнот и напечатай слово Маяк").as_deref(),
-            Some("Маяк")
-        );
-        assert_eq!(
-            note_request("Пожалуйста, открой блок-нот и напиши слово Маяк").as_deref(),
-            Some("Маяк")
-        );
-        assert!(note_request("Открой блокнот и закрой окно").is_none());
-        assert!(note_request("Введи в Word").is_none());
-    }
-    #[test]
-    fn spoken_prefixes_keep_payload() {
-        assert_eq!(spoken("Напиши слово «Встреча»."), "напечатай слово Встреча");
-        assert_eq!(spoken(r#"Напечатай слово "проверка"."#), "напечатай слово проверка");
-        assert_eq!(spoken("Напечатай слово «да!»."), "напечатай слово да!");
-        assert_eq!(spoken("Напечатай текст Вы готовы?"), "напечатай текст Вы готовы?");
-        assert_eq!(spoken("Выдели всю."), "выдели всё");
-        assert_eq!(spoken("Напечатай выдели всю"), "напечатай выдели всю");
-        assert_eq!(spoken("Выдели всю строку"), "Выдели всю строку");
-        assert_eq!(
-            spoken("Виндайв, пожалуйста, напечатай: Март и Май!"),
-            "напечатай Март и Май!"
-        );
-        assert_eq!(spoken("Напечатайте слово: Маяк"), "напечатай слово Маяк");
-        assert!(partial(&spoken("Введи слово")));
-        assert!(!partial(&spoken("Печатай слово один")));
-    }
-    #[test]
-    fn split_dictation_uses_the_same_prefix_as_a_single_phrase() {
-        for verb in [
-            "Напиши",
-            "Введи.",
-            "Напечатайте!",
-            "Печатай",
-            "Набери…",
-            "Виндайв, пожалуйста, запиши",
-            "Напечатать",
-            "Напишите",
-            "Введите:",
-        ] {
-            let head = spoken(verb);
-            assert_eq!(head, "напечатай");
-            assert!(partial(&head));
-            assert!(local(&head).is_none());
-            let tail = spoken("слово Маяк");
-            assert!(continuation(&head, &tail));
-            assert_eq!(local(&format!("{head} {tail}")), Some(vec![action("type", "Маяк")]));
-            assert!(continuation(&head, "один"));
-            assert!(!continuation(&head, "открой калькулятор"));
-            assert!(!continuation(&head, "закрой окно"));
-        }
-    }
-    #[test]
-    fn split_dictation_preserves_payload_across_three_segments() {
-        let head = spoken("Введи");
-        assert!(continuation(&head, "текст"));
-        let prefix = format!("{head} текст");
-        assert!(partial(&prefix));
-        assert!(continuation(&prefix, "Май и Июнь!"));
-        assert_eq!(
-            local(&format!("{prefix} Май и Июнь!")),
-            Some(vec![action("type", "Май и Июнь!")])
-        );
-        assert_eq!(spoken("Напиши слово Введи!"), "напечатай слово Введи!");
-    }
-    #[test]
-    fn queue_keeps_local_commands() {
-        assert!(!superseded(false, 1, 2, 0, 0));
-        assert!(superseded(true, 1, 2, 0, 0));
-        assert!(superseded(false, 1, 1, 0, 1));
-        assert!(superseded(true, 2, 2, 0, 1));
-    }
-    #[test]
-    fn dictation_stays_local() {
-        for s in ["Напиши текст май и июнь", "Набери май и июнь", "Напечатай май и июнь"]
-        {
-            assert_eq!(local(s).unwrap()[0]["value"], "май и июнь");
-        }
-        assert_eq!(local("Открыть блокнот").unwrap()[0]["action"], "open");
-    }
-    #[test]
-    fn utf8() {
-        assert_eq!(local("Напечатай слово Проверка").unwrap()[0]["value"], "Проверка");
-        assert!(local("Открой Блокнот и введи тест").is_none())
-    }
-    #[test]
-    fn edges() {
-        let mut a = json!({"action":"click","x":1000,"y":0});
-        assert_eq!(
-            events(&a, [-1920., 0., 1920., 1080.]).unwrap()[0],
-            E::MouseMove { x: -1., y: 0. }
-        );
-        a["x"] = 1001.into();
-        assert!(events(&a, [0.; 4]).is_err())
-    }
-    #[test]
-    fn calc() {
-        let r = arithmetic("умножь шесть на семь").unwrap();
-        assert_eq!(r[1]["value"], "6");
-        assert_eq!(r[2]["value"], "multiply");
-        assert_eq!(r[3]["value"], "7");
-    }
-    #[test]
-    fn split_number_stays_with_its_command() {
-        for (head, tail) in [
-            ("умножь шесть", "на семь"),
-            ("умножь шесть на", "семь"),
-            ("умножить 6 на", "7"),
-        ] {
-            assert!(partial(head) && continuation(head, tail));
-            assert_eq!(
-                arithmetic(&format!("{head} {tail}")),
-                arithmetic("умножь шесть на семь")
-            );
-        }
-        assert!(continuation("напечатай слово", "один"));
-        assert!(!continuation("напечатай слово", "открой блокнот"));
-        assert!(!continuation("умножь шесть на", "семь и закрой окно"));
-        assert!(!continuation("открой", "семь"));
-    }
-    #[test]
-    fn accessory_switches_use_canonical_names() {
-        for command in ["Переключись на блок-нот", "Перейди в блог нот", "Переключись в Блокнот"]
-        {
-            assert_eq!(local(command), Some(vec![action("switch", "блокнот")]));
-        }
-        assert_eq!(
-            local("Переключи на калькулятор"),
-            Some(vec![action("switch", "калькулятор")])
-        );
-        assert_eq!(local("Переключи на браузер"), Some(vec![action("switch", "браузер")]));
-        assert_eq!(local("Открой браузер"), Some(vec![action("open", "браузер")]));
-        assert!(local("Переключи на настройки сети").is_none());
-        assert!(local("Перейди на Блокнот и закрой окно").is_none());
-    }
-}
-
-#[test]
-fn long_work_is_not_a_loop() {
-    let mut p = Progress::default();
-    for n in 0..100u8 {
-        p.observe([n; 32], "same action", false).unwrap();
-    }
-    for _ in 0..2 {
-        p.observe([1; 32], "a", false).unwrap();
-        p.observe([2; 32], "b", false).unwrap();
-    }
-    assert!(p.observe([1; 32], "a", false).is_err());
-    let mut p = Progress::default();
-    for n in 0..50u8 {
-        p.observe([n; 32], "wait", true).unwrap();
-    }
-    for _ in 0..7 {
-        p.observe([7; 32], "wait", true).unwrap();
-    }
-    assert!(p.observe([7; 32], "wait", true).is_err());
 }

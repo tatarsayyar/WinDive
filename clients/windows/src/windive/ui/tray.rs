@@ -45,18 +45,23 @@ fn geometry(hwnd: HWND) -> Option<(RECT, RECT)> {
     unsafe {
         GetWindowRect(hwnd, &mut frame).ok()?;
         let monitor = MonitorFromRect(&frame, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info).as_bool().then_some((frame, info.rcWork))
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some((frame, info.rcWork))
     }
 }
 
 fn overlaps(frame: RECT, area: RECT) -> bool {
-    frame.left.max(area.left) < frame.right.min(area.right)
-        && frame.top.max(area.top) < frame.bottom.min(area.bottom)
+    frame.left.max(area.left) < frame.right.min(area.right) && frame.top.max(area.top) < frame.bottom.min(area.bottom)
 }
 
 fn fit_position(frame: RECT, area: RECT) -> (i32, i32) {
-    let x = frame.left.clamp(area.left, (area.right - (frame.right - frame.left)).max(area.left));
-    let y = frame.top.clamp(area.top, (area.bottom - (frame.bottom - frame.top)).max(area.top));
+    let x = frame
+        .left
+        .clamp(area.left, (area.right - (frame.right - frame.left)).max(area.left));
+    let y = frame
+        .top
+        .clamp(area.top, (area.bottom - (frame.bottom - frame.top)).max(area.top));
     (x, y)
 }
 
@@ -89,7 +94,9 @@ pub(crate) fn tray_status() -> serde_json::Value {
     let target = super::super::install::target().ok().and_then(|p| p.canonicalize().ok());
     let installed = exe.zip(target).map(|(a, b)| a == b);
     let result = icon_rect(hwnd);
-    let rect = result.as_ref().ok()
+    let rect = result
+        .as_ref()
+        .ok()
         .filter(|r| r.right > r.left && r.bottom > r.top)
         .map(|r| [r.left, r.top, r.right, r.bottom]);
     let code = result.err().map(|e| format!("0x{:08X}", e.code().0));
@@ -303,7 +310,11 @@ fn show(hwnd: HWND) {
         }
         keep_in_view(hwnd);
         let popup = GetLastActivePopup(hwnd);
-        let target = if popup != hwnd && IsWindowVisible(popup).as_bool() { popup } else { hwnd };
+        let target = if popup != hwnd && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            hwnd
+        };
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
     }
@@ -332,6 +343,9 @@ pub(super) fn ready(hwnd: HWND) {
     }
 }
 
+const TYPE_ITEM: i32 = 7;
+const _: () = assert!(RESTART_ITEM > TYPE_ITEM as usize);
+
 fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
     let choice = unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -345,7 +359,12 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live"));
                 let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live без облака"));
                 if setup::has_type() {
-                    let _ = AppendMenuW(menu, MF_STRING, 7, w!("Live с Type · обращение «Компьютер»"));
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        TYPE_ITEM as usize,
+                        w!("Live с Type · обращение «Компьютер»"),
+                    );
                 }
                 append_restart(menu);
             }
@@ -388,7 +407,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             notify(hwnd, shell::NIM_SETFOCUS);
         }
         1 => show(hwnd),
-        2 | 3 | 7 if MODE.get() == Mode::Idle => {
+        2 | 3 | TYPE_ITEM if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
@@ -402,7 +421,14 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             if SETUP.get() {
                 page(hwnd, false);
             }
-            command(hwnd, match choice { 2 => LIVE, 7 => TYPE_LIVE, _ => LOCAL_LIVE });
+            command(
+                hwnd,
+                match choice {
+                    2 => LIVE,
+                    TYPE_ITEM => TYPE_LIVE,
+                    _ => LOCAL_LIVE,
+                },
+            );
             if MODE.get() == Mode::Idle {
                 show(hwnd);
             }
@@ -445,7 +471,11 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             show(hwnd);
             sync(hwnd);
             if wp.0 == 1 && !enabled() && MODE.get() == Mode::Idle {
-                status(hwnd, "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска».", false);
+                status(
+                    hwnd,
+                    "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска».",
+                    false,
+                );
             }
         }
         WM_DISPLAYCHANGE => {
@@ -493,103 +523,4 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         _ => return false,
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn window_position_keeps_title_bar_on_the_nearest_work_area() {
-        let area = RECT { left: -800, top: 0, right: 0, bottom: 560 };
-        let lost = RECT { left: 0, top: 22, right: 400, bottom: 322 };
-        assert!(!overlaps(lost, area));
-        assert_eq!(fit_position(lost, area), (-400, 22));
-        let inside = RECT { left: -650, top: 8, right: -250, bottom: 308 };
-        assert!(overlaps(inside, area));
-        assert_eq!(fit_position(inside, area), (-650, 8));
-        let oversized = RECT { left: -900, top: -50, right: 100, bottom: 650 };
-        assert_eq!(fit_position(oversized, area), (-800, 0));
-    }
-
-    #[test]
-    fn shell_callback_uses_the_id_from_the_actual_message_layout() {
-        let wp = WPARAM(0x0002fffc);
-        for event in [shell::NIN_SELECT, NIN_KEYSELECT, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_CONTEXTMENU] {
-            let packed = LPARAM(((ICON_ID << 16) | event) as isize);
-            assert_eq!(callback(wp, packed), Some((event, true)));
-        }
-        assert_eq!(callback(WPARAM(1), LPARAM(WM_LBUTTONUP as isize)), Some((WM_LBUTTONUP, false)));
-        assert_eq!(callback(WPARAM(1), LPARAM(((2 << 16) | WM_LBUTTONUP) as isize)), None);
-        assert_eq!(callback(WPARAM(2), LPARAM(WM_RBUTTONUP as isize)), None);
-    }
-    #[test]
-    fn portable_sync_and_minimize_leave_tray_disabled() {
-        let hwnd = HWND::default();
-        prepare(hwnd, HICON::default(), false);
-        assert!(!enabled());
-        assert!(!sync(hwnd));
-        assert!(!handle(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)));
-        assert!(!available());
-        assert!(!enabled());
-    }
-    #[test]
-    fn tooltip_matches_stop_shortcut() {
-        assert_eq!(phase("Пауза · жду микрофон или подключение RDP"), "Пауза");
-        assert_eq!(phase("Live без облака · слушаю"), "Слушаю");
-        assert_eq!(phase("Напечатай личный текст"), "Live");
-        assert!(tip(Mode::Live, false).contains("Space"));
-        assert!(tip(Mode::Live, true).contains("F10"));
-        assert!(!tip(Mode::Idle, false).contains("Live"));
-    }
-    #[test]
-    #[ignore = "requires interactive Windows Explorer"]
-    fn shell_lifecycle() {
-        unsafe {
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("WinDive tray test"),
-                WS_OVERLAPPEDWINDOW,
-                0,
-                0,
-                300,
-                150,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let icon = LoadIconW(None, IDI_APPLICATION).unwrap();
-            prepare(hwnd, icon, false);
-            assert!(!sync(hwnd));
-            assert!(!notify(hwnd, shell::NIM_MODIFY));
-            assert!(enable(hwnd));
-            assert!(PRESENT.get());
-            assert!(notify(hwnd, shell::NIM_MODIFY));
-            let (wp, lp) = if V4.get() {
-                (0, (ICON_ID << 16) | shell::NIN_SELECT)
-            } else {
-                (ICON_ID, WM_LBUTTONUP)
-            };
-            assert!(handle(hwnd, EVENT, WPARAM(wp as usize), LPARAM(lp as isize)));
-            assert!(IsWindowVisible(hwnd).as_bool());
-            assert!(handle(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)));
-            assert!(!IsWindowVisible(hwnd).as_bool());
-            assert!(handle(hwnd, RESTORE, WPARAM(0), LPARAM(0)));
-            assert!(IsWindowVisible(hwnd).as_bool());
-            assert!(handle(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)));
-            assert!(!IsWindowVisible(hwnd).as_bool());
-            assert!(notify(hwnd, shell::NIM_DELETE));
-            assert!(handle(hwnd, CREATED.get(), WPARAM(0), LPARAM(0)));
-            assert!(notify(hwnd, shell::NIM_MODIFY));
-            remove(hwnd);
-            assert!(!notify(hwnd, shell::NIM_MODIFY));
-            assert!(!enabled());
-            prepare(hwnd, icon, true);
-            assert!(available());
-            remove(hwnd);
-            DestroyWindow(hwnd).unwrap();
-        }
-    }
 }

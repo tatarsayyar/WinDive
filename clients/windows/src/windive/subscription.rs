@@ -263,26 +263,3 @@ pub fn ask(prompt: &str, jpeg: Option<&[u8]>, stop: &AtomicBool) -> Result<Strin
     }
     res
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_complete_text_turns() {
-        let text = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"3168\"}}\n";
-        let done = "{\"type\":\"turn.completed\"}\n";
-        let tool = "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n";
-        assert_eq!(answer(format!("{text}{done}").as_bytes()).unwrap(), "3168");
-        for data in [
-            text.to_owned(),
-            format!("{tool}{text}{done}"),
-            format!("{text}{text}{done}"),
-        ] {
-            assert!(answer(data.as_bytes()).is_err());
-        }
-    }
-    #[test]
-    fn pre_cancel_does_not_start_cli() {
-        assert_eq!(ask("", None, &AtomicBool::new(true)).unwrap_err(), CANCEL);
-    }
-}

@@ -3,12 +3,21 @@
 mod addressed;
 mod apps;
 mod brain;
+mod commands;
+mod dictation;
 mod drive;
+mod duplex;
+mod excel;
+mod feedback;
 mod giga;
 mod giga_source;
+mod hints;
 mod install;
 mod lab;
 mod livecheck;
+mod navigator;
+mod panorama;
+mod scene;
 mod settings;
 mod speech_setup;
 mod subscription;
@@ -33,7 +42,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.8";
+const VERSION: &str = "1.0.9-rc10";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -90,9 +99,21 @@ fn health(args: std::fmt::Arguments<'_>) {
         let _ = writeln!(f, "{time} {args}");
     }
 }
-fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+fn live(
+    mut engine: drive::Drive,
+    cfg: &Settings,
+    parallel_type: bool,
+    emit: &mut impl FnMut(String),
+    trial: Option<lab::Trial<'_>>,
+) -> Result<(), String> {
     let _health = HealthRun::begin();
-    health(format_args!("starting local_only={} shared={parallel_type}", engine.local_only));
+    if let Err(e) = feedback::prepare(&engine.stop) {
+        emit(format!("Озвучка недоступна · {e}"));
+    }
+    health(format_args!(
+        "starting local_only={} shared={parallel_type}",
+        engine.local_only
+    ));
     let stop = engine.stop.clone();
     let generation = engine.generation.clone();
     let sequence = engine.sequence.clone();
@@ -104,18 +125,35 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
     let mut times = std::collections::VecDeque::<u128>::new();
     let mut errors = 0usize;
     let mut confirmed = 0usize;
+    let mut inputs = 0usize;
+    dictation::reset();
+    let local_session = engine.local_only;
+    // Keep the wake word mandatory after a suspended field. Otherwise a
+    // dictated sentence could turn into a command upon a focus change.
+    let addressed_only = Arc::new(AtomicBool::new(parallel_type));
     let mut pending: Option<(String, Instant, u64, isize)> = None;
+    let mut duplex = duplex::Session::default();
+    let typing = duplex.typing.clone();
     let (tx, rx) = mpsc::channel();
     enum Event {
         Ready,
         Paused,
-        Text(u64, u64, u64, String, Instant, Option<voice::Origin>),
+        Text(
+            u64,
+            u64,
+            u64,
+            duplex::Speech,
+            Instant,
+            Option<voice::Origin>,
+            dictation::Action,
+        ),
         Exit(Result<(), String>),
     }
     std::thread::scope(|scope| {
         let flag = stop.clone();
+        let wake_required = addressed_only.clone();
         scope.spawn(move || {
-            let result = voice::timed_with_type(Path::new(&cfg.speech), &flag, parallel_type, |text, end, origin| {
+            let process = |text: String, end: Instant, origin: Option<voice::Origin>| {
                 if text.trim().is_empty() {
                     let _ = tx.send(if text.is_empty() {
                         Event::Ready
@@ -126,12 +164,28 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                     });
                     return;
                 }
-                let Some(text) = addressed::command(&text, parallel_type) else {
+                // Count ordinary speech too, so later commands can never discard it.
+                let take = if parallel_type {
+                    dictation::action(end)
+                } else {
+                    dictation::Action::Direct
+                };
+                let addressed = addressed::addressed(&text).is_some();
+                let Some(text) = duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst), take) else {
+                    if trial.is_some() {
+                        println!("ignored_unaddressed recording={}", dictation::watching())
+                    }
                     health(format_args!("ignored_unaddressed"));
                     return;
                 };
-                let control = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+                let control = match &text {
+                    duplex::Speech::Command(cmd) => cmd.trim().trim_end_matches(['.', '!', '?']).to_lowercase(),
+                    duplex::Speech::Literal(_) => String::new(),
+                };
                 if matches!(control.as_str(), "стоп" | "остановись" | "стоп виндайв") {
+                    if trial.is_some() {
+                        println!("voice_stop_ms={}", end.elapsed().as_millis())
+                    }
                     health(format_args!("voice_stop ms={}", end.elapsed().as_millis()));
                     flag.store(true, SeqCst);
                     win::monitor::interrupt_typing();
@@ -139,7 +193,16 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                 }
                 if matches!(control.as_str(), "отмена" | "отмени") {
                     generation.fetch_add(1, SeqCst);
+                    typing.store(false, SeqCst);
                     win::monitor::interrupt_typing();
+                } else if feedback::reject_echo(end, addressed && matches!(&text, duplex::Speech::Command(_)))
+                    && !matches!(commands::parse(&control), Some(commands::Intent::Voice(false)))
+                {
+                    if trial.is_some() {
+                        println!("ignored_voice_feedback");
+                    }
+                    health(format_args!("ignored_voice_feedback"));
+                    return;
                 }
                 let id = sequence.fetch_add(1, SeqCst) + 1;
                 let _ = tx.send(Event::Text(
@@ -149,14 +212,41 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                     text,
                     end,
                     origin,
+                    take,
                 ));
-            });
+            };
+            let result = match trial {
+                Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, process),
+                _ => voice::timed_with_wake(
+                    Path::new(&cfg.speech),
+                    &flag,
+                    parallel_type,
+                    wake_required.clone(),
+                    process,
+                ),
+            };
             let _ = tx.send(Event::Exit(result));
         });
         emit("Live · загружаю модель речи…".into());
         let outcome = loop {
+            if let Some(t) = trial {
+                if began.elapsed() > Duration::from_secs(115) {
+                    break Err("Истекло время проверки".into());
+                }
+                if !t.valid() {
+                    break Err(format!(
+                        "Проверка остановлена через {} мс · {}",
+                        began.elapsed().as_millis(),
+                        t.reason()
+                    ));
+                }
+            }
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
+            }
+            if let Some(status) = duplex.update() {
+                health(format_args!("dictation_suspended"));
+                emit(status.into());
             }
             match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(Event::Ready) => {
@@ -165,6 +255,8 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                     }
                     heard_pcm = true;
                     paused = false;
+                    #[cfg(feature = "desktop-lab")]
+                    lab::signal("ready");
                     health(format_args!("ready"));
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
@@ -179,15 +271,19 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                     )
                 }
                 Ok(Event::Paused) => {
+                    engine.nav.cancel();
+                    duplex.suspend();
                     paused = true;
                     if pending.take().is_some() {
                         errors += 1;
                     }
                     health(format_args!("paused"));
+                    #[cfg(feature = "desktop-lab")]
+                    lab::signal("paused");
                     println!("live paused t={}", began.elapsed().as_millis());
                     emit("Пауза · жду микрофон или подключение RDP".into())
                 }
-                Ok(Event::Text(n, id, physical, mut task, start, origin)) => {
+                Ok(Event::Text(n, id, physical, speech, start, origin, take)) => {
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
                         pending = None;
@@ -195,7 +291,25 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                         println!("live skipped stale");
                         continue;
                     }
-                    if parallel_type && !origin.as_ref().is_some_and(voice::Origin::valid) {
+                    let (mut task, literal) = match speech {
+                        duplex::Speech::Command(command) => (command, false),
+                        duplex::Speech::Literal(text) => (text, true),
+                    };
+                    // Cancellation itself increments the physical input counter.
+                    if !literal
+                        && matches!(
+                            task.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+                            "отмена" | "отмени"
+                        )
+                    {
+                        pending = None;
+                        engine.nav.cancel();
+                        duplex.cancel();
+                        addressed_only.store(parallel_type, SeqCst);
+                        emit("Отменено · слушаю".into());
+                        continue;
+                    }
+                    if (parallel_type || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid) {
                         errors += 1;
                         pending = None;
                         health(format_args!("skipped changed_origin"));
@@ -213,13 +327,8 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                     engine.origin = origin;
                     engine.current = id;
                     engine.epoch = n;
-                    if matches!(
-                        task.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
-                        "отмена" | "отмени"
-                    ) {
+                    if literal {
                         pending = None;
-                        emit("Отменено · слушаю".into());
-                        continue;
                     }
                     // Retain only an incomplete prefix, never across handoff or focus change.
                     let focus = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
@@ -234,7 +343,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                             errors += 1;
                         }
                     }
-                    if drive::partial(&task) {
+                    if !literal && drive::partial(&task) {
                         health(format_args!("partial"));
                         pending = Some((
                             task.trim_end_matches(['.', ',', '!', '?', ':']).to_string(),
@@ -246,19 +355,93 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                         continue;
                     }
                     let heard = start.elapsed().as_millis();
-                    let route = if drive::note_request(&task).is_some() {
+                    if heard >= 1000 && !literal {
+                        errors += 1;
+                        if trial.is_some() {
+                            println!("live skipped late_ms={heard}");
+                        }
+                        health(format_args!("stale command_ms={heard}"));
+                        emit("Команда устарела. Повторите в нужном окне.".into());
+                        continue;
+                    }
+                    let intent = if literal { None } else { commands::parse(&task) };
+                    if trial.is_some_and(|t| !t.permit(intent.as_ref(), literal)) {
+                        errors += 1;
+                        println!("skipped outside exercise");
+                        continue;
+                    }
+                    if local_session && let Some(commands::Intent::Dictate(on)) = intent.as_ref() {
+                        addressed_only.store(parallel_type || *on, SeqCst);
+                        let status = duplex.set(*on, take, engine.origin.as_ref());
+                        #[cfg(feature = "desktop-lab")]
+                        lab::signal(if !*on {
+                            "stop"
+                        } else if duplex.typing.load(SeqCst) {
+                            "first"
+                        } else {
+                            "focus"
+                        });
+                        health(format_args!(
+                            "dictation_requested enabled={on} armed={}",
+                            duplex.typing.load(SeqCst)
+                        ));
+                        if trial.is_some() {
+                            println!(
+                                "dictate={on} armed={} result_ms={}",
+                                duplex.typing.load(SeqCst),
+                                start.elapsed().as_millis()
+                            )
+                        }
+                        emit(status.into());
+                        continue;
+                    }
+                    let route = if literal {
+                        "literal".into()
+                    } else if intent.is_some() || excel::parse(&task).is_some() {
+                        "element".into()
+                    } else if drive::note_request(&task).is_some() {
                         "note".into()
                     } else {
                         drive::local(&task)
                             .and_then(|plan| plan.first().and_then(|v| v["action"].as_str().map(str::to_string)))
                             .unwrap_or_else(|| "context".into())
                     };
-                    emit(format!("Слышу · {task}"));
-                    match engine.execute_task(cfg, &task, emit) {
+                    let passive = duplex::passive(intent.as_ref());
+                    if take != dictation::Action::Direct && !passive {
+                        let local = route != "context"
+                            || (drive::Drive::active_calculator() && drive::arithmetic(&task.to_lowercase()).is_some());
+                        // No Escape during continuous mode, including a suspended binding.
+                        if literal || duplex.active() || !local || !engine.finish_type_command(take) {
+                            health(format_args!("type_preserved"));
+                            emit("Команда пропущена. Завершите диктовку Type и повторите.".into());
+                            continue;
+                        }
+                    }
+                    let previous = trial.filter(|t| literal && !t.paths.is_empty()).and_then(|t| t.title());
+                    let outcome = if literal {
+                        duplex.insert(&mut engine, &task, start)
+                    } else {
+                        if !passive {
+                            duplex.boundary()
+                        }
+                        emit(format!("Слышу · {task}"));
+                        engine.execute_task(cfg, &task, emit)
+                    };
+                    match outcome {
                         Ok(()) => {
+                            if engine.sent_text {
+                                engine.nav.remember_edit(engine.verified_note);
+                            }
                             let ms = start.elapsed().as_millis();
-                            health(format_args!("sent route={route} ms={ms} confirmed={}", engine.verified_note));
+                            if let Some(t) = trial {
+                                t.report(start, intent.as_ref(), &engine, previous.as_deref())
+                            }
+                            health(format_args!(
+                                "sent route={route} ms={ms} confirmed={}",
+                                engine.verified_note
+                            ));
                             dispatched += 1;
+                            inputs += usize::from(engine.sent_text);
                             if engine.verified_note {
                                 confirmed += 1
                             }
@@ -270,8 +453,17 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                                 "live dispatched {route} heard_ms={heard} sent_ms={ms} edit_confirmed={}",
                                 engine.verified_note
                             );
-                            emit(if engine.verified_note {
-                                format!("Блокнот подтвердил ввод за {ms} мс · слушаю")
+                            if !literal && engine.result.is_none() {
+                                engine.nav.respond(if engine.verified_note {
+                                    "Ввод подтверждён"
+                                } else {
+                                    "Команда отправлена"
+                                });
+                            }
+                            emit(if let Some(result) = engine.result.take() {
+                                format!("{result} · {ms} мс")
+                            } else if engine.verified_note {
+                                format!("Поле подтвердило ввод за {ms} мс · слушаю")
                             } else {
                                 format!("{ms} мс до отправки · слушаю")
                             });
@@ -291,10 +483,16 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                             };
                             health(format_args!("rejected route={route} class={class} heard_ms={heard}"));
                             println!("live interrupted {route} reason={class} heard_ms={heard}");
-                            emit(format!("«{}» · {e}", task.chars().take(48).collect::<String>()))
+                            if literal {
+                                emit(e)
+                            } else {
+                                engine.nav.respond("Не удалось выполнить");
+                                emit(format!("«{}» · {e}", task.chars().take(48).collect::<String>()))
+                            }
                         }
                     }
                 }
+                Ok(Event::Exit(Err(e))) if stop.load(SeqCst) && e == "Остановлено" => break Ok(()),
                 Ok(Event::Exit(result)) => break result,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Err("Голосовой поток прерван".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -311,12 +509,14 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
             }
         };
         stop.store(true, SeqCst);
+        duplex.cancel();
+        engine.nav.cancel();
         if outcome.is_ok() {
             if pending.is_some() {
                 errors += 1
             }
             health(format_args!(
-                "stopped sent={dispatched} errors={errors} resumes={resumes}"
+                "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
             let timing = if times.is_empty() {
                 String::new()
@@ -327,7 +527,7 @@ fn live(mut engine: drive::Drive, cfg: &Settings, parallel_type: bool, emit: &mu
                 )
             };
             emit(format!(
-                "Live остановлен · действий {dispatched} · ввод {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
+                "Live остановлен · действий {dispatched} · вводов {inputs} · подтверждено {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
             ))
         }
         outcome
@@ -362,12 +562,16 @@ pub fn work(
     let parallel_type = task == "::live-type";
     if task.trim().is_empty() || parallel_type {
         engine.local_only = local_only || parallel_type;
-        live(engine, &cfg, parallel_type, &mut emit)
+        engine.nav.start();
+        let outcome = live(engine, &cfg, parallel_type, &mut emit, None);
+        hints::hide();
+        feedback::quiet();
+        outcome
     } else {
         let start = Instant::now();
         engine.execute_task(&cfg, &task, &mut emit)?;
         if engine.verified_note {
-            emit(format!("Блокнот подтвердил ввод за {} мс", start.elapsed().as_millis()));
+            emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));
         }
         Ok(())
     }

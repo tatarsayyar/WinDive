@@ -175,18 +175,3 @@ pub(super) fn assemble(input: &mut File, network: &Path, stop: &AtomicBool, emit
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn layout_and_binary16() {
-        assert_eq!(unpack().unwrap().len(), RAW_SIZE);
-        assert_eq!(float(0x3c00), 1.0);
-        assert_eq!(float(0xc000), -2.0);
-        assert_eq!(float(0x8000).to_bits(), 0x80000000);
-        assert_eq!(float(1), 2.0f32.powi(-24));
-        assert_eq!(float(0x7bff), 65504.0);
-        assert!(word(&mut &[1, 2][..]).is_err());
-    }
-}

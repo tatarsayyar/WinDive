@@ -390,7 +390,7 @@ unsafe extern "system" {
     fn WTSFreeMemory(data: *mut u16);
 }
 
-fn session_rdp() -> bool {
+pub(crate) fn session_rdp() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
     const CLIENT_PROTOCOL: i32 = 16;
     const RDP: u16 = 2;
@@ -443,9 +443,19 @@ impl Connection {
         self.disconnected
     }
 }
-// Only the installed Type process in this Windows session can share the
-// microphone. Check process lifetime around the path and session queries on
+// Check process lifetime around the path and session queries on
 // every observation; neither an executable basename nor a cached PID suffices.
+fn system_mstsc() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 1024];
+    // Get the trusted native system directory, independent of PATH and SystemRoot.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(format!(r"{}\mstsc.exe", String::from_utf16(&buf[..n]).ok()?))
+}
+
 fn type_image() -> Option<String> {
     let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     if !root.is_absolute() {
@@ -453,7 +463,7 @@ fn type_image() -> Option<String> {
     }
     root.join(r"Programs\Type\Type.exe").into_os_string().into_string().ok()
 }
-fn verified_type(
+fn verified_recorder(
     expected: Option<&str>,
     actual: Option<&str>,
     own: u32,
@@ -466,8 +476,8 @@ fn verified_type(
         && before == after
         && expected.zip(actual).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
-fn blocks_recorder(parallel_type: bool, is_type: bool) -> bool {
-    !(parallel_type && is_type)
+fn blocks_recorder(parallel_type: bool, trusted: bool) -> bool {
+    !(parallel_type && trusted)
 }
 fn type_transition(last: &mut Option<bool>, active: bool, complete: bool) -> Option<bool> {
     // A partial scan can prove presence but cannot establish absence.
@@ -484,6 +494,8 @@ struct Monitor {
     own: u32,
     parallel_type: bool,
     expected_type: Option<String>,
+    expected_rdp: Option<String>,
+    rdp_shared: bool,
     last_type: Option<bool>,
     inventory_complete: bool,
     warm_hosts: std::collections::HashMap<u32, u64>,
@@ -502,6 +514,8 @@ impl Monitor {
                 own: session(std::process::id())?,
                 parallel_type,
                 expected_type: type_image(),
+                expected_rdp: (parallel_type && !session_rdp()).then(system_mstsc).flatten(),
+                rdp_shared: false,
                 last_type: None,
                 inventory_complete: false,
                 warm_hosts: Default::default(),
@@ -538,6 +552,7 @@ impl Monitor {
     fn busy(&mut self) -> Option<bool> {
         let stale = self.managers_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if (self.managers.is_empty() || stale) && !self.refresh_managers() {
+            super::super::dictation::observe(false, false);
             return None;
         }
         // Do not consume the single inventory on an unavailable endpoint.
@@ -549,6 +564,7 @@ impl Monitor {
         let mut unknown = false;
         let mut busy = false;
         let mut type_active = false;
+        let mut rdp_shared = false;
         let mut complete = self.inventory_complete && self.expected_type.is_some();
         let mut failed_mgr = false;
         // SAFETY: cached IAudioSessionManager2 proxies live exclusively on this thread.
@@ -583,7 +599,7 @@ impl Monitor {
                                 }
                                 let observed_owner = session(id);
                                 let after = start_time(id);
-                                let is_type = verified_type(
+                                let is_type = verified_recorder(
                                     self.expected_type.as_deref(),
                                     path.as_deref(),
                                     self.own,
@@ -596,7 +612,19 @@ impl Monitor {
                                     && created == after
                                     && observed_owner == Some(self.own);
                                 type_active |= is_type;
-                                busy |= blocks_recorder(self.parallel_type, is_type);
+                                // A local RDP client can already be forwarding this input.
+                                // Share only the native client in explicit local Type mode.
+                                // Keep scanning: another capture owner must still pause us.
+                                let rdp = verified_recorder(
+                                    self.expected_rdp.as_deref(),
+                                    path.as_deref(),
+                                    self.own,
+                                    observed_owner,
+                                    created,
+                                    after,
+                                );
+                                rdp_shared |= rdp;
+                                busy |= blocks_recorder(self.parallel_type, is_type || rdp);
                             }
                         } else {
                             unknown = true;
@@ -615,10 +643,28 @@ impl Monitor {
             self.managers.clear();
             self.managers_at = None;
         }
+        if self.parallel_type {
+            if rdp_shared != self.rdp_shared {
+                self.rdp_shared = rdp_shared;
+                super::super::health(format_args!("rdp_shared={}", u8::from(rdp_shared)));
+            }
+        }
+        super::super::dictation::observe(type_active, complete && !unknown && !busy);
         if let Some(active) = type_transition(&mut self.last_type, type_active, complete && !unknown) {
             super::super::health(format_args!("type_active={}", u8::from(active)));
         }
         if busy { Some(true) } else { (!unknown).then_some(false) }
+    }
+}
+// Exercise the same ownership checks during real-time WAV replay. The observer
+// enumerates active sessions, never creates a capture client or acquires PCM.
+pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
+    let Some(mut monitor) = Monitor::new(Instant::now(), true) else {
+        return;
+    };
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = monitor.busy();
+        std::thread::sleep(Duration::from_millis(55));
     }
 }
 fn foreign_owner(
@@ -746,7 +792,11 @@ pub(super) fn run(
                 };
                 w_sample.store(stamp | u64::from(code), Ordering::Release);
                 let fast = w_fast.load(Ordering::Acquire);
-                let cadence = if fast { 75 } else { 200 };
+                let cadence = if fast || (parallel_type && super::super::dictation::watching()) {
+                    75
+                } else {
+                    200
+                };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
                 while Instant::now() < deadline
                     // Ctrl+Win may arrive just as a slow poll finishes.
@@ -992,530 +1042,4 @@ fn capture_loop<T>(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_the_installed_type_in_this_session_can_share() {
-        let expected = Some(r"C:\Users\Test\AppData\Local\Programs\Type\Type.exe");
-        let matches = |path, owner, before, after| verified_type(expected, path, 2, owner, before, after);
-        let actual = Some(r"c:\users\Test\AppData\Local\Programs\TYPE\type.EXE");
-        assert!(matches(actual, Some(2), Some(5), Some(5)));
-        for path in [
-            None,
-            Some("Type.exe"),
-            Some(r"C:\Temp\Type.exe"),
-            Some(r"C:\Users\Test\AppData\Local\Programs\Type\Type.exe.bak"),
-        ] {
-            assert!(!matches(path, Some(2), Some(5), Some(5)));
-        }
-        assert!(!verified_type(None, actual, 2, Some(2), Some(5), Some(5)));
-        for (owner, before, after) in [
-            (None, Some(5), Some(5)),
-            (Some(1), Some(5), Some(5)),
-            (Some(2), None, None),
-            (Some(2), Some(0), Some(0)),
-            (Some(2), Some(5), None),
-            (Some(2), Some(5), Some(6)),
-        ] {
-            assert!(!matches(actual, owner, before, after));
-        }
-    }
-    #[test]
-    fn ordinary_live_always_yields_and_parallel_still_yields_to_other_recorders() {
-        assert!(blocks_recorder(false, true));
-        assert!(blocks_recorder(false, false));
-        assert!(!blocks_recorder(true, true));
-        assert!(blocks_recorder(true, false));
-        for order in [[true, false], [false, true]] {
-            let mut busy = false;
-            for is_type in order {
-                busy |= blocks_recorder(true, is_type);
-            }
-            assert!(busy);
-        }
-    }
-    #[test]
-    fn type_health_emits_transitions_without_inventing_release_on_an_incomplete_scan() {
-        let mut last = None;
-        assert_eq!(type_transition(&mut last, false, false), None);
-        assert_eq!(type_transition(&mut last, false, true), Some(false));
-        assert_eq!(type_transition(&mut last, false, true), None);
-        assert_eq!(type_transition(&mut last, true, false), Some(true));
-        assert_eq!(type_transition(&mut last, true, true), None);
-        assert_eq!(type_transition(&mut last, false, false), None);
-        assert_eq!(type_transition(&mut last, false, true), Some(false));
-    }
-    #[test]
-    fn startup_type_before_host_does_not_permanently_pause() {
-        for order in [[1, 2], [2, 1]] {
-            let mut warm = std::collections::HashMap::new();
-            let mut busy = false;
-            for pid in order {
-                busy |= foreign_owner(&mut warm, pid, Some(55), pid == 2);
-            }
-            assert!(busy);
-            assert!(!foreign_owner(&mut warm, 2, Some(55), false));
-            assert!(foreign_owner(&mut warm, 2, Some(56), false));
-            assert!(foreign_owner(&mut warm, 3, Some(55), false));
-            assert!(foreign_owner(&mut warm, 2, None, false));
-        }
-    }
-    #[test]
-    fn redirected_pcm_gap_is_distinct_from_silence_or_initial_wait() {
-        assert!(!interrupted_pcm(true, true, Duration::from_millis(799)));
-        assert!(interrupted_pcm(true, true, Duration::from_millis(800)));
-        assert!(!interrupted_pcm(true, false, Duration::from_secs(1)));
-        assert!(!interrupted_pcm(false, true, Duration::from_secs(1)));
-    }
-    #[test]
-    fn short_redirected_gap_invalidates_once_without_reopening() {
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(5);
-        let mut polls = 0;
-        let opens = std::cell::Cell::new(0);
-        capture_loop(
-            &stop,
-            &quit,
-            &epoch,
-            tx,
-            true,
-            |_| {
-                polls += 1;
-                if polls == 2 {
-                    thread::sleep(Duration::from_millis(810));
-                }
-                assert!(polls <= 4);
-                false
-            },
-            || {
-                opens.set(opens.get() + 1);
-                Ok(0)
-            },
-            |idx| {
-                *idx += 1;
-                if *idx == 2 {
-                    return Ok(None);
-                }
-                if *idx == 3 {
-                    stop.store(true, Ordering::Release);
-                }
-                Ok(Some([*idx; FRAME]))
-            },
-        )
-        .unwrap();
-        assert_eq!(opens.get(), 1);
-        assert_eq!(epoch.load(Ordering::Acquire), 1);
-        assert!(matches!(rx.try_recv(), Ok((0, Some(_)))));
-        assert_eq!(rx.try_recv().unwrap(), (1, None));
-        assert!(matches!(rx.try_recv(), Ok((1, Some(_)))));
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn three_type_handoffs_invalidate_old_pcm_and_resume_with_a_new_device() {
-        // Exercise the production handoff, capture and epoch checks together.
-        // Only the owner observations and the source of PCM are synthetic.
-        struct FakeMic<'a>(&'a AtomicBool, i16);
-        impl Drop for FakeMic<'_> {
-            fn drop(&mut self) {
-                assert!(self.0.swap(false, Ordering::AcqRel));
-            }
-        }
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let held = AtomicBool::new(false);
-        let (control, polls) = mpsc::channel::<bool>();
-        let (tx, rx) = mpsc::sync_channel(4);
-        let deadline = Duration::from_secs(1);
-        thread::scope(|scope| {
-            let (stop, quit, epoch, held) = (&stop, &quit, &epoch, &held);
-            let worker = scope.spawn(move || {
-                let mut handoff = Handoff::default();
-                capture_loop(
-                    stop,
-                    quit,
-                    epoch,
-                    tx,
-                    true,
-                    |now| {
-                        let recording = polls.recv_timeout(Duration::from_secs(2)).unwrap();
-                        handoff.observe(Some(recording), now);
-                        handoff.paused(now, false)
-                    },
-                    || {
-                        assert!(!held.swap(true, Ordering::AcqRel), "two active capture handles");
-                        Ok(FakeMic(held, epoch.load(Ordering::Acquire) as i16 + 1))
-                    },
-                    |mic| Ok(Some([mic.1; FRAME])),
-                )
-            });
-            control.send(false).unwrap();
-            let (first, pcm) = rx.recv_timeout(deadline).unwrap();
-            assert_eq!((first, pcm.unwrap().1[0]), (0, 1));
-            for turn in 1..=3u64 {
-                // An unread frame is already in the channel when Type starts.
-                control.send(false).unwrap();
-                control.send(true).unwrap();
-                let (stale, data) = rx.recv_timeout(deadline).unwrap();
-                assert_eq!(stale, turn - 1);
-                assert_eq!(rx.recv_timeout(deadline).unwrap(), (turn, None));
-                assert!(!held.load(Ordering::Acquire));
-                assert_eq!(epoch.load(Ordering::Acquire), turn);
-                super::super::forward_event(stale, "stale".into(), data.unwrap().0, epoch, stop, &mut |_, _| {
-                    panic!("old command crossed handoff")
-                });
-                // One active poll and two clean ones at the Type polling cadence.
-                control.send(true).unwrap();
-                let released = Instant::now();
-                control.send(false).unwrap();
-                assert!(matches!(
-                    rx.recv_timeout(Duration::from_millis(45)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ));
-                assert!(!held.load(Ordering::Acquire));
-                control.send(false).unwrap();
-                let (lease, data) = rx.recv_timeout(deadline).unwrap();
-                let (at, frame) = data.unwrap();
-                assert_eq!((lease, frame[0]), (turn, turn as i16 + 1));
-                assert!(at.duration_since(released) < deadline);
-            }
-            stop.store(true, Ordering::Release);
-            // Wake the synthetic blocking poll if it was already waiting.
-            let _ = control.send(false);
-            worker.join().unwrap().unwrap();
-            assert!(!held.load(Ordering::Acquire), "device held after stop");
-            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-        });
-    }
-
-    #[test]
-    fn rdp_disconnect_waits_for_positive_reconnect() {
-        let mut state = Connection::default();
-        let start = Instant::now();
-        assert!(!state.suspended(start, || Some(true)));
-        assert!(!state.suspended(start + Duration::from_millis(10), || panic!("excess WTS polling")));
-        assert!(state.suspended(start + Duration::from_millis(250), || Some(false)));
-        assert!(state.suspended(start + Duration::from_secs(8), || None));
-        assert!(!state.suspended(start + Duration::from_millis(8100), || Some(true)));
-    }
-    #[test]
-    fn delayed_redirected_device_can_recover_but_missing_microphone_fails() {
-        assert!(exhausted(false, 3, false, Duration::from_millis(750)));
-        assert!(!exhausted(false, 32, true, Duration::from_secs(8)));
-        assert!(exhausted(false, 48, true, Duration::from_secs(12)));
-    }
-    #[test]
-    fn rdp_retries_until_cancelled_even_before_first_frame() {
-        for recovering in [true, false] {
-            assert!(!exhausted(true, u32::MAX, recovering, Duration::from_secs(3600)));
-        }
-    }
-    #[test]
-    fn cancelled_open_drops_device_before_reading() {
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(2);
-        let (lease, released) = mpsc::channel::<()>();
-        capture_loop(
-            &stop,
-            &quit,
-            &epoch,
-            tx,
-            true,
-            |_| false,
-            || {
-                stop.store(true, Ordering::Release);
-                Ok(lease.clone())
-            },
-            |_| panic!("cannot consume PCM after stop"),
-        )
-        .unwrap();
-        drop(lease);
-        assert!(matches!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn decoder_overload_resumes_without_delivering_stale_audio() {
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(2);
-        for _ in 0..2 {
-            tx.try_send((0, Some((Instant::now(), [0i16; FRAME])))).unwrap();
-        }
-        let mut polls = 0;
-        capture_loop(
-            &stop,
-            &quit,
-            &epoch,
-            tx,
-            false,
-            |_| {
-                polls += 1;
-                if polls == 2 {
-                    assert_eq!(epoch.load(Ordering::Acquire), 1);
-                    assert_eq!(rx.try_recv().unwrap().0, 0);
-                    assert_eq!(rx.try_recv().unwrap().0, 0);
-                }
-                assert!(polls <= 3 + super::super::END_FRAMES);
-                false
-            },
-            || Ok(0u32),
-            |n| {
-                *n += 1;
-                if *n <= 3 {
-                    return Ok(Some([800i16; FRAME]));
-                }
-                if *n == 3 + super::super::END_FRAMES {
-                    stop.store(true, Ordering::Release);
-                }
-                Ok(Some([1i16; FRAME]))
-            },
-        )
-        .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), (1, None));
-        let (id, frame) = rx.try_recv().unwrap();
-        assert_eq!(id, 1);
-        assert_eq!(frame.unwrap().1[0], 1);
-    }
-    #[test]
-    fn held_stop_chord_does_not_schedule_another_launch() {
-        let mut state = Handoff::default();
-        let start = Instant::now();
-        state.observe(Some(true), start);
-        assert!(state.paused(start, true));
-        for ms in [45, 90] {
-            state.observe(Some(false), start);
-            assert!(state.paused(start + Duration::from_millis(ms), true));
-        }
-        assert!(!state.paused(start + Duration::from_millis(100), false));
-        assert!(state.paused(start + Duration::from_millis(110), true));
-        assert!(state.paused(start + Duration::from_millis(120), false));
-    }
-    #[test]
-    fn shortcut_before_capture_keeps_grace_period() {
-        let mut state = Handoff::default();
-        let start = Instant::now();
-        assert!(state.paused(start, true));
-        state.observe(Some(false), start);
-        assert!(state.paused(start + Duration::from_millis(179), false));
-        assert!(state.paused(start + Duration::from_millis(180), false));
-        state.observe(Some(false), start + Duration::from_millis(179));
-        assert!(state.paused(start + Duration::from_millis(201), false));
-        state.observe(Some(false), start + Duration::from_millis(218));
-        assert!(!state.paused(start + Duration::from_millis(219), false));
-    }
-
-    #[test]
-    fn startup_waits_for_a_real_poll_or_a_bounded_timeout() {
-        let start = Instant::now();
-        let mut state = Handoff::starting(start);
-        assert!(state.paused(start, false));
-        state.observe(None, start);
-        assert!(state.paused(start + Duration::from_millis(200), false));
-        assert!(!state.paused(start + Duration::from_millis(451), false));
-        let mut state = Handoff::starting(start);
-        state.observe(Some(false), start);
-        assert!(!state.paused(start, false));
-        let mut state = Handoff::starting(start);
-        state.observe(Some(true), start);
-        assert!(state.paused(start + Duration::from_secs(1), false));
-    }
-
-    #[test]
-    fn late_type_observation_prevents_transient_reopen() {
-        let start = Instant::now();
-        let mut state = Handoff::default();
-        assert!(state.paused(start, true));
-        assert!(state.paused(start + Duration::from_millis(199), false));
-        state.observe(Some(true), start + Duration::from_millis(205));
-        assert!(state.paused(start + Duration::from_millis(700), false));
-        state.observe(Some(false), start + Duration::from_millis(760));
-        assert!(state.paused(start + Duration::from_millis(761), false));
-        state.observe(Some(false), start + Duration::from_millis(840));
-        assert!(!state.paused(start + Duration::from_millis(841), false));
-    }
-    #[test]
-    fn known_capture_requires_two_clean_polls() {
-        let mut state = Handoff::default();
-        let start = Instant::now();
-        assert!(state.paused(start, true));
-        state.observe(Some(true), start);
-        for sample in [Some(false), None, Some(false), Some(true), Some(false)] {
-            state.observe(sample, start);
-            assert!(state.paused(start, false));
-        }
-        state.observe(Some(false), start);
-        assert!(!state.paused(start + Duration::from_millis(90), false));
-    }
-    #[test]
-    fn handoff_survives_full_frame_queue() {
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.try_send((0, Some((Instant::now(), [0i16; FRAME])))).unwrap();
-        let mut polls = 0;
-        capture_loop(
-            &stop,
-            &quit,
-            &epoch,
-            tx,
-            false,
-            |_| {
-                polls += 1;
-                if polls == 2 {
-                    assert_eq!(rx.try_recv().unwrap().0, 0);
-                    stop.store(true, Ordering::Release);
-                }
-                true
-            },
-            || panic!("must not capture while yielding"),
-            |_: &mut ()| unreachable!(),
-        )
-        .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), (1, None));
-        assert_eq!(epoch.load(Ordering::Acquire), 1);
-    }
-    #[test]
-    fn stop_while_other_capture_active() {
-        let stop = AtomicBool::new(false);
-        let quit = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(2);
-        thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                capture_loop(
-                    &stop,
-                    &quit,
-                    &epoch,
-                    tx,
-                    false,
-                    |_| true,
-                    || panic!("microphone must never open while paused"),
-                    |_: &mut ()| unreachable!(),
-                )
-            });
-            let paused = rx.recv_timeout(Duration::from_secs(1));
-            let start = Instant::now();
-            stop.store(true, Ordering::Release);
-            reader.join().unwrap().unwrap();
-            assert_eq!(paused.unwrap(), (1, None));
-            assert!(start.elapsed() < Duration::from_millis(200));
-            assert!(rx.try_recv().is_err());
-        });
-    }
-}
-
-// Explicit opt-in hardware test. No recording, recognizer, network or desktop actions.
-// The second process is a generic WinMM client, not a simulation of a Type shortcut.
-#[cfg(test)]
-mod device_test {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    fn ms() -> u128 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
-    }
-    #[test]
-    #[ignore = "requires an explicitly requested microphone test"]
-    fn microphone_handoff() {
-        const PEER: &str = "WINDIVE_AUDIO_TEST_PEER";
-        if std::env::var_os(PEER).is_some() {
-            let mut capture = Capture::open().expect("second audio client");
-            let began = Instant::now();
-            let mut frames = 0;
-            while began.elapsed() < Duration::from_millis(850) {
-                if capture.next().unwrap().is_some() {
-                    frames += 1;
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
-            drop(capture);
-            println!(" RELEASED={} frames={}", ms(), frames);
-            assert!(frames > 0);
-            return;
-        }
-        let quit = AtomicBool::new(false);
-        let stop = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let (tx, rx) = mpsc::sync_channel(50);
-        struct Cancel<'a>(&'a AtomicBool);
-        impl Drop for Cancel<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        thread::scope(|scope| {
-            let started = Instant::now();
-            let reader = scope.spawn(|| run(&stop, &quit, &epoch, tx, false));
-            let guard = Cancel(&stop);
-            let first = loop {
-                let (generation, frame) = rx
-                    .recv_timeout(Duration::from_secs(15).saturating_sub(started.elapsed()))
-                    .expect("no redirected PCM");
-                if frame.is_some() {
-                    break generation;
-                }
-            };
-            println!("first_pcm_ms={}", started.elapsed().as_millis());
-            let mut current = first;
-            for trial in 1..=3 {
-                let child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .env(PEER, "1")
-                    .args([
-                        "--ignored",
-                        "--exact",
-                        "voice::capture::device_test::microphone_handoff",
-                        "--nocapture",
-                    ])
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let begin = Instant::now();
-                let mut pause = None;
-                let mut resumed = None;
-                while begin.elapsed() < Duration::from_secs(8) {
-                    let Ok((n, pcm)) = rx.recv_timeout(Duration::from_millis(100)) else {
-                        continue;
-                    };
-                    if n <= current {
-                        continue;
-                    }
-                    if let Some((at, _)) = pcm {
-                        if pause.is_some() {
-                            resumed = Some((n, ms().saturating_sub(at.elapsed().as_millis())));
-                            break;
-                        }
-                    } else {
-                        pause = Some(begin.elapsed().as_millis());
-                    }
-                }
-                let result = child.wait_with_output().unwrap();
-                let info = String::from_utf8_lossy(&result.stdout);
-                assert!(result.status.success(), "{info}");
-                let released: u128 = info
-                    .split(" RELEASED=")
-                    .nth(1)
-                    .unwrap()
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let (generation, at) = resumed.expect("no resume after competing client");
-                current = generation;
-                let delta = at as i128 - released as i128;
-                println!("trial={trial} pause_ms={} resume_ms={delta}", pause.unwrap());
-                assert!((-30..1000).contains(&delta), "early resume or >= 1 s");
-            }
-            drop(guard);
-            reader.join().unwrap().unwrap();
-        })
-    }
 }

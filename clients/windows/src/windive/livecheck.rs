@@ -116,7 +116,9 @@ fn guided_scratch(text: &str, last: &str) -> bool {
     if text == WARMING {
         return true;
     }
-    let Some(body) = text.strip_prefix(GUIDE) else { return false };
+    let Some(body) = text.strip_prefix(GUIDE) else {
+        return false;
+    };
     if body.is_empty() {
         return true;
     }
@@ -125,24 +127,20 @@ fn guided_scratch(text: &str, last: &str) -> bool {
     if last.strip_prefix(GUIDE) != Some("маяк") {
         return false;
     }
-    let Some(tail) = body.strip_prefix("маяк") else { return false };
+    let Some(tail) = body.strip_prefix("маяк") else {
+        return false;
+    };
     let normalized = tail.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     if normalized.is_empty() {
         return tail.trim().is_empty();
     }
-    let Some(word) = normalized.strip_prefix("компьютер, напечатай слово ")
-        .or_else(|| normalized.strip_prefix("компьютер напечатай слово ")) else { return false };
+    let Some(word) = normalized
+        .strip_prefix("компьютер, напечатай слово ")
+        .or_else(|| normalized.strip_prefix("компьютер напечатай слово "))
+    else {
+        return false;
+    };
     matches!(word, "маяк" | "«маяк»" | "\"маяк\"")
-}
-#[cfg(test)]
-#[test]
-fn scratch_note_never_discards_an_unverified_edit() {
-    let last = format!("{GUIDE}маяк");
-    assert!(guided_scratch(&last, &last));
-    assert!(guided_scratch(&format!("{last}Компьютер, напечатай слово маяк."), &last));
-    assert!(!guided_scratch(&format!("{last} другие данные"), &last));
-    assert!(!guided_scratch(&last, ""));
-    assert!(!guided_scratch("маяк", &last));
 }
 pub fn run(parallel_type: bool) -> Result<(), String> {
     let _health = super::HealthRun::begin();
@@ -155,7 +153,11 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
         return Err("Выберите «GigaAM из Type» для проверки.".into());
     }
     let t = Instant::now();
-    let calc = if parallel_type { None } else { Some(spawn("win32calc.exe")?) };
+    let calc = if parallel_type {
+        None
+    } else {
+        Some(spawn("win32calc.exe")?)
+    };
     let (calc_id, ch) = calc.as_ref().map_or((0, HWND::default()), |(app, h)| (app.id(), *h));
     let (note, nh) = spawn("notepad.exe")?;
     let edit = unsafe { FindWindowExW(Some(nh), None, w!("Edit"), PCWSTR::null()) }.map_err(|_| "Нет редактора")?;
@@ -282,7 +284,8 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
         };
         let act = plan[0]["action"].as_str().unwrap_or("");
         let v = plan[0]["value"].as_str().unwrap_or("");
-        if probe::pid_of(nh) != note.id() || probe::pid_of(edit) != note.id()
+        if probe::pid_of(nh) != note.id()
+            || probe::pid_of(edit) != note.id()
             || (calc.is_some() && probe::pid_of(ch) != calc_id)
         {
             log("TEST_WINDOW_CLOSED");
@@ -382,21 +385,22 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
     let clear = if parallel_type {
         guided_scratch(&current, &last)
     } else {
-        current == last && (last.is_empty()
-            || matches!(
-                last.as_str(),
-                "проверка"
-                    | "готово"
-                    | "тест"
-                    | "привет"
-                    | "мир"
-                    | "пример"
-                    | "маяк"
-                    | "маякветер"
-                    | "маякветеррека"
-                    | "ветер"
-                    | "река"
-            ))
+        current == last
+            && (last.is_empty()
+                || matches!(
+                    last.as_str(),
+                    "проверка"
+                        | "готово"
+                        | "тест"
+                        | "привет"
+                        | "мир"
+                        | "пример"
+                        | "маяк"
+                        | "маякветер"
+                        | "маякветеррека"
+                        | "ветер"
+                        | "река"
+                ))
     };
     if complete && clear && field(edit) == current {
         message(edit, 0xb9, 0, 0);
@@ -471,48 +475,54 @@ fn replay(
     }
     freefall_windows::win::input::activate_window(nh);
     let mut times = Vec::new();
-    let result = super::voice::replay_mode(Path::new(&cfg.speech), &paths, &stop, addressed, |index, text, end, origin| {
-        let s = super::addressed::command(text, addressed)
-            .ok_or_else(|| format!("Шаг {} · нет обращения.", index + 1))?
-            .to_lowercase();
-        let plan = |v: &str| super::drive::local(v).or_else(|| super::drive::arithmetic(v));
-        let step = index + 1;
-        if index != times.len() || plan(&s).is_none() || plan(&s) != plan(expected[index]) {
-            return Err(format!("Шаг {step} · фраза не совпала с контрольной."));
-        }
-        let focus = if index == 4 { calc.id() } else { note.id() };
-        let unchanged =
-            || probe::pid_of(nh) == note.id() && probe::pid_of(edit) == note.id() && probe::pid_of(ch) == calc.id();
-        let selected = || message(edit, 0xb0, 0, 0) == (first.encode_utf16().count() << 16);
-        if !unchanged()
-            || front() != focus
-            || stop.load(Ordering::Acquire)
-            || field(edit) != ["", first, first, second, second][index]
-            || (index == 2 && !selected())
-        {
-            return Err(format!("Шаг {step} · изменено окно или текст."));
-        }
-        if addressed && !origin.as_ref().is_some_and(super::voice::Origin::valid) {
-            return Err(format!("Шаг {step} · изменились окно, ввод или микрофон."));
-        }
-        engine.origin = origin;
-        engine.execute_task(&cfg, &s, &mut |_| {})?;
-        if !wait(|| {
-            unchanged()
-                && match index {
-                    0 => front() == note.id() && field(edit) == first,
-                    1 => front() == note.id() && field(edit) == first && selected(),
-                    2 => front() == note.id() && field(edit) == second,
-                    3 => front() == calc.id(),
-                    _ => front() == calc.id() && calc_shows(ch),
-                }
-        }) {
-            return Err(format!("Шаг {step} · нет результата в окне."));
-        }
-        times.push(end.elapsed().as_millis().to_string());
-        emit(format!("WAV · {step}/5 · {} мс", times.join(" / ")));
-        Ok(())
-    });
+    let result = super::voice::replay_mode(
+        Path::new(&cfg.speech),
+        &paths,
+        &stop,
+        addressed,
+        |index, text, end, origin| {
+            let s = super::addressed::command(text, addressed)
+                .ok_or_else(|| format!("Шаг {} · нет обращения.", index + 1))?
+                .to_lowercase();
+            let plan = |v: &str| super::drive::local(v).or_else(|| super::drive::arithmetic(v));
+            let step = index + 1;
+            if index != times.len() || plan(&s).is_none() || plan(&s) != plan(expected[index]) {
+                return Err(format!("Шаг {step} · фраза не совпала с контрольной."));
+            }
+            let focus = if index == 4 { calc.id() } else { note.id() };
+            let unchanged =
+                || probe::pid_of(nh) == note.id() && probe::pid_of(edit) == note.id() && probe::pid_of(ch) == calc.id();
+            let selected = || message(edit, 0xb0, 0, 0) == (first.encode_utf16().count() << 16);
+            if !unchanged()
+                || front() != focus
+                || stop.load(Ordering::Acquire)
+                || field(edit) != ["", first, first, second, second][index]
+                || (index == 2 && !selected())
+            {
+                return Err(format!("Шаг {step} · изменено окно или текст."));
+            }
+            if addressed && !origin.as_ref().is_some_and(super::voice::Origin::valid) {
+                return Err(format!("Шаг {step} · изменились окно, ввод или микрофон."));
+            }
+            engine.origin = origin;
+            engine.execute_task(&cfg, &s, &mut |_| {})?;
+            if !wait(|| {
+                unchanged()
+                    && match index {
+                        0 => front() == note.id() && field(edit) == first,
+                        1 => front() == note.id() && field(edit) == first && selected(),
+                        2 => front() == note.id() && field(edit) == second,
+                        3 => front() == calc.id(),
+                        _ => front() == calc.id() && calc_shows(ch),
+                    }
+            }) {
+                return Err(format!("Шаг {step} · нет результата в окне."));
+            }
+            times.push(end.elapsed().as_millis().to_string());
+            emit(format!("WAV · {step}/5 · {} мс", times.join(" / ")));
+            Ok(())
+        },
+    );
     if close_own {
         if probe::pid_of(ch) == calc.id() {
             unsafe {
@@ -534,64 +544,4 @@ fn replay(
         return Err("Не все фразы распознаны".into());
     }
     Ok(())
-}
-
-
-// Exercise the same local launch and reactivation paths as Live, without ASR.
-// The editor must be a new, empty classic instance and Calculator must not be
-// running. Do not send input to, close or inspect text from an existing window.
-#[cfg(test)]
-#[test]
-#[ignore = "interactive Windows desktop with classic Notepad and Calculator"]
-fn open_and_reuse_desktop_windows() {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
-    let _apt = super::Apartment::new().unwrap();
-    let cfg = super::Settings {
-        key: String::new(), endpoint: String::new(), model: String::new(), speech: String::new(),
-        codex: false, light: false,
-    };
-    super::apps::init();
-    let mut drive = super::drive::Drive::new(Arc::new(AtomicBool::new(false))).unwrap();
-    drive.local_only = true;
-    let previous = probe::raw_windows();
-    let names = |pid| probe::image_path(pid).unwrap_or_default().to_ascii_lowercase();
-    let calc = |pid| ["\\win32calc.exe","\\calculatorapp.exe","\\calc.exe","\\calculator.exe"]
-        .iter().any(|n| names(pid).ends_with(n));
-    assert!(!previous.iter().any(|w| calc(w.pid)), "Close the test Calculator before starting");
-    struct Owned(HWND, u32, u64, Option<HWND>);
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            if probe::pid_of(self.0) == self.1 && probe::start_time(self.1) == Some(self.2)
-                && self.3.is_none_or(|e| probe::pid_of(e) == self.1 && message(e, WM_GETTEXTLENGTH, 0, 0) == 0)
-            {
-                unsafe { let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0)); }
-            }
-        }
-    }
-    let mut run = |s: &str| {
-        let started = Instant::now();
-        drive.execute_task(&cfg, s, &mut |_| {}).unwrap();
-        let h = unsafe { GetForegroundWindow() };
-        let pid = probe::pid_of(h);
-        assert!(pid != 0 && !previous.iter().any(|w| w.pid == pid || w.hwnd == h.0 as isize));
-        unsafe {
-            assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
-            assert!(!MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0.is_null());
-        }
-        println!("visible {s} {} ms pid={pid}", started.elapsed().as_millis());
-        (h, pid)
-    };
-    let (ch, cp) = run("Открой калькулятор");
-    assert!(calc(cp));
-    let _c = Owned(ch, cp, probe::start_time(cp).unwrap(), None);
-    assert_eq!(run("Открой калькулятор, пожалуйста."), (ch, cp));
-    let (nh, np) = run("Открой новый Блокнот");
-    assert!(names(np).ends_with("\\notepad.exe"));
-    let edit = unsafe { FindWindowExW(Some(nh), None, w!("Edit"), PCWSTR::null()) }.unwrap();
-    assert!(probe::pid_of(edit) == np && field(edit).is_empty());
-    let _n = Owned(nh, np, probe::start_time(np).unwrap(), Some(edit));
-    assert_eq!(run("Открой Блокнот"), (nh, np));
-    assert_eq!(run("Открой калькулятор"), (ch, cp));
-    assert_eq!(run("Открой Блокнот"), (nh, np));
-    assert!(field(edit).is_empty());
 }

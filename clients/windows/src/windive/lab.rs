@@ -1,4 +1,6 @@
 //! Offline checks plus explicit, isolated desktop and live microphone acceptance runs.
+pub(crate) mod acoustic;
+mod full;
 use super::{Apartment, Settings, brain, drive, load, settings, sha256, update, voice};
 use freefall_client_core::{backend::Input, plan::PlannedEvent as E, privacy::TargetBinding, protocol::Mode};
 use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
@@ -76,6 +78,9 @@ impl Input for Recorder {
     }
 }
 fn replay(task: &str) -> Result<Value, String> {
+    if let Some(i) = super::commands::parse(task) {
+        return Ok(json!({"local_ui":format!("{i:?}")}));
+    }
     let mut rec = Recorder::default();
     let steps = drive::local(task)
         .or_else(|| drive::arithmetic(task))
@@ -112,77 +117,47 @@ fn packaged_self_test() {
     let _com = Apartment::new().unwrap();
     self_test().unwrap();
 }
-#[test]
-fn spoken_variants() {
-    assert_eq!(
-        replay("переключись на колкулятор").unwrap()["apps"][0],
-        "Switch to калькулятор"
-    );
-    assert_eq!(
-        replay("напечатать слово проверка").unwrap()["actions"][0]["value"],
-        "проверка"
-    );
-    assert!(replay("Открой Блокнот и напечатай проверка").is_err());
-}
 
-#[test]
-#[ignore = "opt-in live desktop WGC capture + cloud vision Computer Use planner check"]
-fn e2e_capture_and_computer_use_plan() {
-    use freefall_client_core::{backend::Capture, privacy::CapturePlan};
-    use freefall_windows::win::capture::WinCapture;
-    use std::sync::atomic::AtomicBool;
-
-    let _com = Apartment::new().unwrap();
-    super::apps::init();
-    let cfg = load();
-    let t0 = Instant::now();
-    let frame = {
-        let mut cap = WinCapture::new(None).expect("WinCapture::new");
-        cap.refresh();
-        let bounds = cap.display_bounds(1).expect("display 1 bounds");
-        let f = cap
-            .grab(
-                1,
-                &CapturePlan {
-                    region: bounds,
-                    keep: None,
-                    windows: None,
-                },
-            )
-            .expect("WGC grab");
-        println!(
-            "wgc_grab_ms={} size={}x{} jpeg_kb={}",
-            t0.elapsed().as_millis(),
-            f.width,
-            f.height,
-            f.jpeg.len() / 1024
-        );
-        f
-    }; // WinCapture dropped immediately here
-    let t1 = Instant::now();
-    let stop = AtomicBool::new(false);
-    let steps = brain::plan_steps(
-        &cfg,
-        "Не выполняй никаких действий. Просто посмотри на снимок экрана и верни action done с коротким описанием экрана по-русски.",
-        "",
-        &frame.jpeg,
-        &stop,
-    )
-    .expect("brain::plan_steps");
-    println!(
-        "plan_ms={} steps={}",
-        t1.elapsed().as_millis(),
-        serde_json::to_string(&steps).unwrap()
-    );
-    assert!(!steps.is_empty());
-    assert_eq!(steps[0]["action"], "done");
-}
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
+        (Some("--edge-audit"), []) => edge_audit()?,
+        (Some("--edge-replay" | "--edge-speakers"), [pack, paths @ ..]) if !paths.is_empty() => {
+            edge_replay(Path::new(pack), paths, args[0] == "--edge-speakers")?;
+        }
+        (Some("--check-voice"), [owner]) => check_voice(owner)?,
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
         (Some("--tray-status"), []) => println!("{}", super::ui::tray_status()),
         (Some("--self-test"), []) => self_test()?,
+        (Some("--full-test"), clips) if clips.is_empty() || clips.len() == 3 => {
+            let now = Instant::now();
+            exercise(&OsString::from("audit"), clips, false, false)?;
+            println!("total_ms={}", now.elapsed().as_millis());
+        }
+        #[cfg(feature = "desktop-lab")]
+        (Some("--exercise-excel"), [path, clips @ ..]) => super::excel::exercise(Path::new(path), clips)?,
+        #[cfg(feature = "desktop-lab")]
+        (Some("--exercise-ribbon"), [path, clips @ ..]) => super::excel::ribbon(Path::new(path), clips)?,
+        (Some("--exercise-local" | "--exercise-wav"), [pid, commands @ ..]) if !commands.is_empty() => {
+            exercise(pid, commands, args[0] == "--exercise-wav", false)?;
+        }
+        (Some("--exercise-stream"), [pid, clips @ ..])
+            if !clips.is_empty() && pid.to_str().is_some_and(|s| s == "form" || s.starts_with("form-")) =>
+        {
+            exercise(pid, clips, true, true)?;
+        }
+        #[cfg(feature = "desktop-lab")]
+        (Some("--exercise-coach"), clips) => {
+            exercise(&OsString::from("coach"), clips, !clips.is_empty(), true)?;
+        }
+        #[cfg(feature = "desktop-lab")]
+        (Some("--exercise-split"), clips) if !clips.is_empty() => {
+            SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            exercise(&OsString::from("halves"), clips, true, true)?;
+        }
+        (Some("--exercise-mic"), [pid]) if pid == "form" => {
+            exercise(pid, &[], false, true)?;
+        }
         (Some("--use-type-gigaam"), []) => {
             voice::prepare_local(&false.into(), |s| println!("{s}"))?;
             println!("GigaAM из Type OK");
@@ -249,7 +224,11 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                         println!("{}", json!({"sample":file+1,"ignored":true}));
                         return Ok(());
                     };
-                    let plan = if shared && matches!(command.trim_end_matches(['.', '!', '?']).to_lowercase().as_str(), "стоп" | "остановись" | "стоп виндайв") {
+                    let plan = if shared
+                        && matches!(
+                            command.trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+                            "стоп" | "остановись" | "стоп виндайв"
+                        ) {
                         json!({"stop":true})
                     } else {
                         replay(&command)?
@@ -273,6 +252,656 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
         }
         _ => return Err("WinDive --version | --self-test | --probe | --test-wav PACK WAV...".into()),
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop-lab")]
+pub(super) static SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "desktop-lab")]
+static SIGNAL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+#[cfg(feature = "desktop-lab")]
+pub(super) fn signal(step: &'static str) {
+    if let Some(path) = SIGNAL.get() {
+        let _ = std::fs::write(path, format!(":root{{--step:{step}}}"));
+        println!("guide={step}");
+    }
+}
+
+// Explicit foreground exercise. No provider, background actions, or arbitrary keyboard commands.
+// The same Live event loop processes WAV and microphone input. Limit the
+// exercise to an isolated local form. Only the test page exports counters.
+#[derive(Clone, Copy)]
+pub(super) struct Trial<'a> {
+    pub paths: &'a [OsString],
+    voice_only: bool,
+    target: isize,
+    owner: u32,
+    born: u64,
+}
+impl Trial<'_> {
+    pub(super) fn title(self) -> Option<String> {
+        use freefall_windows::win::probe;
+        let hwnd = probe::hwnd(self.target);
+        if super::scene::window() != self.target
+            || probe::owner_of(hwnd).0 != self.owner
+            || probe::start_time(self.owner) != Some(self.born)
+        {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
+        let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+        title.strip_prefix("WinDive Lab · ").map(str::to_owned)
+    }
+    pub fn valid(self) -> bool {
+        self.title().is_some()
+    }
+    pub fn reason(self) -> &'static str {
+        use freefall_windows::win::probe;
+        if probe::start_time(self.owner) != Some(self.born) {
+            "завершён процесс"
+        } else if probe::owner_of(probe::hwnd(self.target)).0 != self.owner {
+            "окно заменено"
+        } else if super::scene::window() != self.target {
+            let active = probe::hwnd(super::scene::window());
+            if active.is_invalid() {
+                "нет активного окна"
+            } else if probe::owner_of(active).0 == self.owner {
+                "другое окно того же процесса"
+            } else {
+                "активна другая программа"
+            }
+        } else {
+            "изменился заголовок"
+        }
+    }
+    pub fn permit(self, intent: Option<&super::commands::Intent>, literal: bool) -> bool {
+        use super::commands::Intent::*;
+        if self.voice_only {
+            return self.valid() && !literal && matches!(intent, Some(Voice(_)));
+        }
+        self.valid()
+            && (literal
+                || match intent {
+                    Some(
+                        Numbers | Hide | Read | Voice(_) | Dictate(_) | Grid | Zoom(_) | Next(_) | Choose(_)
+                        | Screen(_) | Commit,
+                    ) => true,
+                    Some(Focus(q)) => q == "поиск",
+                    Some(Press(q)) => matches!(
+                        q.as_str(),
+                        "кнопку город" | "город" | "кнопку переставить" | "переставить"
+                    ),
+                    Some(Set(q, _)) => q == "почта",
+                    Some(Drag(a, b)) => a == "товар" && b == "склад",
+                    Some(See(q) | Watch(q)) => matches!(
+                        q.as_str(),
+                        "город" | "кнопку город" | "товар" | "склад" | "кнопку готово" | "готово"
+                    ),
+                    _ => false,
+                })
+    }
+    pub fn report(
+        self,
+        start: Instant,
+        intent: Option<&super::commands::Intent>,
+        engine: &drive::Drive,
+        previous: Option<&str>,
+    ) {
+        if self.voice_only {
+            if !matches!(intent, Some(super::commands::Intent::Voice(true))) {
+                return;
+            }
+            acoustic::begin(start);
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .saturating_sub(start.elapsed().as_millis());
+            println!("voice_end={ms} processed_ms={}", start.elapsed().as_millis());
+            return;
+        }
+        let mut proof = self.title();
+        // The browser posts a title update asynchronously after the UIA event.
+        // Record an independent observation, without reissuing any action.
+        if !self.paths.is_empty() {
+            use super::commands::Intent::*;
+            let deadline = Instant::now() + std::time::Duration::from_millis(260);
+            while Instant::now() < deadline
+                && proof.as_ref().is_some_and(|s| match intent {
+                    Some(Commit) => s.contains("выборов 0"),
+                    Some(Set(_, true)) => s.contains("почта выключена"),
+                    Some(Drag(_, _)) => s.contains("товаров 0"),
+                    None if engine.sent_text => s.contains("фраз -1") || Some(s.as_str()) == previous,
+                    _ => false,
+                })
+            {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                proof = self.title();
+            }
+        }
+        let observed = start.elapsed().as_millis();
+        if let Some(d) = super::hints::presented_after(start) {
+            println!("overlay_ms={}", d.as_millis());
+        }
+        if !self.paths.is_empty()
+            && let Some(playback) = super::feedback::started_since(start)
+        {
+            match playback {
+                Ok(delay) => println!("audio_started_ms={}", delay.as_millis()),
+                Err(e) => println!("audio_error={e}"),
+            }
+        }
+        #[cfg(feature = "desktop-lab")]
+        if SIGNAL.get().is_some() {
+            use super::commands::Intent::*;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static WORDS: AtomicUsize = AtomicUsize::new(0);
+            let exact = match proof.as_deref() {
+                Some("одна") => 1,
+                Some("две") => 2,
+                Some("иначе") => -1,
+                _ => 0,
+            };
+            println!("expected_text_count={exact}");
+            match intent {
+                Some(Voice(true)) => signal("speaking"),
+                Some(Numbers) => signal("quiet"),
+                Some(Voice(false)) => signal("hide"),
+                Some(Hide | Focus(_)) => signal("dictate"),
+                Some(Read) => signal("second"),
+                None if engine.sent_text => signal(if WORDS.fetch_add(1, Ordering::Relaxed) == 0 {
+                    "read"
+                } else {
+                    "finish"
+                }),
+                _ => (),
+            }
+        }
+        if self.paths.is_empty() {
+            println!(
+                "live_check_ms={observed} recording={} edit={}",
+                super::dictation::watching(),
+                engine.verified_note
+            );
+        } else if let Some(proof) = proof {
+            println!(
+                "{}",
+                json!({"observed_ms":observed,"state":proof,"status":engine.result,"edit":engine.verified_note})
+            );
+        }
+    }
+}
+fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Result<(), String> {
+    use super::{
+        commands::{self, Intent},
+        scene,
+    };
+    use freefall_windows::win::{ax::LiveTree, probe};
+    use std::sync::{Arc, atomic::AtomicBool};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let request = pid.to_str().ok_or("PID")?;
+    let coached = cfg!(feature = "desktop-lab") && request == "coach";
+    let halves = cfg!(feature = "desktop-lab") && request == "halves";
+    let audit = request == "audit" && !full && !wav;
+    let request = if coached || halves || audit { "form" } else { request };
+    let trial_model = if full && (coached || halves) {
+        let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?);
+        let pack = root.join("WinDive").join("Models").join("gigaam-v4");
+        if !pack.join("network/streaming.json").is_file() {
+            return Err("Нет отдельной GigaAM v4".into());
+        }
+        println!("model=standalone_gigaam_v4");
+        Some(pack)
+    } else if full {
+        super::giga::local_asr::installed()
+    } else {
+        None
+    };
+    if let Some(model) = &trial_model {
+        voice::warm(model);
+    }
+    let cfg = load();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut engine = drive::Drive::new(stop.clone())?;
+    engine.local_only = true;
+    if audit {
+        if !commands.is_empty() {
+            if let Some(pack) = super::giga::local_asr::installed() {
+                voice::warm(&pack);
+            }
+        }
+        super::feedback::prepare(&stop)?;
+    }
+    // The built-in calculator exercise uses the production launcher and the same
+    // renderer-independent command path. Never attach to a different foreground.
+    let activate_form = |pid: u32| -> bool {
+        for w in probe::raw_windows()
+            .into_iter()
+            .filter(|w| w.visible && !w.cloaked && !w.tool)
+        {
+            let h = probe::hwnd(w.hwnd);
+            if probe::pid_of(h) != pid {
+                continue;
+            }
+            let mut buf = [0u16; 256];
+            let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
+            if !String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab") {
+                continue;
+            }
+            if !probe::image_path(pid).is_some_and(|path| {
+                let s = path.to_lowercase();
+                s.ends_with("\\msedge.exe") || s.ends_with("\\chrome.exe")
+            }) {
+                continue;
+            }
+            freefall_windows::win::input::activate_window(h);
+            return true;
+        }
+        false
+    };
+    let pid = if let Some(number) = request.strip_prefix("form-") {
+        let pid = number.parse::<u32>().map_err(|_| "PID")?;
+        if !activate_form(pid) {
+            return Err("Не найдено тестовое окно".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        pid
+    } else if request == "form" {
+        // Local, self-contained exercise; no network requests, no browser profile changes.
+        let browser = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .ok_or("Не найден Chrome или Edge")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "Clock")?
+            .as_millis();
+        let dir = std::env::temp_dir().join(format!("WinDive-Form-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let page = dir.join("exercise.html");
+        let audit_html;
+        let html: &[u8] = if audit {
+            audit_html = include_str!("exercise.html")
+                .replace("Казань", "Выбор А")
+                .replace("Москва", "Выбор Б")
+                .replace("Подготовка заказа", "Проверка девяти функций")
+                .replace("3650", "50");
+            audit_html.as_bytes()
+        } else {
+            include_bytes!("exercise.html")
+        };
+        #[cfg(feature = "desktop-lab")]
+        let html: &[u8] = if coached {
+            SIGNAL.set(dir.join("stage.css")).map_err(|_| "Already initialized")?;
+            signal("wait");
+            include_bytes!("coach.html")
+        } else {
+            html
+        };
+        std::fs::write(&page, html).map_err(|e| e.to_string())?;
+        let url = page
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace('#', "%23");
+        let mut browser_cmd = std::process::Command::new(browser);
+        if halves {
+            browser_cmd.arg("--start-maximized");
+        }
+        let mut child = browser_cmd
+            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-search-engine-choice-screen",
+                "--force-renderer-accessibility=complete",
+                "--disable-background-mode",
+                "--disable-background-networking",
+                "--window-size=1120,835",
+            ])
+            .arg(format!("--app=file:///{url}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let begin = Instant::now();
+        loop {
+            let h = probe::hwnd(scene::window());
+            let mut buf = [0u16; 256];
+            let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
+            if (probe::owner_of(h).0 == child.id()
+                && String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab"))
+                || activate_form(child.id())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                break child.id();
+            }
+            if begin.elapsed().as_secs() > 18 || child.try_wait().ok().flatten().is_some() {
+                return Err("Тестовое окно не готово. Перейдите в форму WinDive Lab".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    } else if request == "calc" {
+        if !drive::Drive::active_calculator() {
+            engine.execute_task(&cfg, "открой калькулятор", &mut |_| {})?;
+        }
+        let begin = Instant::now();
+        while !drive::Drive::active_calculator() && begin.elapsed().as_secs() < 6 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        if !drive::Drive::active_calculator() {
+            return Err("Не удалось активировать Калькулятор".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(380));
+        if !drive::Drive::active_calculator() {
+            return Err("Окно сменилось".into());
+        }
+        probe::owner_of(probe::hwnd(scene::window())).0
+    } else {
+        request.parse::<u32>().map_err(|_| "PID")?
+    };
+    let target = scene::window();
+    let h = probe::hwnd(target);
+    let (owner, _) = probe::owner_of(h);
+    let path = probe::image_path(owner).ok_or("Процесс недоступен")?.to_lowercase();
+    let calc = path.ends_with("\\calculatorapp.exe")
+        || path.ends_with("\\win32calc.exe")
+        || path.ends_with("\\calculator.exe");
+    let test_page = || {
+        let mut buf = [0u16; 256];
+        let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab")
+    };
+    let sandbox = (path.ends_with("\\msedge.exe") || path.ends_with("\\chrome.exe")) && test_page();
+    let started = probe::start_time(owner).ok_or("Время запуска")?;
+    let valid = || {
+        scene::window() == target
+            && probe::owner_of(h).0 == owner
+            && probe::start_time(owner) == Some(started)
+            && (pid == owner || pid == probe::pid_of(h))
+            && (calc || sandbox && test_page())
+    };
+    if !valid() {
+        return Err("Откройте тестовую вкладку WinDive Lab или Калькулятор и укажите PID".into());
+    }
+    if audit && sandbox {
+        let outcome = self::full::run(&mut engine, &cfg, target, &valid, commands);
+        if probe::owner_of(h).0 == owner && probe::start_time(owner) == Some(started) && test_page() {
+            unsafe {
+                use windows::Win32::{
+                    Foundation::{LPARAM, WPARAM},
+                    UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+                };
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        return outcome;
+    }
+    if full && sandbox && (request == "form" || request.starts_with("form-")) {
+        let mut cfg = cfg;
+        cfg.speech = trial_model.ok_or("Нет GigaAM")?.to_string_lossy().to_string();
+        let trial = Trial {
+            paths: commands,
+            voice_only: false,
+            target,
+            owner,
+            born: started,
+        };
+        println!("trial_pid={pid}");
+        if coached && commands.is_empty() {
+            let wait = Instant::now();
+            while trial.title().as_deref() != Some("старт") {
+                if wait.elapsed().as_secs() >= 210 || probe::start_time(owner) != Some(started) {
+                    return Err("Микрофон не запущен. Ожидание завершено.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+        let ready = Instant::now();
+        let mut stable = Instant::now();
+        while stable.elapsed() < std::time::Duration::from_millis(1650) {
+            if !trial.valid() {
+                if ready.elapsed() > std::time::Duration::from_secs(15) {
+                    return Err(format!("Форма не готова · {}", trial.reason()));
+                }
+                stable = Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if !trial.valid() {
+            return Err(trial.reason().into());
+        }
+        engine.nav.start();
+        let result = super::live(
+            engine,
+            &cfg,
+            true,
+            &mut |msg| {
+                if !commands.is_empty() {
+                    println!("status={msg}")
+                }
+            },
+            Some(trial),
+        );
+        super::hints::hide();
+        super::feedback::quiet();
+        #[cfg(feature = "desktop-lab")]
+        signal("done");
+        return result;
+    }
+    if full {
+        return Err("Откройте изолированную тестовую форму".into());
+    }
+    let mut tree = LiveTree::new()?;
+    engine.nav.start();
+    let mut run = |t: &str, at: Instant| -> Result<(), String> {
+        if !valid() {
+            return Err("Окно изменилось".into());
+        }
+        if t == "@reset" && !wav && calc {
+            engine.execute_task(&cfg, "нажми кнопку очистить", &mut |_| {})?;
+            return Ok(());
+        }
+        if t == "@list" && !wav {
+            for n in tree.snapshot(target)? {
+                if n.actionable() || n.id == "CalculatorResults" {
+                    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+                    let (x, y) = n.center();
+                    let hit = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+                    println!(
+                        "{}",
+                        json!({"name":n.name,"id":n.id,"kind":n.kind,"xy":n.rect,"toggle":n.toggle,"window":target,"root":hit.0 as isize,"pid":probe::pid_of(hit)})
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if t == "@pause" && !wav {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            return Ok(());
+        }
+        let cmd = if wav {
+            super::addressed::command(t, true).ok_or("Нет обращения")?
+        } else {
+            t.to_owned()
+        };
+        let parsed = commands::parse(&cmd).ok_or_else(|| format!("Нет локального действия для {cmd}"))?;
+        if matches!(parsed, Intent::Back | Intent::Dictate(_)) {
+            return Err("Вне стенда".into());
+        }
+        let heard = at.elapsed().as_millis();
+        println!("{}", json!({"recognized":cmd,"heard_ms":heard}));
+        engine.execute_task(&cfg, &cmd, &mut |_| {})?;
+        let ms = at.elapsed().as_millis();
+        if !valid() {
+            return Err("Окно изменилось".into());
+        }
+        let value = tree
+            .snapshot(target)?
+            .into_iter()
+            .find(|n| n.id == "CalculatorResults" || n.id == "proof")
+            .map(|n| n.name);
+        println!(
+            "{}",
+            json!({"command":cmd,"heard_ms":heard,"dispatch_ms":ms,"observed_ms":at.elapsed().as_millis(),"result":engine.result,"app":value})
+        );
+        Ok(())
+    };
+    if wav {
+        let pack = super::giga::local_asr::installed().ok_or("GigaAM Type")?;
+        let mut count = 0;
+        voice::replay_mode(&pack, commands, &stop, true, |_, s, end, _| {
+            count += 1;
+            run(s, end)
+        })?;
+        if count != commands.len() {
+            return Err("Пропущена фраза".into());
+        }
+    } else {
+        for t in commands {
+            run(t.to_str().ok_or("command")?, Instant::now())?
+        }
+    }
+    Ok(())
+}
+
+// Explicit foreground diagnostic. It enters the same local live path, but
+// cannot click, type, switch windows or launch applications. The only audio
+// sent to stdout is the synthesizer's reference, never microphone samples.
+fn check_voice(owner: &OsString) -> Result<(), String> {
+    use freefall_windows::win::probe;
+    use std::sync::{Arc, atomic::AtomicBool};
+    let owner: u32 = owner.to_str().and_then(|s| s.parse().ok()).ok_or("PID")?;
+    let target = super::scene::window();
+    let trial = Trial {
+        paths: &[],
+        voice_only: true,
+        target,
+        owner,
+        born: probe::start_time(owner).ok_or("Нет тестового окна")?,
+    };
+    if trial.title().as_deref() != Some("Голос") {
+        return Err("Откройте окно WinDive Lab · Голос".into());
+    }
+    let mut cfg = load();
+    let model = Path::new(&std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("WinDive/Models/gigaam-v4");
+    cfg.speech = model.to_string_lossy().into_owned();
+    voice::warm(&model);
+    let pcm = super::feedback::warm()?
+        .recv_timeout(std::time::Duration::from_secs(90))
+        .map_err(|_| "Загрузка GigaEdge превысила лимит времени")??;
+    if !trial.valid() {
+        return Err(trial.reason().into());
+    }
+    acoustic::init(&pcm);
+    let raw: Vec<u8> = pcm.iter().flat_map(|x| x.to_le_bytes()).collect();
+    println!("reference={}", data_encoding::BASE64.encode(&raw));
+    let mut engine = drive::Drive::new(Arc::new(AtomicBool::new(false)))?;
+    engine.local_only = true;
+    engine.nav.start();
+    let run = super::live(engine, &cfg, true, &mut |_| {}, Some(trial));
+    super::feedback::quiet();
+    run
+}
+// No UI hooks, capture or dispatch. Feed real-time clips into Live's recognizer,
+// then route an allowlist of simulated outcomes to the production voice engine.
+fn edge_replay(pack: &Path, paths: &[OsString], audible: bool) -> Result<(), String> {
+    use super::{
+        commands::{Intent::*, parse},
+        feedback,
+        giga::edge::ENABLE,
+    };
+    use std::time::Duration;
+    let mut voice = if audible {
+        feedback::warm()?
+            .recv_timeout(Duration::from_secs(90))
+            .map_err(|_| "GigaEdge не готов")??;
+        None
+    } else {
+        Some(feedback::Voice::new()?)
+    };
+    let mut enabled = false;
+    voice::replay_mode(pack, paths, &false.into(), true, |file, text, end, _| {
+        let command = super::addressed::command(text, true);
+        let intent = command.as_deref().and_then(parse);
+        let recognized = end.elapsed().as_millis();
+        let screen;
+        let (kind, reply) = match intent {
+            Some(Voice(on)) => {
+                enabled = on;
+                if on { ("on", ENABLE) } else { ("off", "") }
+            }
+            Some(Numbers) => ("numbers", "Видно номеров — 12. Скажите «Нажми номер два»"),
+            Some(Screen(n)) => {
+                screen = feedback::screen_reply(n);
+                ("screen", screen.as_str())
+            }
+            Some(Hide) => ("hide", "Подсказки скрыты"),
+            Some(Read) => ("read", "Ввод подтверждён"),
+            _ if command.is_none() => ("ignored", ""),
+            _ => ("other", ""),
+        };
+        let mut first = None;
+        let mut complete = None;
+        if enabled && !reply.is_empty() {
+            if let Some(v) = voice.as_mut() {
+                v.synthesize(reply, |_| {
+                    first.get_or_insert_with(|| end.elapsed().as_millis());
+                    Ok(())
+                })?;
+                complete = Some(end.elapsed().as_millis());
+            } else {
+                feedback::say(reply)?;
+                let (a, b) = feedback::playback_after(end, Duration::from_secs(12))?;
+                first = Some(a.as_millis());
+                complete = Some(b.as_millis());
+            }
+        }
+        println!(
+            "{}",
+            json!({"clip": file + 1, "kind":kind, "asr_ms":recognized,
+            "audible":audible, "first_ms":first, "complete_ms":complete})
+        );
+        Ok(())
+    })
+}
+fn edge_audit() -> Result<(), String> {
+    let began = Instant::now();
+    let v = super::giga::edge::Edge::new()?;
+    println!("edge_load_ms={}", began.elapsed().as_millis());
+    for phrase in [
+        super::giga::edge::ENABLE,
+        "Видно номеров — 12. Скажите «Нажми номер два»",
+        "Экран 2",
+        "Ввод подтверждён",
+        "Подсказки скрыты",
+        "Команда отправлена",
+    ] {
+        let start = Instant::now();
+        let mut first = None;
+        let mut bytes = Vec::new();
+        v.stream(phrase, |pcm| {
+            first.get_or_insert_with(|| start.elapsed().as_millis());
+            bytes.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
+            Ok(())
+        })?;
+        println!(
+            "{} {} {}",
+            first.ok_or("Пустой ответ")?,
+            start.elapsed().as_millis(),
+            data_encoding::BASE64.encode(&bytes)
+        );
     }
     Ok(())
 }

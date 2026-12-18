@@ -1,0 +1,18 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>WinDive Lab · проверка заказа</title>
+<style>
+*{box-sizing:border-box}body{margin:14px auto;width:min(94vw,840px);color:#eef1f6;background:#15161c;font:20px/1.5 "Segoe UI",sans-serif}header{letter-spacing:.14em;color:#ff7077;font-size:15px;font-weight:600}h1{font-size:36px;margin:8px 0 20px}article{display:grid;grid-template-columns:1fr 1fr;gap:24px}main{background:#20232b;padding:20px;border-radius:18px}input[type=text]{width:55%;height:36px;font:inherit;border-radius:6px;margin-left:1em} #basket #item{padding:0;border:none;background:none}button,[draggable],#basket{background:#383c4b;color:white;border:1px solid #595e70;border-radius:10px;padding:20px;font:inherit}button{cursor:pointer}button[aria-pressed=true],.on{background:#ab1a38!important}label{display:block;margin:24px 0}input{width:25px;height:25px;accent-color:#db2343;vertical-align:middle}#basket{border-style:dashed}#proof{color:#fff;display:block;margin-top:28px;font-weight:bold}#change{margin:24px 0 0;padding:6px 20px;font-size:16px}#item{cursor:grab}
+</style></head><body><header>WINDIVE &nbsp; / &nbsp; ЛОКАЛЬНАЯ ПРОВЕРКА</header><h1>Подготовка заказа</h1><main>
+<article id="cities"><button id="first" aria-label="Город" aria-pressed="false">Казань</button><button id="second" aria-label="Город" aria-pressed="false">Москва</button></article>
+<label><input type="checkbox" aria-label="Почта" id="mail"> Уведомления по почте</label>
+<article><div role="button" aria-label="Товар" id="item" tabindex="0" draggable="true">Перетащите товар →</div><div id="basket" role="button" tabindex="0" aria-label="Склад">Склад пуст</div></article>
+<label>Поиск<input type="text" aria-label="Поиск" id="search" autocomplete="off"></label><button id="change">Переставить</button> <button hidden id="ready">Готово</button>
+<div id="proof" role="status" aria-live="polite"></div></main>
+<script>
+const el=id=>document.getElementById(id);let city='—',moves=0,clicks=0,checks=0;
+function report(){const v=el("search").value;const draft=v==="Ранним утром началась встреча. Решили перенести доставку."?2:v==="Ранним утром началась встреча."?1:v? -1:0;const s=city+' · '+(el('mail').checked?'почта включена':'почта выключена')+' · товаров '+moves+' · выборов '+clicks+' · переключений '+checks+' · фраз '+draft;
+el('proof').textContent=s; el('proof').setAttribute('aria-label',s); document.title="WinDive Lab · "+s}
+for(const b of el('cities').children)b.onclick=()=>{city=b.textContent;clicks++;for(const a of el('cities').children)a.setAttribute('aria-pressed',a===b);report()};
+el('mail').onchange=()=>{checks++;report()};el('item').ondragstart=e=>e.dataTransfer.setData("text/plain","labproduct");
+el('basket').ondragover=e=>e.preventDefault();el('basket').ondrop=e=>{e.preventDefault();if(e.dataTransfer.getData("text/plain")==="labproduct"){moves++;el('basket').className='on';el('basket').replaceChildren(el('item'));report()}};
+el('search').oninput=report;el('change').onclick=()=>{el('cities').append(el('cities').firstElementChild);el('ready').hidden=true;setTimeout(()=>{el('ready').hidden=false},3650);report()};report();
+</script></body></html>

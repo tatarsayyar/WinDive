@@ -253,7 +253,7 @@ fn classic_packets(
                 post(&batch[accepted..=accepted]);
             }
             // Never replay a partial line through the ordinary input path.
-            return Err("input: Windows interrupted Notepad typing".into());
+            return Err("input: Windows interrupted typing".into());
         }
         if chars.peek().is_some() {
             std::thread::sleep(Duration::from_millis(1));
@@ -313,6 +313,77 @@ fn edit_after((n, a, b): (usize, u32, u32), text: &str) -> (usize, u32, u32) {
     let caret = a.saturating_add(units as u32);
     (n - (b - a) as usize + units, caret, caret)
 }
+/// Read-only verification for the modern Notepad editor. The caller verifies
+/// the Notepad package. Never request its text, change selection or retry input.
+pub struct NoteWitness {
+    top: HWND,
+    edit: HWND,
+    pid: u32,
+    birth: u64,
+    physical: u64,
+    expected: (usize, u32, u32),
+}
+
+impl NoteWitness {
+    fn focused(top: HWND, pid: u32) -> Option<HWND> {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: query the current foreground queue and a system-provided class name.
+        unsafe {
+            GetGUIThreadInfo(0, &mut gui).ok()?;
+            let edit = gui.hwndFocus;
+            (gui.hwndActive == top
+                && GetForegroundWindow() == top
+                && !edit.is_invalid()
+                && probe::pid_of(top) == pid
+                && probe::pid_of(edit) == pid
+                && probe::class_name(edit).eq_ignore_ascii_case("RichEditD2DPT"))
+            .then_some(edit)
+        }
+    }
+
+    pub fn before(top: HWND, pid: u32, text: &str) -> Option<Self> {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        let physical = monitor::user_input_count();
+        let birth = probe::start_time(pid)?;
+        let edit = Self::focused(top, pid)?;
+        let state = classic_state(edit)?;
+        let expected = edit_after(state, text);
+        (physical != u64::MAX && state != expected).then_some(Self {
+            top,
+            edit,
+            pid,
+            birth,
+            physical,
+            expected,
+        })
+    }
+
+    pub fn confirmed(&self) -> bool {
+        let until = std::time::Instant::now() + Duration::from_millis(150);
+        let current = || {
+            monitor::user_input_count() == self.physical
+                && Self::focused(self.top, self.pid) == Some(self.edit)
+                && probe::start_time(self.pid) == Some(self.birth)
+        };
+        while current() {
+            let Some(state) = classic_state(self.edit) else { break };
+            if state == self.expected {
+                return current();
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+}
+
 #[test]
 fn verify_classic_length_and_caret() {
     assert_eq!(edit_after((8, 2, 7), "я😀"), (6, 5, 5));
@@ -421,6 +492,26 @@ impl WinInput {
             },
         )?;
         Ok(true)
+    }
+
+    /// Opt-in for bounded Live utterances in a verified UIA edit. Freefall Drive
+    /// keeps its original per-character pacing. Never resend a partial packet.
+    pub fn type_verified_phrase(&self, text: &str, valid: impl Fn() -> bool) -> Result<(), String> {
+        if !self.held.is_empty() || text.is_empty() || text.chars().count() > 96 || text.chars().any(char::is_control) {
+            return Err("Нет безопасного ввода для этой фразы".into());
+        }
+        let before = monitor::user_input_count();
+        classic_packets(
+            text,
+            || {
+                if !valid() || before == u64::MAX || monitor::user_input_count() != before {
+                    return Err("Ввод прерван. Проверьте поле.".into());
+                }
+                // SAFETY: only query modifier state before each packet.
+                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
+            },
+            send,
+        )
     }
 
     /// Opt-in only for WinDive. Ok(false) means no input has been attempted,

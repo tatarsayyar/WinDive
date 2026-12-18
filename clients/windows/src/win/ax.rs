@@ -29,8 +29,12 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::{BSTR, Interface};
 
 use super::probe;
+
+#[path = "live_ax.rs"]
+mod live_ax;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
+pub use live_ax::{DataRole, LiveAction, LiveControl, LiveTree};
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
 const _: () = {
@@ -71,18 +75,17 @@ impl WinAx {
         // Prefer CUIAutomation8 (IUIAutomation2) so hung/slow COM providers fail
         // within 500–800 ms instead of stalling for the default 20 seconds.
         unsafe {
-            let uia: IUIAutomation = match CoCreateInstance::<_, IUIAutomation2>(
-                &CUIAutomation8,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) {
-                Ok(uia2) => {
-                    let _ = uia2.SetConnectionTimeout(500);
-                    let _ = uia2.SetTransactionTimeout(800);
-                    uia2.cast().map_err(err("IUIAutomation2 cast"))?
-                }
-                Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?,
-            };
+            let uia: IUIAutomation =
+                match CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+                    Ok(uia2) => {
+                        let _ = uia2.SetConnectionTimeout(500);
+                        let _ = uia2.SetTransactionTimeout(800);
+                        uia2.cast().map_err(err("IUIAutomation2 cast"))?
+                    }
+                    Err(_) => {
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?
+                    }
+                };
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -150,7 +153,8 @@ impl WinAx {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read_bounded(&c, under_password || is_password, depth + 1, max_nodes, max_depth)?;
+                        let child =
+                            self.read_bounded(&c, under_password || is_password, depth + 1, max_nodes, max_depth)?;
                         out.children.push(child);
                     }
                 }
@@ -253,9 +257,7 @@ impl Accessibility for WinAx {
                 return None;
             }
             let field = self.uia.GetFocusedElement().ok()?;
-            if front_pid != field.CurrentProcessId().ok()? as u32
-                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
-            {
+            if front_pid != field.CurrentProcessId().ok()? as u32 || !field.CurrentHasKeyboardFocus().ok()?.as_bool() {
                 return None;
             }
             // A secret field is never ordinary unknown focus. Only send a
@@ -285,9 +287,9 @@ impl Accessibility for WinAx {
             }
             // A display label alone is not a reliable calculator target. Only
             // identify the native foreground app, never a field or a dialog.
-            if !matches!(role, "editor" | "field" | "document") && front_class != "#32770"
-                && probe::image_path(probe::owner_of(front).0)
-                    .is_some_and(|path| is_calculator(&path))
+            if !matches!(role, "editor" | "field" | "document")
+                && front_class != "#32770"
+                && probe::image_path(probe::owner_of(front).0).is_some_and(|path| is_calculator(&path))
             {
                 role = "calculator";
             }
@@ -318,7 +320,11 @@ impl Accessibility for WinAx {
             return Ok(None);
         };
         let proc_name = probe::image_path(pid)
-            .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         // Skip full-subtree UIA COM reads on Chromium/Electron/browser/IDE windows:
         // ElementFromHandleBuildCache(TreeScope_Subtree) pulls 10k+ DOM nodes
@@ -330,7 +336,10 @@ impl Accessibility for WinAx {
         self.store.clear();
         self.last.clear();
         // SAFETY: foreground window checked just above.
-        let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root_hwnd), &self.cache) } {
+        let root = match unsafe {
+            self.uia
+                .ElementFromHandleBuildCache(probe::hwnd(root_hwnd), &self.cache)
+        } {
             Ok(r) => r,
             Err(_) => return Ok(None),
         };
@@ -338,7 +347,11 @@ impl Accessibility for WinAx {
         map_rects(&mut e, region, frame);
         let start = probe::memo_start_time();
         let node = uia::to_ax(&e, &start);
-        let name = if !proc_name.is_empty() { proc_name } else { probe::window_title(front) };
+        let name = if !proc_name.is_empty() {
+            proc_name
+        } else {
+            probe::window_title(front)
+        };
         Ok(Some((name, TargetBinding { pid, start_time }, vec![node])))
     }
 
@@ -366,8 +379,8 @@ impl Accessibility for WinAx {
                     } else {
                         String::new()
                     };
-                    let desktop_or_none = front.is_invalid()
-                        || matches!(front_cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
+                    let desktop_or_none =
+                        front.is_invalid() || matches!(front_cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
                     let reply = MessageBoxW(
                         None,
                         &HSTRING::from(message),
@@ -383,8 +396,7 @@ impl Accessibility for WinAx {
                             std::thread::sleep(std::time::Duration::from_millis(15));
                         }
                     }
-                    let approved = reply == IDYES
-                        && (is_open_cmd || desktop_or_none || GetForegroundWindow() == front);
+                    let approved = reply == IDYES && (is_open_cmd || desktop_or_none || GetForegroundWindow() == front);
                     let _ = tx.send(approved);
                 }
             })

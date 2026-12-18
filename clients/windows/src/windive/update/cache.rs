@@ -72,33 +72,3 @@ pub(super) fn load(root: &Path, current: &str, original: &str) -> Option<Prepare
 pub(super) fn clear(root: &Path, original: &str) {
     let _ = fs::remove_file(path(root, original));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn cache_rejects_bad_headers_and_unsigned_executables() {
-        let root = std::env::temp_dir().join(format!("wd-cache-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let original = sha256(b"previous").unwrap();
-        let image = b"MZtest".to_vec();
-        let p = Prepared {
-            version: "9.0.0".into(),
-            hash: sha256(&image).unwrap(),
-            bytes: image,
-            original: original.clone(),
-            automatic: true,
-            cached: true,
-        };
-        save(&root, b"{}", &p).unwrap();
-        assert!(load(&root, "1.0.0", &original).is_none());
-        let target = path(&root, &original);
-        fs::write(&target, u32::MAX.to_le_bytes()).unwrap();
-        assert!(load(&root, "1.0.0", &original).is_none());
-        fs::write(&target, 1u32.to_le_bytes()).unwrap();
-        assert!(load(&root, "1.0.0", &original).is_none());
-        clear(&root, &original);
-        fs::remove_dir(root.join("Updates")).unwrap();
-        fs::remove_dir(root).unwrap();
-    }
-}

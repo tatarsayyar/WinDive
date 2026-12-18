@@ -1,0 +1,300 @@
+//! Read-only proof of an edit. Compare only the inserted range in memory.
+//! Never request WM_GETTEXT, the clipboard, or IUIAutomationValuePattern::CurrentValue.
+use super::{Field, addressed, dictation, probe};
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::{
+            Accessibility::{
+                IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
+                TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START, TextUnit_Character,
+                UIA_TextPatternId,
+            },
+            WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXTLENGTH},
+        },
+    },
+    core::BSTR,
+};
+
+const BLOCKED: &str = "Не подтверждено безопасное поле ввода. Установите курсор в доступное поле.";
+const LIMIT: Duration = Duration::from_millis(220);
+const EM_GETSEL: u32 = 0xb0;
+const EM_GETPASSWORDCHAR: u32 = 0xd2;
+
+pub(super) fn unmasked(h: isize) -> bool {
+    // Password masking can be set by EM_SETPASSWORDCHAR even without ES_PASSWORD.
+    query(h, EM_GETPASSWORDCHAR, 0, 0) == Some(0)
+}
+
+fn query(h: isize, id: u32, w: usize, l: isize) -> Option<usize> {
+    let mut out = 0;
+    // SAFETY: only native Edit messages below WM_USER, marshalled by Windows.
+    // The only pointers used are to caller-owned u32 selection indices.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            probe::hwnd(h),
+            id,
+            WPARAM(w),
+            LPARAM(l),
+            SMTO_ABORTIFHUNG,
+            25,
+            Some(&mut out),
+        )
+    };
+    (ok.0 != 0).then_some(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Range {
+    length: usize,
+    start: usize,
+    end: usize,
+}
+impl Range {
+    fn native(h: isize) -> Option<Self> {
+        let mut a = u32::MAX;
+        let mut b = u32::MAX;
+        query(
+            h,
+            EM_GETSEL,
+            (&mut a as *mut u32) as usize,
+            (&mut b as *mut u32) as isize,
+        )?;
+        let length = query(h, WM_GETTEXTLENGTH, 0, 0)?;
+        (a <= b && b as usize <= length && b != u32::MAX).then_some(Self {
+            length,
+            start: a as usize,
+            end: b as usize,
+        })
+    }
+    fn after(self, text: &str) -> Option<Self> {
+        if self.start > self.end || self.end > self.length || text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        let n = text.encode_utf16().count();
+        let caret = self.start.checked_add(n)?;
+        let length = (self.length - (self.end - self.start)).checked_add(n)?;
+        Some(Self {
+            length,
+            start: caret,
+            end: caret,
+        })
+    }
+}
+
+// UIA can expose text ranges even when no native Edit HWND exists. FindText
+// receives the insertion itself as a plain string and never returns the field text.
+fn pattern(el: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
+    // SAFETY: all COM objects live on the same executor apartment.
+    unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()
+    }
+}
+fn selection(p: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
+    unsafe {
+        let ranges = p.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 {
+            return None;
+        }
+        ranges.GetElement(0).ok()
+    }
+}
+fn offset(range: &IUIAutomationTextRange) -> Option<i32> {
+    // Bounded count. Changing a clone never selects anything on screen.
+    const CAP: i32 = 32768;
+    unsafe {
+        let c = range.Clone().ok()?;
+        let moved = c.MoveEndpointByUnit(START, TextUnit_Character, -CAP).ok()?;
+        (moved <= 0 && moved > -CAP).then(|| -moved)
+    }
+}
+#[derive(Clone, Copy)]
+enum Place {
+    Append(i32),
+    Caret(i32),
+}
+fn place(el: &IUIAutomationElement) -> Option<Place> {
+    let p = pattern(el)?;
+    // Chrome can return no selection in an empty edit, or update the
+    // selection later than the text. At end of field we can use the range
+    // itself as proof, without requiring a second caret notification.
+    unsafe {
+        let doc = p.DocumentRange().ok();
+        if doc
+            .as_ref()
+            .is_some_and(|d| d.CompareEndpoints(START, d, END).ok() == Some(0))
+        {
+            return Some(Place::Append(0));
+        }
+        let r = selection(&p)?;
+        let pos = offset(&r)?;
+        if doc.is_some_and(|d| d.CompareEndpoints(END, &r, START).ok() == Some(0)) {
+            return Some(Place::Append(pos));
+        }
+        Some(Place::Caret(pos))
+    }
+}
+fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant) -> Option<bool> {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let count = i32::try_from(text.chars().count()).ok()?;
+    let p = pattern(el)?;
+    // SAFETY: only transient provider ranges are modified. Selection is never changed.
+    unsafe {
+        let r = match before {
+            Place::Append(prefix) => {
+                let doc = p.DocumentRange().ok()?;
+                if prefix > 0 && doc.MoveEndpointByUnit(START, TextUnit_Character, prefix).ok()? != prefix {
+                    return Some(false);
+                }
+                doc
+            }
+            Place::Caret(pos) => {
+                let r = selection(&p)?;
+                if Instant::now() >= until
+                    || r.CompareEndpoints(START, &r, END).ok()? != 0
+                    || offset(&r)? != pos.checked_add(count)?
+                    || Instant::now() >= until
+                    || r.MoveEndpointByUnit(START, TextUnit_Character, -count).ok()? != -count
+                {
+                    return Some(false);
+                }
+                r
+            }
+        };
+        if Instant::now() >= until {
+            return Some(false);
+        }
+        // A substring is insufficient, including a complete earlier occurrence.
+        if let Ok(found) = r.FindText(&BSTR::from(text), false, false)
+            && r.CompareEndpoints(START, &found, START).ok() == Some(0)
+            && r.CompareEndpoints(END, &found, END).ok() == Some(0)
+        {
+            return Some(true);
+        }
+        // Providers can support ranges but lack FindText. Check that the range is
+        // exactly the expected size before comparing it. No surrounding content,
+        // no document-wide ValuePattern and no string retained in the session.
+        if Instant::now() >= until
+            || count > 96
+            || el.CurrentIsPassword().ok()?.as_bool()
+            || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+        {
+            return Some(false);
+        }
+        let length = r.Clone().ok()?;
+        length.MoveEndpointByRange(END, &r, START).ok()?;
+        if length.MoveEndpointByUnit(END, TextUnit_Character, count).ok()? != count
+            || length.CompareEndpoints(END, &r, END).ok()? != 0
+        {
+            return Some(false);
+        }
+        let size = i32::try_from(text.encode_utf16().count()).ok()?;
+        let actual = length.GetText(size + 1).ok()?;
+        Some(actual == BSTR::from(text))
+    }
+}
+
+enum Expectation {
+    Native(Range),
+    Automation(Place),
+    Unsupported,
+}
+
+pub(crate) struct TextWitness {
+    focus: addressed::Focus,
+    lease: Option<Instant>,
+    pid: u32,
+    birth: u64,
+    field: Field,
+    expected: Expectation,
+}
+
+impl TextWitness {
+    pub fn begin(text: &str) -> Result<Self, String> {
+        let start = Instant::now();
+        let focus = addressed::focus();
+        let lease = dictation::insert_lease().map_err(|_| "Запись Type или состояние микрофона изменились.")?;
+        if text.is_empty() || text.contains('\0') || !addressed::valid_focus(focus, focus) {
+            return Err(BLOCKED.into());
+        }
+        let pid = probe::owner_of(probe::hwnd(focus.0)).0;
+        if pid == 0 || pid == std::process::id() {
+            return Err(BLOCKED.into());
+        }
+        let birth = probe::start_time(pid).ok_or(BLOCKED)?;
+        let field = Field::bind(pid, false).ok_or(BLOCKED)?;
+        let expected = match &field {
+            Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Expectation::Native),
+            Field::Automation(_, el, _) => place(el).map(Expectation::Automation),
+        }
+        .unwrap_or(Expectation::Unsupported);
+        if start.elapsed() > Duration::from_millis(300) || !addressed::valid_focus(focus, addressed::focus()) {
+            return Err(BLOCKED.into());
+        }
+        Ok(Self {
+            focus,
+            lease,
+            pid,
+            birth,
+            field,
+            expected,
+        })
+    }
+
+    pub fn can_batch(&self) -> bool {
+        let (Field::Automation(_, el, _), Expectation::Automation(_)) = (&self.field, &self.expected) else {
+            return false;
+        };
+        // The caller must still revalidate focus and the audio lease before sending.
+        unsafe {
+            el.CurrentControlType().ok() == Some(super::UIA_EditControlTypeId)
+                && el
+                    .CurrentClassName()
+                    .is_ok_and(|s| !s.to_string().to_ascii_lowercase().contains("richedit"))
+                && el
+                    .GetCurrentPatternAs::<super::IUIAutomationValuePattern>(super::UIA_ValuePatternId)
+                    .and_then(|v| v.CurrentIsReadOnly())
+                    .is_ok_and(|ro| !ro.as_bool())
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        addressed::valid_focus(self.focus, addressed::focus())
+            && probe::start_time(self.pid) == Some(self.birth)
+            && self.field.current(self.pid)
+            && dictation::insert_lease() == Ok(self.lease)
+            && addressed::valid_focus(self.focus, addressed::focus())
+    }
+
+    /// Re-query only. An unavailable proof must never cause a second insertion.
+    pub fn confirmed(&self, text: &str) -> bool {
+        if matches!(self.expected, Expectation::Unsupported) {
+            return false;
+        }
+        let until = Instant::now() + LIMIT;
+        while Instant::now() < until && self.valid() {
+            if Instant::now() >= until {
+                return false;
+            }
+            let ok = match (&self.field, &self.expected) {
+                (Field::Native(h), Expectation::Native(want)) => Range::native(*h).map(|now| now == *want),
+                // UIA can temporarily return no range or no match while Chrome
+                // publishes a new accessibility tree. Retry the query only.
+                (Field::Automation(_, el, _), Expectation::Automation(pos)) => {
+                    Some(inserted(el, *pos, text, until).unwrap_or(false))
+                }
+                _ => None,
+            };
+            match ok {
+                Some(true) => return Instant::now() < until && self.valid() && Instant::now() < until,
+                Some(false) => std::thread::sleep(Duration::from_millis(6)),
+                None => return false,
+            }
+        }
+        false
+    }
+}

@@ -1,0 +1,342 @@
+//! A local, opt-in typing stream in Live with Type. The external recorder, if
+//! present, owns its dictation. No saved transcript, clipboard, audio file or undo.
+use super::{addressed, commands::Intent, dictation, drive::Drive, voice::Origin};
+use freefall_windows::win::probe;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::SeqCst},
+};
+use std::time::{Duration, Instant};
+use windows::Win32::{
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    UI::{
+        Accessibility::{
+            CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
+        },
+        WindowsAndMessaging::{
+            GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+            IsWindowVisible,
+        },
+    },
+};
+use windows::core::Interface;
+mod witness;
+pub(super) use witness::TextWitness;
+const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
+const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
+const EXTERNAL: &str = "Запись ведёт Type. Подсказки доступны. WinDive не вставляет текст и не останавливает Type.";
+
+/// Text is never parsed as a command after this decision, even if it begins
+/// with an action like “открой блокнот” or consists solely of “стоп”.
+#[derive(Debug, PartialEq)]
+pub(super) enum Speech {
+    Command(String),
+    Literal(String),
+}
+
+pub(super) fn recognize(raw: &str, shared: bool, typing: bool, take: dictation::Action) -> Option<Speech> {
+    if let Some(cmd) = addressed::command(raw, shared) {
+        return Some(Speech::Command(cmd));
+    }
+    if !shared
+        || !typing
+        || take != dictation::Action::Direct
+        || raw.trim().is_empty()
+        || addressed::name_only(raw)
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(Speech::Literal(raw.trim().to_owned()))
+}
+
+pub(super) fn passive(intent: Option<&Intent>) -> bool {
+    use Intent::*;
+    matches!(
+        intent,
+        Some(
+            See(_)
+                | Numbers
+                | Hide
+                | Read
+                | Voice(_)
+                | Dictate(_)
+                | Grid
+                | Zoom(_)
+                | Next(_)
+                | Choose(_)
+                | Watch(_)
+                | Screen(_)
+        )
+    )
+}
+
+fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read the active GUI thread and the control class, never its text.
+    unsafe {
+        GetGUIThreadInfo(0, &mut gui).map_err(|_| ())?;
+        let h = gui.hwndFocus;
+        if h.is_invalid()
+            || gui.hwndActive != GetForegroundWindow()
+            || probe::pid_of(h) != pid
+            || !IsWindowVisible(h).as_bool()
+        {
+            return Ok(None);
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(h, &mut class);
+        if len <= 0 {
+            return Err(());
+        }
+        let kind = String::from_utf16_lossy(&class[..len as usize]).to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "edit" | "richedit" | "richeditd2dpt" | "richedit20w" | "richedit20a" | "richedit50w" | "richedit60w"
+        ) {
+            return Ok(None);
+        }
+        // ES_PASSWORD | ES_READONLY | WS_DISABLED. Do not allow a provider to obscure a protected edit.
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        if style == 0 || style & (0x20 | 0x800 | 0x08000000) != 0 || !witness::unmasked(h.0 as isize) {
+            return Err(());
+        }
+        Ok(Some(h.0 as isize))
+    }
+}
+
+enum Field {
+    Native(isize),
+    Automation(IUIAutomation, IUIAutomationElement, bool),
+}
+impl Field {
+    fn focused(api: &IUIAutomation, pid: u32, continuous: bool) -> Option<IUIAutomationElement> {
+        // SAFETY: the Live executor owns this MTA and all the interfaces.
+        unsafe {
+            let el = api.GetFocusedElement().ok()?;
+            if el.CurrentProcessId().ok()? as u32 != pid
+                || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || el.CurrentIsPassword().ok()?.as_bool()
+                || !el.CurrentIsEnabled().ok()?.as_bool()
+                || el.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return None;
+            }
+            let kind = el.CurrentControlType().ok()?;
+            if continuous && kind != UIA_EditControlTypeId && kind != UIA_DocumentControlTypeId {
+                return None;
+            }
+            // Explicit single commands also work in custom editors and spreadsheets.
+            // Continuous dictation requires positive evidence of an editable field.
+            match el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                Ok(p) if p.CurrentIsReadOnly().ok()?.as_bool() => return None,
+                Err(_) if continuous => return None,
+                _ => {}
+            }
+            Some(el)
+        }
+    }
+    fn bind(pid: u32, continuous: bool) -> Option<Self> {
+        if let Some(h) = native_edit(pid).ok()? {
+            return Some(Self::Native(h));
+        }
+        // SAFETY: a private read-only UIA client, never shared across threads.
+        unsafe {
+            let host: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+            host.SetConnectionTimeout(90).ok()?;
+            host.SetTransactionTimeout(55).ok()?;
+            let api: IUIAutomation = host.cast().ok()?;
+            let el = Self::focused(&api, pid, continuous)?;
+            Some(Self::Automation(api, el, continuous))
+        }
+    }
+    // Query equality on this one UIA element. The provider compares the proposed
+    // value. We never request the field contents through ValuePattern.
+    fn equals(&self, text: &str) -> bool {
+        use windows::Win32::{
+            System::Variant::VARIANT,
+            UI::Accessibility::{TreeScope_Element, UIA_ValueValuePropertyId},
+        };
+        let Self::Automation(api, el, true) = self else {
+            return false;
+        };
+        // SAFETY: read-only UIA calls on the owning apartment and this element only.
+        unsafe {
+            if el.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
+                && el.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
+                && el.CurrentControlType().ok() == Some(UIA_EditControlTypeId)
+                && let Ok(test) = api.CreatePropertyCondition(UIA_ValueValuePropertyId, &VARIANT::from(text))
+                && let Ok(hit) = el.FindFirst(TreeScope_Element, &test)
+            {
+                return api.CompareElements(el, &hit).is_ok_and(|v| v.as_bool());
+            }
+        }
+        false
+    }
+    fn current(&self, pid: u32) -> bool {
+        match self {
+            Self::Native(h) => native_edit(pid) == Ok(Some(*h)),
+            // SAFETY: compare two handles from the same thread's UIA client.
+            Self::Automation(api, bound, continuous) => Self::focused(api, pid, *continuous)
+                .is_some_and(|now| unsafe { api.CompareElements(bound, &now).is_ok_and(|same| same.as_bool()) }),
+        }
+    }
+}
+
+// A delayed decoder event must never cross an arming boundary or be
+// committed twice. Distinct utterances may legitimately contain identical words.
+struct Stream {
+    idle: Instant,
+    last: Instant,
+    append: bool,
+}
+
+impl Stream {
+    fn accept(&mut self, text: &str, end: Instant, now: Instant, idle: Option<Instant>) -> Option<String> {
+        if idle != Some(self.idle)
+            || end <= self.last
+            || end > now
+            || now.duration_since(end) > Duration::from_millis(1700)
+        {
+            return None;
+        }
+        self.last = end;
+        let separate = self.append && !text.starts_with([',', '.', ':', ';', '?', '!', ')', '»']);
+        self.append = true;
+        Some(if separate { format!(" {text}") } else { text.to_owned() })
+    }
+}
+
+struct Recipient {
+    // A physical interaction, a Type recording, or an unknown audio session
+    // permanently ends this binding, even if focus later returns to the app.
+    focus: addressed::Focus,
+    stream: Stream,
+    pid: u32,
+    birth: u64,
+    // Only a short prefix dictated here into an initially empty field. Dropped
+    // immediately on a mismatch, command boundary, suspension or session end.
+    prefix: Option<String>,
+    field: Field,
+}
+impl Recipient {
+    fn bind(origin: &Origin) -> Option<Self> {
+        let focus = addressed::focus();
+        let idle = dictation::idle_since()?;
+        let pid = probe::owner_of(probe::hwnd(focus.0)).0;
+        if pid == 0 || pid == std::process::id() || !origin.valid() {
+            return None;
+        }
+        let birth = probe::start_time(pid)?;
+        let field = Field::bind(pid, true)?;
+        let recipient = Self {
+            focus,
+            stream: Stream {
+                idle,
+                last: Instant::now(),
+                append: false,
+            },
+            pid,
+            birth,
+            prefix: field.equals("").then(String::new),
+            field,
+        };
+        (origin.valid() && recipient.current()).then_some(recipient)
+    }
+    fn live(&self) -> bool {
+        addressed::valid_focus(self.focus, addressed::focus()) && dictation::idle_since() == Some(self.stream.idle)
+    }
+    fn current(&self) -> bool {
+        self.live() && probe::start_time(self.pid) == Some(self.birth) && self.field.current(self.pid) && self.live()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    pub typing: Arc<AtomicBool>,
+    active: bool,
+    recipient: Option<Recipient>,
+}
+impl Session {
+    pub fn active(&self) -> bool {
+        self.active
+    }
+    pub fn suspend(&mut self) {
+        self.typing.store(false, SeqCst);
+        self.recipient = None;
+    }
+    pub fn cancel(&mut self) {
+        self.suspend();
+        self.active = false;
+    }
+    pub fn update(&mut self) -> Option<&'static str> {
+        if self.recipient.as_ref().is_some_and(|r| !r.live()) {
+            self.suspend();
+            return Some(if dictation::watching() { EXTERNAL } else { CHANGED });
+        }
+        None
+    }
+    pub fn set(&mut self, on: bool, take: dictation::Action, origin: Option<&Origin>) -> &'static str {
+        self.cancel();
+        if !on {
+            return "Диктовка WinDive выключена. Слушаю команды.";
+        }
+        self.active = true;
+        if take != dictation::Action::Direct || dictation::watching() {
+            return if dictation::watching() { EXTERNAL } else { CHANGED };
+        }
+        self.recipient = origin.and_then(Recipient::bind);
+        if self.recipient.is_none() {
+            return PICK;
+        }
+        self.typing.store(true, SeqCst);
+        "Диктовка WinDive включена. Команды начинайте со слова «Компьютер»."
+    }
+    pub fn insert(&mut self, engine: &mut Drive, text: &str, end: Instant) -> Result<(), String> {
+        let Some(recipient) = self.recipient.as_mut() else {
+            return Err(CHANGED.into());
+        };
+        if !recipient.current() {
+            self.suspend();
+            return Err(CHANGED.into());
+        }
+        let Some(literal) = recipient
+            .stream
+            .accept(text, end, Instant::now(), dictation::idle_since())
+        else {
+            self.suspend();
+            return Err(CHANGED.into());
+        };
+        let expected = recipient.prefix.take().and_then(|mut prefix| {
+            if prefix.len() + literal.len() > 512 || !recipient.field.equals(&prefix) {
+                return None;
+            }
+            prefix.push_str(&literal);
+            Some(prefix)
+        });
+        let outcome = engine.insert_literal(&literal);
+        if outcome.is_ok()
+            && let Some(expected) = expected
+            && recipient.current()
+            && recipient.field.equals(&expected)
+            && recipient.current()
+        {
+            engine.verified_note = true;
+            recipient.prefix = Some(expected);
+        }
+        if outcome.is_err() {
+            self.suspend()
+        }
+        outcome
+    }
+    pub fn boundary(&mut self) {
+        if let Some(r) = self.recipient.as_mut() {
+            r.prefix = None;
+            r.stream.append = false
+        }
+    }
+}

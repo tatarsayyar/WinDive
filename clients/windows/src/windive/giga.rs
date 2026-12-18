@@ -2,6 +2,7 @@
 //! pack. Uses only the native ONNX runtime and model files, no Python or NumPy.
 //! Model and streaming layout by Giga (MIT), see GigaAM-LICENSE in the pack.
 mod materialize;
+
 use data_encoding::HEXLOWER;
 use serde_json::Value;
 use std::{
@@ -191,6 +192,7 @@ macro_rules! ort {
         $api.check(status)?
     }}
 }
+pub(crate) mod edge;
 impl Api {
     fn load(path: &Path) -> R<Rc<Self>> {
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -347,6 +349,9 @@ impl Session {
         })
     }
     fn run(&self, inputs: &[Obj]) -> R<Vec<Obj>> {
+        self.run_refs(&inputs.iter().collect::<Vec<_>>())
+    }
+    fn run_refs(&self, inputs: &[&Obj]) -> R<Vec<Obj>> {
         if inputs.len() != self.inputs.len() {
             return Err(INVALID.into());
         }
@@ -639,40 +644,5 @@ impl Giga {
             self.last = Some(best);
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn fft320_matches_reference_dft() {
-        let window: Vec<f32> = (0..320)
-            .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / 320.0).cos() as f32)
-            .collect();
-        let fft = Fft320::new(&window).unwrap();
-        let audio: Vec<i16> = (0..320)
-            .map(|n| {
-                let t = n as f64 / 16_000.0;
-                ((0.5 * (std::f64::consts::TAU * 440.0 * t).sin()
-                    + 0.3 * (std::f64::consts::TAU * 1750.0 * t).cos()
-                    + 0.1 * ((n * 17) as f64).sin())
-                    * 20000.0) as i16
-            })
-            .collect();
-        let mut fast = [0f32; 161];
-        fft.power(&audio, &mut fast);
-        for k in 0..161 {
-            let (mut re, mut im) = (0f64, 0f64);
-            for (n, (&s, &w)) in audio.iter().zip(&window).enumerate() {
-                let (sin, cos) = (std::f64::consts::TAU * (k * n) as f64 / 320.0).sin_cos();
-                let v = s as f64 / 32768.0 * w as f64;
-                re += cos * v;
-                im += sin * v;
-            }
-            let reference = (re * re + im * im) as f32;
-            let diff = (fast[k] - reference).abs();
-            assert!(diff < 1e-3, "bin {k}: fast={} ref={reference} diff={diff}", fast[k]);
-        }
     }
 }

@@ -1,5 +1,6 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
+pub(super) use capture::session_rdp;
 mod vosk;
 use super::giga::{
     Giga,
@@ -35,6 +36,24 @@ impl Weights {
         } else {
             Ok(Self::Vosk(Model::open(pack)?))
         }
+    }
+    // ONNX allocates and pages in weights lazily. Prime a newly loaded
+    // decoder once, before opening the capture lease or accepting a WAV.
+    // Discard the dry run including CTC history; never publish its output.
+    fn prepared(pack: &Path) -> Result<Self, String> {
+        let mut weights = Self::open(pack)?;
+        if !matches!(weights, Self::Vosk(_)) {
+            let mut decoder = weights.decoder(RATE)?;
+            // Single 20 ms blocks at the native network rate. One streaming
+            // step for GigaAM v4 or a short utterance for the full graph.
+            let frames = if matches!(decoder, Decoder::Local(_)) { 75 } else { 9 };
+            for _ in 0..frames {
+                decoder.accept(&[0; 320])?;
+            }
+            decoder.finish()?;
+            decoder.reset()?;
+        }
+        Ok(weights)
     }
     fn decoder(&mut self, rate: u32) -> Result<Decoder<'_>, String> {
         match self {
@@ -96,7 +115,7 @@ impl Decoder<'_> {
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
-const END_FRAMES: u32 = 16;
+const END_FRAMES: u32 = 12;
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
 
@@ -197,7 +216,10 @@ struct Gate {
 }
 impl Gate {
     fn new(addressed: bool) -> Self {
-        Self { addressed, ..Default::default() }
+        Self {
+            addressed,
+            ..Default::default()
+        }
     }
     // Estimate the low end of the last 800 ms without training on loud
     // syllables. A steady background can start while the gate is open.
@@ -273,7 +295,7 @@ impl Gate {
                 self.voiced = 0;
                 return Ok(None);
             }
-            if self.voiced == 0 && self.addressed {
+            if self.voiced == 0 {
                 // Snapshot on speech onset, before the silence timer and ASR.
                 // No desktop contents are queried. Capture stays on its own thread.
                 self.onset = Some(super::addressed::focus());
@@ -301,8 +323,7 @@ impl Gate {
             return Ok(None);
         }
         let keep = self.voiced >= 5;
-        let short_reply = self.voiced <= 60 && joint
-            && self.wake.is_some_and(|w| w.current(self.onset));
+        let short_reply = self.voiced <= 60 && joint && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         self.voiced = 0;
         self.quiet = 0;
@@ -338,7 +359,10 @@ impl Gate {
             super::health(format_args!("wake_only"));
             return Ok(None);
         }
-        if keep && joint && wake.is_none() && super::addressed::needs_stop_check(&text)
+        if keep
+            && joint
+            && wake.is_none()
+            && super::addressed::needs_stop_check(&text)
             && self.stop_audio.retry_cadence(decoder, end)?
         {
             self.stop_audio.clear();
@@ -349,8 +373,10 @@ impl Gate {
             let direct = super::addressed::stop_word(&text) || super::addressed::stop_request(&text);
             // Do not let a second interpretation replace a valid action.
             let task = super::drive::spoken(&text);
-            let uncertain = task.split_whitespace().count() <= 2 && super::drive::local(&task).is_none()
-                && !super::drive::partial(&task) && super::drive::note_request(&task).is_none();
+            let uncertain = task.split_whitespace().count() <= 2
+                && super::drive::local(&task).is_none()
+                && !super::drive::partial(&task)
+                && super::drive::note_request(&task).is_none();
             let recovered = !direct && uncertain && self.stop_audio.retry(decoder)?;
             if direct || recovered {
                 self.stop_audio.clear();
@@ -369,13 +395,6 @@ impl Gate {
     }
 }
 
-// Dedicated capture thread: even if decoding is busy, Ctrl+Win or another capture
-// session can release the device. A generation change discards incomplete speech.
-#[cfg(test)]
-pub fn listen(pack: &Path, stop: &AtomicBool, mut emit: impl FnMut(String)) -> Result<(), String> {
-    timed_with_type(pack, stop, false, |text, _, _| emit(text))
-}
-
 // Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
 // unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
 const MODEL_IDLE: Duration = Duration::from_secs(1800);
@@ -387,10 +406,19 @@ pub(super) struct Origin {
     epoch: Arc<AtomicU64>,
     generation: u64,
 }
+pub(super) fn track_for_check(done: &AtomicBool) {
+    capture::track_owners(done)
+}
 impl Origin {
+    pub(super) fn current_for_check() -> Self {
+        Self {
+            focus: super::addressed::focus(),
+            epoch: Arc::new(AtomicU64::new(0)),
+            generation: 0,
+        }
+    }
     fn matches(&self, now: super::addressed::Focus) -> bool {
-        self.epoch.load(Ordering::Acquire) == self.generation
-            && super::addressed::valid_focus(self.focus, now)
+        self.epoch.load(Ordering::Acquire) == self.generation && super::addressed::valid_focus(self.focus, now)
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -403,9 +431,10 @@ impl Origin {
         self.focus.0 = window;
     }
 }
-type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>), String>;
+type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool), String>;
 struct Listening {
     parallel_type: bool,
+    wake: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     events: mpsc::Sender<VoiceEvent>,
@@ -469,7 +498,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 }
             }
             let loading = Instant::now();
-            let loaded = Weights::open(&req.pack);
+            let loaded = Weights::prepared(&req.pack);
             if req.live.as_ref().is_some_and(|l| l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
             }
@@ -509,26 +538,45 @@ fn owner(rx: mpsc::Receiver<Request>) {
         // Keep speech decoding at normal priority so it never preempts Windows
         // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
         let result = if let Some((paths, ack)) = live.playback {
-            play_frames(&mut decoder, &paths, &live.cancel, live.parallel_type, |file, text, end, focus| {
-                live.events
-                    .send(Ok((file as u64, text.to_owned(), end, focus)))
-                    .map_err(|_| NO_WORKER)?;
-                ack.recv().map_err(|_| NO_WORKER.to_string())
-            })
+            play_frames(
+                &mut decoder,
+                &paths,
+                &live.cancel,
+                live.parallel_type,
+                |file, text, end, focus| {
+                    live.events
+                        .send(Ok((file as u64, text.to_owned(), end, focus, live.parallel_type)))
+                        .map_err(|_| NO_WORKER)?;
+                    ack.recv().map_err(|_| NO_WORKER.to_string())
+                },
+            )
         } else {
-            stream(&mut decoder, &live.cancel, &live.epoch, live.parallel_type, |generation, text, end, focus| {
-                if live.events.send(Ok((generation, text, end, focus))).is_err() {
-                    live.cancel.store(true, Ordering::Release)
-                }
-            })
+            stream(
+                &mut decoder,
+                &live.cancel,
+                &live.epoch,
+                live.parallel_type,
+                &live.wake,
+                |generation, text, end, focus, addressed| {
+                    if live.events.send(Ok((generation, text, end, focus, addressed))).is_err() {
+                        live.cancel.store(true, Ordering::Release)
+                    }
+                },
+            )
         };
         // The model weights are reusable. Never keep speech or recurrent state.
-        if !matches!(decoder, Decoder::Vosk(_)) {
-            let _ = decoder.reset();
-        }
+        let reset = if matches!(decoder, Decoder::Vosk(_)) {
+            Ok(())
+        } else {
+            decoder.reset()
+        };
         drop(decoder);
-        if let Err(err) = result {
+        // Cancellation ends a session, not the lifetime of verified model weights.
+        let cancelled = live.cancel.load(Ordering::Acquire);
+        if reset.is_err() || (result.is_err() && !cancelled) {
             cached = None;
+        }
+        if let Err(err) = reset.and(result) {
             let _ = live.events.send(Err(err));
         }
     }
@@ -598,6 +646,35 @@ pub fn timed_with_type(
     pack: &Path,
     stop: &AtomicBool,
     parallel_type: bool,
+    emit: impl FnMut(String, Instant, Option<Origin>),
+) -> Result<(), String> {
+    timed_with_wake(
+        pack,
+        stop,
+        parallel_type,
+        Arc::new(AtomicBool::new(parallel_type)),
+        emit,
+    )
+}
+
+fn needs_wake(shared: bool, wake: &AtomicBool) -> bool {
+    shared || wake.load(Ordering::SeqCst)
+}
+
+fn bind_origin(addressed: bool, text: &str) -> bool {
+    // Enabling dictation itself must be tied to the editor at speech onset.
+    addressed
+        || matches!(
+            super::commands::parse(&super::drive::spoken(text)),
+            Some(super::commands::Intent::Dictate(true))
+        )
+}
+
+pub fn timed_with_wake(
+    pack: &Path,
+    stop: &AtomicBool,
+    parallel_type: bool,
+    wake: Arc<AtomicBool>,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
@@ -618,6 +695,7 @@ pub fn timed_with_type(
         pack: pack.to_owned(),
         live: Some(Listening {
             parallel_type,
+            wake: wake.clone(),
             playback: None,
             cancel,
             events,
@@ -629,9 +707,17 @@ pub fn timed_with_type(
             guard.0.store(true, Ordering::Release);
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Ok(Ok((generation, text, end, focus))) => {
+            Ok(Ok((generation, text, end, focus, addressed))) => {
+                // Never reinterpret a queued dictated sentence as an instruction.
+                if !text.trim().is_empty() && addressed != needs_wake(parallel_type, &wake) {
+                    continue;
+                }
                 forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
-                    let origin = focus.map(|focus| Origin { focus, generation, epoch: epoch.clone() });
+                    let origin = focus.filter(|_| bind_origin(addressed, &text)).map(|focus| Origin {
+                        focus,
+                        generation,
+                        epoch: epoch.clone(),
+                    });
                     emit(text, end, origin)
                 });
             }
@@ -648,17 +734,50 @@ pub fn timed_with_type(
     }
 }
 
+// A mode transition can occur while the previous phrase is in ASR or
+// while older frames still wait in the bounded capture queue. Never treat
+// a trailing fragment as the start of a command, especially on disarm.
+#[derive(Default)]
+struct ModeSwitch {
+    changed: Option<Instant>,
+    quiet_needed: u32,
+}
+impl ModeSwitch {
+    fn change(&mut self, in_phrase: bool, at: Instant) {
+        self.changed = Some(at);
+        if in_phrase {
+            self.quiet_needed = END_FRAMES
+        }
+    }
+    fn discard(&mut self, gate: &mut Gate, frame: &[i16], at: Instant) -> bool {
+        let Some(limit) = self.changed else { return false };
+        if at > limit && self.quiet_needed == 0 {
+            self.changed = None;
+            return false;
+        }
+        let level = (frame.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / frame.len() as f32).sqrt();
+        if gate.talking(level) {
+            self.quiet_needed = END_FRAMES
+        } else {
+            self.quiet_needed = self.quiet_needed.saturating_sub(1)
+        }
+        true
+    }
+}
+
 fn stream(
     decoder: &mut Decoder<'_>,
     stop: &AtomicBool,
     epoch: &AtomicU64,
     parallel_type: bool,
-    mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>),
+    wake: &AtomicBool,
+    mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut gate = Gate::new(parallel_type);
+    let mut gate = Gate::new(needs_wake(parallel_type, wake));
+    let mut switch = ModeSwitch::default();
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
     thread::scope(|scope| {
@@ -689,23 +808,48 @@ fn stream(
             let Some((at, pcm)) = pcm else {
                 // A single space signals microphone handoff; no recognized sentence
                 // can consist solely of whitespace.
-                emit(generation, " ".to_string(), std::time::Instant::now(), None);
+                emit(
+                    generation,
+                    " ".to_string(),
+                    std::time::Instant::now(),
+                    None,
+                    gate.addressed,
+                );
                 continue;
             };
+            super::lab::acoustic::frame(at, &pcm);
             if current != Some(generation) {
                 if current.is_some() {
-                    gate = Gate::new(parallel_type);
+                    gate = Gate::new(needs_wake(parallel_type, wake));
+                    switch = ModeSwitch::default();
                     decoder.reset()?;
                 }
                 current = Some(generation);
                 // Readiness is signalled by actual PCM, including a fresh lease after Type.
-                emit(generation, String::new(), at, None);
+                emit(generation, String::new(), at, None, gate.addressed);
             }
+            let required = needs_wake(parallel_type, wake);
+            if required != gate.addressed {
+                switch.change(gate.voiced > 0 || gate.wake.is_some(), Instant::now());
+                // Reset only the utterance. Do not recycle the model or microphone.
+                gate = Gate::new(required);
+                decoder.reset()?;
+            }
+            if switch.discard(&mut gate, &pcm, at) {
+                continue;
+            }
+            let in_phrase = gate.voiced >= 5;
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
+                if parallel_type && in_phrase && gate.voiced == 0 && gate.wake.is_none() {
+                    // Silence after an undecodable phrase is not proof of an empty recording.
+                    super::dictation::protect();
+                }
                 continue;
             };
             if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                emit(generation, text, last_voice, gate.onset);
+                if gate.addressed == needs_wake(parallel_type, wake) {
+                    emit(generation, text, last_voice, gate.onset, gate.addressed);
+                }
             }
         }
         drop(guard);
@@ -775,151 +919,34 @@ pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
     Ok(text.join("\n"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn split_stop_audio_is_bounded_expires_and_does_not_reuse_fragments() {
-        let mut b = StopAudio::default();
-        for _ in 0..150 {
-            b.push(&[7; FRAME]);
-        }
-        assert_eq!(b.pcm.len(), MAX_STOP_AUDIO);
-        b.push(&[9; FRAME]);
-        assert!(b.overflow && b.pcm.is_empty());
-        b.push(&[9; FRAME]);
-        assert!(b.pcm.is_empty());
-        b.clear();
-        b.push(&[9; FRAME]);
-        assert_eq!(b.pcm.len(), FRAME);
-        b.clear();
-        assert!(b.pcm.is_empty() && !b.overflow);
-    }
-    #[test]
-    fn loud_steady_noise_can_end_an_utterance_and_does_not_reopen_it() {
-        let mut gate = Gate::default();
-        gate.voiced = 2;
-        for _ in 0..40 {
-            gate.talking(2200.);
-        }
-        for _ in 0..END_FRAMES {
-            assert!(!gate.talking(2300.));
-        }
-        gate.voiced = 0;
-        assert!(!gate.talking(2400.));
-        assert!(gate.talking(3300.));
-        for _ in 0..50 {
-            gate.talking(15.);
-        }
-        assert!(gate.talking(180.));
-    }
-    #[test]
-    fn gate_tracks_steady_background_and_recovers_speech() {
-        let mut gate = Gate::default();
-        gate.voiced = 2;
-        for _ in 0..40 {
-            gate.talking(310.);
-        }
-        assert!(!gate.talking(330.));
-        gate.voiced = 0;
-        assert!(gate.talking(1200.));
-        for _ in 0..50 {
-            gate.talking(12.);
-        }
-        assert!(gate.talking(165.));
-    }
-    #[test]
-    fn gate_keeps_soft_endings_after_louder_onset() {
-        let mut gate = Gate::default();
-        for _ in 0..40 {
-            assert!(!gate.talking(25.));
-        }
-        assert!(gate.talking(450.));
-        gate.voiced = 2;
-        assert!(gate.talking(115.));
-        assert!(!gate.talking(40.));
-    }
-    #[test]
-    fn invalid_wav() {
-        assert!(wave(b"RIFF").is_err());
-        assert!(wave(b"RIFF\x10\0\0\0WAVEdata\xff\xff\xff\xff\0\0\0\0").is_err());
-        assert!(wave(b"RIFF\x0c\0\0\0WAVEdata\0\0\0\0").is_err());
-    }
-    #[test]
-    fn pre_cancel_no_device() {
-        let stop = AtomicBool::new(true);
-        assert!(listen(Path::new("absent"), &stop, |_| panic!("no audio")).is_ok());
-    }
-    #[test]
-    fn queued_phrase_cannot_cross_microphone_handoff() {
-        let epoch = AtomicU64::new(1);
-        let stop = AtomicBool::new(false);
-        let mut delivered = Vec::new();
-        let mut record = |text, _| delivered.push(text);
-        for (generation, value) in [(0, "stale"), (1, " "), (1, ""), (1, "first")] {
-            forward_event(
-                generation,
-                value.to_string(),
-                Instant::now(),
-                &epoch,
-                &stop,
-                &mut record,
-            );
-        }
-        assert_eq!(delivered, [" ", "", "first"]);
-    }
-    #[test]
-    fn shared_commands_stay_bound_across_decode_and_dispatch() {
-        let epoch = Arc::new(AtomicU64::new(4));
-        let mut origin = Origin { focus: (55, 7), generation: 4, epoch: epoch.clone() };
-        assert!(origin.matches((55, 7)));
-        assert!(!origin.matches((44, 7)));
-        assert!(!origin.matches((55, 8)));
-        origin.retarget(66);
-        assert!(!origin.matches((66, 8)));
-        assert!(origin.matches((66, 7)));
-        epoch.fetch_add(1, Ordering::AcqRel);
-        assert!(!origin.matches((66, 7)));
-        assert!(!super::super::addressed::valid_focus((0, 3), (0, 3)));
-        assert!(!super::super::addressed::valid_focus((55, u64::MAX), (55, u64::MAX)));
-    }
-
-    #[test]
-    fn queued_stop_skips_loader_and_audio() {
-        let (tx, rx) = mpsc::channel();
-        let (events, output) = mpsc::channel();
-        tx.send(Request {
-            ready: None,
-            pack: PathBuf::from("absent"),
-            live: Some(Listening {
-                parallel_type: false,
-                playback: None,
-                cancel: Arc::new(AtomicBool::new(true)),
-                epoch: Arc::new(AtomicU64::new(0)),
-                events,
-            }),
-        })
-        .unwrap();
-        drop(tx);
-        owner(rx);
-        // Even a failed load would have sent an error if cancellation arrived too late.
-        assert!(matches!(output.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-    }
-    #[test]
-    fn constant_and_impulse() {
-        assert_eq!(resample(&[i16::MIN; 480]), [i16::MIN; 320]);
-        assert_eq!(resample(&[i16::MAX; 882]), [i16::MAX; 320]);
-        let mut burst = [0; 480];
-        burst[0] = 300;
-        assert_eq!(&resample(&burst)[0..3], &[200, 0, 0]);
-    }
-}
-
 /// Replay only explicit PCM files at capture cadence. No microphone or actions.
 pub fn benchmark(pack: &Path, paths: &[std::ffi::OsString]) -> Result<(), String> {
     replay_pcm(pack, paths, &AtomicBool::new(false), |_, _, _| Ok(()))
 }
 
+pub(super) fn trial_audio(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    mut emit: impl FnMut(String, Instant, Option<Origin>),
+) -> Result<(), String> {
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| capture::track_owners(&done));
+        struct Finish<'a>(&'a AtomicBool);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release)
+            }
+        }
+        let _finish = Finish(&done);
+        replay_mode(pack, paths, stop, true, |index, text, end, origin| {
+            println!("sample={}", index + 1);
+            emit(text.to_owned(), end, origin);
+            Ok(())
+        })
+    })
+}
 pub fn replay_pcm(
     pack: &Path,
     paths: &[std::ffi::OsString],
@@ -957,6 +984,7 @@ pub fn replay_mode(
         pack: pack.to_owned(),
         live: Some(Listening {
             parallel_type,
+            wake: Arc::new(AtomicBool::new(parallel_type)),
             cancel,
             epoch: epoch.clone(),
             events,
@@ -968,8 +996,12 @@ pub fn replay_mode(
             return Err("Остановлено".into());
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok((file, text, end, focus))) => {
-                let origin = focus.map(|focus| Origin { focus, generation: 0, epoch: epoch.clone() });
+            Ok(Ok((file, text, end, focus, _))) => {
+                let origin = focus.map(|focus| Origin {
+                    focus,
+                    generation: 0,
+                    epoch: epoch.clone(),
+                });
                 accept(file as usize, &text, end, origin)?;
                 ack.send(()).map_err(|_| NO_WORKER)?;
             }

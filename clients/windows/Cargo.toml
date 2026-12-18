@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Keep the optional desktop fixtures out of the regular executable.
+desktop-lab = []
+
 [[bin]]
 name = "freefall-windows"
 path = "src/main.rs"
@@ -47,6 +51,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_Media_Audio_Endpoints",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

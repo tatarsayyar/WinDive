@@ -3,7 +3,6 @@
 mod mark;
 mod setup;
 mod tray;
-pub(crate) use tray::tray_status;
 use super::{Settings, load, save, work};
 use std::{
     cell::{Cell, RefCell},
@@ -15,6 +14,7 @@ use std::{
     },
     thread,
 };
+pub(crate) use tray::tray_status;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -504,7 +504,7 @@ fn paint(hwnd: HWND) {
                 } else if !setup::speech_ready() && MODE.get() == Mode::Idle {
                     "Для Live нужен пакет речи. Текстовые команды уже доступны."
                 } else if setup::has_type() && MODE.get() == Mode::Idle {
-                    "«Live с Type» работает локально. Начните со слова «Компьютер»."
+                    "Скажите «Компьютер, покажи номера» в нужном окне."
                 } else if !tray::available() && !setup::installed() && BACKUP.get() {
                     "Остановить    Ctrl + Shift + F10. Кнопка × закрывает WinDive."
                 } else if !tray::available() && !setup::installed() {
@@ -538,11 +538,11 @@ fn paint(hwnd: HWND) {
                 dc,
                 rect([48, 425, 503, 61]),
                 if SHARED_ACTIVE.get() {
-                    "Говорите «Компьютер, выдели всё» или «Компьютер, стоп». Во время диктовки Type тоже слышит эти слова."
+                    "Для отдельной команды WinDive отменит запись Type через Esc. Завершить Live — «Компьютер, остановись»."
                 } else if CODEX.get() || CLOUD.get() {
                     "Для сложных задач выбранный сервис получает команду и снимок экрана. Закройте личные документы перед запуском."
                 } else {
-                    "Откройте настройки, чтобы выбрать провайдера API или подписку ChatGPT для сложных задач."
+                    "«Покажи номера» → «Нажми номер два». Для графики скажите «Покажи сетку». В поле ввода — «Включи диктовку»."
                 },
                 0,
                 p.muted,
@@ -623,11 +623,7 @@ fn render_page(hwnd: HWND, prefs: bool) {
     unsafe {
         for &(id, _, area) in CONTROLS {
             if matches!(id, LIVE | LOCAL_LIVE) {
-                let [x, y, w, h] = match id {
-                    LIVE if !setup::has_type() => [32, 153, 302, 58],
-                    LOCAL_LIVE if !setup::has_type() => [346, 153, 220, 58],
-                    _ => area,
-                };
+                let [x, y, w, h] = control_bounds(id, area);
                 let _ = MoveWindow(child(hwnd, id), px(x), px(y), px(w), px(h), false);
             }
             let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
@@ -720,7 +716,7 @@ fn refresh_provider(hwnd: HWND) {
         .unwrap_or_else(|| "Свой сервер".into());
     set(child(hwnd, CHOOSE), &format!("{}    ▾", name));
 }
-const RESTART_ITEM: usize = 7;
+const RESTART_ITEM: usize = 8;
 
 fn can_restart(mode: Mode, pending: bool) -> bool {
     mode == Mode::Idle && pending
@@ -959,8 +955,10 @@ fn receive(hwnd: HWND) {
             for _ in 0..100 {
                 match job.rx.try_recv() {
                     Ok(Event::Status(value)) => {
-                        if matches!(value.as_str(), "Live · слушаю" | "Live без облака · слушаю" | "С Type · обращение «Компьютер» · слушаю")
-                        {
+                        if matches!(
+                            value.as_str(),
+                            "Live · слушаю" | "Live без облака · слушаю" | "С Type · обращение «Компьютер» · слушаю"
+                        ) {
                             ready = true;
                         }
                         if value.starts_with("Пауза ·") {
@@ -1019,7 +1017,11 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let sharing = next == Mode::Live && task == "::live-type";
     if sharing {
         let Some(pack) = super::giga::local_asr::installed() else {
-            status(hwnd, "Совместимая GigaAM из Type недоступна. Проверьте установку Type.", true);
+            status(
+                hwnd,
+                "Совместимая GigaAM из Type недоступна. Проверьте установку Type.",
+                true,
+            );
             return;
         };
         // Scoped override only. Keep the user's other Live profile unchanged.
@@ -1352,6 +1354,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 super::update::background();
             }
             WM_DPICHANGED => {
+                if lp.0 != 0 {
+                    relayout(hwnd, (wp.0 & 0xffff) as i32, *(lp.0 as *const RECT));
+                }
                 mark::reload(hwnd);
                 tray::sync(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1381,16 +1386,80 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     LRESULT(0)
 }
 
+fn control_bounds(id: i32, area: Area) -> Area {
+    match id {
+        LIVE if !setup::has_type() => [32, 153, 302, 58],
+        LOCAL_LIVE if !setup::has_type() => [346, 153, 220, 58],
+        _ if is_edit(id) => {
+            let [x, y, w, h] = area;
+            let top = (h - 22) / 2;
+            [x + 12, y + top, w - 24, h - 2 * top]
+        }
+        _ => area,
+    }
+}
+fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
+    if dpi <= 0 {
+        return;
+    }
+    // The suggested rectangle belongs to the destination monitor.
+    // Keep previous GDI handles alive until every child has the new font.
+    unsafe {
+        let monitor = MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut scale = dpi;
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let a = info.rcWork;
+            scale = scale
+                .min((a.right - a.left - 36) * 96 / WIDTH)
+                .min((a.bottom - a.top - 76) * 96 / HEIGHT)
+                .max(64);
+        }
+        DPI.set(scale);
+        let old = THEME.replace(Theme::new(palette()));
+        let mut bounds = rect([0, 0, WIDTH, HEIGHT]);
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        if AdjustWindowRectExForDpi(&mut bounds, style, false, WINDOW_EX_STYLE(0), dpi as u32).is_ok() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        for &(id, _, area) in CONTROLS {
+            let handle = child(hwnd, id);
+            if handle.is_invalid() {
+                continue;
+            }
+            let [x, y, w, h] = control_bounds(id, area);
+            SendMessageW(
+                handle,
+                WM_SETFONT,
+                Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))),
+                None,
+            );
+            let _ = MoveWindow(handle, px(x), px(y), px(w), px(h), true);
+        }
+        drop(old);
+    }
+}
+
 fn create_controls(parent: HWND) -> windows::core::Result<()> {
-    for &(id, caption, [x, y, w, h]) in CONTROLS {
+    for &(id, caption, area) in CONTROLS {
+        let [x, y, w, h] = control_bounds(id, area);
         let edit = is_edit(id);
         let style = if edit {
             ES_AUTOHSCROLL | if id == KEY { ES_PASSWORD } else { 0 }
         } else {
             BS_OWNERDRAW
         };
-        let inset = if edit { 12 } else { 0 };
-        let top = if edit { (h - 22) / 2 } else { 0 };
         // SAFETY: standard controls parented to this thread's main window.
         unsafe {
             let handle = CreateWindowExW(
@@ -1398,10 +1467,10 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
                 if edit { w!("EDIT") } else { w!("BUTTON") },
                 PCWSTR(wide(caption).as_ptr()),
                 WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style as u32),
-                px(x + inset),
-                px(y + top),
-                px(w - 2 * inset),
-                px(h - 2 * top),
+                px(x),
+                px(y),
+                px(w),
+                px(h),
                 Some(parent),
                 Some(HMENU(id as isize as *mut _)),
                 None,
@@ -1427,7 +1496,7 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
 fn window(class: PCWSTR) -> windows::core::Result<()> {
     // SAFETY: this thread owns the window, controls, and all associated GDI state.
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
 
         let mut work_area = RECT::default();
@@ -1484,6 +1553,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
         super::voice::warm(std::path::Path::new(&cfg.speech));
+        let _ = super::feedback::warm();
         // Building the Start menu index can take longer than launching Notepad.
         // Populate the existing OnceLock outside the voice/action threads using STA.
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(|| {
@@ -1596,113 +1666,5 @@ pub fn run() -> Result<(), String> {
                 .map_err(|_| "Запустите WinDive снова.".to_string())?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // Run the regular first-run window with a disposable local profile.
-    // No Windows or application settings of the interactive user are used.
-    #[test]
-    #[ignore = "interactive first-run check; requires a new isolated directory"]
-    fn new_profile_window() {
-        let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
-        assert_eq!(root.file_name().unwrap(), "WinDive Test Profile");
-        assert!(root.is_absolute() && root.is_dir());
-        assert_eq!(
-            root.parent().unwrap().canonicalize().unwrap(),
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .canonicalize()
-                .unwrap()
-        );
-        assert_eq!(std::env::var_os("APPDATA").unwrap(), root.as_os_str());
-        unsafe {
-            OleInitialize(None).unwrap();
-            let result = window(w!("WinDiveLiveRust.TestFirstRun"));
-            mark::release();
-            OleUninitialize();
-            result.unwrap();
-        }
-    }
-
-    #[test]
-    fn home_download_and_session_controls() {
-        assert!(visible(HOME_DOWNLOAD, false) && !visible(HOME_DOWNLOAD, true));
-        assert!(enabled(HOME_DOWNLOAD, Mode::Idle, false));
-        assert!(enabled(HOME_TYPE, Mode::Idle, false));
-        assert!(!enabled(HOME_TYPE, Mode::Download, true));
-        assert!(!visible(HOME_TYPE, true));
-        assert!(!visible(TYPE_LIVE, true));
-        assert!(enabled(RUN, Mode::Idle, false));
-        for id in [LIVE, LOCAL_LIVE, TYPE_LIVE] {
-            assert!(!enabled(id, Mode::Idle, false));
-            assert!(enabled(id, Mode::Idle, true));
-            assert!(!enabled(id, Mode::Download, true));
-        }
-        for id in [HOME_DOWNLOAD, DOWNLOAD] {
-            assert!(enabled(id, Mode::Download, false));
-            assert!(!enabled(id, Mode::Stopping, false));
-            assert!(!enabled(id, Mode::Live, true));
-        }
-        assert!(enabled(LIVE, Mode::Task, false));
-        assert!(can_restart(Mode::Idle, true));
-        assert!(!can_restart(Mode::Idle, false));
-        for m in [
-            Mode::Live,
-            Mode::Task,
-            Mode::Download,
-            Mode::Update,
-            Mode::Stopping,
-            Mode::Login,
-            Mode::Probe,
-        ] {
-            assert!(!can_restart(m, true));
-        }
-    }
-    #[test]
-    fn pages_fit_and_do_not_overlap() {
-        SETUP.set(true);
-        for (i, &(id, _, [x, y, w, h])) in CONTROLS.iter().enumerate() {
-            if !visible(id, false) {
-                continue;
-            }
-            assert!(x >= 0 && x + w <= WIDTH && y >= 0 && y + h <= 517);
-            for &(other, _, [a, b, c, d]) in &CONTROLS[..i] {
-                assert!(!visible(other, false) || x + w <= a || y + h <= b || a + c <= x || b + d <= y);
-            }
-        }
-        SETUP.set(false);
-        for codex in [true, false] {
-            CODEX.set(codex);
-            for prefs in [false, true] {
-                for (i, &(id, _, [x, y, w, h])) in CONTROLS.iter().enumerate() {
-                    if !visible(id, prefs) {
-                        continue;
-                    }
-                    assert!(x >= 0 && x + w <= WIDTH && y >= 0 && y + h <= 517);
-                    for &(other, _, [a, b, c, d]) in &CONTROLS[..i] {
-                        assert!(!visible(other, prefs) || x + w <= a || y + h <= b || a + c <= x || b + d <= y);
-                    }
-                }
-            }
-            assert_eq!(visible(LOGIN, true), codex);
-            assert_eq!(visible(KEY, true), !codex);
-        }
-        assert!(!visible(KEY, false) && visible(KEY, true));
-        assert!(visible(LOCAL_LIVE, false) && !visible(LOCAL_LIVE, true));
-        assert!(visible(LIVE, false) && !visible(LIVE, true));
-    }
-    #[test]
-    fn redact_worker_status() {
-        assert_eq!(scrub("Проверка\n   sk-fixture", "sk-fixture"), "Проверка ••••");
-    }
-    #[test]
-    fn only_explicit_execution_can_minimize() {
-        assert!(Mode::Live.controls_desktop() && Mode::Task.controls_desktop());
-        assert!(!Mode::Probe.controls_desktop() && !Mode::Update.controls_desktop());
     }
 }

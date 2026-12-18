@@ -1,0 +1,532 @@
+//! Opt-in speech via GigaEdge TTS. The ONNX session never leaves its worker.
+//! Only short status messages are accepted. Never interpret phrases as XML.
+use super::giga::edge;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Media::Audio::*,
+    System::Com::{CLSCTX_ALL, CoCreateInstance},
+};
+const TAIL: Duration = Duration::from_millis(180);
+const MAX_PLAYBACK: Duration = Duration::from_secs(14);
+static SPEAKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+static PLAYED: Mutex<VecDeque<Interval>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy)]
+struct Interval {
+    contains_wake: bool,
+    start: Instant,
+    end: Option<Instant>,
+}
+
+impl Interval {
+    fn includes(self, when: Instant, tail: Duration) -> bool {
+        // A stalled audio device must not keep Live deaf forever.
+        when >= self.start
+            && self.end.map_or_else(
+                || when.duration_since(self.start) <= MAX_PLAYBACK + tail,
+                |end| when.saturating_duration_since(end) <= tail,
+            )
+    }
+}
+
+/// A spoken status without the wake name cannot be the source of an
+/// addressed command. Still suppress overlapping dictation and any reply
+/// that quotes a wake name. Only store this bit, never the spoken text.
+pub fn reject_echo(end: Instant, addressed: bool) -> bool {
+    PLAYED.lock().map_or(true, |history| {
+        history
+            .iter()
+            .any(|item| item.includes(end, TAIL) && (!addressed || item.contains_wake))
+    })
+}
+
+fn begin(message: &str) {
+    let contains_wake = message
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| super::addressed::name_only(word) || word.to_lowercase() == "вин");
+    if let Ok(mut history) = PLAYED.lock() {
+        if history.len() == 16 {
+            history.pop_front();
+        }
+        history.push_back(Interval {
+            contains_wake,
+            start: Instant::now(),
+            end: None,
+        });
+    }
+}
+
+fn end() {
+    if let Ok(mut history) = PLAYED.lock()
+        && let Some(last) = history.back_mut()
+        && last.end.is_none()
+    {
+        last.end = Some(Instant::now());
+    }
+}
+
+struct Request {
+    issued: Instant,
+    ticket: u64,
+    message: String,
+    reply: mpsc::Sender<Result<(), String>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Playback {
+    ticket: u64,
+    requested: Instant,
+    started: Option<Instant>,
+    ended: Option<Instant>,
+    error: Option<&'static str>,
+}
+impl Playback {
+    fn result(self, ticket: u64, reference: Instant) -> Option<Result<(Duration, Duration), String>> {
+        if self.ticket != ticket {
+            return Some(Err(STOPPED.into()));
+        }
+        if self.requested < reference {
+            return None;
+        }
+        if let Some(msg) = self.error {
+            return Some(Err(msg.into()));
+        }
+        let (start, end) = (self.started?, self.ended?);
+        if start < self.requested || end < start {
+            return Some(Err("Недостоверное время GigaEdge".into()));
+        }
+        Some(Ok((start.duration_since(reference), end.duration_since(reference))))
+    }
+}
+static LAST: Mutex<Option<Playback>> = Mutex::new(None);
+thread_local! {
+    static REQUESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+const STOPPED: &str = "Озвучка прервана";
+const FAILED: &str = "Windows не подтвердила воспроизведение речи";
+
+// say() already waited for the mixer. Do not hold the Live loop until the
+// whole sentence drains: another command may already be arriving.
+pub fn started_since(start: Instant) -> Option<Result<Duration, &'static str>> {
+    let p = (*LAST.lock().ok()?)?;
+    if p.requested < start || REQUESTED.get() != Some(p.ticket) {
+        return None;
+    }
+    Some(p.started.and_then(|at| at.checked_duration_since(start)).ok_or(FAILED))
+}
+
+/// Diagnostic path only. The live executor waits for the matching stream to
+/// consume PCM data, never for playback completion.
+pub fn playback_after(end: Instant, timeout: Duration) -> Result<(Duration, Duration), String> {
+    let ticket = REQUESTED.get().ok_or(FAILED)?;
+    let since = Instant::now();
+    loop {
+        if let Some(result) = LAST.lock().map_err(|_| FAILED)?.and_then(|v| v.result(ticket, end)) {
+            return result;
+        }
+        if since.elapsed() >= timeout {
+            return Err(FAILED.into());
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn mark(ticket: u64, f: impl FnOnce(&mut Playback)) {
+    if let Ok(mut slot) = LAST.lock()
+        && GENERATION.load(Ordering::Acquire) == ticket
+        && let Some(report) = slot.as_mut()
+    {
+        f(report);
+    }
+}
+
+// A separate WASAPI shared stream is created per reply. No change to
+// endpoint defaults, microphone ownership, or other applications' sessions.
+struct Audio {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    capacity: u32,
+    sent: u32,
+    started: bool,
+    confirmed: bool,
+}
+impl Drop for Audio {
+    fn drop(&mut self) {
+        // SAFETY: stream and COM apartment stay on this thread.
+        if self.started {
+            unsafe {
+                let _ = self.client.Stop();
+            }
+        }
+    }
+}
+fn valid(req: &Request) -> Result<(), &'static str> {
+    if GENERATION.load(Ordering::Acquire) != req.ticket || super::dictation::watching() {
+        return Err(STOPPED);
+    }
+    if req.issued.elapsed() >= MAX_PLAYBACK {
+        return Err(FAILED);
+    }
+    Ok(())
+}
+impl Audio {
+    fn open() -> windows::core::Result<Self> {
+        // SAFETY: called in the worker's COM apartment. The PCM format describes
+        // the mono i16 samples produced by Edge::stream exactly.
+        unsafe {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: edge::RATE,
+                nAvgBytesPerSec: edge::RATE * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                // Queue the complete activation phrase before starting. A
+                // smaller device buffer still works via partial writes.
+                22_000_000,
+                0,
+                &format,
+                None,
+            )?;
+            let render = client.GetService()?;
+            let capacity = client.GetBufferSize()?;
+            Ok(Self {
+                client,
+                render,
+                capacity,
+                sent: 0,
+                started: false,
+                confirmed: false,
+            })
+        }
+    }
+    fn pending(&mut self, req: &Request) -> Result<u32, &'static str> {
+        valid(req)?;
+        // SAFETY: client belongs to the current worker and was initialized.
+        let pending = unsafe { self.client.GetCurrentPadding() }.map_err(|_| FAILED)?;
+        if !self.confirmed && self.started && self.sent > pending {
+            self.confirmed = true;
+            mark(req.ticket, |v| v.started = Some(Instant::now()));
+            req.reply.send(Ok(())).map_err(|_| STOPPED)?;
+        }
+        Ok(pending)
+    }
+    fn write(&mut self, mut data: &[i16], req: &Request) -> Result<(), &'static str> {
+        while !data.is_empty() {
+            let n = (self.capacity.saturating_sub(self.pending(req)?) as usize).min(data.len());
+            if n == 0 {
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            // SAFETY: GetBuffer grants n mono i16 frames, released once on this thread.
+            unsafe {
+                let dest = self.render.GetBuffer(n as u32).map_err(|_| FAILED)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dest, n * 2);
+                self.render.ReleaseBuffer(n as u32, 0).map_err(|_| FAILED)?;
+                self.sent += n as u32;
+                if !self.started {
+                    valid(req)?;
+                    if req.issued.elapsed() > Duration::from_millis(390) {
+                        return Err(STOPPED);
+                    }
+                    self.client.Start().map_err(|_| FAILED)?;
+                    begin(&req.message);
+                    self.started = true;
+                }
+            }
+            data = &data[n..];
+        }
+        while !self.confirmed && self.pending(req)? > 0 {
+            thread::sleep(Duration::from_millis(3))
+        }
+        Ok(())
+    }
+}
+pub(super) struct Voice {
+    engine: edge::Edge,
+    cache: VecDeque<(String, Vec<i16>)>,
+    pinned: usize,
+}
+// Keep frequent acknowledgements ready even after a run of distinct dynamic replies.
+const PINNED: [&str; 4] = [
+    edge::ENABLE,
+    "Ввод подтверждён",
+    "Подсказки скрыты",
+    "Фокус подтверждён",
+];
+pub fn screen_reply(number: usize) -> String {
+    match number {
+        0 => "Автовыбор экрана".into(),
+        n => format!("Экран {n}"),
+    }
+}
+
+impl Voice {
+    pub(super) fn new() -> Result<Self, String> {
+        let engine = edge::Edge::new()?;
+        let mut cache = VecDeque::new();
+        for phrase in PINNED {
+            cache.push_back((phrase.to_owned(), engine.render(phrase)?));
+        }
+        // Synthesize connected display names before listening. Do not run the
+        // neural model on the command path for a known display.
+        let displays = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+            GetSystemMetrics(SM_CMONITORS).clamp(1, 8) as usize
+        };
+        for number in 0..=displays {
+            let text = screen_reply(number);
+            cache.push_back((text.clone(), engine.render(&text)?));
+        }
+        Ok(Self {
+            engine,
+            pinned: cache.len(),
+            cache,
+        })
+    }
+    pub(super) fn synthesize(
+        &mut self,
+        message: &str,
+        mut emit: impl FnMut(&[i16]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if let Some((_, pcm)) = self.cache.iter().find(|(k, _)| k == message) {
+            emit(pcm)?;
+        } else {
+            let mut pcm = vec![];
+            self.engine
+                .stream(message, |chunk| {
+                    emit(chunk).map_err(str::to_owned)?;
+                    pcm.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .map_err(|_| FAILED)?;
+            // Bound memory and evict only dynamic messages.
+            if self.cache.len() >= self.pinned + 6 {
+                self.cache.remove(self.pinned);
+            }
+            self.cache.push_back((message.to_owned(), pcm));
+        }
+        Ok(())
+    }
+    fn play(&mut self, req: &Request, previous: &mut Option<Held>) -> Result<Audio, &'static str> {
+        valid(req)?;
+        let mut output = Audio::open().map_err(|_| FAILED)?;
+        self.synthesize(&req.message, |chunk| {
+            output.write(chunk, req)?;
+            // The new stream is now running on the current default device.
+            previous.take();
+            Ok(())
+        })?;
+        // Padding reaches zero when the mixer *reads* our final frame, before
+        // the endpoint has played it. Drain a short silent tail before Stop.
+        output.write(&[0; (edge::RATE / 12) as usize], req)?;
+        while output.pending(req)? > 0 {
+            thread::sleep(Duration::from_millis(5))
+        }
+        if !output.confirmed {
+            return Err(FAILED);
+        }
+        Ok(output)
+    }
+}
+
+// Some local devices take over 300 ms to start from sleep. Keep the drained
+// shared stream alive briefly between replies. No more samples are submitted.
+// Never keep a redirected session active, and never open another microphone.
+struct Held {
+    _stream: Audio,
+    ticket: u64,
+    since: Instant,
+}
+fn retain(age: Duration, same: bool, recording: bool) -> bool {
+    same && !recording && age < Duration::from_secs(10)
+}
+enum Job {
+    Warm(mpsc::Sender<Result<Vec<i16>, String>>),
+    Say(Request),
+}
+fn worker(rx: mpsc::Receiver<Job>) {
+    let Ok(_com) = super::Apartment::new() else { return };
+    let mut voice = None;
+    let mut held: Option<Held> = None;
+    loop {
+        let job = if let Some(last) = &held {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !retain(
+                        last.since.elapsed(),
+                        GENERATION.load(Ordering::Acquire) == last.ticket,
+                        super::dictation::watching(),
+                    ) {
+                        held = None;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let Ok(job) = rx.recv() else { break };
+            job
+        };
+        if let Job::Say(req) = &job
+            && valid(req).is_err()
+        {
+            let _ = req.reply.send(Err(STOPPED.into()));
+            continue;
+        }
+        if voice.is_none() {
+            match Voice::new() {
+                Ok(v) => voice = Some(v),
+                Err(e) => {
+                    match job {
+                        Job::Say(r) => {
+                            mark(r.ticket, |v| v.error = Some(FAILED));
+                            let _ = r.reply.send(Err(e));
+                        }
+                        Job::Warm(tx) => {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(v) = voice.as_mut() else { continue };
+        match job {
+            Job::Warm(tx) => {
+                let _ = tx.send(Ok(v.cache[0].1.clone()));
+            }
+            Job::Say(req) => {
+                if valid(&req).is_err() {
+                    let _ = req.reply.send(Err(STOPPED.into()));
+                    continue;
+                }
+                match v.play(&req, &mut held) {
+                    Ok(stream) => {
+                        mark(req.ticket, |v| v.ended = Some(Instant::now()));
+                        if !super::voice::session_rdp() {
+                            held = Some(Held {
+                                _stream: stream,
+                                ticket: req.ticket,
+                                since: Instant::now(),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        held = None;
+                        mark(req.ticket, |v| v.error = Some(e));
+                        let _ = req.reply.send(Err(e.into()));
+                    }
+                }
+                end();
+            }
+        }
+    }
+}
+fn submit(mut job: Job) -> Result<(), String> {
+    let mut speaker = SPEAKER.lock().map_err(|_| FAILED)?;
+    if let Some(tx) = speaker.as_ref() {
+        match tx.send(job) {
+            Ok(()) => return Ok(()),
+            Err(e) => job = e.0,
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("WinDive GigaEdge".into())
+        .spawn(move || worker(rx))
+        .map_err(|e| e.to_string())?;
+    tx.send(job).map_err(|_| FAILED)?;
+    *speaker = Some(tx);
+    Ok(())
+}
+pub fn prepare(stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    let rx = warm()?;
+    let start = Instant::now();
+    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(45) {
+        match rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(result) => return result.map(|_| ()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        }
+    }
+    Err("GigaEdge не готов".into())
+}
+pub fn warm() -> Result<mpsc::Receiver<Result<Vec<i16>, String>>, String> {
+    let (tx, rx) = mpsc::channel();
+    submit(Job::Warm(tx))?;
+    Ok(rx)
+}
+
+fn plain(s: &str) -> String {
+    s.trim().chars().filter(|c| !c.is_control()).take(180).collect()
+}
+
+pub fn say(message: &str) -> Result<(), String> {
+    REQUESTED.set(None);
+    let text = plain(message);
+    if text.is_empty() {
+        return Err("Нет сообщения для озвучки.".into());
+    }
+    let (reply, result) = mpsc::channel();
+    let mut slot = LAST.lock().map_err(|_| FAILED)?;
+    let ticket = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    *slot = Some(Playback {
+        ticket,
+        requested: Instant::now(),
+        started: None,
+        ended: None,
+        error: None,
+    });
+    REQUESTED.set(Some(ticket));
+    drop(slot);
+    let req = Request {
+        ticket,
+        message: text,
+        issued: Instant::now(),
+        reply,
+    };
+    if let Err(e) = submit(Job::Say(req)) {
+        mark(ticket, |v| v.error = Some(FAILED));
+        return Err(e);
+    }
+    match result.recv_timeout(Duration::from_millis(460)) {
+        Ok(Ok(())) if GENERATION.load(Ordering::Acquire) != ticket => Err(STOPPED.into()),
+        Ok(status) => status,
+        Err(_) => {
+            mark(ticket, |v| v.error = Some(FAILED));
+            let _ = GENERATION.compare_exchange(ticket, ticket.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
+            Err(FAILED.into())
+        }
+    }
+}
+
+pub fn quiet() {
+    if let Ok(mut last) = LAST.lock() {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        if let Some(v) = last.as_mut()
+            && v.ended.is_none()
+        {
+            v.error = Some(STOPPED)
+        }
+    }
+}
