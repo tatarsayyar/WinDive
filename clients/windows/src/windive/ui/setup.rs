@@ -93,7 +93,7 @@ pub(super) fn buttons(hwnd: HWND) {
             "Скачать · 201 МБ"
         },
     );
-    for id in [LIVE, CLOUD_LIVE, TYPE_LIVE] {
+    for id in [LIVE, DICTATE, CLOUD_LIVE, TYPE_LIVE] {
         unsafe {
             let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready()));
         }
@@ -128,7 +128,7 @@ pub(super) fn home(hwnd: HWND) {
     } else if !tray::available() {
         "Значок пока недоступен. Окно останется на панели задач."
     } else {
-        "× и «Свернуть» скрывают окно в трее. Ищите W у часов или под стрелкой. Полный выход — Ctrl + Q."
+        "Значок W рядом с часами открывает WinDive. Чтобы выйти из программы, нажмите Ctrl + Q."
     };
     status(hwnd, state, false);
 }
@@ -173,9 +173,9 @@ pub(super) fn open(hwnd: HWND) {
     status(
         hwnd,
         if speech_ready() {
-            "Пакет речи выбран. Для Live перейдите к командам."
+            "Распознавание готово. Перейдите к голосовым командам."
         } else if installed() {
-            "Текстовые команды работают без микрофона. Для Live нужен пакет речи."
+            "Текстовые команды работают без микрофона. Для голосовых команд скачайте GigaAM."
         } else {
             "Установка не обязательна. WinDive можно запустить прямо из файла."
         },
@@ -199,7 +199,7 @@ fn tray_caption(enabled: bool) -> &'static str {
     if enabled {
         "Открыть настройки панели задач"
     } else {
-        "Включить трей"
+        "Показывать значок у часов"
     }
 }
 pub(super) fn taskbar(hwnd: HWND) {
@@ -212,7 +212,7 @@ pub(super) fn taskbar(hwnd: HWND) {
         if visible {
             status(
                 hwnd,
-                "Трей включён до выхода. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.",
+                "Значок появится рядом с часами. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.",
                 false,
             );
         } else {
@@ -243,6 +243,43 @@ pub(super) fn taskbar(hwnd: HWND) {
             "В параметрах панели задач включите WinDive в списке значков области уведомлений.",
             false,
         );
+    }
+}
+pub(super) fn model_folder(hwnd: HWND, id: i32) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return status(hwnd, "Windows не нашла папку профиля.", true);
+    };
+    let base = base.join(r"WinDive\Models");
+    let path = if id == VOICE_FOLDER {
+        base.join("gigaedge-tts")
+    } else {
+        let selected = PathBuf::from(text(child(hwnd, SPEECH)));
+        if is_pack(&selected) {
+            selected
+        } else {
+            base.join("gigaam-v4")
+        }
+    };
+    let opened = (path.is_dir() || path.starts_with(&base) && std::fs::create_dir_all(&path).is_ok())
+        && unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(
+                Some(hwnd),
+                w!("open"),
+                PCWSTR(wide(&path.to_string_lossy()).as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+            .0 as isize
+                > 32
+        };
+    if opened {
+        status(hwnd, &path.to_string_lossy(), false);
+    } else {
+        status(hwnd, "Не удалось открыть папку модели.", true);
     }
 }
 pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32)) {
@@ -285,7 +322,7 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     line(
         [32, 401, 534, 26],
         if !tray::enabled() {
-            "Без установки трей можно включить до выхода из WinDive."
+            "Можно показывать значок у часов до выхода из WinDive."
         } else if !tray::available() && installed() {
             "× сворачивает окно на панель задач. Для выхода нажмите Ctrl + Q."
         } else if !tray::available() {

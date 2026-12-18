@@ -22,7 +22,11 @@ pub fn show(hwnd: HWND, models: Vec<String>) {
     render_page(hwnd, true);
     status(
         hwnd,
-        "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель.",
+        if PROVIDER.get() == Provider::OpenCode {
+            "Модели из OpenCode. Выберите вариант с поддержкой изображений и нажмите «Проверить модель»."
+        } else {
+            "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель."
+        },
         false,
     );
 }
@@ -108,15 +112,20 @@ pub fn action(hwnd: HWND, id: i32) {
             };
             PAGE.take();
             set(child(hwnd, SEARCH), "");
+            let target = if PROVIDER.get() == Provider::OpenCode {
+                OC_MODEL
+            } else {
+                MODEL
+            };
             if let Some(model) = value {
-                set(child(hwnd, MODEL), &model);
+                set(child(hwnd, target), &model);
                 status(hwnd, "Модель выбрана. Проверьте её и нажмите «Сохранить».", false);
             } else {
                 status(hwnd, "Выбор модели не изменён.", false);
             }
             render_page(hwnd, true);
             unsafe {
-                let _ = SetFocus(Some(child(hwnd, MODEL)));
+                let _ = SetFocus(Some(child(hwnd, target)));
             }
         }
         _ => {}

@@ -12,15 +12,24 @@ use windows::{
     core::PCWSTR,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Api,
+    Codex,
+    OpenCode,
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub endpoint: String,
     pub model: String,
     pub key: String,
     pub speech: String,
-    pub codex: bool,
+    pub provider: Provider,
+    pub opencode_model: String,
     pub light: bool,
 }
+const ROUTER_API: &str = "https://routerapi.ru/api/v1";
 pub const ROUTER: &str = "https://routerai.ru/api/v1";
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub fn digest(data: &[u8]) -> Result<[u8; 32], String> {
@@ -87,8 +96,8 @@ fn speech() -> PathBuf {
     let near = env::current_exe().unwrap_or_default().with_file_name("speech");
     if let Ok(appdata) = local() {
         for folder in [
-            near.with_file_name("gigaam-v4"),
             appdata.join(r"WinDive\Models\gigaam-v4"),
+            near.with_file_name("gigaam-v4"),
             appdata.join(r"Freefall\Models\gigaam-v4"),
         ] {
             if folder.join("network/streaming.json").is_file() && folder.join("manifest.json").is_file() {
@@ -108,13 +117,20 @@ fn decode(data: &[u8]) -> Result<Settings, String> {
         key: field("key"),
         model: field("model"),
         speech: field("speech"),
-        codex: obj["codex"].as_bool().unwrap_or(false),
+        provider: if obj["opencode"] == true {
+            Provider::OpenCode
+        } else if obj["codex"] == true {
+            Provider::Codex
+        } else {
+            Provider::Api
+        },
+        opencode_model: field("opencode_model"),
         light: obj["light"].as_bool().unwrap_or(true),
     })
 }
 fn encode(s: &Settings) -> Result<Vec<u8>, String> {
     dpapi(
-        json!({"endpoint":s.endpoint,"key":s.key,"model":s.model,"speech":s.speech,"codex":s.codex,"light":s.light})
+        json!({"endpoint":s.endpoint,"key":s.key,"model":s.model,"speech":s.speech,"codex":s.provider == Provider::Codex, "opencode":s.provider == Provider::OpenCode,"opencode_model":s.opencode_model,"light":s.light})
             .to_string()
             .as_bytes(),
         true,
@@ -123,7 +139,8 @@ fn encode(s: &Settings) -> Result<Vec<u8>, String> {
 const OPENAI: &str = "https://api.openai.com/v1";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 const PRESETS: &[(&str, &str, &str)] = &[
-    ("RouterAI", ROUTER, DEFAULT_MODEL),
+    ("RouterAPI · routerapi.ru", ROUTER_API, ""),
+    ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
     ("OpenAI", OPENAI, "gpt-6.3-astra"),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
     (
@@ -141,7 +158,8 @@ fn empty(endpoint: &str) -> Settings {
         key: String::new(),
         model: PRESETS.iter().find(|p| p.1 == endpoint).map_or("", |p| p.2).into(),
         speech: speech().display().to_string(),
-        codex: false,
+        provider: Provider::Api,
+        opencode_model: String::new(),
         light: true,
     }
 }
@@ -169,7 +187,7 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
     let Ok(path) = api_path(root, endpoint) else { return out };
     if path.exists() {
         // A damaged or swapped file must not reactivate a legacy credential.
-        if let Some(saved) = read(&path).filter(|s| s.endpoint == endpoint && !s.codex) {
+        if let Some(saved) = read(&path).filter(|s| s.endpoint == endpoint && s.provider == Provider::Api) {
             out.key = saved.key;
             out.model = saved.model;
         }
@@ -214,15 +232,21 @@ fn load_at(root: &Path) -> Settings {
             // Never reconnect to a different provider if preferences are unreadable.
             return empty(ROUTER);
         }
-        return read_api(root, ROUTER);
+        let previous = read_api(root, ROUTER);
+        return if previous.key.is_empty() {
+            read_api(root, ROUTER_API)
+        } else {
+            previous
+        };
     };
     let mut s = read_api(root, &state.endpoint);
-    s.speech = if Path::new(&state.speech).ends_with(r"asr\model") {
+    s.speech = if state.speech.is_empty() || Path::new(&state.speech).ends_with(r"asr\model") {
         speech().display().to_string()
     } else {
         state.speech
     };
-    s.codex = state.codex;
+    s.provider = state.provider;
+    s.opencode_model = state.opencode_model;
     s.light = state.light;
     s
 }
@@ -234,6 +258,7 @@ pub fn for_endpoint(endpoint: &str) -> Settings {
     let mut s = read_api(&root, endpoint);
     if let Some(a) = active(&root) {
         s.speech = a.speech;
+        s.opencode_model = a.opencode_model;
         s.light = a.light;
     }
     s
@@ -282,8 +307,22 @@ fn list_at(root: Option<&Path>) -> Vec<(String, String)> {
 pub fn providers() -> Vec<(String, String)> {
     list_at(local().ok().as_deref())
 }
+pub fn valid_opencode_model(id: &str) -> bool {
+    id.len() <= 160
+        && !id.contains("..")
+        && id
+            .split_once('/')
+            .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty() && !provider.starts_with('-'))
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/:".contains(&c))
+}
 pub fn validate(s: &Settings) -> Result<(), String> {
-    if s.codex {
+    if s.provider == Provider::Codex {
+        return Ok(());
+    }
+    if s.provider == Provider::OpenCode {
+        if !valid_opencode_model(&s.opencode_model) {
+            return Err("Введите название из OpenCode в формате провайдер/модель.".into());
+        }
         return Ok(());
     }
     super::brain::validate_endpoint(&s.endpoint)?;
@@ -330,11 +369,12 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     validate(s)?;
     // The encrypted selector carries only global preferences. Switching to
     // ChatGPT must never persist the contents of inactive API edit controls.
-    let endpoint = if s.codex {
+    let endpoint = if s.provider != Provider::Api {
         active(root).map_or_else(|| ROUTER.to_owned(), |s| s.endpoint)
     } else {
         let mut api = s.clone();
         api.speech.clear();
+        api.opencode_model.clear();
         write_profile(&api_path(root, &s.endpoint)?, &api)?;
         s.endpoint.clone()
     };
@@ -343,7 +383,8 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
         key: String::new(),
         model: String::new(),
         speech: s.speech.clone(),
-        codex: s.codex,
+        provider: s.provider,
+        opencode_model: s.opencode_model.clone(),
         light: s.light,
     };
     write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)

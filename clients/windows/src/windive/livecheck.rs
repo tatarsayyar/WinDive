@@ -146,7 +146,7 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
     let _health = super::HealthRun::begin();
     let mut cfg = super::load();
     cfg.key.clear();
-    cfg.codex = false;
+    cfg.provider = super::settings::Provider::Api;
     let pack = cfg.speech.clone();
     let from_type = super::giga::local_asr::installed().as_deref() == Some(Path::new(&pack));
     if parallel_type && !from_type {
@@ -441,7 +441,7 @@ fn replay(
         return Err("Нужны пять проверочных WAV в папке SpeechTest.".into());
     }
     cfg.key.clear();
-    cfg.codex = false;
+    cfg.provider = super::settings::Provider::Api;
     cfg.endpoint.clear();
     let (first, second) = if addressed {
         ("маяк", "ветер")

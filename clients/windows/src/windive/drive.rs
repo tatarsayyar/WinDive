@@ -1071,7 +1071,8 @@ impl Drive {
         self.remote = true;
         self.check(true)?;
         settings::validate(cfg)?;
-        if !cfg.codex && cfg.key.is_empty() && !cfg.endpoint.starts_with("http://") {
+        if cfg.provider == super::settings::Provider::Api && cfg.key.is_empty() && !cfg.endpoint.starts_with("http://")
+        {
             return Err("Для этой команды нужен ключ модели с изображениями".into());
         }
         // Own WinCapture locally for the duration of this cloud task so it is
@@ -1086,7 +1087,7 @@ impl Drive {
             let observed = scene.window;
             let (tx, rx) = mpsc::sync_channel(1);
             let mut c = cfg.clone();
-            if c.codex {
+            if c.provider != super::settings::Provider::Api {
                 c.key.clear();
             }
             // Cancellation of this command must also cancel its Codex/HTTP worker.

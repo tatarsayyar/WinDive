@@ -182,7 +182,7 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
 pub(super) fn phase(message: &str) -> &'static str {
     if message.starts_with("Пауза ·") {
         "Пауза"
-    } else if message.starts_with("Live · загружаю") || message.starts_with("Загружаю речь") || message == "Запускаю…"
+    } else if message == super::super::LOADING || message.starts_with("Загружаю речь") || message == "Запускаю…"
     {
         "Загрузка"
     } else if message.starts_with("Повторите") || message.contains("Повторите команду") {
@@ -190,7 +190,7 @@ pub(super) fn phase(message: &str) -> &'static str {
     } else if message.ends_with("· слушаю") {
         "Слушаю"
     } else {
-        "Live"
+        "Голосовое управление"
     }
 }
 
@@ -345,6 +345,7 @@ pub(super) fn ready(hwnd: HWND) {
     }
 }
 
+const DICTATE_ITEM: i32 = 6;
 const TYPE_ITEM: i32 = 7;
 const _: () = assert!(RESTART_ITEM > TYPE_ITEM as usize);
 
@@ -358,20 +359,21 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         match MODE.get() {
             Mode::Idle => {
-                let _ = AppendMenuW(menu, MF_STRING, 2, w!("Начать Live · на компьютере"));
-                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Live с ИИ"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("Управлять голосом"));
+                let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, w!("Диктовать текст"));
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Команды с ИИ"));
                 if setup::has_type() {
                     let _ = AppendMenuW(
                         menu,
                         MF_STRING,
                         TYPE_ITEM as usize,
-                        w!("Live с Type · обращение «Компьютер»"),
+                        w!("Команды во время диктовки в Type"),
                     );
                 }
                 append_restart(menu);
             }
             Mode::Live => {
-                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Остановить Live"));
+                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Остановить голосовой сеанс"));
             }
             Mode::Stopping => {
                 let _ = AppendMenuW(menu, MF_GRAYED, 0, w!("Останавливаю…"));
@@ -409,13 +411,13 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             notify(hwnd, shell::NIM_SETFOCUS);
         }
         1 => show(hwnd),
-        2 | 3 | TYPE_ITEM if MODE.get() == Mode::Idle => {
+        2 | 3 | DICTATE_ITEM | TYPE_ITEM if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
                 status(
                     hwnd,
-                    "Сохраните настройки или вернитесь к командам перед запуском Live.",
+                    "Сохраните настройки или вернитесь к командам перед включением микрофона.",
                     true,
                 );
                 return;
@@ -427,6 +429,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 hwnd,
                 match choice {
                     2 => LIVE,
+                    DICTATE_ITEM => DICTATE,
                     TYPE_ITEM => TYPE_LIVE,
                     _ => CLOUD_LIVE,
                 },

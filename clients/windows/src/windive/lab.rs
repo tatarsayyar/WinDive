@@ -41,8 +41,9 @@ pub fn probe(
     settings::validate(cfg)?;
     let now = Instant::now();
     emit("Отправляю тестовую картинку с четырьмя цифрами. Снимок экрана не нужен.".into());
-    let answer = if cfg.codex {
+    let answer = if cfg.provider != super::settings::Provider::Api {
         super::subscription::ask(
+            cfg,
             "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.",
             Some(&fixture()?),
             stop,
@@ -195,9 +196,16 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--live-check"), []) => super::livecheck::run(false)?,
         (Some("--live-check-type"), []) => super::livecheck::run(true)?,
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
+        (Some("--probe-opencode"), [model]) => {
+            let mut cfg = load();
+            cfg.provider = settings::Provider::OpenCode;
+            cfg.opencode_model = model.to_string_lossy().into_owned();
+            cfg.key.clear();
+            probe(&cfg, &false.into(), &mut |s| println!("{s}"))?;
+        }
         (Some("--probe-codex"), []) => {
             let mut cfg = load();
-            cfg.codex = true;
+            cfg.provider = super::settings::Provider::Codex;
             cfg.key.clear();
             probe(&cfg, &false.into(), &mut |s| println!("{s}"))?;
         }
@@ -590,7 +598,9 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
                 && String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab"))
                 || activate_form(child.id())
             {
-                std::thread::sleep(std::time::Duration::from_millis(450));
+                if !audit {
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                }
                 break child.id();
             }
             if begin.elapsed().as_secs() > 18 || child.try_wait().ok().flatten().is_some() {
@@ -692,7 +702,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         let result = super::live(
             engine,
             &cfg,
-            true,
+            super::Listening::WithType,
             &mut |msg| {
                 if !commands.is_empty() {
                     println!("status={msg}")
@@ -816,7 +826,7 @@ fn check_voice(owner: &OsString) -> Result<(), String> {
     let mut engine = drive::Drive::new(Arc::new(AtomicBool::new(false)))?;
     engine.local_only = true;
     engine.nav.start();
-    let run = super::live(engine, &cfg, true, &mut |_| {}, Some(trial));
+    let run = super::live(engine, &cfg, super::Listening::WithType, &mut |_| {}, Some(trial));
     super::feedback::quiet();
     run
 }

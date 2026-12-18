@@ -259,8 +259,8 @@ pub fn plan_steps(
         start += 1;
     }
     let prompt = json!({"task":task,"history":&history[start..]}).to_string();
-    let result = if cfg.codex {
-        super::subscription::ask(&format!("{RULES}\n{prompt}"), Some(jpeg), stop)?
+    let result = if cfg.provider != super::settings::Provider::Api {
+        super::subscription::ask(cfg, &format!("{RULES}\n{prompt}"), Some(jpeg), stop)?
     } else {
         query(&cfg.endpoint, &cfg.key, &cfg.model, RULES, &prompt, jpeg, stop)?
     };

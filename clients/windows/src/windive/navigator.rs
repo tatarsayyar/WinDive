@@ -248,7 +248,7 @@ impl Navigator {
     pub fn start(&mut self) {
         self.watcher.get_or_insert_with(Watcher::new);
     }
-    fn observer(&mut self) -> &Watcher {
+    pub(super) fn observer(&mut self) -> &Watcher {
         self.watcher.get_or_insert_with(Watcher::new)
     }
     pub fn cancel(&mut self) {
@@ -373,7 +373,7 @@ impl Navigator {
                 }
                 .into());
             }
-            Dictate(_) => return Err("Выберите «Live без облака» или «Live с Type» для непрерывной диктовки".into()),
+            Dictate(_) => return Err("Завершите сеанс и нажмите «Диктовать текст», чтобы печатать голосом.".into()),
             Hide => {
                 self.cancel();
                 return Ok("Подсказки скрыты".into());

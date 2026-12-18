@@ -1,4 +1,5 @@
-//! The official CLI owns the ChatGPT session. No access to auth.json or API keys.
+//! Credentials stay in each CLI. Only the prompt and optional frame cross the pipe.
+use super::settings::{Provider, Settings};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -69,7 +70,10 @@ impl Scratch {
         Ok(Self(root))
     }
     fn cli(&self) -> Result<Command, String> {
-        let mut cmd = Command::new(binary()?);
+        Ok(self.command(binary()?))
+    }
+    fn command(&self, path: PathBuf) -> Command {
+        let mut cmd = Command::new(path);
         cmd.current_dir(&self.0)
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .stdin(Stdio::null())
@@ -82,7 +86,7 @@ impl Scratch {
                 cmd.env_remove(name);
             }
         }
-        Ok(cmd)
+        cmd
     }
 }
 impl Drop for Scratch {
@@ -102,7 +106,7 @@ fn wait(child: &mut Child, stop: &AtomicBool, seconds: u64) -> Result<bool, Stri
             return Err(if cancelled {
                 CANCEL
             } else {
-                "Превышено время ожидания Codex."
+                "Сервис не успел ответить. Проверьте сеть и подключение."
             }
             .into());
         }
@@ -204,11 +208,106 @@ fn answer(output: impl Read) -> Result<String, String> {
         .ok_or(ERROR.into())
 }
 
-pub fn ask(prompt: &str, jpeg: Option<&[u8]>, stop: &AtomicBool) -> Result<String, String> {
+const OC_MISSING: &str = "Установите OpenCode CLI для Windows и подключите в нём провайдера.";
+const OC_ERROR: &str = "OpenCode не дал ответа. Проверьте подключение и выберите модель, которая видит картинки.";
+
+fn opencode() -> Result<PathBuf, String> {
+    let mut paths = Vec::new();
+    if let Some(root) = env::var_os("APPDATA") {
+        let npm = PathBuf::from(root).join(r"npm\node_modules");
+        for dir in [npm.join(r"opencode-ai\node_modules"), npm] {
+            paths.push(dir.join(r"opencode-windows-x64\bin\opencode.exe"));
+            paths.push(dir.join(r"opencode-windows-x64-baseline\bin\opencode.exe"));
+        }
+    }
+    if let Some(root) = env::var_os("USERPROFILE") {
+        paths.push(PathBuf::from(root).join(r".opencode\bin\opencode.exe"));
+    }
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()).map(|p| p.join("opencode.exe")));
+    paths
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_file())
+        .ok_or(OC_MISSING.into())
+}
+
+fn open_command(dir: &Scratch) -> Result<Command, String> {
+    let mut cmd = dir.command(opencode()?);
+    cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+    Ok(cmd)
+}
+
+pub fn opencode_models(stop: &AtomicBool) -> Result<Vec<String>, String> {
+    let dir = Scratch::create()?;
+    let mut child = open_command(&dir)?
+        .args(["models", "--pure"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| OC_MISSING)?;
+    let stream = child.stdout.take().ok_or(OC_ERROR)?;
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            BufReader::new(stream.take(2_097_152))
+                .lines()
+                .map_while(Result::ok)
+                .filter(|s| super::settings::valid_opencode_model(s))
+                .collect::<Vec<_>>()
+        });
+        if !wait(&mut child, stop, 20)? {
+            return Err(OC_ERROR.into());
+        }
+        let models = reader.join().map_err(|_| OC_ERROR)?;
+        if models.is_empty() {
+            return Err("Подключите провайдера в OpenCode и повторите поиск.".into());
+        }
+        Ok(models)
+    })
+}
+
+fn opencode_answer(output: impl Read) -> Result<String, String> {
+    let mut text = String::new();
+    let mut complete = false;
+    for line in BufReader::new(output.take(1_048_576)).lines() {
+        let item: Value = serde_json::from_str(&line.map_err(|_| OC_ERROR)?).map_err(|_| OC_ERROR)?;
+        match item["type"].as_str() {
+            Some("step_start") if !complete => {}
+            Some("text") if !complete => text.push_str(item["part"]["text"].as_str().ok_or(OC_ERROR)?),
+            Some("step_finish") if !complete && item["part"]["reason"] == "stop" => complete = true,
+            _ => return Err(OC_ERROR.into()),
+        }
+    }
+    if !complete || text.trim().is_empty() || text.len() > 32768 {
+        return Err(OC_ERROR.into());
+    }
+    Ok(text)
+}
+
+pub fn ask(cfg: &Settings, prompt: &str, jpeg: Option<&[u8]>, stop: &AtomicBool) -> Result<String, String> {
     if stop.load(Ordering::Acquire) {
         return Err(CANCEL.into());
     }
     let dir = Scratch::create()?;
+    if cfg.provider == Provider::OpenCode {
+        super::settings::validate(cfg)?;
+        let (provider, _) = cfg.opencode_model.split_once('/').ok_or(OC_ERROR)?;
+        let config = serde_json::json!({
+            "enabled_providers":[provider], "small_model": &cfg.opencode_model,
+            "agent":{"title":{"disable":true},"summary":{"disable":true}},
+            "permission":{"*":"deny"}, "share":"disabled", "snapshot":false, "autoupdate":false
+        });
+        let mut cmd = open_command(&dir)?;
+        cmd.args(["run", "--pure", "--format", "json", "--model", &cfg.opencode_model])
+            .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        if let Some(data) = jpeg {
+            fs::write(dir.0.join("frame.jpg"), data).map_err(|_| TEMP)?;
+            cmd.args(["--file", "frame.jpg"]);
+        }
+        return exchange(cmd, prompt, stop, true);
+    }
+    if cfg.provider != Provider::Codex {
+        return Err(ERROR.into());
+    }
     if !login_cached() {
         check(&dir, stop)?;
     }
@@ -240,26 +339,30 @@ pub fn ask(prompt: &str, jpeg: Option<&[u8]>, stop: &AtomicBool) -> Result<Strin
         fs::write(&frame, bytes).map_err(|_| TEMP)?;
         cmd.arg("--image").arg(frame);
     }
+    cmd.arg("-");
+    let result = exchange(cmd, prompt, stop, false);
+    if result.is_err() && !stop.load(Ordering::Acquire) {
+        set_login_cache(false);
+    }
+    result
+}
+
+fn exchange(mut cmd: Command, prompt: &str, stop: &AtomicBool, open: bool) -> Result<String, String> {
+    let error = if open { OC_ERROR } else { ERROR };
     let mut child = cmd
-        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|_| NO_CLI)?;
-    let mut input = child.stdin.take().ok_or(ERROR)?;
-    let output = child.stdout.take().ok_or(ERROR)?;
-    let res = thread::scope(|scope| {
+        .map_err(|_| if open { OC_MISSING } else { NO_CLI })?;
+    let mut input = child.stdin.take().ok_or(error)?;
+    let output = child.stdout.take().ok_or(error)?;
+    thread::scope(|scope| {
         let send = scope.spawn(move || input.write_all(prompt.as_bytes()));
-        let receive = scope.spawn(move || answer(output));
+        let receive = scope.spawn(move || if open { opencode_answer(output) } else { answer(output) });
         if !wait(&mut child, stop, 60)? {
-            return Err(ERROR.into());
+            return Err(error.into());
         }
-        send.join().map_err(|_| ERROR)?.map_err(|_| ERROR)?;
-        receive.join().map_err(|_| ERROR)?
-    });
-    if res.is_err() && !stop.load(Ordering::Acquire) {
-        // Re-verify Codex auth on next attempt if this execution failed.
-        set_login_cache(false);
-    }
-    res
+        send.join().map_err(|_| error)?.map_err(|_| error)?;
+        receive.join().map_err(|_| error)?
+    })
 }

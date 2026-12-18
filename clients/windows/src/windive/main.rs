@@ -42,7 +42,13 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.9-rc11";
+const VERSION: &str = "1.0.9-rc12";
+const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
+const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
+const READY_LOCAL: &str = "Управление голосом · слушаю";
+const READY_AI: &str = "Команды с ИИ · слушаю";
+const LOADING: &str = "Загружаю распознавание речи…";
+const STOPPED: &str = "Голосовой сеанс завершён";
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -99,15 +105,24 @@ fn health(args: std::fmt::Arguments<'_>) {
         let _ = writeln!(f, "{time} {args}");
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Listening {
+    Commands,
+    Dictate,
+    WithType,
+}
+
 fn live(
     mut engine: drive::Drive,
     cfg: &Settings,
-    parallel_type: bool,
+    mode: Listening,
     emit: &mut impl FnMut(String),
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
-    if let Err(e) = feedback::prepare(&engine.stop) {
+    let parallel_type = mode == Listening::WithType;
+    let dictate = mode == Listening::Dictate;
+    if !dictate && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
     health(format_args!(
@@ -130,7 +145,7 @@ fn live(
     let local_session = engine.local_only;
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.
-    let addressed_only = Arc::new(AtomicBool::new(parallel_type));
+    let addressed_only = Arc::new(AtomicBool::new(parallel_type || dictate));
     let mut pending: Option<(String, Instant, u64, isize)> = None;
     let mut duplex = duplex::Session::default();
     let typing = duplex.typing.clone();
@@ -171,7 +186,12 @@ fn live(
                     dictation::Action::Direct
                 };
                 let addressed = addressed::addressed(&text).is_some();
-                let Some(text) = duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst), take) else {
+                let speech = if dictate {
+                    duplex::dictated(&text)
+                } else {
+                    duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst), take)
+                };
+                let Some(text) = speech else {
                     if trial.is_some() {
                         println!("ignored_unaddressed recording={}", dictation::watching())
                     }
@@ -227,7 +247,7 @@ fn live(
             };
             let _ = tx.send(Event::Exit(result));
         });
-        emit("Live · загружаю модель речи…".into());
+        emit(LOADING.into());
         let outcome = loop {
             if let Some(t) = trial {
                 if began.elapsed() > Duration::from_secs(115) {
@@ -260,12 +280,14 @@ fn live(
                     health(format_args!("ready"));
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
-                        if parallel_type {
-                            "С Type · обращение «Компьютер» · слушаю"
+                        if dictate {
+                            READY_DICTATE
+                        } else if parallel_type {
+                            READY_TYPE
                         } else if engine.local_only {
-                            "Live без облака · слушаю"
+                            READY_LOCAL
                         } else {
-                            "Live · слушаю"
+                            READY_AI
                         }
                         .into(),
                     )
@@ -309,7 +331,9 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    if (parallel_type || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid) {
+                    if (parallel_type || dictate || origin.is_some())
+                        && !origin.as_ref().is_some_and(voice::Origin::valid)
+                    {
                         errors += 1;
                         pending = None;
                         health(format_args!("skipped changed_origin"));
@@ -419,7 +443,11 @@ fn live(
                     }
                     let previous = trial.filter(|t| literal && !t.paths.is_empty()).and_then(|t| t.title());
                     let outcome = if literal {
-                        duplex.insert(&mut engine, &task, start)
+                        if dictate {
+                            duplex.dictate(&mut engine, &task, start, began)
+                        } else {
+                            duplex.insert(&mut engine, &task, start)
+                        }
                     } else {
                         if !passive {
                             duplex.boundary()
@@ -533,7 +561,7 @@ fn live(
                 )
             };
             emit(format!(
-                "Live остановлен · действий {dispatched} · вводов {inputs} · подтверждено {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
+                "{STOPPED} · действий {dispatched} · вводов {inputs} · подтверждено {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
             ))
         }
         outcome
@@ -565,11 +593,16 @@ pub fn work(
         return Ok(());
     }
     let mut engine = drive::Drive::new(stop.clone())?;
-    let parallel_type = task == "::live-type";
-    if task.trim().is_empty() || parallel_type {
-        engine.local_only = local_only || parallel_type;
+    let mode = match task.trim() {
+        "" => Some(Listening::Commands),
+        "::live-type" => Some(Listening::WithType),
+        "::dictate" => Some(Listening::Dictate),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        engine.local_only = local_only || mode != Listening::Commands;
         engine.nav.start();
-        let outcome = live(engine, &cfg, parallel_type, &mut emit, None);
+        let outcome = live(engine, &cfg, mode, &mut emit, None);
         hints::hide();
         feedback::quiet();
         outcome

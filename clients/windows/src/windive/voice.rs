@@ -398,7 +398,7 @@ impl Gate {
 // Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
 // unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
 const MODEL_IDLE: Duration = Duration::from_secs(1800);
-const NO_WORKER: &str = "Модуль речи завершил работу. Перезапустите Live.";
+const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
 pub(super) struct Origin {

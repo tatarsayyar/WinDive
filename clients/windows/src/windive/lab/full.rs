@@ -31,7 +31,28 @@ pub(super) fn run(
             }
         }
         let _finish = Finish(&done);
-        engine.nav.start();
+        // A visible browser title can precede its accessibility tree. Wait for
+        // the two initial choices without dispatching or retrying an action.
+        let mut scans = 0;
+        loop {
+            require(valid(), "Сменилось окно проверки")?;
+            scans += 1;
+            if let Ok(frame) = engine.nav.observer().read(350)
+                && frame.window == window
+                && frame.valid()
+                && commands::matches(&frame.nodes, "город", false).len() == 2
+            {
+                println!("form_ready_ms={} scans={scans}", begin.elapsed().as_millis());
+                break;
+            }
+            require(
+                begin.elapsed() < Duration::from_secs(4),
+                "Windows не показала элементы тестовой формы",
+            )?;
+            // Only while the accessibility provider is starting. Leave the
+            // renderer CPU time instead of rescanning the same incomplete tree.
+            std::thread::sleep(Duration::from_millis(40));
+        }
         let mut peak = 0u128;
         let mut timing = |start: Instant, label: &str| -> Result<(), String> {
             let ms = start.elapsed().as_millis();
@@ -41,7 +62,8 @@ pub(super) fn run(
         };
         let task = |e: &mut Drive, cmd: &str| -> Result<String, String> {
             require(valid(), "Сменилось окно проверки")?;
-            e.execute_task(cfg, cmd, &mut |_| {})?;
+            e.execute_task(cfg, cmd, &mut |_| {})
+                .map_err(|err| format!("{cmd}: {err}"))?;
             require(valid(), "Форма потеряла фокус")?;
             Ok(e.result.clone().unwrap_or_default())
         };
@@ -105,15 +127,27 @@ pub(super) fn run(
         }
         let mut session = duplex::Session::default();
         engine.origin = Some(voice::Origin::current_for_check());
-        let state = session.set(true, dictation::Action::Direct, engine.origin.as_ref());
-        require(session.typing.load(Ordering::Acquire), state)?;
+        let started = Instant::now();
+        for phrase in ["стоп", "открой окно", "Компьютер, открой почту"] {
+            require(
+                duplex::dictated(phrase) == Some(duplex::Speech::Literal(phrase.into())),
+                "Команда вместо текста",
+            )?;
+        }
+        require(
+            duplex::dictated("Компьютер, остановись") == Some(duplex::Speech::Command("стоп".into())),
+            "Нет остановки",
+        )?;
         for (text, count) in [
             ("Ранним утром началась встреча.", "фраз 1"),
             ("Решили перенести доставку.", "фраз 2"),
         ] {
             require(valid(), "Сменилось поле")?;
             let at = Instant::now();
-            session.insert(engine, text, at)?;
+            let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {
+                return Err("Ожидался текст".into());
+            };
+            session.dictate(engine, &line, at, started)?;
             proof(count)?;
             require(engine.verified_note, "Нет подтверждения поля")?;
             engine.nav.remember_edit(true);

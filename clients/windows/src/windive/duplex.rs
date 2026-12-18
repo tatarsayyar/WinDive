@@ -51,6 +51,27 @@ pub(super) fn recognize(raw: &str, shared: bool, typing: bool, take: dictation::
     Some(Speech::Literal(raw.trim().to_owned()))
 }
 
+// In text-only mode even "Компьютер, открой почту" is prose.
+// Reserve only the explicit stop and the command to rebind after a focus change.
+pub(super) fn dictated(raw: &str) -> Option<Speech> {
+    let text = raw.trim();
+    if text.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if addressed::stop_request(text) {
+        return Some(Speech::Command("стоп".into()));
+    }
+    if let Some(command) = addressed::addressed(text) {
+        let cmd = super::drive::spoken(command);
+        match super::commands::parse(&cmd) {
+            Some(Intent::Dictate(false)) => return Some(Speech::Command("стоп".into())),
+            Some(Intent::Dictate(true)) => return Some(Speech::Command(cmd)),
+            _ => {}
+        }
+    }
+    Some(Speech::Literal(text.into()))
+}
+
 pub(super) fn passive(intent: Option<&Intent>) -> bool {
     use Intent::*;
     matches!(
@@ -295,6 +316,20 @@ impl Session {
         }
         self.typing.store(true, SeqCst);
         "Диктовка WinDive включена. Команды начинайте со слова «Компьютер»."
+    }
+    pub fn dictate(&mut self, engine: &mut Drive, text: &str, end: Instant, started: Instant) -> Result<(), String> {
+        // The WinDive window still has focus when the button is pressed.
+        // Bind on the first phrase only. Never follow focus into another field.
+        if !self.active {
+            let Some(mut recipient) = engine.origin.as_ref().and_then(Recipient::bind) else {
+                return Err("Щёлкните в обычном поле ввода и повторите фразу.".into());
+            };
+            recipient.stream.last = started.max(recipient.stream.idle);
+            self.recipient = Some(recipient);
+            self.active = true;
+            self.typing.store(true, SeqCst);
+        }
+        self.insert(engine, text, end)
     }
     pub fn insert(&mut self, engine: &mut Drive, text: &str, end: Instant) -> Result<(), String> {
         let Some(recipient) = self.recipient.as_mut() else {
