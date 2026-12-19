@@ -4,6 +4,7 @@ mod addressed;
 mod apps;
 mod brain;
 mod commands;
+mod diagnostic;
 mod dictation;
 mod drive;
 mod duplex;
@@ -44,7 +45,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.14";
+const VERSION: &str = "1.0.15";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
 const READY_LOCAL: &str = "Управление голосом · слушаю";
@@ -598,10 +599,11 @@ pub fn work(
         return Ok(());
     }
     if stop.load(SeqCst) {
-        return Ok(());
+        return Err(i18n::bi("Session canceled.", "Сеанс отменён.").into());
     }
     let mut engine = drive::Drive::new(stop.clone())?;
     if task == "::conversation" {
+        voice::check_input(&stop)?;
         return engine.conversation(&cfg, None, &mut emit);
     }
     let mode = match task.trim() {
@@ -611,6 +613,8 @@ pub fn work(
         _ => None,
     };
     if let Some(mode) = mode {
+        emit(i18n::bi("Checking the microphone…", "Проверяю микрофон…").into());
+        voice::check_input(&stop)?;
         engine.local_only = local_only || mode != Listening::Commands;
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);
@@ -619,9 +623,16 @@ pub fn work(
         outcome
     } else {
         let start = Instant::now();
+        emit(i18n::bi("Running command…", "Выполняю команду…").into());
         engine.execute_task(&cfg, &task, &mut emit)?;
         if engine.verified_note {
             emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));
+        } else if engine.result.is_none() {
+            emit(if engine.sent_text {
+                i18n::bi("Text sent. Check the destination field.", "Текст отправлен. Проверьте поле ввода.").into()
+            } else {
+                format!("{} · {} {}", i18n::bi("Done", "Готово"), start.elapsed().as_millis(), i18n::bi("ms", "мс"))
+            });
         }
         Ok(())
     }

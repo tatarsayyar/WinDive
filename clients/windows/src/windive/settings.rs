@@ -1,4 +1,6 @@
 pub mod routes;
+#[cfg(test)]
+mod compatibility;
 use super::i18n::Lang;
 use data_encoding::HEXLOWER;
 use serde_json::{Value, json};
@@ -115,6 +117,9 @@ fn speech() -> PathBuf {
 }
 fn decode(data: &[u8]) -> Result<Settings, String> {
     let obj: Value = serde_json::from_slice(&dpapi(data, false)?).map_err(|_| "Неверный профиль")?;
+    if !obj["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Err("Неверный профиль".into());
+    }
     let field = |k: &str| obj[k].as_str().unwrap_or("").to_owned();
     Ok(Settings {
         endpoint: field("endpoint"),
@@ -183,13 +188,53 @@ fn api_path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
         .join(r"WinDive\providers-v2")
         .join(format!("{}.dpapi", sha256(endpoint.as_bytes())?)))
 }
-fn active(root: &Path) -> Option<Settings> {
+// An inaccessible selector is not a new installation. Do not silently fall
+// back to an unrelated legacy provider or overwrite a damaged selector.
+fn active_checked(root: &Path) -> Result<Option<Settings>, &'static str> {
+    let unreadable = super::i18n::bi(
+        "Cannot read the saved profile. Check Settings and your Windows account.",
+        "Профиль не читается. Проверьте настройки и учётную запись Windows.",
+    );
     let path = root.join(r"WinDive\active-v2.dpapi");
-    if path.exists() {
-        read(&path)
-    } else {
-        read(&root.join(r"WinDive\profile-v1.dpapi"))
+    for file in [path, root.join(r"WinDive\profile-v1.dpapi")] {
+        if file.try_exists().map_err(|_| unreadable)? {
+            return read(&file).map(Some).ok_or(unreadable);
+        }
     }
+    Ok(None)
+}
+fn active(root: &Path) -> Option<Settings> {
+    active_checked(root).ok().flatten()
+}
+
+pub fn profile_warning() -> Option<&'static str> {
+    match local() {
+        Ok(root) => profile_warning_at(&root),
+        Err(_) => Some(super::i18n::bi("Windows user folder unavailable.", "Недоступна папка профиля Windows.")),
+    }
+}
+fn profile_warning_at(root: &Path) -> Option<&'static str> {
+    let state = match active_checked(root) {
+        Ok(Some(s)) if s.provider == Provider::Api => s,
+        Err(e) => return Some(e),
+        _ => return None,
+    };
+    let path = api_path(root, &state.endpoint).ok()?;
+    if path.try_exists().unwrap_or(true)
+        && !read(&path).is_some_and(|s| s.endpoint == state.endpoint && s.provider == Provider::Api)
+    {
+        return Some(super::i18n::bi(
+            "Cannot read the saved provider. Check Settings → API key.",
+            "Профиль провайдера не читается. Проверьте «Настройки» → «Ключ API».",
+        ));
+    }
+    if routes::Routes::load_at(root, &state).is_err() {
+        return Some(super::i18n::bi(
+            "Cannot read AI connections. Check Settings → API key → Connections.",
+            "Маршруты ИИ не читаются. Проверьте «Настройки» → «Ключ API» → «Три контура».",
+        ));
+    }
+    None
 }
 fn read_api(root: &Path, endpoint: &str) -> Settings {
     let mut out = empty(endpoint);
@@ -197,7 +242,7 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
         return out;
     }
     let Ok(path) = api_path(root, endpoint) else { return out };
-    if path.exists() {
+    if path.try_exists().unwrap_or(true) {
         // A damaged or swapped file must not reactivate a legacy credential.
         if let Some(saved) = read(&path).filter(|s| s.endpoint == endpoint && s.provider == Provider::Api) {
             out.key = saved.key;
@@ -239,17 +284,13 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
     out
 }
 fn load_at(root: &Path) -> Settings {
-    let Some(state) = active(root) else {
-        if root.join(r"WinDive\active-v2.dpapi").exists() || root.join(r"WinDive\profile-v1.dpapi").exists() {
-            // Never reconnect to a different provider if preferences are unreadable.
-            return empty(ROUTER);
+    let state = match active_checked(root) {
+        Err(_) => return empty(ROUTER),
+        Ok(None) => {
+            let previous = read_api(root, ROUTER);
+            return if previous.key.is_empty() { read_api(root, ROUTER_API) } else { previous };
         }
-        let previous = read_api(root, ROUTER);
-        return if previous.key.is_empty() {
-            read_api(root, ROUTER_API)
-        } else {
-            previous
-        };
+        Ok(Some(s)) => s,
     };
     let mut s = read_api(root, &state.endpoint);
     s.speech = if state.speech.is_empty() || Path::new(&state.speech).ends_with(r"asr\model") {
@@ -381,8 +422,36 @@ pub fn validate(s: &Settings) -> Result<(), String> {
 pub fn save(s: &Settings) -> Result<(), String> {
     save_at(&local()?, s)
 }
+fn check_cloud_key(root: &Path, s: &Settings, required: bool) -> Result<(), String> {
+    if s.provider != Provider::Api || !s.endpoint.starts_with("https://") || !s.key.is_empty() {
+        return Ok(());
+    }
+    if !required {
+        let path = api_path(root, &s.endpoint)?;
+        let blank = if path.try_exists().unwrap_or(true) {
+            read(&path).is_some_and(|p| p.provider == Provider::Api && p.endpoint == s.endpoint && p.key.is_empty())
+        } else {
+            read_api(root, &s.endpoint).key.is_empty()
+        };
+        if blank {
+            return Ok(());
+        }
+    }
+    Err(super::i18n::bi(
+        "No API key. Enter it in Settings → API key. Saved settings are unchanged.",
+        "Нет ключа API. Введите его в «Настройки» → «Ключ API». Настройки не изменены.",
+    ).into())
+}
+// The main API form requires a key for cloud services. A separate Live
+// connection can be saved without a planner key on the first setup.
+pub fn save_from_ui(s: &Settings) -> Result<(), String> {
+    let root = local()?;
+    check_cloud_key(&root, s, true)?;
+    save_at(&root, s)
+}
 fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     validate(s)?;
+    check_cloud_key(root, s, false)?;
     // The encrypted selector carries only global preferences. Switching to
     // ChatGPT must never persist the contents of inactive API edit controls.
     let endpoint = if s.provider != Provider::Api {
@@ -413,13 +482,7 @@ pub fn save_speech(pack: &Path) -> Result<(), String> {
 }
 fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
     let dest = root.join(r"WinDive\active-v2.dpapi");
-    let mut state = match active(root) {
-        Some(existing) => existing,
-        None if dest.exists() || root.join(r"WinDive\profile-v1.dpapi").exists() => {
-            return Err("Не удалось открыть сохранённые настройки. Профиль оставлен без изменений.".into());
-        }
-        None => empty(ROUTER),
-    };
+    let mut state = active_checked(root)?.unwrap_or_else(|| load_at(root));
     state.key.clear();
     state.model.clear();
     state.speech = pack.to_str().ok_or("Недопустимое имя папки речи.")?.into();
@@ -428,15 +491,11 @@ fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
 
 // Only update the selector. Never validate or write draft connection fields.
 pub fn save_languages(ui: Option<Lang>, lang: Option<Lang>) -> Result<(), String> {
-    let root = local()?;
+    save_languages_at(&local()?, ui, lang)
+}
+fn save_languages_at(root: &Path, ui: Option<Lang>, lang: Option<Lang>) -> Result<(), String> {
     let path = root.join(r"WinDive\active-v2.dpapi");
-    let mut state = match active(&root) {
-        Some(s) => s,
-        None if path.exists() || root.join(r"WinDive\profile-v1.dpapi").exists() => {
-            return Err(super::i18n::bi("Could not read settings.", "Не удалось прочитать настройки.").into());
-        }
-        None => load_at(&root),
-    };
+    let mut state = active_checked(root)?.unwrap_or_else(|| load_at(root));
     state.key.clear();
     state.model.clear();
     state.lang = lang;
@@ -458,13 +517,15 @@ fn legacy_active_v2_language_defaults() {
     }
 }
 
-pub fn save_theme(light: bool) {
-    let Ok(root) = local() else { return };
-    let mut state = active(&root).unwrap_or_else(|| empty(ROUTER));
+pub fn save_theme(light: bool) -> Result<(), String> {
+    save_theme_at(&local()?, light)
+}
+fn save_theme_at(root: &Path, light: bool) -> Result<(), String> {
+    let mut state = active_checked(root)?.unwrap_or_else(|| load_at(root));
     state.light = light;
     state.key.clear();
     state.model.clear();
-    let _ = write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state);
+    write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)
 }
 fn write_profile(path: &Path, s: &Settings) -> Result<(), String> {
     write_bytes(path, encode(s)?)

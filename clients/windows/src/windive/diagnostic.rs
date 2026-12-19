@@ -1,0 +1,45 @@
+//! Fixed-size diagnostic snapshots. No raw provider, screen or user strings.
+use std::{
+    env, fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn line(stage: &'static str, code: &'static str) -> Option<String> {
+    let safe =
+        |s: &str| !s.is_empty() && s.len() <= 48 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
+    if !safe(stage) || !safe(code) {
+        return None;
+    }
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+    Some(format!(
+        "unix_ms={ms} build={} stage={stage} code={code}\n",
+        crate::VERSION
+    ))
+}
+fn write(file: &str, stage: &'static str, code: &'static str) {
+    let Some(text) = line(stage, code) else { return };
+    let Some(local) = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return;
+    };
+    let dir = local.join("WinDive");
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join(file), text);
+    }
+}
+pub fn record(stage: &'static str, code: &'static str) {
+    write("last-error.txt", stage, code)
+}
+pub fn step(stage: &'static str, code: &'static str) {
+    write("last-step.txt", stage, code)
+}
+#[test]
+fn metadata_only() {
+    assert!(line("task", "HTTP_429").unwrap().contains("stage=task code=HTTP_429"));
+    for invalid in ["https://host/?q=42", "two words", "a\nb", "текст"] {
+        assert!(line("task", invalid).is_none());
+    }
+}

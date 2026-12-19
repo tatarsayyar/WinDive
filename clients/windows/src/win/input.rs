@@ -736,6 +736,31 @@ pub fn set_apps(apps: Applications) {
     let _ = APPS.set(apps);
 }
 
+/// Trusted fallback while a slow Start Menu shortcut is still being indexed.
+/// No PATH search and no arguments or file names supplied by the caller.
+pub fn system_apps() -> &'static Applications {
+    static SYSTEM: std::sync::OnceLock<Applications> = std::sync::OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        let mut apps = Applications::new();
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            for (aliases, rel) in [
+                (&["notepad", "блокнот"][..], r"System32\notepad.exe"),
+                (&["calc", "калькулятор"][..], r"System32\calc.exe"),
+                (&["mspaint", "рисование", "paint"][..], r"System32\mspaint.exe"),
+                (&["explorer", "проводник"][..], r"explorer.exe"),
+            ] {
+                let p = std::path::PathBuf::from(&root).join(rel);
+                if p.is_absolute() && p.is_file() {
+                    for &alias in aliases {
+                        apps.insert(alias.to_owned(), p.display().to_string());
+                    }
+                }
+            }
+        }
+        apps
+    })
+}
+
 fn lookup<'a>(apps: &'a Applications, name: &str) -> Result<(&'a str, &'a str), String> {
     let key = name.trim().to_lowercase();
     let key = key.strip_suffix(".exe").unwrap_or(&key);
@@ -1029,7 +1054,7 @@ fn note_on_screen(h: HWND, pid: u32, restore: bool) -> bool {
 impl Input for WinInput {
     fn open_app(&self, name: &str) -> Result<String, String> {
         use std::process::{Command, Stdio};
-        let apps = APPS.get().ok_or("missing Windows app index")?;
+        let apps = APPS.get().unwrap_or_else(|| system_apps());
         let name = name.trim();
         if let Some(prefix) = name.get(.."Switch to ".len())
             && prefix.eq_ignore_ascii_case("Switch to ")
@@ -1115,10 +1140,14 @@ impl Input for WinInput {
                 let pid = child.id();
                 let retry = tick % 4 == 2;
                 if !h.is_invalid() && probe::pid_of(h) == pid {
-                    if note_on_screen(h, pid, retry) && classic_focus(h, pid).is_some() {
+                    // Windows 11 Notepad can use RichEdit rather than a classic
+                    // Edit. Opening only requires a stable visible child window.
+                    // type_new_note still independently requires an empty Edit.
+                    if note_on_screen(h, pid, retry) && (classic_focus(h, pid).is_some() || tick >= 24 && last == h) {
                         unchanged(input_before)?;
                         return Ok(display);
                     }
+                    last = h;
                 } else if retry
                     && let Some(w) = probe::raw_windows().into_iter().find(|w| {
                         w.pid == pid && w.visible && !w.cloaked && !w.tool && w.class.eq_ignore_ascii_case("Notepad")

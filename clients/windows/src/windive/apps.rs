@@ -298,22 +298,7 @@ pub fn init() {
 
         // Restore curated Windows core apps so duplicate Start Menu shortcuts
         // can never blank them out.
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            for (aliases, rel) in [
-                (&["notepad", "блокнот"][..], r"System32\notepad.exe"),
-                (&["calc", "калькулятор"][..], r"System32\calc.exe"),
-                (&["mspaint", "рисование", "paint"][..], r"System32\mspaint.exe"),
-                (&["explorer", "проводник"][..], r"explorer.exe"),
-            ] {
-                let p = PathBuf::from(&root).join(rel);
-                if p.is_file() {
-                    let s = p.display().to_string();
-                    for &alias in aliases {
-                        apps.insert(alias.to_owned(), s.clone());
-                    }
-                }
-            }
-        }
+        apps.extend(freefall_windows::win::input::system_apps().clone());
 
         // Register default Windows browser (e.g. Chrome or Edge) under Russian/English aliases.
         if let Some(browser) = detect_default_browser(&apps) {

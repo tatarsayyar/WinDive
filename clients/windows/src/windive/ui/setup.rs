@@ -95,7 +95,7 @@ pub(super) fn buttons(hwnd: HWND) {
     );
     for id in [LIVE, DICTATE, CLOUD_LIVE, TYPE_LIVE] {
         unsafe {
-            let _ = EnableWindow(child(hwnd, id), enabled(id, mode, speech_ready()));
+            let _ = EnableWindow(child(hwnd, id), enabled(id, mode));
         }
     }
 }

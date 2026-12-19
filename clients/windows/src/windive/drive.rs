@@ -55,6 +55,16 @@ impl Progress {
     }
 }
 
+fn validate_planner(cfg: &Settings) -> Result<(), String> {
+    if cfg.provider == settings::Provider::Api && cfg.key.trim().is_empty() && !cfg.endpoint.starts_with("http://") {
+        return Err(crate::i18n::bi(
+            "No API key. Open Settings → API key and save your key.",
+            "Нет ключа API. Откройте Настройки → Ключ API и сохраните ключ.",
+        ).into());
+    }
+    settings::validate(cfg)
+}
+
 fn action(a: &str, v: &str) -> Value {
     json!({"action":a,"value":v})
 }
@@ -553,7 +563,8 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         }
         "сверни окно" => "win+down",
         "разверни окно" => "win+up",
-        "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => {
+        "ctrl+f" | "ctrl + f" | "control+f" | "нажми ctrl+f" | "нажми ctrl + f"
+        | "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => {
             "ctrl+f"
         }
         "перейди в адресную строку" | "адресная строка" => "ctrl+l",
@@ -644,6 +655,38 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     }
     None
 }
+#[test]
+fn text_commands_are_local_without_any_provider() {
+    for (task, kind, arg) in [
+        ("открой блокнот", "open", "блокнот"),
+        ("Открой Калькулятор.", "open", "калькулятор"),
+        ("Ctrl+F", "press", "ctrl+f"),
+        ("Нажми CTRL + F!", "press", "ctrl+f"),
+        ("Поиск на странице", "press", "ctrl+f"),
+    ] {
+        assert!(crate::commands::parse(task).is_none(), "{task}");
+        let plan = local(task).unwrap();
+        assert_eq!(plan, [action(kind, arg)]);
+        if kind == "press" {
+            assert_eq!(events(&plan[0], [0.; 4]).unwrap().len(), 4);
+        }
+    }
+    assert!(local("Ctrl+F и затем отправь отчёт").is_none());
+    assert_eq!(local("Напечатай Ctrl+F").unwrap(), [action("type", "Ctrl+F")]);
+    let cfg = Settings {
+        provider: settings::Provider::Api,
+        endpoint: "https://example.invalid/v1".into(),
+        model: String::new(),
+        key: String::new(),
+        speech: String::new(),
+        opencode_model: String::new(),
+        light: false,
+        lang: None,
+        ui_lang: None,
+    };
+    assert!(validate_planner(&cfg).unwrap_err().contains("API"));
+}
+
 fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
     let kind = a["action"].as_str().ok_or("Нет действия")?;
     let v = a["value"].as_str().unwrap_or("");
@@ -967,7 +1010,9 @@ impl Drive {
         false
     }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
-        if matches!(a["action"].as_str(), Some("open" | "switch")) {
+        if matches!(a["action"].as_str(), Some("open" | "switch"))
+            && !a["value"].as_str().is_some_and(|name| freefall_windows::win::input::system_apps().contains_key(name))
+        {
             apps::init()
         }
         self.check(true)?;
@@ -1210,11 +1255,8 @@ impl Drive {
             }
         }
         self.check(true)?;
-        settings::validate(cfg)?;
-        if cfg.provider == super::settings::Provider::Api && cfg.key.is_empty() && !cfg.endpoint.starts_with("http://")
-        {
-            return Err("Для этой команды нужен ключ модели с изображениями".into());
-        }
+        validate_planner(cfg)?;
+        emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());
         self.remote = true;
         let _motion = freefall_windows::win::monitor::watch_motion();
         let result = self.agent(cfg, task, emit);

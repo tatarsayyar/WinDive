@@ -20,6 +20,36 @@ struct Failure {
     open: bool,
 }
 static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+// An advisory timeout must never quarantine slot 0, even when the two
+// services share an origin, credential or model.
+static PAUSED_DECISIONS: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+
+pub(super) fn pause_decision(endpoint: &str, model: &str) {
+    let mut slots = PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    slots.retain(|s| s.until > now && !(s.endpoint == endpoint && s.model == model));
+    slots.push(Failure {
+        endpoint: endpoint.into(),
+        model: model.into(),
+        until: now + COOLDOWN,
+        open: true,
+    });
+}
+
+fn decision_available(endpoint: &str, model: &str) -> bool {
+    let now = Instant::now();
+    !PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .any(|s| s.until > now && s.endpoint == endpoint && s.model == model)
+}
+
+#[test]
+fn decision_failure_does_not_suppress_planner() {
+    let origin = "https://example.invalid/advice";
+    pause_decision(origin, "model");
+    assert!(!decision_available(origin, "model"));
+    assert!(available(origin, "model"));
+    assert!(decision_available(origin, "another"));
+}
 
 fn origin(endpoint: &str) -> &str {
     match endpoint.trim_end_matches('/') {
@@ -184,7 +214,7 @@ impl Cascade {
         }
         self.decision
             .as_ref()
-            .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model))
+            .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model) && decision_available(&s.url, &s.model))
             .cloned()
     }
     pub fn detailed(&self) -> bool {

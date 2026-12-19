@@ -668,6 +668,47 @@ pub fn timed_with_type(
     )
 }
 
+pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new().name("WinDive-MicrophoneCheck".into()).spawn(move || {
+        let _ = tx.send(capture::check_input());
+    }).map_err(|_| NO_WORKER)?;
+    await_input(stop, rx, Duration::from_secs(4))
+}
+
+fn await_input(stop: &AtomicBool, rx: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("Остановлено".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() >= limit => {
+                return Err(crate::i18n::bi(
+                    "Microphone check timed out. Check the Windows input device.",
+                    "Таймаут проверки микрофона. Проверьте устройство ввода в Windows.",
+                ).into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+#[test]
+fn microphone_status_is_never_a_silent_success() {
+    for result in [Ok(()), Err("Нет микрофона".into())] {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result.clone()).unwrap();
+        assert_eq!(await_input(&false.into(), rx, Duration::ZERO), result);
+    }
+    let (_tx, rx) = mpsc::channel();
+    assert!(await_input(&false.into(), rx, Duration::ZERO).is_err());
+    let (_tx, rx) = mpsc::channel();
+    assert!(await_input(&true.into(), rx, Duration::MAX).is_err());
+}
+
 fn needs_wake(shared: bool, wake: &AtomicBool) -> bool {
     shared || wake.load(Ordering::SeqCst)
 }
@@ -718,6 +759,9 @@ pub fn timed_with_wake(
     loop {
         if stop.load(Ordering::Acquire) {
             guard.0.store(true, Ordering::Release);
+            // A queued warm-up or stalled driver must not block the UI's Stop.
+            // The single owner serializes capture and observes this cancel token.
+            return Ok(());
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok(Ok((generation, text, end, focus, addressed))) => {

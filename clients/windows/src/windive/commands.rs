@@ -188,7 +188,7 @@ pub fn parse(s: &str) -> Option<Intent> {
                 s,
                 &["нажми на ", "нажми ", "нажать ", "кликни по ", "кликни ", "выбери "],
             ) {
-                if matches!(v, "ввод" | "энтер") {
+                    if matches!(v, "ввод" | "энтер" | "ctrl+f" | "ctrl + f") {
                     return None;
                 }
                 Press(v.into())

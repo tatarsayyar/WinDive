@@ -171,10 +171,16 @@ fn leaves_unrelated_files_alone() {
     let backup = root.join("WinDive.1.0.1.previous");
     let other = dir.join("notes.part");
     let fake = dir.join(format!("{}.bundle", "a".repeat(64)));
-    for p in [&old, &fresh, &backup, &other, &fake] {
+    let settings = root.join("active-v2.dpapi");
+    let speech = root.join("Models").join("123.123456789.part");
+    let profile = root.join("providers-v2").join("profile.dpapi");
+    fs::create_dir(speech.parent().unwrap()).unwrap();
+    fs::create_dir(profile.parent().unwrap()).unwrap();
+    let kept = [&fresh, &backup, &other, &fake, &settings, &speech, &profile];
+    for p in kept.into_iter().chain([&old]) {
         fs::write(p, b"fixture").unwrap()
     }
-    for p in [&old, &other] {
+    for p in [&old, &other, &settings, &speech, &profile] {
         fs::File::options()
             .write(true)
             .open(p)
@@ -185,10 +191,12 @@ fn leaves_unrelated_files_alone() {
     images(&root.join("WinDive.exe"), "1.0.14");
     cache(&root, "1.0.14");
     assert!(!old.exists());
-    for p in [&fresh, &backup, &other, &fake] {
+    for p in kept {
         assert_eq!(fs::read(p).unwrap(), b"fixture");
         fs::remove_file(p).unwrap()
     }
+    fs::remove_dir(speech.parent().unwrap()).unwrap();
+    fs::remove_dir(profile.parent().unwrap()).unwrap();
     fs::remove_dir(dir).unwrap();
     fs::remove_dir(root).unwrap();
 }

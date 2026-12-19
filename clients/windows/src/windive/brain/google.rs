@@ -162,8 +162,8 @@ pub(super) fn decide(slot: &Slot, v: &Observation, preview: &[u8], stop: &Atomic
             "messages":[{"role":"system","content":instructions},{"role":"user","content":[
             {"type":"text","text":task},{"type":"image_url","image_url":{"url":super::encode_image(preview)}}]}]});
         let r = post(&slot.url, "/chat/completions", &slot.key, body, stop, false, true)?;
-        let j: Value = serde_json::from_str(r["choices"][0]["message"]["content"].as_str().ok_or(BAD_REPLY)?)
-            .map_err(|_| BAD_REPLY)?;
+        let j = super::reply_object(r["choices"][0]["message"]["content"].as_str().ok_or(BAD_REPLY)?)
+            .ok_or(BAD_REPLY)?;
         let blocked = j["risk"].as_bool().ok_or(BAD_REPLY)?;
         let checked = last.and_then(|_| j["ok"].as_bool());
         let action = if last.is_some_and(|a| a["single"] == true) && checked == Some(true) {

@@ -3,7 +3,7 @@
 use crate::i18n::{self,Key,Lang};
 use freefall_windows::win::{monitor::user_input_count, probe};
 use std::{
-    sync::{OnceLock, mpsc},
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -59,9 +59,9 @@ enum Event {
     Show(Status),
     Clear,
 }
-static CHANNEL: OnceLock<Option<mpsc::Sender<Event>>> = OnceLock::new();
+static CHANNEL: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 pub fn hide() {
-    if let Some(Some(tx)) = CHANNEL.get() {
+    if let Ok(channel) = CHANNEL.try_lock() && let Some(tx) = channel.as_ref() {
         let _ = tx.send(Event::Clear);
     }
 }
@@ -106,17 +106,26 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         kind,
         anchor: owner_rect(owner),
     };
-    if let Some(tx) = CHANNEL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("WinDive overlay".into())
-            .spawn(move || {
-                let _ = run(rx);
-            })
-            .ok()?;
-        Some(tx)
-    }) {
-        let _ = tx.send(Event::Show(status));
+    // Never wait for a graphics thread. Recreate it after a lost display
+    // or a failed affinity check instead of caching a dead sender forever.
+    let Ok(mut channel) = CHANNEL.try_lock() else { return };
+    let mut event = Event::Show(status);
+    if let Some(tx) = channel.as_ref() {
+        match tx.send(event) {
+            Ok(()) => return,
+            Err(e) => event = e.0,
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new().name("WinDive overlay".into()).spawn(move || {
+        if run(rx).is_none() {
+            crate::diagnostic::record("overlay", "DISPLAY_UNAVAILABLE");
+        }
+    }).is_ok() {
+        let _ = tx.send(event);
+        *channel = Some(tx);
+    } else {
+        crate::diagnostic::record("overlay", "THREAD_START");
     }
 }
 pub fn point((x, y): (i32, i32)) -> Mark {

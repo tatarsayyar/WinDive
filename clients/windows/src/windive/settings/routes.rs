@@ -59,15 +59,18 @@ pub struct Routes {
     pub native: bool,
     pub level: String,
 }
-fn path(endpoint: &str) -> Result<PathBuf, String> {
-    Ok(local()?
+fn path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
+    Ok(root
         .join(r"WinDive\routes-v3")
         .join(format!("{}.dpapi", sha256(endpoint.as_bytes())?)))
 }
 impl Routes {
     pub fn load(cfg: &Settings) -> Result<Self, String> {
+        Self::load_at(&local()?, cfg)
+    }
+    pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
         let endpoint = cfg.endpoint.trim_end_matches('/');
-        let file = path(endpoint)?;
+        let file = path(root, endpoint)?;
         let google = endpoint == GOOGLE || endpoint == REST;
         if !file.try_exists().map_err(|_| "Профиль маршрутов недоступен")? {
             return Ok(Self {
@@ -143,9 +146,11 @@ impl Routes {
     }
     pub fn save(&self, cfg: &Settings) -> Result<(), String> {
         self.validate()?;
+        let root = local()?;
+        check_cloud_key(&root, cfg, false)?;
         let endpoint = cfg.endpoint.trim_end_matches('/');
         let body = json!({"endpoint":endpoint,"router":self.router.json(),"live":self.live.json(),"native":self.native,"level":self.level});
-        write_bytes(&path(endpoint)?, dpapi(body.to_string().as_bytes(), true)?)
+        write_bytes(&path(&root, endpoint)?, dpapi(body.to_string().as_bytes(), true)?)
     }
 }
 

@@ -220,6 +220,10 @@ enum Event {
     Finished(Result<(), String>),
 }
 struct Job {
+    models: Option<Vec<String>>,
+    progress: std::time::Instant,
+    warned: bool,
+    listening: bool,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<Event>,
     key: String,
@@ -228,6 +232,7 @@ struct Job {
 }
 
 thread_local! {
+    static ACTION: Cell<&'static str> = const { Cell::new("startup") };
     static DPI: Cell<i32> = const { Cell::new(96) };
     static RESTART_UPDATED: Cell<bool> = const { Cell::new(false) };
     static EXIT_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
@@ -542,7 +547,7 @@ fn button_shape(dc: HDC, r: RECT, canvas: u32, fill: u32, stroke: u32, edge: i32
 fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow::{Borrowed, Owned};
     if i18n::ui() == Lang::Ru { return Borrowed(message); }
-    if let Some(answer) = message.strip_prefix("Ответ · ") { return Borrowed(answer); }
+    if let Some(answer) = message.strip_prefix("Ответ · ").filter(|s| !s.trim().is_empty()) { return Borrowed(answer); }
     if message.starts_with(super::STOPPED) {
         return Owned(message.replace(super::STOPPED, "Voice session ended")
             .replace("действий", "actions").replace("вводов", "inputs")
@@ -785,13 +790,33 @@ fn set(hwnd: HWND, value: &str) {
     }
 }
 
+fn error_code(message: &str) -> &'static str {
+    let m = message.to_lowercase();
+    for (needle, code) in [
+        ("429", "HTTP_429"), ("401", "HTTP_401"), ("403", "HTTP_403"),
+        ("http 5", "HTTP_5XX"), ("таймаут", "TIMEOUT"), ("timed out", "TIMEOUT"),
+        ("истекло время", "TIMEOUT"), ("ключ", "API_KEY"), ("api key", "API_KEY"),
+        ("gigaam", "SPEECH_PACK"), ("микрофон", "MICROPHONE"), ("microphone", "MICROPHONE"),
+        ("текст команды", "EMPTY_TASK"), ("type a command", "EMPTY_TASK"),
+        ("live ws", "LIVE_CONNECTION"), ("профил", "PROFILE"), ("profile", "PROFILE"),
+        ("worker", "WORKER_EXIT"), ("поток", "WORKER_EXIT"),
+        ("winhttp", "NETWORK"), ("модел", "MODEL"), ("model", "MODEL"),
+    ] {
+        if m.contains(needle) { return code; }
+    }
+    "FAILED"
+}
 fn status(hwnd: HWND, message: &str, error: bool) {
-    let message = if error && i18n::hints() != Lang::Ru {
-        if message.contains("429") { i18n::hint(Key::Quota) }
-        else if message.contains("401") || message.contains("403") || message.contains("ключ API") || message.contains("доступ запрещён") || message.contains("формат ключа") { i18n::hint(Key::BadKey) }
-        else if message.starts_with("Микрофон недоступен") { i18n::hint(Key::NoMic) }
-        else { message }
+    // A translated tip must never replace a specific provider error or HTTP code.
+    let message = if message.trim().is_empty() {
+        if error { bi("Action failed. Check your settings.", "Сбой действия. Проверьте настройки.") }
+        else { bi("Working…", "Выполняю…") }
     } else { message };
+    if error {
+        let code = error_code(message);
+        crate::diagnostic::record(ACTION.get(), code);
+        crate::diagnostic::step(ACTION.get(), code);
+    }
     let changed = MODE.get() == Mode::Live && STATUS.with_borrow(|s| tray::phase(&s.0) != tray::phase(message));
     STATUS.with_borrow_mut(|s| *s = (message.to_owned(), error));
     if changed {
@@ -800,6 +825,9 @@ fn status(hwnd: HWND, message: &str, error: bool) {
     let area = rect([0, 520, WIDTH, HEIGHT - 520]);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), Some(&area), false);
+        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            let _ = UpdateWindow(hwnd);
+        }
     }
 }
 
@@ -845,9 +873,10 @@ fn render_page(hwnd: HWND, prefs: bool) {
     }
 }
 
-fn enabled(id: i32, next: Mode, speech: bool) -> bool {
+fn enabled(id: i32, next: Mode) -> bool {
     match next {
-        Mode::Idle => speech || !matches!(id, LIVE | DICTATE | CLOUD_LIVE | TYPE_LIVE),
+        // Preflight explains a missing pack and offers the download on click.
+        Mode::Idle => true,
         Mode::Download => {
             if VOICE_DOWNLOAD.get() {
                 id == VOICE
@@ -864,10 +893,9 @@ fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
     mark::apply(hwnd);
     tray::sync(hwnd);
-    let speech = setup::speech_ready();
     unsafe {
         for &(id, _, _) in CONTROLS {
-            let _ = EnableWindow(child(hwnd, id), enabled(id, next, speech));
+            let _ = EnableWindow(child(hwnd, id), enabled(id, next));
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -964,7 +992,9 @@ fn restart_update(hwnd: HWND) {
 fn languages(hwnd: HWND) {
     let (mut ui, mut lang) = (i18n::interface(), i18n::preferred());
     let id = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(menu) = CreatePopupMenu() else {
+            return status(hwnd, bi("Cannot open language menu.", "Не удалось открыть меню языка."), true);
+        };
         for (base, heading, current, choices) in [
             (1, bi("Interface", "Интерфейс"), ui, &i18n::ALL[..2]),
             (10, bi("Tips and replies", "Подсказки и ответы"), lang, &i18n::ALL[..]),
@@ -988,7 +1018,7 @@ fn languages(hwnd: HWND) {
         2 | 3 => ui = Some(i18n::ALL[(id - 2) as usize]),
         10 => lang = None,
         11..=20 => lang = Some(i18n::ALL[(id - 11) as usize]),
-        _ => return,
+        _ => return status(hwnd, bi("Language unchanged.", "Язык не изменён."), false),
     }
     if let Err(e) = crate::settings::save_languages(ui, lang) {
         return status(hwnd, &e, true);
@@ -1002,7 +1032,7 @@ fn languages(hwnd: HWND) {
     refresh_provider(hwnd);
     mode(hwnd, Mode::Idle);
     render_page(hwnd, true);
-    status(hwnd, i18n::hint(Key::Ready), false);
+    status(hwnd, bi("Language saved.", "Язык сохранён."), false);
 }
 
 fn updates(hwnd: HWND) {
@@ -1118,12 +1148,18 @@ fn stop(hwnd: HWND) {
             job.stop.store(true, Ordering::Release)
         }
     });
+    JOB.with_borrow_mut(|j| if let Some(j) = j {
+        j.progress = std::time::Instant::now();
+        j.warned = false;
+    });
     mode(hwnd, Mode::Stopping);
     status(hwnd, bi("Stopping session…", "Останавливаю сеанс…"), false);
 }
 fn finish(hwnd: HWND, result: Result<(), String>) {
     let Some(job) = JOB.take() else { return };
     let previous = MODE.get();
+    crate::diagnostic::step(ACTION.get(), if previous == Mode::Stopping { "stopped" }
+        else if result.is_err() { "failed" } else { "finished" });
     unsafe {
         let _ = KillTimer(Some(hwnd), 1);
         if job.hotkey {
@@ -1187,11 +1223,18 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     } else if let Err(error) = result {
         status(hwnd, &scrub(&error, &job.key), true);
         if job.hotkey || previous == Mode::Download {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+            tray::show(hwnd);
+            let _ = unsafe { UpdateWindow(hwnd) };
+            // Do not put provider messages, user commands or screen content in a popup.
+            let label = match error_code(&error) {
+                "API_KEY" | "HTTP_401" | "HTTP_403" => i18n::hint(Key::BadKey),
+                "MICROPHONE" => i18n::hint(Key::NoMic),
+                "HTTP_429" => i18n::hint(Key::Quota),
+                _ => bi("See WinDive for details.", "Подробности в окне WinDive."),
+            };
+            crate::overlay::answer(crate::scene::window(), label, None);
         }
-    } else if STATUS.with_borrow(|s| s.0 == bi("Starting…", "Запускаю…")) {
+    } else if STATUS.with_borrow(|s| s.0 == bi("Starting…", "Запускаю…") || s.0 == bi("Connecting…", "Подключаюсь…")) {
         status(hwnd, i18n::tr(i18n::ui(), Key::Done), false);
     }
 }
@@ -1226,14 +1269,15 @@ fn receive(hwnd: HWND) {
     // Only the UI thread consumes the receiver. Release its borrow before any
     // window calls, which may synchronously deliver additional notifications.
     let mut models = None;
+    let mut slow = false;
     let mut message = None;
     let mut ready = false;
     let mut done = None;
-    JOB.with_borrow(|slot| {
+    JOB.with_borrow_mut(|slot| {
         if let Some(job) = slot {
             for _ in 0..100 {
                 match job.rx.try_recv() {
-                    Ok(Event::Models(ids)) => models = Some(ids),
+                    Ok(Event::Models(ids)) => job.models = Some(ids),
                     Ok(Event::Status(value)) => {
                         if matches!(
                             value.as_str(),
@@ -1241,27 +1285,58 @@ fn receive(hwnd: HWND) {
                         ) {
                             ready = true;
                         }
+                        // A quiet, connected session is healthy. Only watch its startup.
+                        if ready || value.contains(" · HTTP 101 · ") {
+                            job.listening = true;
+                        }
                         if value.starts_with("Пауза ·") {
                             ready = false;
                         }
+                        job.progress = std::time::Instant::now();
+                        job.warned = false;
                         message = Some(scrub(&value, &job.key));
                     }
                     Ok(Event::Finished(r)) => {
+                        models = job.models.take();
                         done = Some(r);
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        done = Some(Err(bi("Session interrupted.", "Сеанс прерван.").into()));
+                        done = Some(Err(bi("Worker exited unexpectedly. Try again.", "Рабочий поток прерван. Повторите действие.").into()));
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            if done.is_none() && (MODE.get() != Mode::Live || !job.listening)
+                && !job.warned && job.progress.elapsed().as_secs() >= 10
+            {
+                job.warned = true;
+                slow = true;
+            }
         }
     });
+    if slow {
+        let hint = if MODE.get() == Mode::Stopping {
+            bi("Still stopping. Waiting for resources to close.", "Останавливаю. Жду освобождения ресурсов.")
+        } else {
+            bi("Still waiting for a response. Press Esc in WinDive to cancel.", "Жду ответа. Для отмены нажмите Esc в окне WinDive.")
+        };
+        crate::diagnostic::step(ACTION.get(), "waiting");
+        status(hwnd, hint, false);
+        if MODE.get() == Mode::Live {
+            tray::show(hwnd);
+        }
+        if MODE.get() == Mode::Task {
+            crate::overlay::show(crate::scene::window(), hint, None);
+        }
+    }
     if let Some(value) = message {
         if value.starts_with("Ответ · ") && value.chars().count() > 156 {
             show_answer(&displayed(&value));
+        }
+        if MODE.get() == Mode::Task && (value.starts_with("Готово ·") || value.starts_with("Done ·")) {
+            crate::overlay::answer(crate::scene::window(), &value, None);
         }
         if value == super::LOADING {
             status(hwnd, loading_hint(), false);
@@ -1276,6 +1351,7 @@ fn receive(hwnd: HWND) {
             catalog::show(hwnd, ids);
         }
     } else if ready {
+        crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         tray::ready(hwnd);
     }
 }
@@ -1298,6 +1374,7 @@ fn start(hwnd: HWND, next: Mode, task: String) {
 }
 fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     if MODE.get() != Mode::Idle {
+        status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
     }
     let mut cfg = settings(hwnd);
@@ -1319,14 +1396,20 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             || cfg.key.is_empty() && !cfg.endpoint.starts_with("http://"))
     {
         page(hwnd, true);
-        status(hwnd, bi("Enter the API URL, key and model.", "Укажите адрес API, ключ и модель."), true);
+        let why = if cfg.endpoint.is_empty() {
+            bi("Enter the API address.", "Укажите адрес API.")
+        } else if cfg.key.is_empty() && !cfg.endpoint.starts_with("http://") {
+            bi("No API key. Enter it in Settings → API key.", "Нет ключа API. Введите его в настройках.")
+        } else {
+            bi("Choose a model or enter its ID.", "Выберите модель или введите её ID.")
+        };
+        status(hwnd, why, true);
         return;
     }
     if next == Mode::Live && task != "::conversation" && !is_pack(std::path::Path::new(&cfg.speech)) {
-        setup::open(hwnd);
         status(
             hwnd,
-            bi("Download GigaAM v4 for Russian speech or choose its folder.", "Для работы голосом скачайте GigaAM v4 или выберите папку готовой модели."),
+            bi("GigaAM v4 missing. Select Download or choose the speech folder.", "Нет пакета GigaAM v4. Нажмите «Скачать» у распознавания речи или выберите папку в установке."),
             true,
         );
         return;
@@ -1362,6 +1445,10 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     JOB.replace(Some(Job {
+        models: None,
+        progress: std::time::Instant::now(),
+        warned: false,
+        listening: false,
         stop: stop.clone(),
         rx,
         key: cfg.key.clone(),
@@ -1372,10 +1459,13 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     OFFLINE.set(local_only);
     SHARED_ACTIVE.set(sharing);
     mode(hwnd, next);
+    crate::diagnostic::step(ACTION.get(), "starting");
     status(
         hwnd,
         if next == Mode::Catalog {
             bi("Requesting models from the provider…", "Запрашиваю список моделей у провайдера…")
+        } else if matches!(next, Mode::Probe | Mode::Login) || task == "::conversation" {
+            bi("Connecting…", "Подключаюсь…")
         } else {
             bi("Starting…", "Запускаю…")
         },
@@ -1395,10 +1485,23 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
     }
+    let stage = ACTION.get();
+    if next.controls_desktop() {
+        let label = if next == Mode::Task { bi("Running command…", "Выполняю команду…") }
+            else if task == "::conversation" { bi("Connecting…", "Подключаюсь…") }
+            else { bi("Checking microphone…", "Проверяю микрофон…") };
+        crate::overlay::show(crate::scene::window(), label, None);
+    }
     if thread::Builder::new()
         .name("WinDive".into())
         .spawn(move || {
-            let mut emit = |value| {
+            crate::diagnostic::step(stage, if matches!(next, Mode::Probe | Mode::Login | Mode::Catalog) || task == "::conversation" {
+                "connecting"
+            } else { "executing" });
+            let mut emit = |value: String| {
+                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_TYPE) {
+                    crate::diagnostic::step(stage, "listening");
+                }
                 let _ = tx.send(Event::Status(value));
             };
             let result = if next == Mode::Catalog {
@@ -1517,6 +1620,18 @@ fn command(hwnd: HWND, id: i32) {
         }
         return;
     }
+    let action = match id {
+        RUN => "task", LIVE => "voice", DICTATE => "dictate", CLOUD_LIVE => "ai_voice",
+        TYPE_LIVE => "type_voice", CONVERSE => "live_ws", SAVE => "save", PROBE => "probe",
+        LANGUAGE => "language", TAB => "settings", LOGIN => "login", THEME_BTN => "theme",
+        ROUTES => "routes", UPDATE => "update", HOME_DOWNLOAD | DOWNLOAD | VOICE => "download",
+        MODELS | OC_MODELS => "models", _ => "control",
+    };
+    ACTION.set(action);
+    crate::diagnostic::step(action, "clicked");
+    if matches!(id, RUN | LIVE | DICTATE | CLOUD_LIVE | TYPE_LIVE | CONVERSE | PROBE | SAVE | LANGUAGE | LOGIN | ROUTES) {
+        status(hwnd, bi("Starting…", "Запускаю…"), false);
+    }
     if catalog::open() && id != THEME_BTN {
         return catalog::action(hwnd, id);
     }
@@ -1539,8 +1654,13 @@ fn command(hwnd: HWND, id: i32) {
         QUIT => quit(hwnd),
         THEME_BTN => {
             let next_light = !LIGHT_MODE.get();
-            apply_theme(hwnd, next_light);
-            super::settings::save_theme(next_light);
+            match super::settings::save_theme(next_light) {
+                Ok(()) => {
+                    apply_theme(hwnd, next_light);
+                    status(hwnd, bi("Theme saved.", "Тема сохранена."), false);
+                }
+                Err(e) => status(hwnd, &e, true),
+            }
         }
         CHOOSE => choose(hwnd),
         API | PLAN | OPEN_CODE => {
@@ -1565,16 +1685,18 @@ fn command(hwnd: HWND, id: i32) {
         ROUTES => {
             if let Err(e) = routes::show(hwnd) {
                 status(hwnd, &e, true);
+            } else {
+                status(hwnd, bi("Back to settings.", "Возврат к настройкам."), false);
             }
         }
         CONVERSE => {
             let cfg = settings(hwnd);
-            if crate::settings::routes::Routes::load(&cfg)
+            if let Err(e) = crate::settings::routes::Routes::load(&cfg)
                 .and_then(|r| r.live.resolved(&cfg))
-                .is_err()
             {
                 page(hwnd, true);
-                status(hwnd, bi("Enter the URL and key in Connections → Live WS.", "Укажите адрес и ключ в «Три контура» → «Живой разговор»."), true);
+                let why = scrub(&e, &cfg.key);
+                status(hwnd, &format!("{} · {why}", bi("Settings → Connections → Live WS", "Настройки → Три контура → Live WS")), true);
             } else {
                 start(hwnd, Mode::Live, "::conversation".into());
             }
@@ -1586,8 +1708,8 @@ fn command(hwnd: HWND, id: i32) {
             page(hwnd, true);
             status(
                 hwnd,
-                bi("Choose an AI connection. Local Russian commands and dictation work without it.", "Выберите один способ подключения ИИ. Обычные команды и диктовка работают без него."),
-                false,
+                bi("No API key. Enter it in Settings → API key or choose another connection.", "Нет ключа API. Введите его в настройках или выберите другой способ подключения."),
+                true,
             );
         }
         CLOUD_LIVE => start(hwnd, Mode::Live, String::new()),
@@ -1611,14 +1733,14 @@ fn command(hwnd: HWND, id: i32) {
                 if prefs {
                     bi("Choose one AI connection. Provider keys are stored separately.", "Выберите один способ подключения ИИ. Ключи разных сервисов хранятся отдельно.")
                 } else {
-                    bi("Ready.", "Готов к работе.")
+                    i18n::tr(i18n::ui(), Key::Ready)
                 },
                 false,
             );
         }
         SAVE => {
             let cfg = settings(hwnd);
-            match save(&cfg) {
+            match crate::settings::save_from_ui(&cfg) {
                 Ok(()) => {
                     super::voice::warm(std::path::Path::new(&cfg.speech));
                     fill(hwnd, &load());
@@ -1927,6 +2049,9 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         tray::prepare(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 5000, None);
         setup::home(hwnd);
+        if let Some(warning) = crate::settings::profile_warning() {
+            status(hwnd, warning, true);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         // A launcher's first ShowWindow flag may hide or minimize a fresh window.
         // Restore only at startup. Later explicit Hide/Minimize must be respected.
@@ -2035,5 +2160,57 @@ pub fn run() -> Result<(), String> {
                 .map_err(|_| bi("Restart WinDive.", "Запустите WinDive снова.").to_string())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn commands_remain_clickable_without_a_speech_pack() {
+        for id in [RUN, LIVE, DICTATE, CLOUD_LIVE, CONVERSE, SAVE, PROBE, LANGUAGE] {
+            assert!(enabled(id, Mode::Idle));
+        }
+        for (input, expected) in [
+            ("HTTP 429", "HTTP_429"), ("Нет ключа API", "API_KEY"),
+            ("No microphone", "MICROPHONE"), ("Введите текст команды.", "EMPTY_TASK"),
+            ("Нет пакета GigaAM v4", "SPEECH_PACK"),
+        ] {
+            assert_eq!(error_code(input), expected);
+            assert_eq!(displayed(input), input);
+        }
+        assert!(!displayed("Ответ · ").trim().is_empty());
+    }
+
+    #[test]
+    fn page_controls_do_not_overlap_at_windows_scalings() {
+        for dpi in [96, 120, 144] {
+            DPI.set(dpi);
+            for (prefs, setup, provider) in [
+                (false, false, Provider::Api), (false, true, Provider::Api),
+                (true, false, Provider::Api), (true, false, Provider::Codex),
+                (true, false, Provider::OpenCode),
+            ] {
+                SETUP.set(setup);
+                PROVIDER.set(provider);
+                let mut shown = Vec::<(i32, RECT)>::new();
+                for &(id, _, area) in CONTROLS {
+                    if !visible(id, prefs) { continue; }
+                    let [x,y,w,h] = control_bounds(id, area);
+                    let r = RECT { left: px(x), top: px(y), right: px(x)+px(w), bottom: px(y)+px(h) };
+                    assert!(r.left >= 0 && r.right <= px(WIDTH) && r.top >= 0 && r.bottom < px(520));
+                    for (other, a) in &shown {
+                        assert!(r.top >= a.bottom || a.top >= r.bottom || r.left >= a.right || a.left >= r.right,
+                            "Overlap at {dpi} dpi: {id} vs {other}");
+                    }
+                    shown.push((id,r));
+                }
+                assert_eq!(shown.iter().any(|(id,_)| *id == LANGUAGE), prefs);
+            }
+        }
+        DPI.set(96);
+        SETUP.set(false);
+        PROVIDER.set(Provider::Api);
     }
 }

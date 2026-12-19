@@ -38,6 +38,35 @@ fn guidance(task: &str) -> bool {
     .any(|v| q.starts_with(v))
 }
 
+// Guidance has no input path. Keep only the first visible target and
+// discard the entire batch, including any focus text or subsequent key.
+fn guide_steps(steps: Vec<Value>) -> ResultOf<Vec<Value>> {
+    let Some(a) = steps.first() else { return Err(brain::INVALID_ACTION.into()) };
+    let hint = match a["action"].as_str() {
+        Some("answer" | "say" | "done" | "error" | "highlight") if steps.len() == 1 => return Ok(steps),
+        Some("ax") => json!({"action":"highlight","id":a["id"]}),
+        Some("click" | "double_click" | "right_click" | "move") => {
+            json!({"action":"highlight","x":a["x"],"y":a["y"]})
+        }
+        _ => return Err(crate::i18n::bi(
+            "No visible target found. Open the relevant window and ask which button to highlight.",
+            "Не нашёл видимую цель. Откройте нужное окно и укажите, какую кнопку подсветить.",
+        ).into()),
+    };
+    brain::normalize_plan(&hint.to_string())
+}
+
+#[test]
+fn guide_never_dispatches_model_input() {
+    let run = |s| guide_steps(brain::normalize_plan(s).unwrap());
+    let h = run(r#"{"steps":[{"action":"ax","id":"@7","op":"focus","value":"draft"},{"action":"press","value":"enter"}]}"#).unwrap();
+    assert_eq!(h, vec![json!({"action":"highlight","shape":"rect","id":"@7","value":""})]);
+    let spot = run(r#"{"action":"click","x":445,"y":100}"#).unwrap();
+    assert_eq!(spot, vec![json!({"action":"highlight","shape":"ring","x":445,"y":100,"value":""})]);
+    assert!(run(r#"{"action":"open","value":"Browser"}"#).is_err());
+    assert_eq!(run(r#"{"action":"answer","value":"Here"}"#).unwrap()[0]["value"], "Here");
+}
+
 fn typing_field(
     confirmed: Option<LiveControl>,
     read: impl FnOnce() -> ResultOf<Option<LiveControl>>,
@@ -322,6 +351,9 @@ impl Targets {
         settings::digest(stable.to_string().as_bytes())
     }
     fn check(&self, a: &Value) -> ResultOf<()> {
+        if brain::forbidden_input(a) {
+            return Err(BLOCKED.into());
+        }
         let v = a["value"].as_str().unwrap_or("");
         if let Some(h) = a.get("highlight") {
             self.annotation(h)?;
@@ -345,24 +377,10 @@ impl Targets {
             }
             "highlight" => return self.annotation(a).map(|_| ()),
             "done" | "say" | "answer" | "error" | "wait" | "switch" => return Ok(()),
-            "open" => {
-                if matches!(
-                    v.trim_end_matches(".exe").to_ascii_lowercase().as_str(),
-                    "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit" | "wt" | "terminal"
-                ) {
-                    return Err(BLOCKED.into());
-                }
-            }
+            "open" => {}
             _ => {
                 events(a, self.bounds)?;
             }
-        }
-        if a["action"] == "press"
-            && v.to_ascii_lowercase()
-                .split('+')
-                .any(|k| matches!(k, "delete" | "del" | "forwarddelete"))
-        {
-            return Err(BLOCKED.into());
         }
         if matches!(a["action"].as_str(), Some("click" | "double_click" | "ax" | "drag")) {
             let (x, y) = self.point(a, false)?;
@@ -896,16 +914,7 @@ impl Drive {
                 }
                 result => result?,
             };
-            if guide_only
-                && steps.iter().any(|a| {
-                    !matches!(
-                        a["action"].as_str(),
-                        Some("answer" | "say" | "done" | "error" | "highlight")
-                    )
-                })
-            {
-                return Err("Для подсказки разрешена только подсветка без действий.".into());
-            }
+            let steps = if guide_only { guide_steps(steps)? } else { steps };
             malformed = false;
             progress.observe(
                 hash,

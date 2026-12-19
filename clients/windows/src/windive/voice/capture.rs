@@ -81,6 +81,23 @@ fn wasapi_err(what: &str, err: windows::core::Error) -> String {
     )
 }
 
+// Read-only endpoint discovery at session start. No audio stream or device lease.
+pub(super) fn check_input() -> Result<(), String> {
+    let _com = ComGuard::enter_mta()?;
+    // SAFETY: all COM handles die before the guard on the same worker.
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| wasapi_err("enum", e))?;
+        devices.GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .or_else(|_| devices.GetDefaultAudioEndpoint(eCapture, eConsole))
+            .map(|_| ())
+            .map_err(|e| format!("{} (0x{:08x})", crate::i18n::bi(
+                "No microphone. Select a Windows input or enable RDP audio recording.",
+                "Нет микрофона. Выберите устройство ввода в Windows или включите запись звука в RDP.",
+            ), e.code().0 as u32))
+    }
+}
+
 fn parse_mix_format(fmt: *const WAVEFORMATEX) -> Option<MixFormat> {
     if fmt.is_null() {
         return None;

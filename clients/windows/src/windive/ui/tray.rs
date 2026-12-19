@@ -302,7 +302,7 @@ pub(super) fn remove(hwnd: HWND) {
     PRESENT.set(false);
     notify(hwnd, shell::NIM_DELETE);
 }
-fn show(hwnd: HWND) {
+pub(super) fn show(hwnd: HWND) {
     WAITING.set(false);
     unsafe {
         if IsIconic(hwnd).as_bool() {
