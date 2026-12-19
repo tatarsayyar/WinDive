@@ -72,7 +72,12 @@ impl Drive {
             // SAFETY: read-only queries, recheck ownership after activation.
             if unsafe {GetForegroundWindow()==*h && IsWindowVisible(*h).as_bool() && !IsIconic(*h).as_bool()}
                 && probe::pid_of(*h)==*pid {
-                if self.trace {println!("exe={exe} foreground=true");}
+                if self.trace {
+                    println!("exe={exe} foreground=true");
+                    if exe=="Antigravity.exe" {
+                        println!("title_contains_antigravity={}",agent::title_matches(*h,"Antigravity"));
+                    }
+                }
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(10));

@@ -118,6 +118,11 @@ pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
 // Rescale the masked frame or active crop. Hit testing continues to
 // use the original monitor bounds and the original full resolution JPEG.
 pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
+    if frame.width.max(frame.height)<=limit {return Ok(frame.jpeg.clone());}
+    scale_pixels(frame,limit,&decode(frame)?)
+}
+
+fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
     use freefall_windows::{
         frame::{Bgra, downscale},
         win::jpeg::Jpeg,
@@ -127,7 +132,6 @@ pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
         return Ok(frame.jpeg.clone());
     }
     let w = (frame.width * limit / side).max(1);
-    let bgr = decode(frame)?;
     let mut pixels = Bgra::black(frame.width, frame.height);
     for (dst, src) in pixels.data.chunks_exact_mut(4).zip(bgr.chunks_exact(3)) {
         dst[..3].copy_from_slice(src);
@@ -177,6 +181,26 @@ fn crop_coordinates_keep_monitor_offset() {
     assert!(region_axis(r,0,&Value::from(1001)).is_err());
 }
 
+type Decoded = std::sync::OnceLock<Result<Vec<u8>,String>>;
+fn cached_pixels(cache:&Decoded, decode:impl FnOnce()->Result<Vec<u8>,String>)->Result<&[u8],String>{
+    cache.get_or_init(decode).as_deref().map_err(Clone::clone)
+}
+#[test]
+fn reference_decode_is_shared_across_readers(){
+    let cache=Decoded::new();
+    let count=std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope|for _ in 0..3 {
+        scope.spawn(|| {
+            let pixels=cached_pixels(&cache,||{
+                count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                Ok(vec![9,7,5])
+            }).unwrap();
+            assert_eq!(pixels,&[9,7,5]);
+        });
+    });
+    assert_eq!(count.into_inner(),1);
+}
+
 pub struct Scene {
     pub bounds: [f64; 4],
     pub image_bounds: [f64; 4],
@@ -186,7 +210,9 @@ pub struct Scene {
     monitor: Selection,
     owner: Anchor,
     reference: Frame,
-    initial_pixels: Option<Vec<u8>>,
+    initial_pixels: Decoded,
+    // Keep the masked image separate. Unmasked reference pixels are never sent.
+    masked: Option<freefall_windows::frame::Bgra>,
 }
 fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
     cap.grab(
@@ -227,7 +253,8 @@ impl Scene {
             image_bounds: bounds,
             region:[0,0,frame.width as usize,frame.height as usize],
             reference: frame.clone(),
-            initial_pixels: None,
+            initial_pixels: Default::default(),
+            masked: None,
         };
         scene.check(cap)?;
         // Preserve monitor coordinates while keeping unrelated windows out of the image.
@@ -273,9 +300,23 @@ impl Scene {
                 }
             }
             frame.jpeg = Jpeg::new()?.encode(&dst)?;
-            scene.initial_pixels = Some(src);
+            scene.masked=Some(dst);
+            let _=scene.initial_pixels.set(Ok(src));
         }
         Ok((scene, frame))
+    }
+    fn pixels(&self) -> Result<&[u8],String> {
+        cached_pixels(&self.initial_pixels,||decode(&self.reference))
+    }
+    pub(crate) fn scale(&self, frame:&Frame,limit:u32)->Result<Vec<u8>,String> {
+        if frame.width.max(frame.height)<=limit {return Ok(frame.jpeg.clone());}
+        if let Some(mask)=&self.masked {
+            use freefall_windows::{frame::{Bgra,downscale},win::jpeg::Jpeg};
+            let w=(frame.width*limit/frame.width.max(frame.height)).max(1);
+            let pixels=Bgra{width:frame.width,height:frame.height,data:mask.data.clone()};
+            return Jpeg::new()?.encode(&downscale(pixels,w));
+        }
+        scale_pixels(frame,limit,self.pixels()?)
     }
     pub fn current(&self) -> bool {
         anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
@@ -295,8 +336,7 @@ impl Scene {
     // Restrict comparisons to the owner and, for drawing, the stroke bounds.
     // Stagger samples so a one-pixel horizontal or vertical line isn't skipped.
     pub(crate) fn grayscale(&mut self, area: Option<[i32;4]>) -> Result<Vec<u8>,String> {
-        if self.initial_pixels.is_none() { self.initial_pixels=Some(decode(&self.reference)?); }
-        let raw=self.initial_pixels.as_deref().ok_or(CHANGED)?;
+        let raw=self.pixels()?;
         let [l,t,r,b]=self.owner.rect;
         let [x,y,u,v]=area.unwrap_or(self.owner.rect);
         let [ox,oy,w,h]=self.bounds;
@@ -320,10 +360,7 @@ impl Scene {
         Ok(out)
     }
     pub(crate) fn layout_hash(&mut self) -> Result<u128, String> {
-        if self.initial_pixels.is_none() {
-            self.initial_pixels = Some(decode(&self.reference)?);
-        }
-        let raw = self.initial_pixels.as_deref().ok_or(CHANGED)?;
+        let raw = self.pixels()?;
         let stride = self.reference.width as usize;
         let [x,y,w,h] = self.region;
         let mut rows = [[0i32;17];8];
@@ -352,11 +389,8 @@ impl Scene {
             return Err(MOVED.into());
         }
         if now.jpeg != self.reference.jpeg {
-            if self.initial_pixels.is_none() {
-                self.initial_pixels = Some(decode(&self.reference)?);
-            }
             if changed(
-                self.initial_pixels.as_deref().ok_or(CHANGED)?,
+                self.pixels()?,
                 &decode(&now)?,
                 now.width as usize,
                 x,

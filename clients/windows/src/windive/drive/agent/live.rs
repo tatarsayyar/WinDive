@@ -128,7 +128,11 @@ impl Session {
         Err("Live WS не подтвердил подключение.".into())
     }
     fn open(cfg: &Settings, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> ResultOf<Self> {
-        let mut slot = Routes::load(cfg)?.live.resolved(cfg)?;
+        let mut slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
+            && crate::lab::MEASURE.get().is_some() {
+            Slot{protocol:"openai-realtime".into(),url:"wss://api.openai.com/v1/realtime".into(),
+                model:"gpt-realtime".into(),key:cfg.key.clone()}
+        } else {Routes::load(cfg)?.live.resolved(cfg)?};
         let now = Instant::now();
         let live = match Self::setup(&slot, cfg.lang, stop) {
             Ok(s) => s,
@@ -368,7 +372,9 @@ fn desktop(
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
             Ok(Event::Prefetch) => {
                 if last.elapsed()>=Duration::from_millis(300) && allow.is_none() {
+                    let tick=Instant::now();
                     if let Ok(Some(new))=Snapshot::read(d,&mut cap,live,Some(&snapshot),false){ snapshot=new; }
+                    if d.trace {println!("prefetch_read_ms={} ready={}",tick.elapsed().as_millis(),snapshot.scene.current());}
                     last=Instant::now();
                 }
                 continue;

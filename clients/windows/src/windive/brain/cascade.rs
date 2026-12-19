@@ -101,6 +101,7 @@ pub(crate) struct Cascade {
     attempted: Vec<usize>,
     escalate: bool,
     committed: Vec<(usize, [u8; 32])>,
+    active: usize,
 }
 impl Cascade {
     pub fn new(cfg: &Settings) -> Result<Self, String> {
@@ -110,6 +111,7 @@ impl Cascade {
             attempted: Vec::new(),
             escalate: false,
             committed: Vec::new(),
+            active: 0,
         };
         if let Some(level) = crate::lab::MEASURE.get() {
             c.decision = None;
@@ -227,9 +229,10 @@ impl Cascade {
         self.plans
             .iter()
             .enumerate()
+            .skip(self.active)
             .find(|(i, p)| {
                 !self.attempted.contains(i)
-                    && (*i == 0 || p.cfg.model != STRONG || self.escalate)
+                    && (*i == self.active || p.cfg.model != STRONG || self.escalate)
                     && available(&p.cfg.endpoint, &p.cfg.model)
             })
             .map(|(i, p)| (i, p.clone()))
@@ -251,6 +254,7 @@ impl Cascade {
     }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
+        self.active = i;
         self.accepted(i);
     }
     pub fn accepted(&mut self, i: usize) {
@@ -291,6 +295,7 @@ fn failover_and_cancel() {
         attempted: vec![],
         escalate: false,
         committed: Vec::new(),
+        active: 0,
     };
     let google = Settings {
         endpoint: REST.into(),
@@ -390,7 +395,8 @@ fn failover_and_cancel() {
         for slot in FAILURES.lock().unwrap().iter_mut().filter(|s| s.endpoint == url) {
             slot.until = Instant::now();
         }
-        assert_eq!(c.pick().unwrap().0, 0);
+        // Expiry of the primary cooldown must not undo a successful handoff.
+        assert_eq!(c.pick().unwrap().0, i);
         assert!(call().unwrap_err().contains("отменён"));
         peer.join().unwrap();
     });

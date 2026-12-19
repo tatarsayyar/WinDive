@@ -142,9 +142,43 @@ pub(crate) fn baseline() -> bool {
     MEASURE.get().is_some() && std::env::var_os("WINDIVE_MEASURE_ORIGINAL").is_some_and(|v| v == "1")
 }
 
+pub(crate) fn bound_pid() -> Option<u32> {
+    std::env::var_os("WINDIVE_BOUND_PID").map(|s|s.to_string_lossy().parse().unwrap_or(0))
+}
 fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     let task = task.to_str().filter(|t| !t.trim().is_empty()).ok_or("Нужна команда")?;
     let mut engine = drive::Drive::new(Default::default())?;
+    if let Some(pid)=bound_pid() {
+        use freefall_windows::win::{probe,input};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let allowed=std::env::var("WINDIVE_START_WINDOW").unwrap_or_default();
+        let handles:Vec<_>=probe::raw_windows().into_iter()
+            .filter(|w| pid!=0 && w.pid==pid && w.visible && !w.tool && !w.cloaked
+                && w.bounds[2]>w.bounds[0] && w.bounds[3]>w.bounds[1]
+                && (allowed.is_empty() || drive::agent::title_matches(probe::hwnd(w.hwnd),&allowed)))
+            .map(|w|probe::hwnd(w.hwnd)).collect();
+        println!("bound_windows={}",handles.len());
+        let front=unsafe{GetForegroundWindow()};
+        let target=if handles.contains(&front) {front} else if let [h]=handles.as_slice(){*h}
+            else {return Err("Нет однозначного окна проверки".into())};
+        if probe::pid_of(target)!=pid {return Err("Окно проверки сменилось".into())}
+        if front!=target {input::activate_window(target);}
+        if unsafe{GetForegroundWindow()}!=target {return Err("Окно проверки неактивно".into())}
+        if task=="::activate" {return Ok(())}
+        if task=="::snapshot" {
+            use freefall_windows::win::capture::WinCapture;
+            use std::io::Write;
+            let mut cap=WinCapture::new(None)?;
+            let (scene,frame)=super::panorama::Scene::capture_mode(&mut cap,0,true)?;
+            if !scene.current() || scene.window!=target.0 as isize || probe::pid_of(target)!=pid {
+                return Err("Окно проверки сменилось".into());
+            }
+            std::fs::File::create_new("snapshot.jpg").and_then(|mut f|f.write_all(&frame.jpeg))
+                .map_err(|_|"Не удалось создать snapshot.jpg")?;
+            println!("snapshot={}x{}",frame.width,frame.height);
+            return Ok(());
+        }
+    } else if matches!(task,"::activate"|"::snapshot") {return Err("Требуется тестовый PID".into());}
     // An attended run may wait for its designated starting window. Never capture another one while waiting.
     if let Ok(allowed) = std::env::var("WINDIVE_START_WINDOW")
         && !allowed.is_empty()
@@ -395,7 +429,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,
         (Some("--check-dictation"), [pack, clip, expected]) => {
-            super::livecheck::dictate(Path::new(pack), clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
+            let selected;
+            let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
+            super::livecheck::dictate(folder, clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
         (Some("--routes-stdin"), []) => {
@@ -408,7 +444,16 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             settings::routes::import(&profile)?;
             println!("DPAPI OK");
         }
-        (Some("--task"), [task]) => run_task(load(), task)?,
+        (Some("--check-stream"), [])=>voice::check_stream()?,
+        (Some("--task"), [task]) => {
+            let mut cfg=load();
+            if std::env::var("WINDIVE_TEST_MODEL").as_deref()==Ok("gpt-6.1-terra") {
+                cfg=settings::for_endpoint(settings::OPENAI);
+                cfg.model="gpt-6.1-terra".into();
+                MEASURE.set("none".into()).map_err(|_|"Повтор замера")?;
+            }
+            run_task(cfg, task)?
+        }
         (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile"), [_, _, task]) => {
             let stored = args[0] == "--measure-profile";
             // For attended diagnostics only. Never accept credentials in argv or write a profile.
@@ -502,7 +547,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--test-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
             for path in paths {
                 let t = Instant::now();
-                let text = voice::transcribe(Path::new(pack), Path::new(path))?;
+                let selected;
+                let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
+                let text = voice::transcribe(folder, Path::new(path))?;
                 let ms = t.elapsed().as_millis();
                 let plan = replay(&drive::spoken(&text)).ok();
                 println!("{}", json!({"text":text,"replay":plan,"offline_decode_ms":ms}));

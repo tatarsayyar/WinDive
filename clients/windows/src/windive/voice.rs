@@ -1096,6 +1096,37 @@ fn play_frames(
 }
 
 pub(crate) type LiveAudio = (u64, Option<(Instant, [i16; FRAME])>);
+// Explicit local check. No transcription, network or retained audio.
+pub(super) fn check_stream()->Result<(),String> {
+    let stop=AtomicBool::new(false);
+    let quit=AtomicBool::new(false);
+    let epoch=AtomicU64::new(0);
+    let (tx,rx)=mpsc::sync_channel(16);
+    thread::scope(|s| {
+        let worker=s.spawn(||capture::run(&stop,&quit,&epoch,tx));
+        let start=Instant::now();
+        let mut frames=0;
+        let mut signal=0;
+        while start.elapsed()<Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(60)) {
+                Ok((_,Some((_,samples))))=>{
+                    frames+=1;
+                    if samples.iter().any(|x|x.unsigned_abs()>256) { signal+=1; }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                _=>()
+            }
+        }
+        quit.store(true,Ordering::Release);
+        drop(rx);
+        let result=worker.join().map_err(|_|"Сбой потока")?;
+        println!("rdp={} frames={frames} signal_frames={signal} ms={}",session_rdp(),start.elapsed().as_millis());
+        result?;
+        if frames==0 {return Err("Нет кадров микрофона".into())}
+        Ok(())
+    })
+}
+
 pub(crate) fn live_audio(
     stop: &AtomicBool,
     quit: &AtomicBool,

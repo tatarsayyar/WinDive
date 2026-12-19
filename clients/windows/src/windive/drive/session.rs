@@ -46,14 +46,52 @@ pub(crate) fn private_text(text: &str) -> bool {
         "private key",
         "seed phrase",
         "код доступа",
+        "access key",
+        "ssh key",
+        "verification code",
+        "одноразовый код",
+        "код входа",
+        "код авторизации",
+        "код безопасности",
     ]
     .iter()
     .any(|k| lower.contains(k))
-        || lower.split(|c: char| !c.is_alphabetic()).any(|w| w.starts_with("ключ"))
+        || (lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w,"ключ"|"ключа"|"ключом"|"ключи"|"ключей"))
+            && ["доступ","api","апи","ssh","авторизац","шифрован","приватн","подпис","активац"].iter().any(|s|lower.contains(s)))
+        || lower.contains("ключ:") || lower.contains("ключ=")
         || text
             .split_whitespace()
             .any(|s| s.len() > 25 && s.is_ascii() && !s.contains('@') && !s.contains("://"))
-        || text.chars().filter(char::is_ascii_digit).count() >= 5
+        || protected_number(&lower)
+}
+
+fn protected_number(text: &str) -> bool {
+    // Grouped card numbers are private even when mistyped or failing a checksum.
+    let mut run=0;
+    let mut grouped=0;
+    let code=text.split(|c:char|!c.is_alphabetic()).any(|s|matches!(s,"код"|"кодом"|"code"|"pin"|"пин"|"sms"|"смс"));
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run+=1;
+            grouped+=1;
+            if run>=9 || grouped>=13 || (code && grouped>=4) {return true;}
+        } else {
+            run=0;
+            if !(c.is_whitespace() || matches!(c,'-'|'–'|'‑')) {grouped=0;}
+        }
+    }
+    let raw=text.trim();
+    (5..=8).contains(&raw.len()) && raw.bytes().all(|b|b.is_ascii_digit())
+}
+
+#[test]
+fn quantities_are_not_credentials() {
+    for s in ["квадрат 200 на 200","отчёт 19.12.2026","800 на 600","ключевые слова","ключ от двери","версия 123456"] {
+        assert!(!private_text(s));
+    }
+    for s in ["код 123456","123456789","4111-1111-1111-1111","1234 5678 9123 4567","ключ доступа","ключ SSH","API ключ","password","api_key","cvv","seed phrase","код доступа"] {
+        assert!(private_text(s));
+    }
 }
 
 pub(super) fn blocked(task: &str) -> bool {

@@ -66,6 +66,56 @@ const BLOCKED: &str = "Опасное действие остановлено. �
 type ResultOf<T> = Result<T, String>;
 type Point = (i32, i32);
 
+struct Transition {
+    window:isize,
+    hash:[u8;32],
+    limit:u64,
+    started:Instant,
+}
+impl Transition {
+    fn new(window:isize,hash:[u8;32],limit:u64)->Self {
+        Self{window,hash,limit,started:Instant::now()}
+    }
+    fn pending(&self,window:isize,hash:[u8;32],elapsed:u64)->bool {
+        self.window==window && self.hash==hash && elapsed<self.limit
+    }
+}
+#[test]
+fn polling_ends_on_change_or_timeout() {
+    let p=Transition::new(2,[1;32],95);
+    assert!(p.pending(2,[1;32],16));
+    assert!(!p.pending(2,[2;32],16));
+    assert!(!p.pending(3,[1;32],16));
+    assert!(!p.pending(2,[1;32],95));
+}
+
+fn address_field(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bool {
+    if !matches!(browser,"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe")
+        || !feedback::focused(n,n,task) || !n.enabled || !url.starts_with("https://") && !url.starts_with("http://")
+        || private_text(url) || url.contains('@') || url.chars().any(char::is_whitespace) {return false;}
+    let name=n.name.trim().to_lowercase();
+    let offset=n.rect[1]-top;
+    (0..=200).contains(&offset) && (matches!(name.as_str(),"address and search bar"|"адресная строка"|"адресная строка и строка поиска"|"search or enter address"|"адресная строка и поиск")
+        || name=="url" && (offset<90 || n.id.to_lowercase().contains("urlbar")))
+}
+#[test]
+fn replace_only_a_focused_browser_address() {
+    let mut n=LiveControl{enabled:true,focus:true,name:"Address and search bar".into(),rect:[90,40,950,80],
+        kind:freefall_windows::uia::control::EDIT,..Default::default()};
+    let url="https://en.wikipedia.org";
+    assert!(address_field(&n,"",url,"chrome.exe",0));
+    assert!(!address_field(&n,"",url,"notepad.exe",0));
+    assert!(!address_field(&n,"","some text","chrome.exe",0));
+    for s in ["Search Wikipedia","Password","Пароль","Комментарий"] {
+        n.name=s.into();
+        assert!(!address_field(&n,"",url,"chrome.exe",0));
+    }
+    n.name="Адресная строка".into();
+    assert!(address_field(&n,"",url,"chrome.exe",0));
+    n.focus=false;
+    assert!(!address_field(&n,"",url,"chrome.exe",0));
+}
+
 // A new window or tab changes the screenshot even when the same shortcut
 // is being replayed. Track the effect across observations of this task.
 fn new_view_key(step: &Value) -> Option<&'static str> {
@@ -802,6 +852,9 @@ impl Drive {
     fn active(&mut self) -> ResultOf<()> {
         self.check(true)?;
         let w = unsafe { GetForegroundWindow() };
+        if self.trace && crate::lab::bound_pid().is_some_and(|pid|pid==0 || probe::pid_of(w)!=pid) {
+            return Err("Окно проверки сменилось.".into());
+        }
         if self.trace
             && let Ok(title) = std::env::var("WINDIVE_BOUND_WINDOW")
             && !title.is_empty()
@@ -861,6 +914,32 @@ impl Drive {
         }
     }
 
+    fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<()> {
+        if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(());}
+        let h=probe::hwnd(g.window);
+        let Some(path)=probe::image_path(probe::pid_of(h)) else{return Ok(())};
+        let exe=path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
+        let mut rect=windows::Win32::Foundation::RECT::default();
+        // SAFETY: read the owning top-level window bounds, never the field value.
+        unsafe{windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h,&mut rect)}.map_err(|_|STALE)?;
+        if !matches!(exe.as_str(),"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe") {return Ok(())}
+        // An ax focus step can leave a pre-focus snapshot as the witness.
+        // Re-resolve it before selecting anything, including after Ctrl+L.
+        let refreshed;
+        let n=if !n.focus {
+            refreshed=self.nav.observer().read(250)?;
+            if !refreshed.valid() || refreshed.window!=g.window {return Err(STALE.into());}
+            refreshed.nodes.iter().find(|m|feedback::focused(m,n,task)).ok_or(STALE)?
+        } else {n};
+        if !address_field(n,task,value,&exe,rect.top) {return Ok(())}
+        if !g.valid() {return Err(STALE.into());}
+        self.execute(&action("press","ctrl+a"),bounds)?;
+        let now=self.nav.observer().read(250)?;
+        if !g.valid() || !now.valid() || now.window!=g.window ||
+            !now.nodes.iter().any(|m|feedback::focused(m,n,task) && address_field(m,task,value,&exe,rect.top)) {return Err(STALE.into());}
+        if self.trace {println!("omnibox_replace");}
+        Ok(())
+    }
     fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard, task:&str) -> ResultOf<()> {
         self.active()?;
         if !g.valid() {
@@ -917,7 +996,7 @@ impl Drive {
                     navigator::click(&mut self.input, g, n.center())?;
                 }
                 if typing {
-                    let mut focused = false;
+                    let mut focused = None;
                     for ms in [350, 175, 175] {
                         if !g.valid() {
                             return Err(STALE.into());
@@ -925,19 +1004,20 @@ impl Drive {
                         if let Ok(now) = watcher.read(ms)
                             && now.window == g.window
                             && now.valid()
-                            && now.nodes.iter().any(|m| feedback::focused(m,n,task))
+                            && let Some(m)=now.nodes.into_iter().find(|m| feedback::focused(m,n,task))
                         {
-                            focused = true;
+                            focused = Some(m);
                             break;
                         }
                     }
-                    if !focused || !g.valid() {
+                    if focused.is_none() || !g.valid() {
                         return Err("Новое поле не подтвердило фокус. Ввод отменён.".into());
                     }
                     self.active()?;
                     if !g.valid() {
                         return Err(STALE.into());
                     }
+                    self.replace_address(g,&focused.ok_or(STALE)?,value,task,targets.bounds)?;
                     self.execute(&action("type", value), targets.bounds)?;
                 }
                 Ok(())
@@ -1011,7 +1091,7 @@ impl Drive {
         let mut retries = 0;
         let mut turns = 0;
         let mut malformed = false;
-        let mut transition=None;
+        let mut transition=None::<Transition>;
         let mut fallback=false;
         let mut notice=None::<Instant>;
         let topic=crate::overlay::topic(task);
@@ -1030,6 +1110,7 @@ impl Drive {
             }
             retries += 1;
             let ready=if turns==1 {self.preview.as_ref().and_then(|p|p.take(self))} else {None};
+            if self.trace && turns==1 {println!("prefetch_read_ms={} ready={}",turn.elapsed().as_millis(),ready.is_some());}
             let mut prepared=None;
             let (mut scene,frame,view)=if let Some(mut p)=ready {
                 Targets::rank(&mut p.targets.nodes,task);
@@ -1047,11 +1128,17 @@ impl Drive {
             }};
             self.active()?;
             let hash=settings::digest(&frame.jpeg)?;
-            if transition.take()==Some(hash) {
-                self.wait(30)?;
-                retries-=1;
-                turns-=1;
-                continue;
+            let capture_ms=turn.elapsed().as_millis();
+            if let Some(t)=transition.as_ref() {
+                let elapsed=t.started.elapsed().as_millis() as u64;
+                if t.pending(scene.window,hash,elapsed) {
+                    self.wait((t.limit-elapsed).min(16))?;
+                    retries-=1;
+                    turns-=1;
+                    continue;
+                }
+                if self.trace {println!("poll wait_ms={elapsed} limit_ms={} changed={}",t.limit,hash!=t.hash || scene.window!=t.window);}
+                transition=None;
             }
             let window = scene.window;
             let guard = scene::Guard {
@@ -1068,10 +1155,25 @@ impl Drive {
                     Some("open" | "open_url" | "open_path" | "switch")
                 )
             });
-            let (ax,scaled)=match prepared {
-                Some((ax,scaled))=>(ax,Some(scaled)),
-                None=>(Targets::read(&mut self.nav, &scene, &view, &guard, opening, task),None),
+            let limit=if cascade.detailed(){1440}else{1024};
+            let original=crate::lab::baseline();
+            let (ax,scaled,uia_ms,scale_ms)=match prepared {
+                Some((ax,scaled))=>(ax,scaled,0,0),
+                None=>thread::scope(|scope| -> ResultOf<_> {
+                    let scale=scope.spawn(|| -> ResultOf<_> {
+                        let t=Instant::now();
+                        let _apt=crate::Apartment::new()?;
+                        let jpeg=if original {Vec::new()} else {scene.scale(&frame,limit)?};
+                        Ok((jpeg,t.elapsed().as_millis()))
+                    });
+                    let t=Instant::now();
+                    let ax=Targets::read(&mut self.nav,&scene,&view,&guard,opening,task);
+                    let uia=t.elapsed().as_millis();
+                    let (jpeg,ms)=scale.join().map_err(|_|"Ошибка подготовки кадра")??;
+                    Ok((ax,jpeg,uia,ms))
+                })?,
             };
+            if self.trace {println!("profile capture_ms={capture_ms} uia_ms={uia_ms} scale_ms={scale_ms} pixels={limit}");}
             self.active()?;
             if !scene.current() {
                 continue;
@@ -1087,13 +1189,8 @@ impl Drive {
             } else {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
             };
-                let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
-            let preview = if decision.is_some() { panorama::preview(&frame).ok() } else { None };
-            let jpeg = if crate::lab::baseline() {
-                frame.jpeg
-            } else if !detail && let Some(scaled)=scaled {scaled} else {
-                panorama::scaled(&frame, if detail { 1440 } else { 1024 })?
-            };
+            let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
+            let jpeg = if original {frame.jpeg} else {scaled};
             let input = self.observation(task, history.clone(), ax.map(), jpeg, preview);
             if self.trace {
                 println!(
@@ -1142,7 +1239,8 @@ impl Drive {
                 Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) && !malformed => {
                     malformed = true;
                     if self.trace && !log.iter().any(|s|s.starts_with("invalid_plan:")) {println!("invalid_plan:{reason}");}
-                    feedback::note(&mut history,"invalid_plan",&format!("{reason}. Return exactly one valid JSON object matching schema."));
+                    let hint=if reason=="missing_target" {" Use integer x,y (0..1000) if no visible @id matches."} else {""};
+                    feedback::note(&mut history,"invalid_plan",&format!("{reason}.{hint} Return exactly one valid JSON object matching schema."));
                     continue;
                 }
                 Err(e) if cascade.failed(slot, &e) => {
@@ -1177,7 +1275,7 @@ impl Drive {
                     .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
                 {
                     if retries >= 3 { cascade.failed(slot, brain::INVALID_ACTION); }
-                    feedback::note(&mut history,"invalid_plan","missing_target. Use a current visible @id. Return exactly one valid JSON object matching schema.");
+                    feedback::note(&mut history,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
                     if self.trace {println!("invalid_plan:missing_target");}
                     self.wait(80)?;
                     continue 'observe;
@@ -1196,7 +1294,7 @@ impl Drive {
                 last["button_recheck"]=json!(true);
                 last["effect"] =
                     json!("Button already pressed. Inspect the new screen. Do not repeat unless requested.");
-                self.wait(180)?;
+                transition=Some(Transition::new(window,hash,180));
                 if self.trace {
                     println!("button_recheck");
                 }
@@ -1367,6 +1465,9 @@ impl Drive {
                     }
                     _ => match {
                         progress.clicks.before(&mut scene,&ax,&a)?;
+                        if kind=="type" && let Some(n)=field.as_ref() {
+                            self.replace_address(&guard,n,v,task,ax.bounds)?;
+                        }
                         self.apply(&a,&ax,&guard,task)
                     } {
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
@@ -1388,9 +1489,9 @@ impl Drive {
                         if !v.is_empty() {witnessed=confirmed.clone();}
                     }
                 }
-                if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){self.wait(55)?;}
-                if matches!(kind.as_str(),"click"|"double_click") || kind=="ax" && last_button.is_some()
-                    || kind=="press" && v.eq_ignore_ascii_case("enter") {transition=Some(hash);}
+                if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){
+                    transition=Some(Transition::new(window,hash,55));
+                }
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 feedback::sanitize(&mut a,target,task);
                 if let Some(before)=sample {
@@ -1401,13 +1502,9 @@ impl Drive {
                     history.remove(0);
                 }
                 history.push(a);
-                if kind=="drag" {self.wait(95)?;continue 'observe;}
+                if kind=="drag" {transition=Some(Transition::new(window,hash,95));continue 'observe;}
                 if new_view.is_some() {
-                    let until = Instant::now() + Duration::from_millis(600);
-                    while scene.current() && Instant::now() < until {
-                        self.wait(25)?;
-                    }
-                    self.wait(100)?;
+                    transition=Some(Transition::new(window,hash,600));
                     if let Some(last) = history.last_mut() {
                         last["effect"] = if crate::scene::window() != window {
                             json!("New foreground window confirmed. Do not open another. Inspect it or finish.")
@@ -1423,7 +1520,7 @@ impl Drive {
                         continue;
                     }
                     // Never carry coordinates through a transition. Wait in abortable slices.
-                    self.wait(if kind.starts_with("open") {180} else {85})?;
+                    transition=Some(Transition::new(window,hash,if kind.starts_with("open") {180} else {85}));
                     continue 'observe;
                 }
                 if self.trace {

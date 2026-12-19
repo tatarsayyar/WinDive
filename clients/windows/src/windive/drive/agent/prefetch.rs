@@ -35,8 +35,14 @@ impl Job {
         }
         let view = self.screen.bind(scene.window).ok()?;
         self.guard.view = Some(view);
-        let targets = Targets::read(nav, &scene, &view, &self.guard, false, "");
-        let scaled = panorama::scaled(&frame, 1024).ok()?;
+        let (targets,scaled)=thread::scope(|scope| {
+            let worker=scope.spawn(|| {
+                let _apt=crate::Apartment::new().ok()?;
+                scene.scale(&frame,1024).ok()
+            });
+            let targets=Targets::read(nav,&scene,&view,&self.guard,false,"");
+            Some((targets,worker.join().ok()??))
+        })?;
         #[cfg(test)]
         println!("scaled_elapsed_ms={}", self.at.elapsed().as_millis());
         if !scene.current() || !self.fresh() {
