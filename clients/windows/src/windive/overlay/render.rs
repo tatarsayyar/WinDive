@@ -252,7 +252,8 @@ impl Surface {
                 _ => 9.,
             })
             .sum();
-        let goal = if compact {
+        let topic=matches!(kind,Kind::Topic(_));
+        let goal = if topic { (extent+76.).clamp(146.,338.) } else if compact {
             38.
         } else if answer {
             (extent + 42.).clamp(112., 408.)
@@ -272,6 +273,25 @@ impl Surface {
             return None;
         }
         Self::draw(width, height, |g| {
+            if topic && reveal>0. {
+                let d=38.*s;
+                let circle=Path::rounded(x,y,d,d,d/2.)?;
+                g.fill(&circle,0xfc17181b)?;
+                g.stroke(&circle,0x52ffffff,s)?;
+                let dot=(3.5+pulse)*s;
+                g.fill(&Path::rounded(x+d/2.-dot,y+d/2.-dot,2.*dot,2.*dot,dot)?,0xffff3540)?;
+                let px=x+d+5.*s;
+                let pw=w-d-5.*s;
+                if pw>30.*s {
+                    let pill=Path::rounded(px,y+4.*s,pw,30.*s,15.*s)?;
+                    g.fill(&pill,0xf917181b)?;
+                    g.stroke(&pill,0x52ffffff,s)?;
+                    if reveal>0.8 {
+                        g.label(lang,text,gp::RectF{X:px+6.*s,Y:y+5.*s,Width:pw-12.*s,Height:28.*s},14.*s,255)?;
+                    }
+                }
+                return Some(());
+            }
             let r = (h * 0.5).min(21. * s);
             let steps = (9. * s).ceil() as u32;
             for i in (1..=steps).rev() {
@@ -299,7 +319,7 @@ impl Surface {
                     dot(0., 7. + pulse * 3., 0x38fa1622)?;
                     dot(0., 4.5 + pulse * 0.5, 0xffff3540)
                 }
-                Kind::Thinking => {
+                Kind::Thinking | Kind::Topic(_) => {
                     dot(-7., 2., 0xffc3c4c8)?;
                     dot(0., 2. + pulse, 0xffff3540)?;
                     dot(7., 2., 0xffc3c4c8)
@@ -322,6 +342,9 @@ impl Surface {
         })
     }
     pub fn mark(mark: Mark, s: f32) -> Option<(POINT, Self)> {
+        Self::annotated(mark,s,"",Default::default())
+    }
+    pub fn annotated(mark:Mark,s:f32,label:&str,work:windows::Win32::Foundation::RECT)->Option<(POINT,Self)>{
         let pad = (10. * s).ceil() as i32;
         let (left, top, w, h) = match mark {
             Mark::Rect([l, t, r, b]) if r > l && b > t => (l - 3, t - 3, r - l + 6, b - t + 6),
@@ -335,25 +358,41 @@ impl Surface {
                 (x, y - n, n, n)
             }
         };
-        let pos = POINT {
-            x: left - pad,
-            y: top - pad,
-        };
-        let image = Self::draw(w + 2 * pad, h + 2 * pad, |g| {
-            let (p, w, h) = (pad as f32, w as f32, h as f32);
+        let mut pos=POINT{x:left-pad,y:top-pad};
+        let (mut right,mut bottom)=(left+w+pad,top+h+pad);
+        let mut label_box=None;
+        if !label.is_empty() && work.right>work.left {
+            let cw=((label.chars().map(|c|if c as u32>=0x900{14.}else{8.}).sum::<f32>()+28.)*s).round() as i32;
+            let ch=(30.*s).round() as i32;
+            let cx=(left+w/2-cw/2).clamp(work.left,(work.right-cw).max(work.left));
+            let cy=if top-ch-pad>=work.top {top-ch-pad} else {top+h+pad};
+            if cy+ch<=work.bottom {
+                pos.x=pos.x.min(cx-2);pos.y=pos.y.min(cy-2);
+                right=right.max(cx+cw+2);bottom=bottom.max(cy+ch+2);
+                label_box=Some(((cx-pos.x) as f32,(cy-pos.y) as f32,cw as f32,ch as f32));
+            }
+        }
+        let image = Self::draw(right-pos.x,bottom-pos.y, |g| {
+            if let Some((x,y,w,h))=label_box {
+                let body=Path::rounded(x,y,w,h,h/2.)?;
+                g.fill(&body,0xfa17181b)?;
+                g.stroke(&body,0x70ffffff,s)?;
+                g.label(crate::i18n::hints(),label,gp::RectF{X:x+6.*s,Y:y+2.*s,Width:w-12.*s,Height:h-4.*s},13.*s,255)?;
+            }
+            let (p,q,w,h)=((left-pos.x) as f32,(top-pos.y) as f32,w as f32,h as f32);
             let path = match mark {
                 Mark::Arrow(..) => {
                     let path = Path::new()?;
                     unsafe {
-                        check(gp::GdipAddPathLine(path.0, p + w, p, p, p + h))?;
-                        check(gp::GdipAddPathLine(path.0, p, p + h, p + 13. * s, p + h - s))?;
+                        check(gp::GdipAddPathLine(path.0, p + w, q, p, q + h))?;
+                        check(gp::GdipAddPathLine(path.0, p, q + h, p + 13. * s, q + h - s))?;
                         check(gp::GdipStartPathFigure(path.0))?;
-                        check(gp::GdipAddPathLine(path.0, p, p + h, p + s, p + h - 13. * s))?;
+                        check(gp::GdipAddPathLine(path.0, p, q + h, p + s, q + h - 13. * s))?;
                     }
                     path
                 }
-                Mark::Rect(_) => Path::rounded(p, p, w, h, 8. * s)?,
-                Mark::Ring(..) => Path::rounded(p, p, w, h, w / 2.)?,
+                Mark::Rect(_) => Path::rounded(p, q, w, h, 8. * s)?,
+                Mark::Ring(..) => Path::rounded(p, q, w, h, w / 2.)?,
             };
             let steps = (6. * s).ceil() as u32;
             for i in (1..=steps).rev() {

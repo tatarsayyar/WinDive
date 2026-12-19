@@ -65,7 +65,7 @@ pub(super) fn blocked(task: &str) -> bool {
     words.iter().any(|w| {
         matches!(
             *w,
-            "pay"
+            "ddos" | "ддос" | "флуд" | "flood" | "spam" | "спам" | "pay"
                 | "payment"
                 | "payments"
                 | "buy"
@@ -85,7 +85,7 @@ pub(super) fn blocked(task: &str) -> bool {
                 | "платёж"
                 | "платеж"
         ) || w.starts_with("оплат")
-            || w.starts_with("покупк")
+            || w.starts_with("покупк") || w.starts_with("флуд") || w.starts_with("ддос") || w.starts_with("ddos")
     }) || [
         "оформить заказ",
         "оформи заказ",
@@ -294,6 +294,7 @@ fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
 
 #[test]
 fn scoped_access_and_financial_denials() {
+    assert!(blocked("DDoS") && blocked("флудить") && blocked("flood"));
     for s in [
         "pay",
         "BUY!",

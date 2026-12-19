@@ -147,7 +147,8 @@ fn encode(s: &Settings) -> Result<Vec<u8>, String> {
         true,
     )
 }
-const OPENAI: &str = "https://api.openai.com/v1";
+pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
+pub const OPENAI: &str = "https://api.openai.com/v1";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const GOOGLE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const GOOGLE_MODELS: [&str; 4] = [
@@ -158,9 +159,9 @@ pub const GOOGLE_MODELS: [&str; 4] = [
 ];
 pub const DECISION: &str = "gemini-decision-2";
 const PRESETS: &[(&str, &str, &str)] = &[
-    ("RouterAPI · routerapi.ru", ROUTER_API, ""),
     ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
-    ("OpenAI", OPENAI, "gpt-6.3-astra"),
+    ("RouterAPI · routerapi.ru", ROUTER_API, ""),
+    ("OpenAI", OPENAI, FAST_OPENAI[0]),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
     ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
     ("DeepSeek", "https://api.deepseek.com/v1", ""),
@@ -293,7 +294,9 @@ fn load_at(root: &Path) -> Settings {
         Err(_) => return empty(ROUTER),
         Ok(None) => {
             let previous = read_api(root, ROUTER);
-            return if previous.key.is_empty() { read_api(root, ROUTER_API) } else { previous };
+            if !previous.key.is_empty(){return previous;}
+            let legacy=read_api(root, ROUTER_API);
+            return if legacy.key.is_empty() { read_api(root, PRESETS[0].1) } else {legacy};
         }
         Ok(Some(s)) => s,
     };

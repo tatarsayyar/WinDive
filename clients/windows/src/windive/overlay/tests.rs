@@ -46,6 +46,8 @@ fn premultiplied_surfaces() {
                     .unwrap()
                     .1,
             ),
+            ("topic", Surface::bubble("Проверка профиля",Kind::Topic(Instant::now()),Lang::Ru,s,2000,1.,0.5).unwrap()),
+            ("caption",Surface::annotated(Mark::Arrow(400,400),s,"Откройте список",RECT{left:0,top:0,right:960,bottom:800}).unwrap().1),
             ("ring", Surface::mark(Mark::Ring(0, 0), s).unwrap().1),
             ("arrow", Surface::mark(Mark::Arrow(0, 0), s).unwrap().1),
         ] {
@@ -168,9 +170,11 @@ fn two_layers_on_desktop() {
         check(&mark, POINT { x, y: y - 17 });
         let base = resources();
         for i in 0..100 {
-            mark.replace(Some(Surface::mark(Mark::Ring(x, y), 1.).unwrap()));
+            mark.replace(Some(if i%2==0 {
+                Surface::annotated(Mark::Arrow(x,y),dpi,"Откройте список",work).unwrap()
+            }else{Surface::mark(Mark::Ring(x,y),1.).unwrap()}));
             mark.present(i % 2, 0, 255).unwrap();
-            status.kind = [Kind::Listening,Kind::Thinking,Kind::Answer,Kind::Status][i as usize % 4];
+            status.kind = [Kind::Listening,Kind::Thinking,Kind::Answer,Kind::Status,Kind::Topic(Instant::now())][i as usize % 5];
             bar.replace(capsule(&status, (i % 10) as f32 / 9., 0.));
             bar.present(0, 0, 255).unwrap();
         }

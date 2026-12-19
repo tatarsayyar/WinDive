@@ -43,6 +43,7 @@ enum Kind {
     Idle,
     Listening,
     Thinking,
+    Topic(Instant),
     Status,
     Done,
     Answer,
@@ -91,6 +92,19 @@ pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
     post(owner, label, target, kind);
 }
 // The one-shot Drive input hook ends before the five-second answer does.
+// Task categories only. Never echo prompts, identifiers or field contents.
+pub fn topic(task:&str)->&'static str {
+    let lower=task.to_lowercase();
+    let has=|stems:&[&str]|stems.iter().any(|s|lower.contains(s));
+    if has(&["профил","аккаунт","account","profile"]){ i18n::bi("Checking profile","Проверка профиля") }
+    else if has(&["форм","заполн","введ","fill","form"]){ i18n::bi("Filling form","Работа с формой") }
+    else if has(&["най","поиск","ищ","search","find"]){ i18n::bi("Finding on screen","Поиск на экране") }
+    else if has(&["откр","окно","window","open"]){ i18n::bi("Window navigation","Навигация по окнам") }
+    else { i18n::bi("Checking screen","Проверка экрана") }
+}
+pub fn analyzing(owner:isize, topic:&str, started:Instant){
+    post(owner,topic.to_owned(),None,Kind::Topic(started));
+}
 fn last_input() -> Option<u32> {
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -358,7 +372,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 }
                 listening |= s.kind == Kind::Listening;
                 last_frame = None;
-                highlight.replace(s.target.and_then(|m| Surface::mark(m, monitor(m.origin())?.1)));
+                highlight.replace(s.target.and_then(|m| {
+                    let (work,dpi)=monitor(m.origin())?;
+                    if s.kind==Kind::Answer && !matches!(m,Mark::Ring(..)) && !crate::drive::private_text(&s.label){
+                        let caption:String=s.label.split_whitespace().take(5).collect::<Vec<_>>().join(" ").chars().take(32).collect();
+                        Surface::annotated(m,dpi,&caption,work)
+                    }else{ Surface::mark(m,dpi) }
+                }));
                 active = Some(s);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -368,7 +388,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let age = s.at.elapsed().as_millis();
         let ttl = match s.kind {
             Kind::Listening => u128::MAX,
-            Kind::Thinking | Kind::Idle => 30000,
+            Kind::Thinking | Kind::Topic(_) | Kind::Idle => 30000,
             Kind::Done => 1500,
             Kind::Status => 2200,
             Kind::Answer => 5000,
@@ -397,14 +417,16 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             let p = v.clamp(0., 1.);
             p * p * (3. - 2. * p)
         };
-        let reveal = if s.kind.compact() {
+        let reveal = if let Kind::Topic(start)=s.kind {
+            ease(start.elapsed().as_millis().saturating_sub(1500) as f32 /165.)
+        } else if s.kind.compact() {
             0.
         } else {
             ease((age as f32 / 165.).min(remaining / 175.))
         };
         // Only the tiny active indicator repaints at rest (8 fps). Static
         // labels reuse their original DIB throughout the hold interval.
-        let tick = if matches!(s.kind, Kind::Listening | Kind::Thinking) {
+        let tick = if matches!(s.kind, Kind::Listening | Kind::Thinking | Kind::Topic(_)) {
             (age / 125) % 12
         } else {
             0

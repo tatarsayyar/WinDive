@@ -4,6 +4,8 @@ pub const WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.gener
 pub const REST: &str = "https://generativelanguage.googleapis.com";
 pub const PRESETS: &[&str] = &[
     super::DEFAULT_MODEL,
+    super::FAST_OPENAI[0],
+    super::FAST_OPENAI[1],
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
     "gemini-helium",

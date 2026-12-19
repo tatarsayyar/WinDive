@@ -596,6 +596,7 @@ impl Giga {
         self.text.clear();
         self.pcm.clear();
     }
+    pub(crate) fn partial(&self)->&str { &self.text }
     pub fn accept(&mut self, audio: &[i16]) -> R<()> {
         self.pcm.extend_from_slice(audio);
         while self.pcm.len() >= 2720 {

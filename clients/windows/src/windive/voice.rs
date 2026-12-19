@@ -2,6 +2,20 @@
 mod capture;
 pub(super) use capture::session_rdp;
 mod vosk;
+// Only a pulse crosses the audio boundary, never an unfinished transcript.
+pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
+pub(crate) fn meaningful(text:&str)->bool {
+    text.split(|c:char|!c.is_alphanumeric()).any(|w|{
+        let mut chars=w.chars();
+        let Some(first)=chars.next() else {return false};
+        w.chars().count()>=3 && chars.any(|c|c!=first) && !matches!(w,"компьютер"|"это"|"ээм"|"umm"|"uhm"|"the"|"computer")
+    })
+}
+#[test]
+fn speech_pulse_excludes_noise(){
+    assert!(!meaningful("  э-э ммм компьютер "));
+    assert!(meaningful("открой") && meaningful("find the"));
+}
 use super::giga::Giga;
 use std::{
     collections::VecDeque,
@@ -754,6 +768,7 @@ fn stream(
         return Ok(());
     }
     let mut gate = Gate::new(wake.load(Ordering::SeqCst));
+    let mut pulse=None::<Instant>;
     let mut switch = ModeSwitch::default();
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
@@ -816,8 +831,14 @@ fn stream(
                 continue;
             }
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
+                if !gate.addressed && let Decoder::Giga(g)=decoder
+                    && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(g.partial()) {
+                    PARTIAL.fetch_add(1,Ordering::Release);
+                    pulse=Some(Instant::now());
+                }
                 continue;
             };
+            pulse=None;
             if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
                 if gate.addressed == wake.load(Ordering::SeqCst) {
                     emit(generation, text, last_voice, gate.onset, gate.addressed);

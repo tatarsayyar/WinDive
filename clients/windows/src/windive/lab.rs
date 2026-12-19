@@ -201,6 +201,15 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         engine.conversation(&cfg, None, &mut |s| println!("{s}"))
     } else if let Some(request) = task.strip_prefix("::live ") {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
+    } else if MEASURE.get().is_some() && task.starts_with("::turns ") {
+        let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
+        if turns.is_empty() || turns.len()>8 {return Err("Invalid turn count".into())}
+        for (i,turn) in turns.iter().enumerate(){
+            let outcome=engine.execute_task(&cfg,turn,&mut |s|println!("{s}"));
+            if let Err(e)=outcome {println!("total_ms={}",start.elapsed().as_millis());return Err(e)}
+            println!("turn={} ms={}",i+1,start.elapsed().as_millis());
+        }
+        Ok(())
     } else {
         engine.execute_task(&cfg, task, &mut |s| println!("{s}"))
     };
@@ -246,7 +255,7 @@ fn overlay_check() -> Result<(), String> {
             return Err("Окно проверки сменилось".into());
         }
         let (scene, before) = Scene::capture(&mut cap, 0)?;
-        if scene.window != front {
+        if scene.window != front.0 as isize {
             return Err("Окно проверки сменилось".into());
         }
         let mut r = RECT::default();
@@ -392,6 +401,8 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 let level = args[2].to_str().ok_or("Режим")?;
                 let endpoint = if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
                     settings::GOOGLE
+                } else if settings::FAST_OPENAI.contains(&model) && level == "none" {
+                    settings::OPENAI
                 } else if model == settings::DEFAULT_MODEL && level == "none" {
                     settings::ROUTER
                 } else {

@@ -37,7 +37,7 @@ fn live_languages_and_stop() {
 fn functions(google: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({"name":"observe_ui","description":"Read current screen, UIA elements and revision."}),
-        json!({"name":"act","description":"Execute 1-4 Windows actions requested by the user on the observed screen.",
+        json!({"name":"act","description":"Execute 1-6 Windows actions requested by the user on the observed screen.",
             "parameters":{"type":"object","properties":{"revision":{"type":"integer"},"plan":{"type":"string","description":"JSON object encoded as string, e.g. {\"action\":\"ax\",\"id\":\"@1\",\"op\":\"activate\"}"}},"required":["revision","plan"]}}),
         json!({"name":"stop","description":"Stop Live conversation and release devices."}),
     ];
@@ -212,7 +212,7 @@ impl Snapshot {
         old: Option<&Self>,
         force: bool,
     ) -> ResultOf<Option<Self>> {
-        let (scene, frame, view) = d.capture_bound(cap)?;
+        let (scene, frame, view) = d.capture_bound(cap,true)?;
         let hash = settings::digest(&frame.jpeg)?;
         if !force
             && old
@@ -220,7 +220,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        let window = scene.window.0 as isize;
+        let window = scene.window;
         let guard = scene::Guard {
             window,
             view: Some(view),
@@ -275,10 +275,20 @@ impl Snapshot {
             self.targets.check(a)?;
         }
         let mut count = 0;
+        let mut witness=None;
         for a in steps {
             d.active()?;
             if !self.scene.current() {
                 break;
+            }
+            if a["action"]=="wait_for" {
+                let Some(field)=d.wait_for(&a,&self.targets,&self.guard)? else {break};
+                witness=field;
+                continue;
+            }
+            if let Some(n)=&witness {
+                let Ok(f)=d.nav.observer().read(120) else{break};
+                if !f.valid() || f.window!=self.guard.window || !f.nodes.iter().any(|target|target.focus && target.same(n)){break}
             }
             validate(&mut self.scene, cap, &self.targets, &a)?;
             let t = Instant::now();
@@ -297,6 +307,7 @@ impl Snapshot {
 }
 
 enum Event {
+    Prefetch,
     Text(String),
     Call(u64, Value),
 }
@@ -334,6 +345,13 @@ fn desktop(
             last = Instant::now();
         }
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
+            Ok(Event::Prefetch) => {
+                if last.elapsed()>=Duration::from_millis(300) && allow.is_none() {
+                    if let Ok(Some(new))=Snapshot::read(d,&mut cap,live,Some(&snapshot),false){ snapshot=new; }
+                    last=Instant::now();
+                }
+                continue;
+            }
             Ok(Event::Text(text)) => {
                 emit(text);
                 continue;
@@ -380,7 +398,8 @@ fn desktop(
                     return Ok(());
                 }
                 "observe_ui" => {
-                    if let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), true)? {
+                    if !(snapshot.sent.elapsed()<Duration::from_millis(450) && snapshot.guard.valid() && snapshot.scene.current())
+                        && let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), true)? {
                         snapshot = new;
                     }
                     allow = Some((snapshot.revision, stamp));
@@ -432,6 +451,7 @@ fn loop_io(
     let _com = crate::Apartment::new()?;
     let mut out = feedback::Stream::default();
     let mut transcript = String::new();
+    let mut pulse=None::<Instant>;
     let send = |event| {
         events
             .try_send(event)
@@ -478,6 +498,12 @@ fn loop_io(
             out.clear();
             turn.fetch_add(1, SeqCst);
             transcript.clear();
+        }
+        if content["inputTranscription"]["text"].as_str().or_else(||
+            (kind=="conversation.item.input_audio_transcription.delta").then(||msg["delta"].as_str()).flatten()
+        ).is_some_and(voice::meaningful) && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(500)){
+            pulse=Some(Instant::now());
+            let _=events.try_send(Event::Prefetch);
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str().or_else(|| {
             (kind == "conversation.item.input_audio_transcription.completed")

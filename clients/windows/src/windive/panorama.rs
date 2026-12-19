@@ -115,7 +115,7 @@ pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
     scaled(frame, 768)
 }
 
-// Rescale the entire masked frame, never crop it. Hit testing continues to
+// Rescale the masked frame or active crop. Hit testing continues to
 // use the original monitor bounds and the original full resolution JPEG.
 pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
     use freefall_windows::{
@@ -162,9 +162,26 @@ fn changed(a: &[u8], b: &[u8], width: usize, x: usize, y: usize) -> bool {
     false
 }
 
+fn region_axis(region:[usize;4],axis:usize,v:&Value)->Result<usize,String>{
+    let n=v.as_u64().filter(|n|*n<=1000).ok_or(CHANGED)?;
+    Ok(region[axis]+((n*(region[axis+2] as u64-1)+500)/1000) as usize)
+}
+
+#[test]
+fn crop_coordinates_keep_monitor_offset() {
+    let r=[210,110,801,401];
+    for (n,x,y) in [(0,210,110),(500,610,310),(1000,1010,510)] {
+        assert_eq!(region_axis(r,0,&Value::from(n)).unwrap(),x);
+        assert_eq!(region_axis(r,1,&Value::from(n)).unwrap(),y);
+    }
+    assert!(region_axis(r,0,&Value::from(1001)).is_err());
+}
+
 pub struct Scene {
     pub bounds: [f64; 4],
-    pub window: HWND,
+    pub image_bounds: [f64; 4],
+    region: [usize; 4],
+    pub window: isize,
     pub display: u32,
     monitor: Selection,
     owner: Anchor,
@@ -183,6 +200,9 @@ fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, 
 }
 impl Scene {
     pub fn capture(cap: &mut dyn Capture, requested: u32) -> Result<(Self, Frame), String> {
+        Self::capture_mode(cap,requested,false)
+    }
+    pub fn capture_mode(cap:&mut dyn Capture,requested:u32,crop:bool)->Result<(Self,Frame),String>{
         cap.refresh();
         cap.discard_pending();
         // SAFETY: the handle is validated by anchor and rechecked after capture.
@@ -200,10 +220,12 @@ impl Scene {
         }
         let mut scene = Self {
             bounds,
-            window,
+            window:window.0 as isize,
             display,
             monitor,
             owner,
+            image_bounds: bounds,
+            region:[0,0,frame.width as usize,frame.height as usize],
             reference: frame.clone(),
             initial_pixels: None,
         };
@@ -228,11 +250,22 @@ impl Scene {
         if (left, top, right, bottom) != (0, 0, width, height) {
             use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
             let src = decode(&frame)?;
+            // The reference, bounds and check_point stay at full monitor resolution.
+            // Crop only the outgoing frame and describe that exact pixel grid to UIA.
+            if crop && (right-left)*(bottom-top)*10 < width*height*7 && right-left>=32 && bottom-top>=32 {
+                scene.region=[left,top,right-left,bottom-top];
+                scene.image_bounds=[ox+left as f64*w/width as f64,oy+top as f64*h/height as f64,
+                    (right-left) as f64*w/width as f64,(bottom-top) as f64*h/height as f64];
+                frame.width=(right-left) as u32;
+                frame.height=(bottom-top) as u32;
+            }
+            let [dx,dy,stride,_]=scene.region;
             let mut dst = Bgra::black(frame.width, frame.height);
             for y in top..bottom {
                 let start = y * width + left;
                 let end = y * width + right;
-                for (pixel, bgr) in dst.data[start * 4..end * 4]
+                let offset=(y-dy)*stride+left-dx;
+                for (pixel, bgr) in dst.data[offset * 4..(offset+right-left)*4]
                     .chunks_exact_mut(4)
                     .zip(src[start * 3..end * 3].chunks_exact(3))
                 {
@@ -245,13 +278,13 @@ impl Scene {
         Ok((scene, frame))
     }
     pub fn current(&self) -> bool {
-        anchor(self.window).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
+        anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
     }
     fn check(&self, cap: &mut dyn Capture) -> Result<(), String> {
         cap.refresh();
         if self.monitor.number()? != self.display
             || cap.display_bounds(self.display) != Some(self.bounds)
-            || anchor(self.window)? != self.owner
+            || anchor(probe::hwnd(self.window))? != self.owner
         {
             return Err(MOVED.into());
         }
@@ -300,11 +333,7 @@ impl Scene {
                     ((p.y as f64 - y) / h * self.reference.height as f64) as usize,
                 )
             } else {
-                let axis = |key: &str, size: u32| -> Result<usize, String> {
-                    let n = a[key].as_u64().filter(|n| *n <= 1000).ok_or(CHANGED)?;
-                    Ok(((n * (size as u64 - 1) + 500) / 1000) as usize)
-                };
-                (axis("x", self.reference.width)?, axis("y", self.reference.height)?)
+                (region_axis(self.region,0,&a["x"])?,region_axis(self.region,1,&a["y"])?)
             };
             // Pixels hidden outside the owner can never be action targets.
             let [left, top, right, bottom] = self.owner.rect;

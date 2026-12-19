@@ -45,7 +45,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.17";
+const VERSION: &str = "1.0.18";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -143,6 +143,10 @@ fn live(
     let mut inputs = 0usize;
     dictation::reset();
     let commands_offline = engine.local_only;
+    let mut partial=voice::PARTIAL.load(SeqCst);
+    if !dictate && !commands_offline && trial.is_none() && cfg.provider==settings::Provider::Api {
+        engine.preview=drive::agent::prefetch::Cache::start(cfg.endpoint.clone());
+    }
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.
     let addressed_only = Arc::new(AtomicBool::new(dictate));
@@ -255,6 +259,11 @@ fn live(
             }
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
+            }
+            let pulse=voice::PARTIAL.load(SeqCst);
+            if pulse!=partial {
+                partial=pulse;
+                if !engine.local_only && let Some(cache)=&engine.preview {cache.request(&engine);}
             }
             if let Some(status) = duplex.update() {
                 health(format_args!("dictation_suspended"));

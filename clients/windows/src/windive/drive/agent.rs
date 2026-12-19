@@ -1,6 +1,7 @@
 //! A plan is bound to one display, one foreground owner and one UIA snapshot.
 //! Only completed steps survive a recapture. No element handle crosses threads.
 pub(crate) mod live;
+pub(crate) mod prefetch;
 use super::*;
 use crate::{navigator, panorama, scene};
 use freefall_windows::win::{ax::LiveControl, probe};
@@ -74,6 +75,15 @@ fn typing_field(
     if confirmed.is_some() { Ok(confirmed) } else { read() }
 }
 
+#[test]
+fn empty_canvas_uses_crop_coordinates(){
+    let t=Targets{window:1,nodes:vec![],bounds:[210.,110.,801.,401.]};
+    assert!(t.map().is_empty() && t.witness(&[],false).is_none() && t.witness(&[],true).is_none());
+    let a=brain::normalize_plan(r#"{"action":"highlight","shape":"arrow","x":500,"y":500}"#).unwrap();
+    assert_eq!(t.annotation(&a[0]).unwrap(),crate::overlay::Mark::Arrow(610,310));
+    let a=brain::normalize_plan(r#"{"action":"click","x":1000,"y":1000}"#).unwrap();
+    assert_eq!(t.point(&a[0],false).unwrap(),(1010,510));
+}
 #[test]
 fn confirmed_focus_and_annotation_coordinates() {
     let field = LiveControl {
@@ -186,7 +196,7 @@ impl Targets {
                 nodes = f.nodes;
                 view.filter(&mut nodes);
                 nodes.retain(|n| n.actionable() && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]);
-                if nodes.len() >= if opening { 12 } else { 5 } {
+                if !nodes.is_empty() || !opening {
                     break;
                 }
             }
@@ -194,6 +204,15 @@ impl Targets {
                 thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
+        Self::rank(&mut nodes,task);
+        // Keep all visible controls for sensitive hit tests. Only expose the ranked prefix.
+        Self {
+            window: guard.window,
+            nodes,
+            bounds: scene.image_bounds,
+        }
+    }
+    fn rank(nodes:&mut [LiveControl], task:&str){
         let original = crate::lab::baseline();
         let task = task.to_lowercase();
         let words: Vec<_> = task
@@ -214,13 +233,25 @@ impl Targets {
             };
             (!n.focus, std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
         });
-        // Keep all visible controls for sensitive hit tests. Only expose the ranked prefix.
-        Self {
-            window: guard.window,
-            nodes,
-            bounds: scene.bounds,
-        }
     }
+    fn witness(&self, now: &[LiveControl], field: bool) -> Option<Option<LiveControl>> {
+        let [x,y,w,h]=self.bounds;
+        let visible = |n: &&LiveControl| {
+            let (a,b)=n.center();
+            n.actionable() && (x..x+w).contains(&(a as f64)) && (y..y+h).contains(&(b as f64))
+        };
+        if !field {
+            if self.nodes.iter().any(|old| !now.iter().any(|n|n.same(old))) && now.iter().any(|n|visible(&n)) {return Some(None)}
+            return now.iter().filter(visible).any(|n| !self.nodes.iter().any(|b|b.same(n)
+                && b.selected==n.selected && b.expanded==n.expanded && b.toggle==n.toggle)).then_some(None);
+        }
+        let mut fields=now.iter().filter(visible).filter(|n|n.focus && n.kind==freefall_windows::uia::control::EDIT);
+        let n=fields.next()?;
+        if fields.next().is_some() || private_text(&n.name) || sensitive(&n.name)
+            || self.nodes.iter().any(|b|b.focus && b.same(n)) {return None}
+        Some(Some(n.clone()))
+    }
+
     fn coords(&self, (x, y): Point) -> [i64; 2] {
         let [l, t, w, h] = self.bounds;
         let axis =
@@ -404,6 +435,7 @@ impl Targets {
                 self.point(a, false)?;
                 self.point(a, true)?;
             }
+            "wait_for" => return Ok(()),
             "highlight" => return self.annotation(a).map(|_| ()),
             "done" | "say" | "answer" | "error" | "wait" | "switch" => return Ok(()),
             "open" => {}
@@ -668,12 +700,13 @@ impl Drive {
     fn capture_bound(
         &mut self,
         cap: &mut WinCapture,
+        crop: bool,
     ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
         let start = Instant::now();
         loop {
             self.active()?;
-            let result = panorama::Scene::capture(cap, self.nav.screen.number()?).and_then(|(s, f)| {
-                let view = self.nav.screen.bind(s.window.0 as isize)?;
+            let result = panorama::Scene::capture_mode(cap,self.nav.screen.number()?,crop).and_then(|(s, f)| {
+                let view = self.nav.screen.bind(s.window)?;
                 if !s.current() {
                     return Err(panorama::MOVED.into());
                 }
@@ -685,6 +718,30 @@ impl Drive {
             }
         }
     }
+    // None means timeout/changed owner. Some(None) is a witnessed UI
+    // transition. Only a newly focused, enabled edit can carry text.
+    fn wait_for(&mut self, step: &Value, before: &Targets, g: &scene::Guard)
+        -> ResultOf<Option<Option<LiveControl>>> {
+        let until = Instant::now() + Duration::from_millis(step["timeout_ms"].as_u64().ok_or(STALE)?.min(1200));
+        loop {
+            self.active()?;
+            let left=until.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if left==0 || !g.valid() {return Ok(None)}
+            if let Ok(f)=self.nav.observer().read(left.min(80))
+                && f.window==g.window && f.valid() && g.valid() && Instant::now()<until {
+                self.active()?;
+                if let Some(result) = before.witness(&f.nodes, step["value"]=="field") {
+                    return Ok(Some(result));
+                }
+            }
+            // Canvas windows can legitimately have no accessible controls.
+            // Re-observe pixels without guessing focus or replaying a click.
+            if before.nodes.is_empty(){return Ok(None)}
+            if Instant::now()+Duration::from_millis(15)>=until {return Ok(None)}
+            self.wait(14)?;
+        }
+    }
+
     fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard) -> ResultOf<()> {
         self.active()?;
         if !g.valid() {
@@ -818,13 +875,22 @@ impl Drive {
     }
 
     pub(super) fn agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> ResultOf<()> {
-        let mut cap = WinCapture::new(None)?;
+        // A prepared first turn needs no D3D device before the HTTP request.
+        let mut device=None;
+        let capture=|slot:&mut Option<WinCapture>|->ResultOf<()>{
+            if slot.is_none(){*slot=Some(WinCapture::new(None)?);}
+            Ok(())
+        };
         let mut history = Vec::new();
         let mut progress = Progress::default();
         let started = Instant::now();
         let mut retries = 0;
         let mut turns = 0;
         let mut malformed = false;
+        let mut transition=None;
+        let mut fallback=false;
+        let mut notice=None::<Instant>;
+        let topic=crate::overlay::topic(task);
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
         let guide_only = guidance(task);
@@ -839,16 +905,31 @@ impl Drive {
                 return Err("Экран не стабилизировался. Уточните задачу.".into());
             }
             retries += 1;
-            let (mut scene, frame, view) = match self.capture_bound(&mut cap) {
+            let ready=if turns==1 {self.preview.as_ref().and_then(|p|p.take(self))} else {None};
+            let mut prepared=None;
+            let (mut scene,frame,view)=if let Some(mut p)=ready {
+                Targets::rank(&mut p.targets.nodes,task);
+                prepared=Some((p.targets,p.scaled));
+                (p.scene,p.frame,p.view)
+            } else {
+                capture(&mut device)?;
+                match self.capture_bound(device.as_mut().ok_or(STALE)?,!crate::lab::baseline()) {
                 Ok(s) => s,
                 Err(_) if retries < 4 => {
                     self.wait(35)?;
                     continue;
                 }
                 Err(e) => return Err(e),
-            };
+            }};
             self.active()?;
-            let window = scene.window.0 as isize;
+            let hash=settings::digest(&frame.jpeg)?;
+            if transition.take()==Some(hash) {
+                self.wait(30)?;
+                retries-=1;
+                turns-=1;
+                continue;
+            }
+            let window = scene.window;
             let guard = scene::Guard {
                 window,
                 view: Some(view),
@@ -863,7 +944,10 @@ impl Drive {
                     Some("open" | "open_url" | "open_path" | "switch")
                 )
             });
-            let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening, task);
+            let (ax,scaled)=match prepared {
+                Some((ax,scaled))=>(ax,Some(scaled)),
+                None=>(Targets::read(&mut self.nav, &scene, &view, &guard, opening, task),None),
+            };
             self.active()?;
             if !scene.current() {
                 continue;
@@ -876,12 +960,11 @@ impl Drive {
             } else {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
             };
-            let hash = settings::digest(&frame.jpeg)?;
-            let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
+                let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
             let preview = if decision.is_some() { panorama::preview(&frame).ok() } else { None };
             let jpeg = if crate::lab::baseline() {
                 frame.jpeg
-            } else {
+            } else if !detail && let Some(scaled)=scaled {scaled} else {
                 panorama::scaled(&frame, if detail { 1440 } else { 1024 })?
             };
             let input = self.observation(task, history.clone(), ax.map(), jpeg, preview);
@@ -894,7 +977,9 @@ impl Drive {
                     started.elapsed().as_millis()
                 );
             }
-            crate::overlay::show(window, crate::i18n::hint(crate::i18n::Key::Analyzing), None);
+            if notice.is_none_or(|t|t.elapsed()>=Duration::from_millis(1400)){
+                crate::overlay::analyzing(window,topic,started);
+            }
             emit(format!("{} {}", crate::i18n::hint(crate::i18n::Key::Analyzing), scene.display));
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
@@ -926,18 +1011,18 @@ impl Drive {
                 continue;
             }
             let steps = match result {
-                Err(e) if cascade.failed(slot, &e) => {
-                    if self.trace {
-                        println!("planner slot={} fallback", slot + 1);
-                    }
-                    // Re-observe instead of passing a stale image to a reserve.
-                    continue;
-                }
                 Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) && !malformed => {
                     malformed = true;
                     if self.trace {
                         println!("invalid_plan recapture");
                     }
+                    continue;
+                }
+                Err(e) if cascade.failed(slot, &e) => {
+                    if self.trace {
+                        println!("planner slot={} fallback", slot + 1);
+                    }
+                    // Re-observe instead of passing a stale image to a reserve.
                     continue;
                 }
                 result => result?,
@@ -988,8 +1073,32 @@ impl Drive {
                 continue 'observe;
             }
             let mut confirmed = None;
-            for mut a in steps {
+            let mut witnessed = None;
+            let mut steps = steps.into_iter().peekable();
+            while let Some(mut a) = steps.next() {
                 self.active()?;
+                if a["action"] == "wait_for" {
+                    let tick = Instant::now();
+                    let ready = self.wait_for(&a, &ax, &guard)?;
+                    if self.trace { println!("wait_for={} ready={} ms={}",a["value"],ready.is_some(),tick.elapsed().as_millis()); }
+                    let Some(field) = ready else {
+                        if let Some(item) = history.last_mut() {
+                            item["effect"] = json!("Condition not observed. No further input. Inspect fresh UI.");
+                        }
+                        continue 'observe;
+                    };
+                    if field.is_none(){self.wait(55)?;}
+                    confirmed = field.clone();
+                    witnessed = field;
+                    continue;
+                }
+                if a["action"] == "press" && let Some(expected) = witnessed.as_ref() {
+                    let Ok(frame)=self.nav.observer().read(160) else {continue 'observe};
+                    if !guard.valid() || !frame.valid() || frame.window!=window ||
+                        !frame.nodes.iter().any(|n| n.focus && n.same(expected) && !session::denied(&n.name,task)) {
+                        continue 'observe;
+                    }
+                }
                 // A focus witness belongs only to the immediately following step.
                 let previous = confirmed.take();
                 let field = if a["action"] == "type" {
@@ -1020,7 +1129,8 @@ impl Drive {
                 let kind = a["action"].as_str().unwrap_or_default().to_owned();
                 let v = a["value"].as_str().unwrap_or_default();
                 let tick = Instant::now();
-                if validate(&mut scene, &mut cap, &ax, &a).is_err() {
+                capture(&mut device)?;
+                if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
                     self.wait(85)?;
                     continue 'observe;
                 }
@@ -1046,7 +1156,15 @@ impl Drive {
                 if self.trace {
                     println!("begin={kind} t_ms={}", started.elapsed().as_millis());
                 }
+                let try_alternative=|history:&mut Vec<Value>|{
+                    history.push(json!({"action":"unavailable","effect":"Target unavailable. Try another menu, Windows search, window or browser within task scope. Never bypass a refusal."}));
+                    crate::overlay::show(window,crate::i18n::bi("Trying another route…","Ищу другой путь…"),None);
+                };
                 match kind.as_str() {
+                    "error" if !fallback && !guide_only && !sensitive(v) && !private_text(v) &&
+                      ["not found","cannot find","not visible","не найден","не наш","не вижу","найти"].iter().any(|m|v.to_lowercase().contains(m))=>{
+                        fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
+                    }
                     "error" => return Err(v.to_owned()),
                     "done" | "say" | "answer" | "highlight" => {
                         let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
@@ -1084,7 +1202,12 @@ impl Drive {
                         }
                         return Ok(());
                     }
-                    _ => self.apply(&a, &ax, &guard)?,
+                    _ => match self.apply(&a,&ax,&guard){
+                        Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
+                            fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
+                        }
+                        result=>result?,
+                    },
                 }
                 retries = 0;
                 if kind != "wait" {
@@ -1095,6 +1218,9 @@ impl Drive {
                         confirmed = Some(ax.get(&a["id"])?.clone());
                     }
                 }
+                if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){self.wait(55)?;}
+                if matches!(kind.as_str(),"click"|"double_click") || kind=="ax" && last_button.is_some()
+                    || kind=="press" && v.eq_ignore_ascii_case("enter") {transition=Some(hash);}
                 if matches!(kind.as_str(), "type"|"open_url"|"open_path") || (kind=="ax" && !v.is_empty()) || private_text(v) {
                     a["value"] = json!("[private]");
                 } else if v.len() > 512 {
@@ -1110,6 +1236,9 @@ impl Drive {
                 history.push(a);
                 if matches!(kind.as_str(),"open"|"open_path"|"open_url"|"switch"|"click"|"double_click")
                     || (kind=="ax" && last_button.is_some()) {
+                    if steps.peek().is_some_and(|next| next["action"]=="wait_for") {
+                        continue;
+                    }
                     // Never carry coordinates through a transition. Wait in abortable slices.
                     self.wait(if kind.starts_with("open") {180} else {85})?;
                     continue 'observe;
@@ -1125,12 +1254,8 @@ impl Drive {
                     continue 'observe;
                 }
             }
-            if last_button.is_some() {
-                // Synchronize the next WGC read with presentation, without a fixed sleep.
-                unsafe {
-                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                }
-            }
+            // capture_bound discards pending frames. A UIA witness already
+            // confirmed transitions that can safely continue without capture.
         }
     }
 }

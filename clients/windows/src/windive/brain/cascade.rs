@@ -120,6 +120,9 @@ impl Cascade {
             });
             return Ok(c);
         }
+        if cfg.provider==Provider::Codex {
+            return Err(crate::i18n::bi("For step-by-step control select a direct API in Settings.","Для пошагового управления выберите прямой API в настройках.").into());
+        }
         if cfg.provider != Provider::Api {
             c.plans.push(Planner {
                 cfg: cfg.clone(),
@@ -136,7 +139,7 @@ impl Cascade {
         c.plans.push(Planner {
             cfg: cfg.clone(),
             native: profile.native,
-            level: if relay && cfg.model == settings::DEFAULT_MODEL {
+            level: if (relay && cfg.model == settings::DEFAULT_MODEL) || (cfg.endpoint == settings::OPENAI && settings::FAST_OPENAI.contains(&cfg.model.as_str())) {
                 "none".into()
             } else {
                 profile.level
