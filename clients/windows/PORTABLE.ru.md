@@ -1,3 +1,5 @@
+**Русский** · [English](PORTABLE.en.md)　/　[WinDive на GitHub](../../README.md)
+
 # WinDive для Windows x64
 
 **[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Все выпуски](https://github.com/tatarsayyar/WinDive/releases)

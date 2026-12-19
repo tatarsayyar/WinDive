@@ -2,3 +2,9 @@ clients/windows/src/windive/giga/GigaAM-LICENSE -text
 clients/windows/src/windive/giga/manifest.json -text
 clients/windows/src/windive/giga/stream.layout -text -diff
 .github/review-freefall.sh text eol=lf
+# The bilingual Pages site and its assets are documentation.
+docs/** linguist-documentation
+docs/*.html text eol=lf
+docs/**/*.html text eol=lf
+docs/*.css text eol=lf
+docs/*.js text eol=lf
