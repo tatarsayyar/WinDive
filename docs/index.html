@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinDive | Voice control and dictation for Windows</title>
+<meta name="description" content="Open apps, select controls and dictate on Windows x64. Download the portable WinDive app for offline Russian speech or connect Live WS for other languages.">
+<meta name="theme-color" content="#09090a">
+<link rel="canonical" href="https://tatarsayyar.github.io/WinDive/">
+<link rel="alternate" hreflang="ru" href="https://tatarsayyar.github.io/WinDive/ru/">
+<link rel="alternate" hreflang="en" href="https://tatarsayyar.github.io/WinDive/en/">
+<link rel="alternate" hreflang="x-default" href="https://tatarsayyar.github.io/WinDive/">
+<link rel="icon" href="./mark.svg" type="image/svg+xml">
+<meta property="og:site_name" content="WinDive">
+<meta property="og:type" content="website">
+<meta property="og:title" content="WinDive | Voice control and dictation for Windows">
+<meta property="og:description" content="Open apps, select controls and dictate on Windows x64. Download the portable WinDive app for offline Russian speech or connect Live WS for other languages.">
+<meta property="og:url" content="https://tatarsayyar.github.io/WinDive/">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="ru_RU">
+<meta property="og:image" content="https://repository-images.githubusercontent.com/1500391143/8f68dcb1-d813-4037-a978-c542ff831637">
+<meta property="og:image:alt" content="WinDive · Voice control for Windows">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="WinDive | Voice control and dictation for Windows">
+<meta name="twitter:description" content="Open apps, select controls and dictate on Windows x64. Download the portable WinDive app for offline Russian speech or connect Live WS for other languages.">
+<meta name="twitter:image" content="https://repository-images.githubusercontent.com/1500391143/8f68dcb1-d813-4037-a978-c542ff831637">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"WinDive","url":"https://tatarsayyar.github.io/WinDive/","description":"Open apps, select controls and dictate on Windows x64. Download the portable WinDive app for offline Russian speech or connect Live WS for other languages.","operatingSystem":"Windows x64","applicationCategory":"UtilitiesApplication","downloadUrl":"https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe","softwareHelp":"https://github.com/tatarsayyar/WinDive/blob/main/clients/windows/PORTABLE.en.md","inLanguage":"en","image":"https://repository-images.githubusercontent.com/1500391143/8f68dcb1-d813-4037-a978-c542ff831637","license":"https://github.com/tatarsayyar/WinDive/blob/main/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
+<script>
+let preferred;
+try { preferred = localStorage.getItem('windive-language') } catch {}
+if (!['en','ru'].includes(preferred)) preferred = /^ru(-|$)/i.test(navigator.language) ? 'ru' : 'en';
+location.replace('./'+preferred+'/'+location.search+location.hash)
+</script>
+<link rel="stylesheet" href="./site.css">
+<script defer src="./site.js"></script>
+</head>
+<body>
+<header class="wrap">
+<a href="./en/" class="brand"><img src="./mark.svg" alt="" width="36" height="36">WinDive</a>
+<nav aria-label="Main">
+<a class="desk" href="#start">Get started</a>
+<a class="desk" href="https://github.com/tatarsayyar/WinDive/blob/main/clients/windows/PORTABLE.en.md">User guide</a>
+<a href="https://github.com/tatarsayyar/WinDive">GitHub ↗</a>
+<div class="langs"><a href="./en/" hreflang="en" lang="en" aria-label="English" >EN</a><a href="./ru/" hreflang="ru" lang="ru" aria-label="Русский" >RU</a></div>
+</nav></header>
+<main>
+<section class="hero wrap">
+<div class="intro">
+<div class="eyebrow"><svg width="15" height="15" viewBox="0 0 15 15" fill="currentColor" aria-hidden="true"><path d="M0 0h7v7H0zm8 0h7v7H8zm0 8h7v7H8zm-8 0h7v7H0z"/></svg>Windows x64</div>
+<h1>Control Windows<br>with your voice<span>.</span></h1>
+<p>Open apps, click buttons and dictate text. Use Russian speech offline or connect Live WS for English and other languages.</p>
+<a class="cta" href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Download WinDive</a>
+<div class="meta">Portable EXE · Free · Speech models optional</div>
+</div>
+<div class="demo" aria-label="Command examples">
+<div class="stage">
+<div class="wave" aria-hidden="true"></div>
+<div class="screen">
+<div class="chrome"><i></i><i></i><i></i><span id="caption">Calculator</span></div>
+<div class="output" aria-live="polite">
+<div class="calc"><small>6 × 7 =</small>42</div>
+<div class="note" hidden>See you on Thursday<b></b></div>
+<div class="buttons" hidden><div><sup>1</sup>＋</div><div><sup>2</sup>↗</div><div><sup>3</sup>☆</div></div>
+</div></div>
+<svg class="cursor" viewBox="0 0 68 82" aria-hidden="true"><path d="M4 5L59 42 36 46 51 72 39 78 24 52 9 70Z" fill="white" stroke="#09090a" stroke-width="4" stroke-linejoin="round"/></svg>
+<div class="speech"><svg width="21" height="22" viewBox="0 0 21 22" stroke="#ff2935" stroke-width="2.7" stroke-linecap="round" aria-hidden="true"><path d="M2 9v4m4-7v10m4-14v18m4-13v8m4-6v4"/></svg><span aria-live="polite" id="phrase">Multiply six by seven</span></div></div>
+<div class="examples" hidden><button data-phrase="Multiply six by seven" aria-pressed="true">Calculator</button><button data-phrase="See you on Thursday" aria-pressed="false">Dictation</button><button data-phrase="Show numbers" aria-pressed="false">Navigation</button></div>
+<p class="fine">Illustration only · Your microphone stays off</p>
+</div></section>
+<section class="wrap steps" id="start">
+<h2>Your first command</h2>
+<div class="grid">
+<article><small>01</small><h3>Run the EXE</h3>
+<p>Open WinDive.exe from your downloads. You can also install it from the app to add a Start menu shortcut.</p>
+<a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt">Check SHA-256 ↗</a></article>
+<article><small>02</small><h3>Try a text command</h3>
+<p>Paste the Russian command below into Text command and press Run. Calculator should open without an API key.</p>
+<code lang="ru">Открой Калькулятор</code></article>
+<article><small>03</small><h3>Choose your voice mode</h3>
+<p>For English, connect a compatible realtime provider in Settings → API key → Connections. For offline Russian, download GigaAM v4 in the app.</p>
+<a href="https://github.com/tatarsayyar/WinDive/blob/main/clients/windows/PORTABLE.en.md">Read the guide ↗</a></article>
+</div></section>
+<section class="wrap faq"><h2>Questions</h2>
+<details><summary>What works offline?</summary><p>Local Russian commands and dictation work offline once GigaAM v4 is installed. Allow about 2 GB for setup. The English and Russian interfaces and tips in ten languages work without a key.</p></details>
+<details><summary>What can a cloud provider see?</summary><p>AI commands can send your request, screenshots and interface labels. Live WS can also send microphone audio. Close sensitive windows first. Prices and language support vary by provider.</p></details>
+<details><summary>How do I stop listening?</summary><p>Press Ctrl + Shift + Space or the alternate shortcut shown in the app. Closing the window may leave Live running in the tray. Press Ctrl + Q in WinDive to quit.</p></details>
+<details><summary>How do updates work?</summary><p>WinDive checks GitHub for stable releases and verifies the signed manifest and file checksum. Quit a portable copy to apply an update. For a machine installation, choose Update and restart in the tray. The EXE has no Windows Authenticode signature.</p></details>
+</section></main>
+<footer class="wrap"><span>WinDive · <a href="https://github.com/tatarsayyar/WinDive/blob/main/LICENSE">MIT</a> · Based on <a href="https://github.com/walidboulanouar/freefall">Freefall</a></span>
+<a href="https://github.com/tatarsayyar/WinDive/releases">Release history</a>
+<a href="./ru/" lang="ru" hreflang="ru">Русский</a>
+<a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe">Download WinDive.exe ↓</a></footer>
+</body></html>
