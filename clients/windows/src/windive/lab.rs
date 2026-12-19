@@ -207,15 +207,34 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     result
 }
 
+fn visible_layers() -> Option<[windows::Win32::Foundation::HWND; 2]> {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible},
+        core::w,
+    };
+    // SAFETY: query only our own overlay windows; never accept another instance.
+    unsafe {
+        let layers = [
+            FindWindowW(w!("WinDive.ActionOverlay"), None).ok()?,
+            FindWindowW(w!("WinDive.TargetOverlay"), None).ok()?,
+        ];
+        layers
+            .into_iter()
+            .all(|h| {
+                freefall_windows::win::probe::pid_of(h) == std::process::id()
+                    && IsWindowVisible(h).as_bool()
+                    && crate::overlay::excluded(h)
+            })
+            .then_some(layers)
+    }
+}
+
 fn overlay_check() -> Result<(), String> {
     use crate::{overlay, panorama::Scene};
-    use windows::{
-        Win32::{
-            Foundation::{POINT, RECT},
-            Graphics::Dwm::DwmFlush,
-            UI::WindowsAndMessaging::*,
-        },
-        core::w,
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Dwm::DwmFlush,
+        UI::WindowsAndMessaging::*,
     };
     let title = std::env::var("WINDIVE_BOUND_WINDOW").map_err(|_| "Нет окна проверки")?;
     let mut cap = freefall_windows::win::capture::WinCapture::new(None)?;
@@ -242,15 +261,10 @@ fn overlay_check() -> Result<(), String> {
         );
         let start = Instant::now();
         let layers = loop {
-            if let (Ok(bar), Ok(mark)) = (
-                FindWindowW(w!("WinDive.ActionOverlay"), None),
-                FindWindowW(w!("WinDive.TargetOverlay"), None),
-            ) && [bar, mark]
-                .into_iter()
-                .all(|h| freefall_windows::win::probe::pid_of(h) == std::process::id() && IsWindowVisible(h).as_bool())
-                && start.elapsed().as_millis() >= 180
+            if start.elapsed().as_millis() >= 180
+                && let Some(layers) = visible_layers()
             {
-                break [bar, mark];
+                break layers;
             }
             if start.elapsed().as_secs() >= 2 {
                 return Err("Оверлей отключён".into());

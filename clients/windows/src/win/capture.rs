@@ -186,6 +186,22 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        // The free-threaded WGC worker can still be unwinding after Close
+        // when the last COM apartment exits (GraphicsCapture.dll_unloaded).
+        // Keep only the already loaded implementation mapped until process exit.
+        static PIN: std::sync::Once = std::sync::Once::new();
+        PIN.call_once(|| {
+            use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW};
+            let mut module = windows::Win32::Foundation::HMODULE::default();
+            // SAFETY: no path is loaded. PIN is process-wide, once, without owning a session.
+            unsafe {
+                let _ = GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    windows::core::w!("GraphicsCapture.dll"),
+                    &mut module,
+                );
+            }
+        });
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
@@ -297,6 +313,13 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
     /// Cached JPEG for unchanged full-screen captures: `(stream_key, gen, region_bits, frame)`.
     last_encoded: Option<(isize, u64, [u64; 4], Frame)>,
+}
+
+impl Drop for WinCapture {
+    fn drop(&mut self) {
+        // Close sessions and their frame pools before releasing the D3D device.
+        self.streams.clear();
+    }
 }
 
 impl WinCapture {

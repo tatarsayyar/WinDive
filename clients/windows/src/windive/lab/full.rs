@@ -117,7 +117,19 @@ pub(super) fn run(
                     proof("переключений 1")?;
                 }
                 "перетащи товар на склад" => proof("товаров 1")?,
-                "покажи сетку" | "приблизь пять" | "дождись кнопки готово" => {
+                "дождись кнопки готово" => {
+                    // Single targets are drawn by the asynchronous ARGB overlay.
+                    // The numbered grid still belongs to the separate hints window.
+                    let start = Instant::now();
+                    while super::visible_layers().is_none() {
+                        require(
+                            valid() && start.elapsed() < Duration::from_millis(400),
+                            "Нет подсветки цели",
+                        )?;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                "покажи сетку" | "приблизь пять" => {
                     require(hints::visible_for(window), "Нет подсказки")?
                 }
                 "убери подсказки" => require(!hints::visible_for(window), "Подсказка осталась")?,
