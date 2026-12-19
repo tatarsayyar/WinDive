@@ -450,6 +450,10 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             super::speech_setup::prepare(Path::new(&load().speech), &false.into(), &mut |s| println!("{s}"))?;
             println!("GigaAM v4 OK");
         }
+        (Some("--verify-models"),[path])=>{
+            super::giga::registry::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
+            println!("models.json Ed25519 + RSA OK");
+        }
         (Some("--check-gigaam"), []) => {
             let pack = speech_pack(&load())?;
             super::giga::verify_pack(&pack, &false.into())?;
@@ -573,6 +577,14 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             })?;
         }
         (Some("--time-wav"), [pack, paths @ ..]) if !paths.is_empty() => voice::benchmark(Path::new(pack), paths)?,
+        (Some("--test-dictation-wav"), [pack,paths @ ..]) if !paths.is_empty()=>{
+            let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};
+            voice::replay_dictation(&path, paths, &false.into(), |_,_,_,_|Ok(()))?;
+        }
+        (Some("--test-asr"), [pack,paths @ ..]) if !paths.is_empty()=>{
+            let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};
+            voice::compare_asr(&path,paths)?;
+        }
         (Some("--test-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
             for path in paths {
                 let t = Instant::now();

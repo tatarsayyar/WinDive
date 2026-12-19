@@ -185,8 +185,13 @@ impl Field {
         // SAFETY: a private read-only UIA client, never shared across threads.
         unsafe {
             let host: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-            host.SetConnectionTimeout(90).ok()?;
-            host.SetTransactionTimeout(55).ok()?;
+            // Large Chromium documents rebuild the accessibility provider on Ctrl+L.
+            // Only the field query gets a longer transaction, not microphone polling.
+            let chromium=probe::image_path(pid).is_some_and(|p|matches!(
+                p.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase().as_str(),
+                "chrome.exe"|"msedge.exe"|"brave.exe"|"vivaldi.exe"|"opera.exe"));
+            host.SetConnectionTimeout(if chromium{300}else{90}).ok()?;
+            host.SetTransactionTimeout(if chromium{220}else{55}).ok()?;
             let api: IUIAutomation = host.cast().ok()?;
             let el = Self::focused(&api, pid, continuous)?;
             Some(Self::Automation(api, el, continuous))

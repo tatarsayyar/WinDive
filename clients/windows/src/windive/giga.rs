@@ -22,9 +22,8 @@ use windows::{
     core::PCWSTR,
 };
 
-const MANIFEST: &str = "2c2b70bef8e4c3e4580fe580316104dae0798aad19e6a7a3ec6315785fa9af89";
-const NATIVE: &str = "2a83cac62023f02f84ce835aa9cdfae9b092f11da2150b02ec3126bd219359de";
-const NATIVE_INDEX: &[u8] = include_bytes!("giga/manifest.json");
+pub(crate) mod registry;
+use registry::Registry;
 const INVALID: &str = "Пакет GigaAM v4 повреждён или несовместим.";
 const ORT: &str = "Ошибка ONNX Runtime при распознавании GigaAM v4.";
 type R<T> = Result<T, String>;
@@ -119,27 +118,56 @@ fn verified(path: &Path, expected: &str, max: u64) -> R<(std::fs::File, Vec<u8>)
     Ok((file, buf))
 }
 
-fn read_manifest(pack: &Path) -> R<Value> {
-    let file = pack.join("manifest.json");
-    let (_, bytes) = verified(&file, NATIVE, 100_000).or_else(|_| verified(&file, MANIFEST, 100_000))?;
-    serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
-}
 pub(super) fn verify_pack(pack: &Path, stop: &std::sync::atomic::AtomicBool) -> R<()> {
-    let index = read_manifest(pack)?;
-    let native: Value = serde_json::from_slice(NATIVE_INDEX).map_err(|_| INVALID)?;
-    for (name, hash) in native.as_object().ok_or(INVALID)? {
+    let registry = Registry::installed(pack)?;
+    for name in registry.data["files"].as_object().ok_or(INVALID)?.keys() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Установка GigaAM отменена.".into());
         }
-        if index[name] != *hash {
-            return Err(INVALID.into());
+        if name == "network/e2e.f32" && registry.legacy && !pack.join(name).exists() {
+            continue;
         }
-        verified_file(&pack.join(name), hash.as_str().ok_or(INVALID)?, 1_000_000_000)
+        let (hash, size) = registry.file(name)?;
+        verified_file(&pack.join(name), hash, size)
             .map_err(|_| format!("Не совпала контрольная сумма GigaAM · {name}"))?;
+    }
+    if pack.join("dictation").exists() {
+        for name in registry
+            .rnnt()?
+            .into_iter()
+            .chain(["mel.npy", "window.npy", "streaming.json", "raw.json"])
+        {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(INVALID.into());
+            }
+            let name = format!("dictation/{name}");
+            let (hash, size) = registry.file(&name)?;
+            verified_file(&pack.join(name), hash, size)?;
+        }
     }
     Ok(())
 }
+pub(super) fn enhance(
+    reg: &Registry,
+    input: &mut std::fs::File,
+    pack: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    emit: &mut impl FnMut(String),
+) -> R<()> {
+    let dir = pack.join("dictation");
+    std::fs::create_dir(&dir).map_err(|_| INVALID)?;
+    materialize::assemble(
+        input,
+        &dir,
+        &reg.rnnt()?,
+        &reg.data["profiles"]["dictation"]["source"],
+        stop,
+        emit,
+    )?;
+    verify_pack(pack, stop)
+}
 pub(super) fn assemble(
+    registry: &Registry,
     input: &mut std::fs::File,
     pack: &Path,
     stop: &std::sync::atomic::AtomicBool,
@@ -148,7 +176,14 @@ pub(super) fn assemble(
     use std::io::Write;
     let network = pack.join("network");
     std::fs::create_dir(&network).map_err(|e| e.to_string())?;
-    materialize::assemble(input, &network, stop, emit)?;
+    materialize::assemble(
+        input,
+        &network,
+        &registry.graphs()?,
+        &registry.data["source"],
+        stop,
+        emit,
+    )?;
     // The verified v4 checkpoint stores the two fp32 arrays in separate ZIP entries.
     use std::io::{Read, Seek, SeekFrom};
     let mut head = vec![0; 449096];
@@ -158,19 +193,19 @@ pub(super) fn assemble(
         .and_then(|_| input.seek(SeekFrom::Start(472373376)))
         .and_then(|_| input.read_exact(&mut head[448512..]))
         .map_err(|_| INVALID)?;
-    if super::sha256(&head)? != E2E_HASH {
+    if super::sha256(&head)? != registry.file("network/e2e.f32")?.0 {
         return Err(INVALID.into());
     }
     std::fs::write(network.join("e2e.f32"), head).map_err(|_| INVALID)?;
     for (name, data) in [
         ("GigaAM-LICENSE", &include_bytes!("giga/GigaAM-LICENSE")[..]),
-        ("manifest.json", NATIVE_INDEX),
+        ("manifest.json", registry.envelope.as_slice()),
     ] {
         std::fs::File::create_new(pack.join(name))
             .and_then(|mut f| f.write_all(data))
             .map_err(|e| e.to_string())?;
     }
-    emit("Проверяю 13 файлов GigaAM…".into());
+    emit("Проверяю файлы GigaAM…".into());
     verify_pack(pack, stop)
 }
 
@@ -504,17 +539,19 @@ impl Fft320 {
     }
 }
 
-const E2E_HASH: &str = "6cac74681f939aebd7d97988ec10ed49ce27cba2800c3b67c400d0b0037ce22f";
 const E2E: &str = r#" !"%&'+,-./0123456789:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё—№"#;
 
 pub struct Giga {
     pub dictation: bool,
+    chunk: usize,
     e2e: Vec<f32>,
     front: Vec<Obj>,
     cache: Vec<Obj>,
     frontend: Session,
     encoder: Session,
     head: Session,
+    joint: Option<Session>,
+    prediction: Vec<Obj>,
     env: Obj,
     pcm: Vec<i16>,
     fft: Fft320,
@@ -526,11 +563,30 @@ pub struct Giga {
 }
 impl Giga {
     pub fn new(pack: &Path) -> R<Self> {
+        Self::profile(pack, false)
+    }
+    pub fn profile(pack: &Path, dictation: bool) -> R<Self> {
         let pack = pack.canonicalize().map_err(|_| INVALID)?;
-        let manifest = read_manifest(&pack)?;
-        let load = |name: &str, max: u64| verified(&pack.join(name), manifest[name].as_str().ok_or(INVALID)?, max);
-        let lock_file =
-            |name: &str, max: u64| verified_file(&pack.join(name), manifest[name].as_str().ok_or(INVALID)?, max);
+        let registry = Registry::installed(&pack)?;
+        let rnnt = dictation
+            && pack.join("dictation").is_dir()
+            && registry.data["profiles"]["dictation"]["head"] == "e2e_rnnt";
+        let prefix = if rnnt { "dictation" } else { "network" };
+        let [raw, front, encoder] = if rnnt {
+            let [dec, _, f, e] = registry.rnnt()?;
+            [dec, f, e]
+        } else {
+            registry.graphs()?
+        }
+        .map(|s| format!("{prefix}/{s}"));
+        let load = |name: &str, max: u64| {
+            let (hash, size) = registry.file(name)?;
+            verified(&pack.join(name), hash, max.min(size))
+        };
+        let lock_file = |name: &str, max: u64| {
+            let (hash, size) = registry.file(name)?;
+            verified_file(&pack.join(name), hash, max.min(size))
+        };
         let dll = "runtime/onnxruntime/capi/onnxruntime.dll";
         let lock = lock_file(dll, 100_000_000)?;
         let a = Api::load(&pack.join(dll))?;
@@ -556,13 +612,23 @@ impl Giga {
             let _lock = lock_file(name, 1_000_000_000)?;
             Session::from_path(&env, &opts, &full)
         };
-        let window = npy(&load("network/window.npy", 4096)?.1, 320)?;
-        let mel = npy(&load("network/mel.npy", 65536)?.1, 161 * 64)?;
+        let window = npy(&load(&format!("{prefix}/window.npy"), 4096)?.1, 320)?;
+        let mel = npy(&load(&format!("{prefix}/mel.npy"), 65536)?.1, 161 * 64)?;
         let fft = Fft320::new(&window)?;
-        let cfg = serde_json::from_slice(&load("network/streaming.json", 65536)?.1).map_err(|_| INVALID)?;
+        let cfg: Value =
+            serde_json::from_slice(&load(&format!("{prefix}/streaming.json"), 65536)?.1).map_err(|_| INVALID)?;
         let e2e_file = pack.join("network/e2e.f32");
-        let e2e = if e2e_file.is_file() {
-            let (_, bytes) = verified(&e2e_file, E2E_HASH, 449096)?;
+        if cfg["future_context_ms"].as_u64() != Some(registry.context() as u64) {
+            return Err(INVALID.into());
+        }
+        let e2e = if !rnnt
+            && registry.data["profiles"]["dictation"]["head"] != "raw_ctc"
+            && (!registry.legacy || e2e_file.is_file())
+        {
+            let (_, bytes) = load("network/e2e.f32", 449096)?;
+            if bytes.len() != 449096 {
+                return Err(INVALID.into());
+            }
             bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -570,13 +636,20 @@ impl Giga {
         } else {
             Vec::new()
         };
-        let vocab = serde_json::from_slice(&load("network/raw.json", 4096)?.1).map_err(|_| INVALID)?;
+        let vocab = serde_json::from_slice(&load(&format!("{prefix}/raw.json"), 65536)?.1).map_err(|_| INVALID)?;
         Ok(Self {
-            dictation: false,
+            dictation,
+            prediction: Vec::new(),
+            joint: if rnnt {
+                Some(session(&format!("dictation/{}", registry.rnnt()?[1]))?)
+            } else {
+                None
+            },
             e2e,
-            frontend: session("network/v4_ctc_160ms_stream_frontend.onnx")?,
-            encoder: session("network/v4_ctc_160ms_stream_step.onnx")?,
-            head: session("network/v4_ctc_160ms_raw_ctc.onnx")?,
+            chunk: registry.context() / 10,
+            frontend: session(&front)?,
+            encoder: session(&encoder)?,
+            head: session(&raw)?,
             env,
             pcm: Vec::new(),
             fft,
@@ -590,30 +663,56 @@ impl Giga {
         })
     }
     pub fn reset(&mut self) {
+        self.prediction.clear();
         self.front.clear();
         self.cache.clear();
         self.last = None;
         self.text.clear();
         self.pcm.clear();
     }
-    pub(crate) fn partial(&self)->&str { &self.text }
+    pub(crate) fn partial(&self) -> &str {
+        &self.text
+    }
     pub fn accept(&mut self, audio: &[i16]) -> R<()> {
         self.pcm.extend_from_slice(audio);
-        while self.pcm.len() >= 2720 {
-            self.step(16)?;
-            self.pcm.drain(..2560);
+        while self.pcm.len() >= (self.chunk + 1) * 160 {
+            self.step(self.chunk)?;
+            self.pcm.drain(..self.chunk * 160);
         }
         Ok(())
     }
+    // Offline WAV comparison only, never used by Live.
+    pub(crate) fn reference_tail(&mut self) -> R<String> {
+        let n = (self.pcm.len() / 160).saturating_sub(1);
+        if n > 0 {
+            self.step(n)?;
+        }
+        let text = self.text.trim().to_owned();
+        self.reset();
+        Ok(text)
+    }
     pub fn finish(&mut self) -> R<String> {
-        let frames = (self.pcm.len() / 160).saturating_sub(1);
-        let result = if frames > 0 { self.step(frames) } else { Ok(()) };
+        let result = (|| {
+            if self.pcm.is_empty() {
+                return Ok(());
+            }
+            // One additional hop is lookahead for the 320-sample FFT window.
+            let mut frames = tail_frames(self.pcm.len());
+            self.pcm.resize((frames + 1) * 160, 0);
+            while frames > 0 {
+                let n = frames.min(self.chunk);
+                self.step(n)?;
+                self.pcm.drain(..n * 160);
+                frames -= n;
+            }
+            Ok(())
+        })();
         let text = self.text.trim().to_string();
         self.reset();
         result.map(|_| text)
     }
-    fn features(&self, frames: usize) -> [f32; 1024] {
-        let mut out = [0.; 1024];
+    fn features(&self, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.; 64 * self.chunk];
         let mut power = [0f32; 161];
         for index in 0..frames {
             let audio = &self.pcm[index * 160..][..320];
@@ -625,7 +724,7 @@ impl Giga {
                 }
             }
             for (i, b) in bands.iter().enumerate() {
-                out[i * 16 + index] = b.clamp(1e-9, 1e9).ln();
+                out[i * self.chunk + index] = b.clamp(1e-9, 1e9).ln();
             }
         }
         out
@@ -649,7 +748,7 @@ impl Giga {
             self.cache.extend(zeroes(&self.cfg["states"])?);
         }
         let mut input = vec![
-            Obj::tensor(a, &[1, 64, 16], &self.features(frames))?,
+            Obj::tensor(a, &[1, 64, self.chunk as i64], &self.features(frames))?,
             Obj::tensor(a, &[1], &[frames as i64])?,
         ];
         input.append(&mut self.front);
@@ -659,6 +758,54 @@ impl Giga {
         let mut enc = self.encoder.run(&front)?;
         self.cache = enc.split_off(2);
         let rows = enc[1].read::<i64>()?[0] as usize;
+        if let Some(joint) = &self.joint {
+            let src = enc[0].read::<f32>()?;
+            let stride = src.len() / 768;
+            let blank = self.vocab.len();
+            if stride < rows || src.len() != stride * 768 || blank != 1024 {
+                return Err(INVALID.into());
+            }
+            let predict = |id: usize, state: &[Obj]| -> R<Vec<Obj>> {
+                let x = Obj::tensor(a, &[1, 1], &[id as i64])?;
+                if state.is_empty() {
+                    let zero = Obj::tensor::<f32>(a, &[1, 1, 320], &[])?;
+                    self.head.run_refs(&[&x, &zero, &zero])
+                } else {
+                    self.head.run_refs(&[&x, &state[1], &state[2]])
+                }
+            };
+            if self.prediction.is_empty() {
+                self.prediction = predict(blank, &[])?;
+            }
+            for t in 0..rows {
+                let frame: [f32; 768] = std::array::from_fn(|i| src[i * stride + t]);
+                let x = Obj::tensor(a, &[1, 768, 1], &frame)?;
+                // Official greedy RNN-T decoder advances on blank, otherwise
+                // retains state across chunks and emits at most ten symbols.
+                for _ in 0..10 {
+                    if self.prediction.len() != 3 {
+                        return Err(INVALID.into());
+                    }
+                    let y = Obj::tensor(a, &[1, 320, 1], self.prediction[0].read::<f32>()?)?;
+                    let result = joint.run_refs(&[&x, &y])?;
+                    let scores = result.first().ok_or(INVALID)?.read::<f32>()?;
+                    if scores.len() != blank + 1 {
+                        return Err(INVALID.into());
+                    }
+                    let (id, _) = scores
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .ok_or(INVALID)?;
+                    if id == blank {
+                        break;
+                    }
+                    self.text.push_str(&self.vocab[id]);
+                    self.prediction = predict(id, &self.prediction)?;
+                }
+            }
+            return Ok(());
+        }
         if self.dictation && !self.e2e.is_empty() {
             // GigaAM v4 CTC head is a 1x1 convolution over [1,768,T].
             // Greedy decoding needs only argmax, which is unchanged by log-softmax.
@@ -704,5 +851,16 @@ impl Giga {
             self.last = Some(best);
         }
         Ok(())
+    }
+}
+
+fn tail_frames(samples: usize) -> usize {
+    samples.div_ceil(160) + 20
+}
+#[test]
+fn last_hop_and_partial_frame_survive() {
+    for n in [1, 159, 160, 161, 320, 2559, 2560, 2719, 10239] {
+        assert_eq!(tail_frames(n) - 20, (n - 1) / 160 + 1);
+        assert!((tail_frames(n) + 1) * 160 >= n + 3200 + 160);
     }
 }

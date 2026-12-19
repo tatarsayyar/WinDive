@@ -48,8 +48,10 @@ impl Weights {
     // ONNX allocates and pages in weights lazily. Prime a newly loaded
     // decoder once, before opening the capture lease or accepting a WAV.
     // Discard the dry run including CTC history; never publish its output.
-    fn prepared(pack: &Path) -> Result<Self, String> {
-        let mut weights = Self::open(pack)?;
+    fn prepared(pack: &Path,dictate:bool) -> Result<Self, String> {
+        let mut weights = if dictate && pack.join("dictation").is_dir(){
+            Self::Giga(Box::new(Giga::profile(pack,true)?))
+        }else{Self::open(pack)?};
         if !matches!(weights, Self::Vosk(_)) {
             let mut decoder = weights.decoder(RATE)?;
             // Prime a single GigaAM streaming step at 16 kHz.
@@ -287,7 +289,10 @@ impl Gate {
             self.stop_audio.push(frame);
         }
         if self.voiced < 2 {
-            if self.pre.len() >= 10 {
+            // Dictation tolerates a longer onset history than interactive commands.
+            // Preserve the first consonant when the VAD waits for two voiced frames.
+            let history=if matches!(decoder,Decoder::Giga(g) if g.dictation){24}else{10};
+            if self.pre.len() >= history {
                 self.pre.pop_front();
             }
             self.pre.push_back(frame.to_vec());
@@ -319,7 +324,8 @@ impl Gate {
                 self.quiet += 1;
             }
         }
-        if self.quiet < END_FRAMES && self.voiced < MAX_UTTERANCE_FRAMES {
+        let end_frames=if matches!(decoder,Decoder::Giga(g) if g.dictation){24}else{END_FRAMES};
+        if self.quiet < end_frames && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
         let keep = self.voiced >= 5;
@@ -478,7 +484,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
-    let mut cached: Option<(PathBuf, Weights)> = None;
+    let mut cached: Option<(PathBuf, bool, Weights)> = None;
     loop {
         let req = match rx.recv_timeout(MODEL_IDLE) {
             Ok(r) => r,
@@ -491,7 +497,8 @@ fn owner(rx: mpsc::Receiver<Request>) {
         if req.live.as_ref().is_some_and(|l| l.cancel.load(Ordering::Acquire)) {
             continue;
         }
-        if cached.as_ref().is_none_or(|(path, _)| path != &req.pack) {
+        let enhanced=req.live.as_ref().is_some_and(|l|l.dictate)&&req.pack.join("dictation").is_dir();
+        if cached.as_ref().is_none_or(|(path, mode,_)| path != &req.pack || enhanced!=*mode) {
             cached = None;
             // Only throttle silent background warm-up; if the user already pressed
             // Live, load at normal priority so startup is immediate.
@@ -503,7 +510,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 }
             }
             let loading = Instant::now();
-            let loaded = Weights::prepared(&req.pack);
+            let loaded = Weights::prepared(&req.pack,enhanced);
             if req.live.as_ref().is_some_and(|l| l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
             }
@@ -513,7 +520,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 }
             }
             match loaded {
-                Ok(weights) => cached = Some((req.pack, weights)),
+                Ok(weights) => cached = Some((req.pack,enhanced, weights)),
                 Err(error) => {
                     if let Some(l) = req.live {
                         let _ = l.events.send(Err(error));
@@ -526,7 +533,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         if live.cancel.load(Ordering::Acquire) {
             continue;
         }
-        let Some((_, weights)) = cached.as_mut() else { continue };
+        let Some((_,_, weights)) = cached.as_mut() else { continue };
         if let Weights::Giga(g) = weights {
             g.dictation = live.dictate;
         }
@@ -1059,7 +1066,7 @@ fn play_frames(
         let start = Instant::now();
         let frames = raw
             .chunks(FRAME * 2)
-            .chain(std::iter::repeat_n(&[][..], END_FRAMES as usize));
+            .chain(std::iter::repeat_n(&[][..], if matches!(decoder,Decoder::Giga(g) if g.dictation){24}else{END_FRAMES as usize}));
         for (index, data) in frames.enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("Остановлено".into());
@@ -1156,4 +1163,32 @@ pub(crate) fn live_audio(
         return Ok(());
     }
     capture::run(stop, quit, epoch, tx)
+}
+
+// Explicit offline fixtures only. Never called by microphone capture.
+pub fn compare_asr(pack:&Path,paths:&[std::ffi::OsString])->Result<(),String>{
+    for (name,mode) in [("raw_ctc",0),("e2e",1),("rnnt",2)] {
+        if mode==2&&!pack.join("dictation").is_dir(){continue;}
+        if mode==1&&!pack.join("network/e2e.f32").is_file(){continue;}
+        let mut g=Giga::profile(pack,mode==2)?;
+        g.dictation=mode!=0;
+        for (i,path) in paths.iter().enumerate(){
+            let mut bytes=Vec::new();
+            std::fs::File::open(path).map_err(|_|"WAV")?.take(128*1024*1024).read_to_end(&mut bytes).map_err(|_|"WAV")?;
+            let (rate,raw)=wave(&bytes)?;
+            for previous in [true,false]{
+            if previous && mode==2 { continue; }
+            let t=Instant::now();
+            let mut block=vec![0i16;rate as usize/50];
+            for data in raw.chunks(block.len()*2){
+                block.fill(0);
+                for (dst,b) in block.iter_mut().zip(data.chunks_exact(2)){*dst=i16::from_le_bytes([b[0],b[1]]);}
+                g.accept(&resample(&block))?;
+            }
+            let text=if previous{g.reference_tail()?}else{g.finish()?};
+            println!("{}",serde_json::json!({"head":name,"previous_tail":previous,"sample":i+1,"text":text,"ms":t.elapsed().as_millis()}));
+            }
+        }
+    }
+    Ok(())
 }

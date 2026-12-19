@@ -1048,9 +1048,17 @@ impl Drive {
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
         let valid=|m:&LiveControl|feedback::focused(m,n,task) && address_field(m,task,value,&exe,rect.top);
-        if !crate::duplex::focused_edit(g.window).is_some_and(|m|valid(&m)) {
-            let now=self.nav.observer().read(480)?;
-            if !now.valid() || now.window!=g.window || !now.nodes.iter().any(valid) {return Err(STALE.into());}
+        let start=Instant::now();
+        loop{
+            self.active()?;
+            if !g.valid(){return Err(STALE.into());}
+            if let Some(m)=crate::duplex::focused_edit(g.window){
+                if !valid(&m){return Err(STALE.into());}
+                break;
+            }
+            if let Ok(now)=self.nav.observer().read(180) && now.valid() && now.window==g.window && now.nodes.iter().any(valid){break;}
+            if start.elapsed()>=Duration::from_millis(700){return Err(STALE.into());}
+            self.wait(20)?;
         }
         if !g.valid() {return Err(STALE.into());}
         if self.trace {println!("omnibox_replace");}
@@ -1312,14 +1320,19 @@ impl Drive {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
             };
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
-            let jpeg = if original {frame.jpeg} else {scaled};
+            let ui=ax.map();
+            let marks=ui.len()>=10 && std::env::var("WINDIVE_SET_OF_MARK").as_deref()==Ok("1");
+            let jpeg=if marks && let Ok((copy,count))=scene.marked(&frame,limit,&ui){
+                if self.trace{println!("marks={count}");}
+                copy
+            }else if original{frame.jpeg}else{scaled};
             let mut context=history.clone();
             if browser(window) && (ax.nodes.is_empty() || task.contains("https://")) {
                 feedback::note(&mut context,"browser","For requested URL navigation prefer press ctrl+l, type full https URL, press enter without @id. Verify address bar focus. If no UIA use this shortcut, not ax.");
             } else if calculator(window) {
                 feedback::note(&mut context,"calculator","Read the display, not focused digit keys. For calculations press individual digits, multiply/add/divide/subtract and enter, then verify the result.");
             }
-            let input = self.observation(task, context, ax.map(), jpeg, preview);
+            let input = self.observation(task, context, ui, jpeg, preview);
             if self.trace {
                 println!(
                     "capture_ms={} ui={} preview={} total_ms={}",
@@ -1364,8 +1377,8 @@ impl Drive {
                 continue;
             }
             let steps = match result {
-                Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) && !malformed => {
-                    malformed = true;
+                Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) => {
+                    if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
                     if self.trace && !log.iter().any(|s|s.starts_with("invalid_plan:")) {println!("invalid_plan:{reason}");}
                     let hint=if reason=="missing_target" {" Use integer x,y (0..1000) if no visible @id matches."} else {""};
                     feedback::note(&mut history,"invalid_plan",&format!("{reason}.{hint} Return exactly one valid JSON object matching schema."));
@@ -1414,7 +1427,7 @@ impl Drive {
                     .iter()
                     .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
                 {
-                    if retries >= 3 { cascade.failed(slot, brain::INVALID_ACTION); }
+                    if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
                     feedback::note(&mut history,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
                     if self.trace {println!("invalid_plan:missing_target");}
                     self.wait(80)?;
@@ -1466,7 +1479,9 @@ impl Drive {
                     witnessed = field;
                     continue;
                 }
-                if a["action"] == "press" && let Some(expected) = witnessed.as_ref() {
+                if a["action"] == "press" && let Some(expected) = witnessed.as_ref()
+                    && !(browser(window) && guard.valid() && crate::duplex::focused_edit(window)
+                        .is_some_and(|n|feedback::focused(&n,expected,task))) {
                     let start=Instant::now();
                     let frame=match self.nav.observer().read(175) {
                         Err(e) if e==scene::BUSY && guard.valid()=>{
@@ -1503,11 +1518,11 @@ impl Drive {
                                         return Ok(node);
                                     }
                                 }
-                                Err(e) if e!=scene::BUSY || !is_browser =>return Err(e),
+                                Err(e) if !is_browser || (e!=scene::BUSY && !e.starts_with("uia: live tree:")) =>return Err(e),
                                 Err(_)=>(),
                                 _=>return Err(STALE.into()),
                             }
-                            if start.elapsed()>=Duration::from_millis(310) {return Err(STALE.into());}
+                            if start.elapsed()>=Duration::from_millis(if is_browser{850}else{310}) {return Err(STALE.into());}
                             self.wait(20)?;
                         }
                     }) {
@@ -1526,8 +1541,9 @@ impl Drive {
                 if repeated_view || navigation.duplicate(&a)? {
                     if self.trace { println!("{}",if repeated_view {"new_view_repeat_blocked"} else {"open_url_repeat_blocked"}); }
                     feedback::note(&mut history,"duplicate_blocked","Navigation already requested. Inspect the existing tab or window, verify or finish.");
-                    if retries >= 2 {
-                        if cascade.failed(slot, brain::INVALID_ACTION) {
+                    let switched=cascade.rejected(slot);
+                    if switched || retries >= 2 {
+                        if switched {
                             if self.trace { println!("planner slot={} fallback", slot + 1); }
                             continue 'observe;
                         }
@@ -1538,6 +1554,7 @@ impl Drive {
                 }
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 if cascade.replay(slot, fingerprint) {
+                    if cascade.rejected(slot) {replay.0=false;}
                     replay.blocked(&mut history)?;
                     if self.trace {println!("cascade_replay_blocked");}
                     continue 'observe;

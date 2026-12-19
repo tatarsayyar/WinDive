@@ -31,7 +31,7 @@ fn handle(raw: *mut c_void) -> Result<Handle, String> {
         Ok(Handle(raw))
     }
 }
-fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let null = PCWSTR::null();
     let p = std::ptr::null_mut();
@@ -92,7 +92,7 @@ fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Vec<u8>>, Str
         Ok(Some(bytes))
     }
 }
-fn verify(payload: &[u8], signature: &str) -> Result<(), String> {
+pub(crate) fn verify(payload: &[u8], signature: &str) -> Result<(), String> {
     let decode = |s: &str| data_encoding::BASE64.decode(s.as_bytes()).map_err(|_| INVALID);
     let modulus = decode(
         PUBLIC

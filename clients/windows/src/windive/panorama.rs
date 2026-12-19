@@ -1,6 +1,7 @@
 //! Physical monitor selection for local commands and cloud planning.
 //! Only the initial frame is submitted. Later pixels never leave this thread.
 mod local;
+mod marks;
 pub use local::{Selection, View};
 
 use freefall_client_core::{

@@ -40,6 +40,10 @@ pub(crate) fn private_text(text: &str) -> bool {
         "sk-",
         "ghp_",
         "github_pat_",
+        "aiza",
+        "akia",
+        "xoxb-",
+        "eyj",
         "cookie",
         "cvv",
         "cvc",
@@ -60,9 +64,27 @@ pub(crate) fn private_text(text: &str) -> bool {
             && ["доступ","api","апи","ssh","авторизац","шифрован","приватн","подпис","активац"].iter().any(|s|lower.contains(s)))
         || lower.contains("ключ:") || lower.contains("ключ=")
         || text
-            .split_whitespace()
-            .any(|s| s.len() > 25 && s.is_ascii() && !s.contains('@') && !s.contains("://"))
+            .split(|c:char| !c.is_ascii_alphanumeric() && !matches!(c,'_'|'-'|'+'|'/'|'='))
+            .any(opaque_token)
         || protected_number(&lower)
+}
+
+fn opaque_token(s:&str)->bool {
+    if s.len()<32 || !s.bytes().any(|b|b.is_ascii_digit()) ||
+        !s.bytes().any(|b|b.is_ascii_lowercase()) || !s.bytes().any(|b|b.is_ascii_uppercase()) {return false;}
+    let mut seen=[false;128];
+    let mut distinct=0;
+    for b in s.bytes() {
+        if !seen[b as usize] {seen[b as usize]=true;distinct+=1;}
+    }
+    distinct>=16
+}
+#[test]
+fn filenames_and_coordinates_are_public_but_credentials_are_not() {
+    for s in [r"C:\Downloads\long-file-name-from-last-week-24.txt","my_very_long_descriptive_filename.jpg",
+        r#"{"action":"drag","x":144,"y":243,"x2":336,"y2":468}"#] {assert!(!private_text(s));}
+    for s in ["sk-demo","ghp_demo","github_pat_demo","AIzaDemo","AKIADemo","xoxb-demo","eyJdemo",
+        "A2cDefGh91bKlmN3pqrStUvWxYz45678","cvv","пароль","код 1234","seed phrase","4111 1111 1111 1111"] {assert!(private_text(s));}
 }
 
 fn protected_number(text: &str) -> bool {

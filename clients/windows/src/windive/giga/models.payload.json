@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "legacy": [
+    "2a83cac62023f02f84ce835aa9cdfae9b092f11da2150b02ec3126bd219359de",
+    "2c2b70bef8e4c3e4580fe580316104dae0798aad19e6a7a3ec6315785fa9af89"
+  ],
+  "profiles": {
+    "stream": {
+      "context_ms": 160,
+      "head": "raw_ctc"
+    },
+    "dictation": {
+      "context_ms": 160,
+      "head": "e2e_rnnt",
+      "fallback": "e2e",
+      "graphs": [
+        "v4_rnnt_160ms_e2e_decoder.onnx",
+        "v4_rnnt_160ms_e2e_joint.onnx",
+        "v4_rnnt_160ms_stream_frontend.onnx",
+        "v4_rnnt_160ms_stream_step.onnx"
+      ],
+      "source": {
+        "path": "/GigaAM/v4_rnnt.ckpt",
+        "size": 486368170,
+        "sha256": "3b44d3f09af3619e5a36efa86debc2807158e077457d41f683b9155ca7bd5f19"
+      },
+      "files": {
+        "v4_rnnt_160ms_e2e_decoder.onnx": {
+          "size": 4599970,
+          "sha256": "27608bf79228f1c3c1e551f8417a9bb41523fad1575db75c8b72aeea25386cf3"
+        },
+        "v4_rnnt_160ms_e2e_joint.onnx": {
+          "size": 2712938,
+          "sha256": "6fd1b95df2d2cdf8603c3a378b3668d73c449e004cea4e2abca375648de30c66"
+        },
+        "v4_rnnt_160ms_stream_frontend.onnx": {
+          "size": 3228802,
+          "sha256": "fc043bdf5b3e9e01174c7dca936da977944d5589a1c8a632ce9ffed2f8753f3e"
+        },
+        "v4_rnnt_160ms_stream_step.onnx": {
+          "size": 948123535,
+          "sha256": "528dd4e7228cf08418d2ac24967c4dee2e1085a8cd346c82c80ff870f65d6c56"
+        },
+        "window.npy": {
+          "size": 1408,
+          "sha256": "d3f758fe0d209d2993affbe6dceaf7330e6e9934c0c2bd533a7c620454c8ddfb"
+        },
+        "mel.npy": {
+          "size": 41344,
+          "sha256": "8c6d4ab78a1776beac6ddff2b74f6f4d0ec1726109ee6c7cd95a1e5f2cb8b612"
+        },
+        "raw.json": {
+          "size": 8190,
+          "sha256": "e9007900b3e975e70b1e2c7ab2981e84cba62948036eacfe78612670fdb48f30"
+        },
+        "streaming.json": {
+          "size": 6810,
+          "sha256": "ab447511ef4c2acaa9fb64ff542e21d11b1af2988ab89e5c5cc73cea605320eb"
+        }
+      }
+    }
+  },
+  "source": {
+    "path": "/GigaAM/v4_ctc.ckpt",
+    "size": 472398109,
+    "sha256": "ba841f31bfbaaadb0bf6501549e6875d5881b77285ba68e1479b381e74d32ba3"
+  },
+  "graphs": [
+    "v4_ctc_160ms_raw_ctc.onnx",
+    "v4_ctc_160ms_stream_frontend.onnx",
+    "v4_ctc_160ms_stream_step.onnx"
+  ],
+  "files": {
+    "GigaAM-LICENSE": {
+      "size": 1082,
+      "sha256": "dba0da88854794fa9219b24d7ec6878e731b543c3cb2fca62bd8dfcb5d761e7b"
+    },
+    "network/mel.npy": {
+      "size": 41344,
+      "sha256": "8c6d4ab78a1776beac6ddff2b74f6f4d0ec1726109ee6c7cd95a1e5f2cb8b612"
+    },
+    "network/raw.json": {
+      "size": 460,
+      "sha256": "66fd4b79b669332fc3edd9f94ba0aacb59c2f42fd7e74c6525fa56d265b1f4b9"
+    },
+    "network/streaming.json": {
+      "size": 6742,
+      "sha256": "32e8be787708ec25ff8fa43befbf38ce7c6c0182c9fe7a7147aba8e69b5a595e"
+    },
+    "network/v4_ctc_160ms_raw_ctc.onnx": {
+      "size": 188265,
+      "sha256": "e0e4721517a6f71bf2be6b8e5a1cb139acf3e5e9ce2f291a65e4db78b9a1db9b"
+    },
+    "network/v4_ctc_160ms_stream_frontend.onnx": {
+      "size": 3228802,
+      "sha256": "5b1c771d49bce19d4fb1c16ebd223a08672ff92b53e3c767d4458a9ce1dda2e2"
+    },
+    "network/v4_ctc_160ms_stream_step.onnx": {
+      "size": 948123531,
+      "sha256": "d403cd766012cb72e22235948978bf62922e62c9fd2da90d238652fa796a3584"
+    },
+    "network/window.npy": {
+      "size": 1408,
+      "sha256": "d3f758fe0d209d2993affbe6dceaf7330e6e9934c0c2bd533a7c620454c8ddfb"
+    },
+    "runtime/onnxruntime/LICENSE": {
+      "size": 1094,
+      "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"
+    },
+    "runtime/onnxruntime/Privacy.md": {
+      "size": 2490,
+      "sha256": "bfb7712b075f3f07e3ebee5dc2a296d1de32dbf71ad28663f73d1538cb6c3b08"
+    },
+    "runtime/onnxruntime/ThirdPartyNotices.txt": {
+      "size": 333022,
+      "sha256": "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6"
+    },
+    "runtime/onnxruntime/capi/onnxruntime.dll": {
+      "size": 15709728,
+      "sha256": "c23ac24e40ef4f94201d2b9265482ec211a28dfbf2c480273de35db97a38adbb"
+    },
+    "runtime/onnxruntime/capi/onnxruntime_providers_shared.dll": {
+      "size": 22048,
+      "sha256": "bc86bd4cb1bb500d0b081150aaba714d329378a4d02b0388bff112675dfb89bc"
+    },
+    "network/e2e.f32": {
+      "size": 449096,
+      "sha256": "6cac74681f939aebd7d97988ec10ed49ce27cba2800c3b67c400d0b0037ce22f"
+    }
+  }
+}

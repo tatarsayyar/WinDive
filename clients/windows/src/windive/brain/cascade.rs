@@ -1,4 +1,4 @@
-//! Fail over only between explicitly configured Google and RouterAI credentials.
+//! Fail over only between explicitly configured Google, OpenAI and RouterAI credentials.
 use super::{
     BAD_REPLY, INVALID_ACTION, Routes, Slot,
     settings::{self, Provider, Settings, routes::REST},
@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const TERRA: &str = "gpt-6.1-terra";
 const HELIUM: &str = "gemini-helium";
 const LIGHT: &str = "gemini-3.5-flash-lite";
 const STRONG: &str = "gemini-4-hydrogen";
@@ -102,6 +103,7 @@ pub(crate) struct Cascade {
     escalate: bool,
     committed: Vec<(usize, [u8; 32])>,
     active: usize,
+    rejected:Option<usize>,
 }
 impl Cascade {
     pub fn new(cfg: &Settings) -> Result<Self, String> {
@@ -112,6 +114,7 @@ impl Cascade {
             escalate: false,
             committed: Vec::new(),
             active: 0,
+            rejected:None,
         };
         if let Some(level) = crate::lab::MEASURE.get() {
             c.decision = None;
@@ -149,7 +152,7 @@ impl Cascade {
         });
         if direct && settings::GOOGLE_MODELS.contains(&cfg.model.as_str()) {
             let backup = settings::for_endpoint(settings::ROUTER);
-            c.reserves(cfg, &backup, true);
+            c.reserves(cfg, &backup, &settings::for_endpoint(settings::OPENAI), true);
         } else if relay
             && matches!(
                 cfg.model.as_str(),
@@ -172,15 +175,15 @@ impl Cascade {
                 google.endpoint = REST.into();
                 google.key = slot.key.clone();
             }
-            c.reserves(&google, cfg, false);
+            c.reserves(&google, cfg, &settings::for_endpoint(settings::OPENAI), false);
         }
         Ok(c)
     }
 
-    fn reserves(&mut self, google: &Settings, relay: &Settings, direct: bool) {
+    fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
         let mut add = |cfg: &Settings, model: &str, native: bool| {
             if cfg.key.is_empty()
-                || origin(&cfg.endpoint) != if native { REST } else { settings::ROUTER }
+                || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else { settings::ROUTER }
                 || self
                     .plans
                     .iter()
@@ -194,7 +197,7 @@ impl Cascade {
                     ..cfg.clone()
                 },
                 native,
-                level: if model == settings::DEFAULT_MODEL {
+                level: if matches!(model,settings::DEFAULT_MODEL|TERRA) {
                     "none"
                 } else {
                     "low"
@@ -202,8 +205,9 @@ impl Cascade {
                 .into(),
             });
         };
-        add(google, LIGHT, true);
         add(relay, settings::DEFAULT_MODEL, false);
+        add(openai,TERRA,false);
+        add(google, LIGHT, true);
         if direct {
             add(google, STRONG, true);
             add(google, HELIUM, true);
@@ -249,6 +253,21 @@ impl Cascade {
         self.escalate |= matches!(e, BAD_REPLY | INVALID_ACTION);
         self.pick().is_some()
     }
+    // Count invalid advice, not captures or intervening UI retries. Never switch
+    // back to a rejected planner after a successful reserve action.
+    pub fn rejected(&mut self,i:usize)->bool {
+        if self.rejected.replace(i)!=Some(i){return false;}
+        self.rejected=None;
+        self.escalate=true;
+        self.attempted.push(i);
+        if let Some((next,_))=self.pick(){
+            self.active=next;
+            true
+        }else{
+            self.attempted.pop();
+            false
+        }
+    }
     pub fn replay(&self, i: usize, key: [u8; 32]) -> bool {
         self.committed.iter().any(|(slot, step)| *slot != i && *step == key)
     }
@@ -260,9 +279,31 @@ impl Cascade {
     pub fn accepted(&mut self, i: usize) {
         let p = &self.plans[i].cfg;
         record(&p.endpoint, &p.model, None);
+        self.rejected=None;
         self.attempted.clear();
         self.escalate = false;
     }
+}
+
+#[test]
+fn terra_is_direct_and_sticky_after_two_rejections(){
+    let mut relay=settings::for_endpoint("https://example.invalid");
+    relay.endpoint=settings::ROUTER.into();
+    relay.key="local".into();
+    relay.model=settings::DEFAULT_MODEL.into();
+    let mut c=Cascade::new(&relay).unwrap();
+    c.plans.truncate(1);
+    let mut openai=relay.clone();
+    openai.endpoint=settings::OPENAI.into();
+    c.reserves(&relay,&relay,&openai,false);
+    assert_eq!(c.plans[1].cfg.model,TERRA);
+    assert_eq!(c.plans[1].level,"none");
+    assert_eq!(c.plans[2].cfg.model,"google/gemini-helium");
+    for (i,p) in c.plans.iter_mut().enumerate(){p.cfg.endpoint=format!("https://test-{i}.invalid");}
+    assert!(!c.rejected(0));assert_eq!(c.pick().unwrap().0,0);
+    c.commit(0,[1;32]);
+    assert!(!c.rejected(0));assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
+    c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,1);
 }
 
 #[test]
@@ -296,6 +337,7 @@ fn failover_and_cancel() {
         escalate: false,
         committed: Vec::new(),
         active: 0,
+        rejected:None,
     };
     let google = Settings {
         endpoint: REST.into(),
@@ -315,7 +357,7 @@ fn failover_and_cancel() {
     // Keep the actual selection. Supply both backup credentials independently
     // of which profiles happen to be installed on this test machine.
     trial.plans.truncate(1);
-    trial.reserves(&google, &relay, false);
+    trial.reserves(&google, &relay, &cfg, false);
     assert_eq!(
         trial.plans.iter().map(|p| p.cfg.model.as_str()).collect::<Vec<_>>(),
         [settings::DEFAULT_MODEL, LIGHT, "google/gemini-helium", STRONG]

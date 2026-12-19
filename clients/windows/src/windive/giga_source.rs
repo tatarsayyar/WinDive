@@ -28,14 +28,6 @@ struct Source<'a> {
     size: u64,
     digest: &'a str,
 }
-const MODEL: Source = Source {
-    label: "GigaAM v4",
-    host: "cdn.chatwm.opensmodel.sberdevices.ru",
-    path: "/GigaAM/v4_ctc.ckpt",
-    file: "v4_ctc.ckpt",
-    size: 472_398_109,
-    digest: "ba841f31bfbaaadb0bf6501549e6875d5881b77285ba68e1479b381e74d32ba3",
-};
 const RUNTIME: Source = Source {
     label: "ONNX Runtime",
     host: "files.pythonhosted.org",
@@ -322,9 +314,14 @@ pub fn voice_file(
     download(&src, dir, stop, emit)?;
     Ok(())
 }
-pub fn fetch(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<File, String> {
-    runtime(dir, stop, emit)?;
-    let checkpoint = download(&MODEL, dir, stop, emit)?;
+pub fn fetch(reg:&super::giga::registry::Registry,rnnt:bool,dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<File, String> {
+    if !rnnt{runtime(dir, stop, emit)?;}
+    let src=if rnnt{&reg.data["profiles"]["dictation"]["source"]}else{&reg.data["source"]};
+    let checkpoint=download(&Source{
+        label:"GigaAM v4",host:"cdn.chatwm.opensmodel.sberdevices.ru",
+        path:src["path"].as_str().ok_or(DISK)?,file:if rnnt{"rnnt.ckpt"}else{"giga.ckpt"},
+        size:src["size"].as_u64().ok_or(DISK)?,digest:src["sha256"].as_str().ok_or(DISK)?,
+    },dir,stop,emit)?;
     check(stop)?;
     Ok(checkpoint)
 }

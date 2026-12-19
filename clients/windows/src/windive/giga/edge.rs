@@ -156,7 +156,7 @@ impl Edge {
             );
         }
         let path = runtime(&base);
-        let idx: Value = serde_json::from_slice(NATIVE_INDEX).map_err(|_| BAD)?;
+        let idx: Value = serde_json::from_slice(include_bytes!("manifest.json")).map_err(|_| BAD)?;
         let _lock = verified_file(&path, idx[RUNTIME].as_str().ok_or(BAD)?, 100_000_000)
             .map_err(|_| "Проверьте установку GigaEdge TTS и ONNX Runtime.")?;
         let a = Api::load(&path)?;

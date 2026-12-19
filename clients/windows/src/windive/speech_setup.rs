@@ -35,34 +35,100 @@ impl Drop for Scratch {
     }
 }
 
-fn install_at(local: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<PathBuf, String> {
-    check(stop)?;
-    let parent = local.join("WinDive").join("Models");
-    let target = parent.join("gigaam-v4");
-    if target.try_exists().map_err(|_| DISK)? {
-        emit("Проверяю установленный GigaAM v4…".into());
-        if super::giga::verify_pack(&target, stop).is_ok() {
-            return Ok(target);
-        }
-        check(stop)?;
-        if !target.join("manifest.json").is_file() {
-            return Err("Папка модели занята. Выберите другую папку речи.".into());
-        }
-        emit("Обновляю GigaAM, предыдущая копия сохранится.".into());
+// Never replace any file in the running pack. A sibling directory becomes
+// active only after both heads have actually decoded a block and the DPAPI
+// selector has atomically replaced the old one.
+fn smoke(pack: &Path, dictation: bool) -> Result<(), String> {
+    let mut model = super::giga::Giga::profile(pack, dictation)?;
+    model.accept(&[0; 3200])?;
+    model.finish().map(|_| ())
+}
+fn activate(staged: &Path, dest: &Path, select: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    fs::rename(staged, dest).map_err(|_| DISK)?;
+    if let Err(e) = select(dest) {
+        let _ = fs::rename(dest, staged);
+        return Err(e);
     }
+    Ok(())
+}
+fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    use super::{giga, giga_source, settings};
+    check(stop)?;
+    let parent = local.join("WinDive/Models");
     fs::create_dir_all(&parent).map_err(|_| DISK)?;
+    emit("Проверяю подписи реестра GigaAM…".into());
+    let reg = giga::registry::Registry::for_install(stop)?;
+    check(stop)?;
+    let existing = selected(current);
+    let enhanced = existing && reg.data["profiles"]["dictation"]["head"] == "e2e_rnnt";
+    let mut reuse = false;
+    if existing {
+        let old = giga::registry::Registry::installed(current)?;
+        if old.revision() > reg.revision() {
+            return Err("Доступен только устаревший реестр. Текущая модель сохранена.".into());
+        }
+        if old.revision() == reg.revision() && old.envelope != reg.envelope {
+            return Err("Конфликт версии реестра.".into());
+        }
+        if old.revision() == reg.revision() && giga::verify_pack(current, stop).is_ok() {
+            if !enhanced || current.join("dictation").is_dir() {
+                return settings::save_speech(current);
+            }
+            reuse = current.join("network/e2e.f32").is_file();
+        }
+    }
+    check(stop)?;
     let scratch = Scratch::new(&parent)?;
     let pack = scratch.0.join("gigaam-v4");
     fs::create_dir(&pack).map_err(|_| DISK)?;
-    let mut weights = super::giga_source::fetch(&scratch.0, stop, emit)?;
+    if reuse {
+        for k in reg.data["files"].as_object().ok_or(DISK)?.keys() {
+            check(stop)?;
+            let out = pack.join(k);
+            fs::create_dir_all(out.parent().ok_or(DISK)?).map_err(|_| DISK)?;
+            fs::copy(current.join(k), out).map_err(|_| DISK)?;
+        }
+        fs::write(pack.join("manifest.json"), &reg.envelope).map_err(|_| DISK)?;
+        giga::verify_pack(&pack, stop)?;
+    } else {
+        let mut weights = giga_source::fetch(&reg, false, &scratch.0, stop, emit)?;
+        fs::rename(scratch.0.join("runtime"), pack.join("runtime")).map_err(|_| DISK)?;
+        giga::assemble(&reg, &mut weights, &pack, stop, emit)?;
+    }
     check(stop)?;
-    fs::rename(scratch.0.join("runtime"), pack.join("runtime")).map_err(|_| DISK)?;
-    emit("Подготовка потоковой модели GigaAM v4…".into());
-    super::giga::assemble(&mut weights, &pack, stop, emit)?;
-    drop(weights);
+    smoke(&pack, false)?;
+    if enhanced {
+        emit("Подготовка GigaAM v4 RNN-T для диктовки…".into());
+        let mut weights = giga_source::fetch(&reg, true, &scratch.0, stop, emit)?;
+        giga::enhance(&reg, &mut weights, &pack, stop, emit)?;
+        smoke(&pack, true)?;
+    }
     check(stop)?;
-    publish_model(&pack, &target)?;
-    Ok(target)
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| DISK)?
+        .as_nanos();
+    let dest = parent.join(format!("gigaam-v4-r{}-{stamp}", reg.revision()));
+    activate(&pack, &dest, |path| {
+        check(stop)?;
+        settings::save_speech(path)
+    })
+}
+#[test]
+fn failed_activation_restores_previous_pack() {
+    let root = Scratch::new(&std::env::temp_dir()).unwrap();
+    let old = root.0.join("old");
+    let next = root.0.join("next");
+    let dest = root.0.join("release");
+    fs::write(&old, b"active").unwrap();
+    fs::write(&next, b"broken").unwrap();
+    assert!(
+        activate(&next, &dest, |f| super::giga::verified_file(f, &"0".repeat(64), 16)
+            .map(drop))
+        .is_err()
+    );
+    assert!(next.exists() && !dest.exists());
+    assert_eq!(fs::read(&old).unwrap(), b"active");
 }
 pub fn selected(path: &Path) -> bool {
     path.is_absolute()
@@ -73,16 +139,11 @@ pub fn selected(path: &Path) -> bool {
 
 pub fn prepare(path: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     check(stop)?;
-    let managed = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("WinDive/Models/gigaam-v4"));
-    let pack = if selected(path) && managed.as_deref() != Some(path) {
-        emit("Проверяю выбранную папку GigaAM…".into());
-        super::giga::verify_pack(path, stop)?;
-        path.to_owned()
-    } else {
-        install(stop, emit)?
-    };
-    check(stop)?;
-    super::settings::save_speech(&pack)
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(DISK)?;
+    install_at(&local, path, stop, emit)
 }
 
 pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
@@ -158,11 +219,4 @@ fn publish_model(next: &Path, target: &Path) -> Result<(), String> {
         return Err(DISK.into());
     }
     Ok(())
-}
-fn install(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("Нет папки локального профиля Windows.")?;
-    install_at(&local, stop, emit)
 }

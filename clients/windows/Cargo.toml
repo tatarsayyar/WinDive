@@ -29,6 +29,7 @@ path = "src/bin/fixture.rs"
 freefall-client-core.workspace = true
 serde_json.workspace = true
 data-encoding = "=2.11.1"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.

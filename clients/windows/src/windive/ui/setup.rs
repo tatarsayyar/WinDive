@@ -27,9 +27,6 @@ pub(super) fn giga_present(path: &Path) -> bool {
             "network/window.npy",
             "network/mel.npy",
             "network/raw.json",
-            "network/v4_ctc_160ms_stream_frontend.onnx",
-            "network/v4_ctc_160ms_stream_step.onnx",
-            "network/v4_ctc_160ms_raw_ctc.onnx",
         ]
         .iter()
         .all(|part| path.join(part).is_file())
@@ -64,7 +61,7 @@ pub(super) fn buttons(hwnd: HWND) {
     let asr = if pending && !VOICE_DOWNLOAD.get() {
         i18n::tr(i18n::ui(), Key::Cancel)
     } else if GIGA_SELECTED.get() {
-        bi("Downloaded · verify", "Скачано · проверить")
+        bi("Update / RNN-T", "Обновить / RNN-T")
     } else if !needs_giga() {
         bi("Use GigaAM", "Выбрать GigaAM")
     } else {
@@ -76,7 +73,7 @@ pub(super) fn buttons(hwnd: HWND) {
         if pending || !GIGA_SELECTED.get() {
             asr
         } else {
-            bi("Verify GigaAM v4", "Проверить GigaAM v4")
+            bi("Update / RNN-T", "Обновить / RNN-T")
         },
     );
     set(
