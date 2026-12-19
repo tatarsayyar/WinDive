@@ -565,13 +565,24 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
     })
 }
 
+#[cfg(test)]
+mod gallery;
+
 fn paint(hwnd: HWND) {
-    let p = palette();
     // SAFETY: paired BeginPaint/EndPaint during WM_PAINT only.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        FillRect(dc, &ps.rcPaint, THEME.with_borrow(|t| t.bg));
+        paint_surface(dc, &ps.rcPaint);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn paint_surface(dc: HDC, dirty: &RECT) {
+    let p = palette();
+    // SAFETY: the caller owns a live paint or memory DC for this draw.
+    unsafe {
+        FillRect(dc, dirty, THEME.with_borrow(|t| t.bg));
         let line = |area: Area, s: &str, font, fg| label(dc, rect(area), s, font, fg, DT_SINGLELINE | DT_VCENTER);
         if let Some(icon) = mark::header() {
             let _ = DrawIconEx(dc, px(30), px(18), icon, px(40), px(40), 0, None, DI_NORMAL);
@@ -753,7 +764,6 @@ fn paint(hwnd: HWND) {
                 DT_WORDBREAK,
             );
         });
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 

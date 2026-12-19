@@ -1,0 +1,67 @@
+# Run from PowerShell 7 with the Windows SDK and Rust MSVC toolchain.
+[CmdletBinding()]
+param([switch]$Check)
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path -LiteralPath "$PSScriptRoot/../../..").Path
+$dest=Join-Path $root 'docs/screens'
+$ui=Join-Path $root 'clients/windows/src/windive'
+$version=[regex]::Match([IO.File]::ReadAllText("$ui/main.rs"),'const VERSION: &str = "([^"]+)";').Groups[1].Value
+if (!$version) { throw 'Missing WinDive version' }
+$paths=@('ui.rs','i18n.rs')+@(Get-ChildItem "$ui/ui/*.rs" -File | Sort-Object Name | ForEach-Object { "ui/$($_.Name)" })
+$source=($paths | ForEach-Object { [IO.File]::ReadAllText("$ui/$_").Replace("`r`n","`n") }) -join "`n"
+$stamp=$version+' '+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
+$manifest=Join-Path $dest 'gallery.txt'
+if ($Check) {
+    if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -First 1) -cne $stamp) {
+        throw 'The published screens do not match this UI. Run clients/windows/packaging/gallery.ps1 and review both languages.'
+    }
+    $entries=Get-Content -LiteralPath $manifest | Select-Object -Skip 1
+    foreach($lang in 'en','ru') {
+        foreach($screen in 'home','setup','settings') {
+            $name="$lang-$screen.png"
+            if ($entries -cnotcontains "$((Get-FileHash -LiteralPath "$dest/$name").Hash)  $name") { throw "Wrong screenshot $name" }
+        }
+    }
+    Write-Host "Verified all six screenshots for $version"
+    return
+}
+$oldLocal=$env:LOCALAPPDATA
+$oldGallery=$env:WINDIVE_GALLERY
+$scratch=[IO.Directory]::CreateTempSubdirectory('windive-gallery-').FullName
+try {
+    $env:LOCALAPPDATA=Join-Path $scratch 'empty'
+    $env:WINDIVE_GALLERY=$scratch
+    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p freefall-windows --bin WinDive ui::gallery::release_gallery -- --exact --ignored
+    if ($LASTEXITCODE) { throw 'Native UI render failed' }
+    [IO.Directory]::CreateDirectory($dest) | Out-Null
+    Add-Type -AssemblyName System.Drawing
+    $format=[Drawing.Imaging.PixelFormat]::Format32bppRgb
+    foreach ($locale in 'en','ru') {
+        foreach ($page in 'home','setup','settings') {
+            $name="$locale-$page"
+            $raw=[IO.File]::ReadAllBytes((Join-Path $scratch "$name.bgr"))
+            if ($raw.Length -ne 1196*1180*4) { throw "Unexpected client size in $name" }
+            $bitmap=[Drawing.Bitmap]::new(1196,1180,$format)
+            try {
+                $lock=$bitmap.LockBits([Drawing.Rectangle]::new(0,0,1196,1180),[Drawing.Imaging.ImageLockMode]::WriteOnly,$format)
+                try { [Runtime.InteropServices.Marshal]::Copy($raw,0,$lock.Scan0,$raw.Length) }
+                finally { $bitmap.UnlockBits($lock) }
+                $bitmap.Save((Join-Path $dest "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
+            } finally { $bitmap.Dispose() }
+        }
+    }
+    $sums=foreach ($file in Get-ChildItem -Path "$dest/*.png" -File | Sort-Object Name) {
+        "$((Get-FileHash -LiteralPath $file.FullName).Hash)  $($file.Name)"
+    }
+    [IO.File]::WriteAllText($manifest,(@($stamp)+$sums -join "`n")+"`n")
+} finally {
+    $env:LOCALAPPDATA=$oldLocal
+    $env:WINDIVE_GALLERY=$oldGallery
+    foreach ($lang in 'en','ru') {
+        foreach ($screen in 'home','setup','settings') {
+            $rawFile=Join-Path $scratch "$lang-$screen.bgr"
+            if (Test-Path -LiteralPath $rawFile) { Remove-Item -LiteralPath $rawFile }
+        }
+    }
+    [IO.Directory]::Delete($scratch)
+}

@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check published screenshots against the current Windows UI
+        shell: pwsh
+        run: ./clients/windows/packaging/gallery.ps1 -Check
       - name: Check shared Freefall behavior
         run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-client-core -p freefall-windows --lib
       - name: Test the Windows app
