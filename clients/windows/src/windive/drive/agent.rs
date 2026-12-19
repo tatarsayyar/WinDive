@@ -2,6 +2,7 @@
 //! Only completed steps survive a recapture. No element handle crosses threads.
 pub(crate) mod live;
 pub(crate) mod prefetch;
+mod feedback;
 use super::*;
 use crate::{navigator, panorama, scene};
 use freefall_windows::win::{ax::LiveControl, probe};
@@ -860,7 +861,7 @@ impl Drive {
         }
     }
 
-    fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard) -> ResultOf<()> {
+    fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard, task:&str) -> ResultOf<()> {
         self.active()?;
         if !g.valid() {
             return Err(STALE.into());
@@ -924,7 +925,7 @@ impl Drive {
                         if let Ok(now) = watcher.read(ms)
                             && now.window == g.window
                             && now.valid()
-                            && now.nodes.iter().any(|m| m.focus && m.same(n))
+                            && now.nodes.iter().any(|m| feedback::focused(m,n,task))
                         {
                             focused = true;
                             break;
@@ -1001,7 +1002,10 @@ impl Drive {
         };
         let mut history = Vec::new();
         let mut progress = Progress::default();
-        let mut opened_view = None;
+        let mut views = feedback::Views::default();
+        let mut replay = feedback::Replay::default();
+        let mut canvas = feedback::Canvas::default();
+        let mut pending = Vec::<feedback::Before>::new();
         let mut navigation = Navigation::default();
         let started = Instant::now();
         let mut retries = 0;
@@ -1072,6 +1076,9 @@ impl Drive {
             if !scene.current() {
                 continue;
             }
+            for (index,before) in pending.drain(..).enumerate() {
+                before.observe(&mut scene,&mut history,&mut canvas,self.trace,index)?;
+            }
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
@@ -1121,7 +1128,8 @@ impl Drive {
                 }
             };
             drop(cancel);
-            for line in log {
+            let reason=log.iter().find_map(|s|s.strip_prefix("invalid_plan:")).unwrap_or("invalid_json");
+            for line in &log {
                 if self.trace {
                     println!("{line}");
                 }
@@ -1133,9 +1141,8 @@ impl Drive {
             let steps = match result {
                 Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) && !malformed => {
                     malformed = true;
-                    if self.trace {
-                        println!("invalid_plan recapture");
-                    }
+                    if self.trace && !log.iter().any(|s|s.starts_with("invalid_plan:")) {println!("invalid_plan:{reason}");}
+                    feedback::note(&mut history,"invalid_plan",&format!("{reason}. Return exactly one valid JSON object matching schema."));
                     continue;
                 }
                 Err(e) if cascade.failed(slot, &e) => {
@@ -1170,6 +1177,8 @@ impl Drive {
                     .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
                 {
                     if retries >= 3 { cascade.failed(slot, brain::INVALID_ACTION); }
+                    feedback::note(&mut history,"invalid_plan","missing_target. Use a current visible @id. Return exactly one valid JSON object matching schema.");
+                    if self.trace {println!("invalid_plan:missing_target");}
                     self.wait(80)?;
                     continue 'observe;
                 }
@@ -1182,8 +1191,9 @@ impl Drive {
                 && *owner == window
                 && steps.first().and_then(|a| ax.button(a)).is_some_and(|n| n.same(button))
                 && let Some(last) = history.last_mut()
-                && last.get("effect").is_none()
+                && last.get("button_recheck").is_none()
             {
+                last["button_recheck"]=json!(true);
                 last["effect"] =
                     json!("Button already pressed. Inspect the new screen. Do not repeat unless requested.");
                 self.wait(180)?;
@@ -1213,9 +1223,19 @@ impl Drive {
                     continue;
                 }
                 if a["action"] == "press" && let Some(expected) = witnessed.as_ref() {
-                    let Ok(frame)=self.nav.observer().read(160) else {continue 'observe};
+                    let start=Instant::now();
+                    let frame=match self.nav.observer().read(175) {
+                        Err(e) if e==scene::BUSY && guard.valid()=>{
+                            self.wait(12)?;
+                            let left=350u64.saturating_sub(start.elapsed().as_millis() as u64);
+                            if left==0 {continue 'observe;}
+                            self.nav.observer().read(left)
+                        }
+                        result=>result,
+                    };
+                    let Ok(frame)=frame else {continue 'observe};
                     if !guard.valid() || !frame.valid() || frame.window!=window ||
-                        !frame.nodes.iter().any(|n| n.focus && n.same(expected) && !session::denied(&n.name,task)) {
+                        !frame.nodes.iter().any(|n| feedback::focused(n,expected,task)) {
                         continue 'observe;
                     }
                 }
@@ -1240,11 +1260,10 @@ impl Drive {
                     None
                 };
                 let new_view = new_view_key(&a);
-                if (new_view.is_some() && new_view == opened_view) || navigation.duplicate(&a)? {
-                    if self.trace { println!("new_view_repeat_blocked"); }
-                    if let Some(last) = history.last_mut() {
-                        last["duplicate_blocked"] = json!(true);
-                    }
+                let repeated_view=new_view.is_some_and(|k|views.repeat(k,task));
+                if repeated_view || navigation.duplicate(&a)? {
+                    if self.trace { println!("{}",if repeated_view {"new_view_repeat_blocked"} else {"open_url_repeat_blocked"}); }
+                    feedback::note(&mut history,"duplicate_blocked","Navigation already requested. Inspect the existing tab or window, verify or finish.");
                     if retries >= 2 {
                         if cascade.failed(slot, brain::INVALID_ACTION) {
                             if self.trace { println!("planner slot={} fallback", slot + 1); }
@@ -1257,7 +1276,9 @@ impl Drive {
                 }
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 if cascade.replay(slot, fingerprint) {
-                    return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
+                    replay.blocked(&mut history)?;
+                    if self.trace {println!("cascade_replay_blocked");}
+                    continue 'observe;
                 }
                 if !scene.current() {
                     continue 'observe;
@@ -1296,6 +1317,7 @@ impl Drive {
                     history.push(json!({"action":"unavailable","effect":"Target unavailable. Try another menu, Windows search, window or browser within task scope. Never bypass a refusal."}));
                     crate::overlay::show(window,crate::i18n::bi("Trying another route…","Ищу другой путь…"),None);
                 };
+                let sample=feedback::Before::sample(&mut scene,&ax,&a)?;
                 match kind.as_str() {
                     "error" if !fallback && !guide_only && !sensitive(v) && !private_text(v) &&
                       ["not found","cannot find","not visible","не найден","не наш","не вижу","найти"].iter().any(|m|v.to_lowercase().contains(m))=>{
@@ -1303,6 +1325,11 @@ impl Drive {
                     }
                     "error" => return Err(v.to_owned()),
                     "done" | "say" | "answer" | "highlight" => {
+                        if kind!="highlight" && canvas.retry(&mut history)? {
+                            if self.trace {println!("canvas_recheck");}
+                            self.wait(100)?;
+                            continue 'observe;
+                        }
                         let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
                         let mark = hint.map(|h| ax.annotation(h)).transpose()?;
                         if !guard.valid() || !scene.current() {
@@ -1340,7 +1367,7 @@ impl Drive {
                     }
                     _ => match {
                         progress.clicks.before(&mut scene,&ax,&a)?;
-                        self.apply(&a,&ax,&guard)
+                        self.apply(&a,&ax,&guard,task)
                     } {
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
                             fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
@@ -1351,30 +1378,30 @@ impl Drive {
                 retries = 0;
                 navigation.committed(&a)?;
                 if kind != "wait" {
-                    if kind != "move" { opened_view = new_view; }
+                    if let Some(key)=new_view {views.commit(key);}
+                    if kind!="move" {replay.0=false;}
                     cascade.commit(slot, fingerprint);
                     last_button = ax.button(&a).map(|n| (window, n.clone()));
                     if kind == "ax" && (a["op"] == "focus" || !v.is_empty()) {
                         // apply also confirms the focused field after ax+value.
                         confirmed = Some(ax.get(&a["id"])?.clone());
+                        if !v.is_empty() {witnessed=confirmed.clone();}
                     }
                 }
                 if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){self.wait(55)?;}
                 if matches!(kind.as_str(),"click"|"double_click") || kind=="ax" && last_button.is_some()
                     || kind=="press" && v.eq_ignore_ascii_case("enter") {transition=Some(hash);}
-                if matches!(kind.as_str(), "type"|"open_url"|"open_path") || (kind=="ax" && !v.is_empty()) || private_text(v) {
-                    a["value"] = json!("[private]");
-                } else if v.len() > 512 {
-                    a["value"] = json!(v.chars().take(128).collect::<String>());
+                let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
+                feedback::sanitize(&mut a,target,task);
+                if let Some(before)=sample {
+                    a["_pending"]=json!(pending.len());
+                    pending.push(before);
                 }
-                if let Some(id) = a.get("id") {
-                    let name = &ax.get(id)?.name;
-                    if !private_text(name) { a["target"] = json!(name); }
-                }
-                if history.len() == 20 {
+                if history.len() >= 20 {
                     history.remove(0);
                 }
                 history.push(a);
+                if kind=="drag" {self.wait(95)?;continue 'observe;}
                 if new_view.is_some() {
                     let until = Instant::now() + Duration::from_millis(600);
                     while scene.current() && Instant::now() < until {

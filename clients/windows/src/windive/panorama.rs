@@ -292,6 +292,33 @@ impl Scene {
     }
     // A coarse difference hash detects an unchanged scene despite a caret,
     // cursor or recompressed JPEG. It can only reject input, never authorize it.
+    // Restrict comparisons to the owner and, for drawing, the stroke bounds.
+    // Stagger samples so a one-pixel horizontal or vertical line isn't skipped.
+    pub(crate) fn grayscale(&mut self, area: Option<[i32;4]>) -> Result<Vec<u8>,String> {
+        if self.initial_pixels.is_none() { self.initial_pixels=Some(decode(&self.reference)?); }
+        let raw=self.initial_pixels.as_deref().ok_or(CHANGED)?;
+        let [l,t,r,b]=self.owner.rect;
+        let [x,y,u,v]=area.unwrap_or(self.owner.rect);
+        let [ox,oy,w,h]=self.bounds;
+        let stride=self.reference.width as usize;
+        let scale=|p:i32,o:f64,size:f64,n:u32| (((p as f64-o)*n as f64/size).clamp(0.,n as f64)) as usize;
+        let col=|p| scale(p,ox,w,self.reference.width);
+        let row=|p| scale(p,oy,h,self.reference.height);
+        let left=col(x.max(l));
+        let right=col(u.min(r));
+        let top=row(y.max(t));
+        let bottom=row(v.min(b));
+        let step=if area.is_some(){2}else{8};
+        let mut out=Vec::new();
+        for j in top..bottom {
+            for i in (left+(j-top)%step..right).step_by(step) {
+                let pos=3*(j*stride+i);
+                let p=raw.get(pos..pos+3).ok_or(CHANGED)?;
+                out.push(((p[0] as u16+2*p[1] as u16+p[2] as u16)/4) as u8);
+            }
+        }
+        Ok(out)
+    }
     pub(crate) fn layout_hash(&mut self) -> Result<u128, String> {
         if self.initial_pixels.is_none() {
             self.initial_pixels = Some(decode(&self.reference)?);

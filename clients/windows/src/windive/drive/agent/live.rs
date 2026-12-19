@@ -315,7 +315,7 @@ impl Snapshot {
                 return Err(STALE.into());
             }
             progress.clicks.before(&mut self.scene,&self.targets,&a)?;
-            d.apply(&a, &self.targets, &self.guard)?;
+            d.apply(&a, &self.targets, &self.guard, "")?;
             crate::overlay::finish(scene::window(), t);
             count += 1;
             if d.trace {
