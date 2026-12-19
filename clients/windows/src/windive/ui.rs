@@ -18,7 +18,7 @@ use std::{
     },
     thread,
 };
-pub(crate) use tray::tray_status;
+pub(crate) use tray::{tray_status, RESTORE as RESTORE_MAIN};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -44,14 +44,13 @@ const CHOOSE: i32 = 117;
 const LOGIN: i32 = 118;
 const THEME_BTN: i32 = 119;
 const LIVE: i32 = 101;
-const CLOUD_LIVE: i32 = 120;
 const SETUP_BTN: i32 = 121;
 const INSTALL: i32 = 122;
 const OPEN_HOME: i32 = 123;
 const DOWNLOAD: i32 = 124;
 const SPEECH_DIR: i32 = 125;
 const TRAY_SETTINGS: i32 = 126;
-const QUIT: i32 = 127;
+pub(crate) const QUIT: i32 = 127;
 const HOME_DOWNLOAD: i32 = 128;
 const VOICE: i32 = 129;
 const MODELS: i32 = 131;
@@ -96,9 +95,8 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (TAB, "Настройки", [465, 19, 101, 38]),
     (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 113, 200, 42]),
     (VOICE, "Скачать · 201 МБ", [366, 171, 200, 42]),
-    (LIVE, "Управлять голосом", [32, 238, 182, 46]),
-    (DICTATE, "Диктовать текст", [224, 238, 171, 46]),
-    (CLOUD_LIVE, "Команды с ИИ", [405, 238, 161, 46]),
+    (LIVE, "Управлять голосом", [32, 238, 291, 46]),
+    (DICTATE, "Диктовать текст", [333, 238, 233, 46]),
     (TASK, "", [32, 373, 388, 42]),
     (RUN, "Выполнить", [432, 373, 134, 42]),
     (API, "Ключ API", [32, 101, 142, 36]),
@@ -207,7 +205,7 @@ impl Mode {
         match self {
             Self::Idle => i18n::tr(i18n::ui(), Key::Start),
             Self::Stopping => bi("Stopping…", "Останавливаю…"),
-            _ => bi("Stop", "Остановить"),
+            _ => i18n::tr(i18n::ui(), Key::Stop),
         }
     }
 }
@@ -289,7 +287,7 @@ fn visible(id: i32, settings: bool) -> bool {
     }
     matches!(
         id,
-        HOME_DOWNLOAD | VOICE | LIVE | DICTATE | CLOUD_LIVE | TASK | RUN | CONVERSE
+        HOME_DOWNLOAD | VOICE | LIVE | DICTATE | TASK | RUN | CONVERSE
     )
 }
 fn is_edit(id: i32) -> bool {
@@ -552,8 +550,8 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
             .replace("возвратов", "resumes").replace(" мс", " ms"));
     }
     Borrowed(match message {
-        super::READY_LOCAL => "Voice control · listening",
-        super::READY_AI => "AI commands · listening",
+        super::READY_LOCAL => "Listening · local only. AI is not configured.",
+        super::READY_AI => "Listening · local commands and AI",
         super::READY_DICTATE => "Dictation · choose an input field and speak",
         "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
         "Отменено · слушаю" => "Canceled · listening",
@@ -708,9 +706,10 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             }
             rounded(dc, rect([32, 226, 534, 1]), 0, p.edge);
             for (x, width, caption) in [
-                (32, 182, bi("Open windows and menus", "Открывать окна и меню")),
-                (224, 171, bi("Speak instead of typing", "Говорить вместо печати")),
-                (405, 161, bi("Understand the screen", "Разобраться с экраном")),
+                (32, 291, if CLOUD.get() {
+                    bi("Local commands + AI", "Локальные команды и ИИ")
+                } else { bi("Local only · AI not configured", "Только локально · ИИ не настроен") }),
+                (333, 233, bi("Offline dictation", "Диктовка без интернета")),
             ] {
                 label(
                     dc,
@@ -895,9 +894,7 @@ fn mode(hwnd: HWND, next: Mode) {
     }
     set(
         child(hwnd, LIVE),
-        if matches!(next, Mode::Idle | Mode::Download) && (CLOUD.get() || PROVIDER.get() != Provider::Api) {
-            bi("Offline commands", "Команды офлайн")
-        } else if next == Mode::Download {
+        if next == Mode::Download {
             Mode::Idle.caption()
         } else {
             next.caption()
@@ -931,7 +928,7 @@ fn settings(hwnd: HWND) -> Settings {
 
 fn fill(hwnd: HWND, cfg: &Settings) {
     PROVIDER.set(cfg.provider);
-    CLOUD.set(!cfg.key.is_empty() || cfg.endpoint.starts_with("http://"));
+    CLOUD.set(crate::drive::ai_configured(cfg));
     for (id, value) in [
         (ENDPOINT, &cfg.endpoint),
         (KEY, &cfg.key),
@@ -1321,7 +1318,7 @@ fn receive(hwnd: HWND) {
             tray::show(hwnd);
         }
         if MODE.get() == Mode::Task {
-            crate::overlay::show(crate::scene::window(), hint, None);
+            crate::overlay::show(crate::scene::window(), i18n::hint(Key::Analyzing), None);
         }
     }
     if let Some(value) = message {
@@ -1467,9 +1464,11 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
     } else if next == Mode::Live {
-        status(hwnd, loading_hint(), false);
+        status(hwnd, if local_only && task.is_empty() {
+            bi("Loading speech. Local only. Set up AI in Settings.", "Загружаю речь. Только локальные команды. ИИ можно подключить в настройках.")
+        } else { loading_hint() }, false);
         tray::wait_for_audio(hwnd);
-    } else if next == Mode::Task {
+    } else if next == Mode::Task && !crate::drive::own_command(&task) {
         // Minimize before handing off to the worker. No SetForegroundWindow
         // or automatic restore on a successful action: keep the target focused.
         unsafe {
@@ -1478,10 +1477,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }
     let stage = ACTION.get();
     if next.controls_desktop() {
-        let label = if next == Mode::Task { bi("Running command…", "Выполняю команду…") }
-            else if task == "::conversation" { bi("Connecting…", "Подключаюсь…") }
-            else { bi("Checking microphone…", "Проверяю микрофон…") };
-        crate::overlay::show(crate::scene::window(), label, None);
+        crate::overlay::show(crate::scene::window(), "", None);
     }
     if thread::Builder::new()
         .name("WinDive".into())
@@ -1612,7 +1608,7 @@ fn command(hwnd: HWND, id: i32) {
         return;
     }
     let action = match id {
-        RUN => "task", LIVE => "voice", DICTATE => "dictate", CLOUD_LIVE => "ai_voice",
+        RUN => "task", LIVE => "voice", DICTATE => "dictate",
         CONVERSE => "live_ws", SAVE => "save", PROBE => "probe",
         LANGUAGE => "language", TAB => "settings", LOGIN => "login", THEME_BTN => "theme",
         ROUTES => "routes", UPDATE => "update", HOME_DOWNLOAD | DOWNLOAD | VOICE => "download",
@@ -1620,7 +1616,7 @@ fn command(hwnd: HWND, id: i32) {
     };
     ACTION.set(action);
     crate::diagnostic::step(action, "clicked");
-    if matches!(id, RUN | LIVE | DICTATE | CLOUD_LIVE | CONVERSE | PROBE | SAVE | LANGUAGE | LOGIN | ROUTES) {
+    if matches!(id, RUN | LIVE | DICTATE | CONVERSE | PROBE | SAVE | LANGUAGE | LOGIN | ROUTES) {
         status(hwnd, bi("Starting…", "Запускаю…"), false);
     }
     if catalog::open() && id != THEME_BTN {
@@ -1693,22 +1689,20 @@ fn command(hwnd: HWND, id: i32) {
             }
         }
         LOGIN => start(hwnd, Mode::Login, "::login".into()),
-        LIVE => start_session(hwnd, Mode::Live, String::new(), true),
-        DICTATE => start_session(hwnd, Mode::Live, "::dictate".into(), true),
-        CLOUD_LIVE if PROVIDER.get() == Provider::Api && !CLOUD.get() => {
-            page(hwnd, true);
-            status(
-                hwnd,
-                bi("No API key. Enter it in Settings → API key or choose another connection.", "Нет ключа API. Введите его в настройках или выберите другой способ подключения."),
-                true,
-            );
+        LIVE => {
+            let offline = !crate::drive::ai_configured(&settings(hwnd));
+            start_session(hwnd, Mode::Live, String::new(), offline);
         }
-        CLOUD_LIVE => start(hwnd, Mode::Live, String::new()),
+        DICTATE => start_session(hwnd, Mode::Live, "::dictate".into(), true),
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
             if task.is_empty() || task.starts_with("::") {
                 status(hwnd, bi("Enter a command.", "Введите текст команды."), true);
             } else {
+                if crate::drive::private_text(&task) {
+                    set(child(hwnd, TASK), "");
+                    unsafe { let _ = SendMessageW(child(hwnd, TASK), 0x00cd, None, None); }
+                }
                 start(hwnd, Mode::Task, task);
             }
         }
@@ -1892,7 +1886,6 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
         LIVE => i18n::tr(i18n::ui(), Key::Start),
         DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
-        CLOUD_LIVE => i18n::tr(i18n::ui(), Key::AI),
         RUN => i18n::tr(i18n::ui(), Key::Run),
         API => i18n::tr(i18n::ui(), Key::Key),
         CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
@@ -2158,7 +2151,7 @@ mod response_tests {
 
     #[test]
     fn commands_remain_clickable_without_a_speech_pack() {
-        for id in [RUN, LIVE, DICTATE, CLOUD_LIVE, CONVERSE, SAVE, PROBE, LANGUAGE] {
+        for id in [RUN, LIVE, DICTATE, CONVERSE, SAVE, PROBE, LANGUAGE] {
             assert!(enabled(id, Mode::Idle));
         }
         for (input, expected) in [

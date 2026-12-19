@@ -8,7 +8,7 @@ use windows::Win32::{
 
 const NIN_KEYSELECT: u32 = shell::NIN_SELECT | 1;
 const EVENT: u32 = WM_APP + 51;
-const RESTORE: u32 = WM_APP + 52;
+pub(crate) const RESTORE: u32 = WM_APP + 52;
 const RETRY: usize = 3;
 const MENU_TIMER: usize = 4;
 const ICON_ID: u32 = 1;
@@ -355,7 +355,6 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             Mode::Idle => {
                 let _ = AppendMenuW(menu, MF_STRING, 2, if i18n::ui() == Lang::Ru { w!("Управлять голосом") } else { w!("Voice control") });
                 let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Диктовать текст") } else { w!("Dictate text") });
-                let _ = AppendMenuW(menu, MF_STRING, 3, if i18n::ui() == Lang::Ru { w!("Команды с ИИ") } else { w!("AI commands") });
                 append_restart(menu);
             }
             Mode::Live => {
@@ -397,7 +396,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             notify(hwnd, shell::NIM_SETFOCUS);
         }
         1 => show(hwnd),
-        2 | 3 | DICTATE_ITEM if MODE.get() == Mode::Idle => {
+        2 | DICTATE_ITEM if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
@@ -414,9 +413,8 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             command(
                 hwnd,
                 match choice {
-                    2 => LIVE,
                     DICTATE_ITEM => DICTATE,
-                    _ => CLOUD_LIVE,
+                    _ => LIVE,
                 },
             );
             if MODE.get() == Mode::Idle {

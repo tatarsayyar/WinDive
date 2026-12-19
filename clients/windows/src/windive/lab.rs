@@ -1,6 +1,7 @@
 //! Offline checks plus explicit, isolated desktop and live microphone acceptance runs.
 pub(crate) mod acoustic;
 mod full;
+mod session;
 use super::{Apartment, Settings, brain, drive, load, settings, sha256, update, voice};
 use freefall_client_core::{backend::Input, plan::PlannedEvent as E, privacy::TargetBinding, protocol::Mode};
 use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
@@ -309,6 +310,14 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         }
         (Some("--check-voice"), [owner]) => check_voice(owner)?,
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
+        (Some("--check-session"), []) => session::run()?,
+        (Some("--check-setup"), []) => {
+            let cfg = load();
+            println!("configured={} api={} codex={} opencode={} audio_input={}",
+                drive::ai_configured(&cfg), cfg.provider == settings::Provider::Api,
+                cfg.provider == settings::Provider::Codex, cfg.provider == settings::Provider::OpenCode,
+                voice::check_input(&false.into()).is_ok());
+        }
         (Some("--tray-status"), []) => println!("{}", super::ui::tray_status()),
         (Some("--overlay-check"), []) => overlay_check()?,
         (Some("--self-test"), []) => self_test()?,

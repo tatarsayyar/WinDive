@@ -89,7 +89,7 @@ pub(super) fn buttons(hwnd: HWND) {
             bi("Download · 201 MB", "Скачать · 201 МБ")
         },
     );
-    for id in [LIVE, DICTATE, CLOUD_LIVE] {
+    for id in [LIVE, DICTATE] {
         unsafe {
             let _ = EnableWindow(child(hwnd, id), enabled(id, mode));
         }

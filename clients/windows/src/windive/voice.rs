@@ -418,7 +418,7 @@ impl Origin {
     }
 
     pub(super) fn retarget(&mut self, window: isize) {
-        // Only after the explicit "new note" action verified the target.
+        // Only after an explicit window transition has verified its target.
         // Keep the original physical-input counter and microphone generation.
         self.focus.0 = window;
     }

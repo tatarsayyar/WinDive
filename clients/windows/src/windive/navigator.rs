@@ -344,7 +344,7 @@ impl Navigator {
         }
         Ok(choices)
     }
-    pub fn run(&mut self, intent: Intent, mut g: Guard, input: &mut WinInput) -> R<String> {
+    pub fn run(&mut self, intent: Intent, mut g: Guard, input: &mut WinInput, task: &str) -> R<String> {
         self.hint = None;
         if !g.valid() {
             return Err(CHANGED.into());
@@ -360,7 +360,7 @@ impl Navigator {
             Intent::Screen(n) => Some(feedback::screen_reply(*n)),
             _ => None,
         };
-        let result = match self.perform(intent, &g, input) {
+        let result = match self.perform(intent, &g, input, task) {
             Ok(status) => status,
             Err(reason) => {
                 self.last = Some(reason.clone());
@@ -373,7 +373,7 @@ impl Navigator {
         }
         Ok(result)
     }
-    fn perform(&mut self, intent: Intent, g: &Guard, input: &mut WinInput) -> R<String> {
+    fn perform(&mut self, intent: Intent, g: &Guard, input: &mut WinInput, task: &str) -> R<String> {
         use Intent::*;
         match intent {
             Voice(on) => {
@@ -582,7 +582,7 @@ impl Navigator {
         if !g.valid() || !before.valid() {
             return Err(CHANGED.into());
         }
-        if !focus && super::drive::sensitive(&selected.name) {
+        if !focus && super::drive::session::denied(&selected.name, task) {
             return Err("Для этого действия требуется подтверждение вручную.".into());
         }
         if pending.satisfied(&selected)? {

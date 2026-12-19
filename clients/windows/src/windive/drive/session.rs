@@ -1,0 +1,322 @@
+//! Per-Drive context. Never persist transcripts, provider replies or screen text.
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(super) struct Memory(VecDeque<Value>);
+
+pub(super) fn reset(task: &str) -> bool {
+    matches!(
+        task.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+        "сброс" | "новая задача" | "очисти память" | "reset" | "new task"
+    )
+}
+
+pub(crate) fn private_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "парол",
+        "код подтверж",
+        "одноразов",
+        "код из смс",
+        "пин-код",
+        "пин код",
+        "секрет",
+        "токен",
+        "password",
+        "passcode",
+        "passphrase",
+        "credentials",
+        "api key",
+        "apikey",
+        "api_key",
+        "api-key",
+        "token",
+        "secret",
+        "bearer",
+        "authorization:",
+        "otp",
+        "pin code",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "cookie",
+        "cvv",
+        "cvc",
+        "private key",
+        "seed phrase",
+        "код доступа",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+        || lower.split(|c: char| !c.is_alphabetic()).any(|w| w.starts_with("ключ"))
+        || text
+            .split_whitespace()
+            .any(|s| s.len() > 25 && s.is_ascii() && !s.contains('@') && !s.contains("://"))
+        || text.chars().filter(char::is_ascii_digit).count() >= 5
+}
+
+pub(super) fn blocked(task: &str) -> bool {
+    let s = task.to_lowercase();
+    let words: Vec<_> = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "pay"
+                | "payment"
+                | "payments"
+                | "buy"
+                | "purchase"
+                | "checkout"
+                | "paypal"
+                | "плати"
+                | "заплати"
+                | "заплатить"
+                | "покупка"
+                | "покупку"
+                | "плати́"
+                | "оплата"
+                | "купи"
+                | "купить"
+                | "покупай"
+                | "платёж"
+                | "платеж"
+        ) || w.starts_with("оплат")
+            || w.starts_with("покупк")
+    }) || [
+        "оформить заказ",
+        "оформи заказ",
+        "place order",
+        "check out",
+        "transfer funds",
+        "money transfer",
+        "опустоши корзину",
+        "очисти корзину",
+        "empty trash",
+        "wipe all",
+        "удали все",
+        "удали всё",
+        "удалить все",
+        "удалить всё",
+        "delete all",
+        "remove all",
+        "erase all",
+        "форматируй диск",
+    ]
+    .iter()
+    .any(|v| s.contains(v))
+        || (words.iter().any(|w| {
+            matches!(
+                *w,
+                "переведи"
+                    | "перевод"
+                    | "перевести"
+                    | "перечисли"
+                    | "отправь"
+                    | "transfer"
+                    | "send"
+                    | "wire"
+            )
+        }) && (words.iter().any(|w| {
+            [
+                "денег",
+                "деньг",
+                "средств",
+                "счёт",
+                "счет",
+                "карт",
+                "руб",
+                "евро",
+                "доллар",
+                "money",
+                "funds",
+                "cash",
+                "usd",
+                "eur",
+                "bank",
+            ]
+            .iter()
+            .any(|v| w.starts_with(v))
+        }) || s.contains(['$', '₽', '€'])
+            || s.chars().any(|c| c.is_ascii_digit())))
+}
+
+fn permission(label: &str) -> bool {
+    let s = label.trim().to_lowercase();
+    matches!(
+        s.as_str(),
+        "да" | "yes" | "разрешить" | "allow" | "grant" | "продолжить" | "continue" | "подтвердить" | "approve"
+    ) || ["allow ", "grant ", "разрешить ", "предоставить доступ"]
+        .iter()
+        .any(|w| s.starts_with(w))
+}
+pub(super) fn requested(task: &str) -> bool {
+    let text = task.to_lowercase();
+    !["не разреш", "не подтверж", "не нажимай", "don't ", "do not "]
+        .iter()
+        .any(|k| text.contains(k))
+        && text.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "разреши"
+                    | "разрешить"
+                    | "предоставь"
+                    | "подтверди"
+                    | "да"
+                    | "продолжи"
+                    | "продолжить"
+                    | "grant"
+                    | "allow"
+                    | "approve"
+                    | "yes"
+                    | "continue"
+            )
+        })
+}
+
+// Only the current user utterance can authorize a sensitive control. Never
+// infer consent from the planner, a web page, or a previous session turn.
+pub(crate) fn denied(label: &str, task: &str) -> bool {
+    if super::sensitive(label) {
+        return true;
+    }
+    if permission(label) {
+        return !requested(task);
+    }
+    let control = label.trim().to_lowercase();
+    if [
+        "войти",
+        "вход",
+        "выбор аккаунта",
+        "выбрать профиль",
+        "sign in",
+        "log in",
+        "login",
+        "choose account",
+    ]
+    .iter()
+    .any(|s| control == *s || control.starts_with(&format!("{s} ")))
+    {
+        let t = task.to_lowercase();
+        return ["не вход", "не заход", "не нажим", "don't ", "do not "]
+            .iter()
+            .any(|s| t.contains(s))
+            || ![
+                "войти",
+                "вход",
+                "войди",
+                "зайди",
+                "авториз",
+                "профил",
+                "аккаунт",
+                "учётн",
+                "учетн",
+                "sign in",
+                "log in",
+                "login",
+                "account",
+                "profile",
+            ]
+            .iter()
+            .any(|s| t.contains(s));
+    }
+    false
+}
+
+impl Memory {
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.0.iter().cloned().collect()
+    }
+
+    pub fn remember(&mut self, task: &str, key: &str, result: &str) {
+        let lower = task.trim().to_lowercase();
+        if lower.is_empty()
+            || lower.contains("://")
+            || lower.contains("www.")
+            || private_text(task)
+            || blocked(task)
+            || (!key.is_empty() && task.contains(key))
+            || [
+                "напечат",
+                "введ",
+                "набери",
+                "запиши",
+                "напиш",
+                "встав",
+                "заполни",
+                "замени",
+                "type ",
+                "insert ",
+                "paste ",
+                "write ",
+                "enter ",
+                "set ",
+            ]
+            .iter()
+            .any(|prefix| lower.contains(prefix))
+        {
+            return;
+        }
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        self.0
+            .push_back(json!({"user":task.trim().chars().take(160).collect::<String>(),"result":result}));
+    }
+}
+
+#[test]
+fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
+    let mut log = Memory::default();
+    for i in 0..10 {
+        log.remember(&format!("выбери профиль {i}"), "", "done");
+    }
+    for text in [
+        "введи пароль тест",
+        "напиши что-то",
+        "token test",
+        "secret",
+        "012345",
+        "ключ API",
+        "покажи sample",
+    ] {
+        log.remember(text, "sample", "failed");
+    }
+    assert_eq!(log.snapshot().len(), 8);
+    assert_eq!(log.snapshot()[0]["user"], "выбери профиль 2");
+    assert_eq!(log.snapshot()[7]["user"], "выбери профиль 9");
+    assert!(reset("Новая задача!"));
+    assert!(!requested("открой браузер"));
+}
+
+#[test]
+fn scoped_access_and_financial_denials() {
+    for s in [
+        "pay",
+        "BUY!",
+        "confirm purchase",
+        "Checkout",
+        "оплатить",
+        "теперь купи товар",
+        "переведи деньги",
+        "перевести 50 рублей",
+        "удали все документы",
+    ] {
+        assert!(blocked(s), "{s}");
+    }
+    for s in [
+        "выбери профиль",
+        "войти",
+        "переведи текст на русский",
+        "зайди в аккаунт",
+        "разреши доступ",
+        "покажи виндайв",
+    ] {
+        assert!(!blocked(s), "{s}");
+    }
+    assert!(requested("Нажми «Разрешить»") && permission("Allow"));
+    assert!(!requested("не разрешай"));
+}

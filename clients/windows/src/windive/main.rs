@@ -45,10 +45,10 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.16";
+const VERSION: &str = "1.0.17";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
-const READY_LOCAL: &str = "Управление голосом · слушаю";
-const READY_AI: &str = "Команды с ИИ · слушаю";
+const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
+const READY_AI: &str = "Слушаю · локальные команды и ИИ";
 const LOADING: &str = "Загружаю распознавание речи…";
 const STOPPED: &str = "Голосовой сеанс завершён";
 struct Apartment;
@@ -372,15 +372,8 @@ fn live(
                         continue;
                     }
                     let heard = start.elapsed().as_millis();
-                    if heard >= 1000 && !literal {
-                        errors += 1;
-                        if trial.is_some() {
-                            println!("live skipped late_ms={heard}");
-                        }
-                        health(format_args!("stale command_ms={heard}"));
-                        emit("Команда устарела. Повторите в нужном окне.".into());
-                        continue;
-                    }
+                    // Focus, input and generation validate this utterance. Slow recognition
+                    // alone must not silently discard a valid command.
                     let intent = if literal { None } else { commands::parse(&task) };
                     if trial.is_some_and(|t| !t.permit(intent.as_ref(), literal)) {
                         errors += 1;
@@ -436,7 +429,7 @@ fn live(
                         if !passive {
                             duplex.boundary()
                         }
-                        emit(format!("Слышу · {task}"));
+                        emit(i18n::bi("Running command…", "Выполняю команду…").into());
                         engine.execute_task(cfg, &task, emit)
                     };
                     match outcome {
@@ -505,7 +498,7 @@ fn live(
                                 emit(e)
                             } else {
                                 engine.nav.respond("Не удалось выполнить");
-                                emit(format!("«{}» · {e}", task.chars().take(48).collect::<String>()))
+                                emit(e)
                             }
                         }
                     }

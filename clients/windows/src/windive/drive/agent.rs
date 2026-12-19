@@ -111,6 +111,24 @@ fn confirmed_focus_and_annotation_coordinates() {
     assert!(guidance("Компьютер, покажи, куда нажать"));
 }
 
+#[test]
+fn scoped_clicks() {
+    for (label, grant, ok) in [
+        ("Войти", true, true), ("Войти", false, false), ("Профиль 1", true, true),
+        ("Allow", true, true), ("Разрешить", false, false),
+        ("Оплатить", true, false), ("Checkout", true, false), ("Buy now", true, false),
+    ] {
+        let target = Targets {
+            window: 1,
+            nodes: vec![LiveControl {name:label.into(), rect:[12,12,60,50], ..Default::default()}],
+            bounds: [0.,0.,100.,100.],
+        };
+        for a in [json!({"action":"ax","id":"@1","op":"activate"}),json!({"action":"click","x":320,"y":300})] {
+            assert_eq!(target.check_request(&a, if grant {"Войди в аккаунт и разреши доступ"} else {"Проверь вкладку"}).is_ok(),ok,"{label}");
+        }
+    }
+}
+
 struct Targets {
     window: isize,
     nodes: Vec<LiveControl>,
@@ -223,7 +241,7 @@ impl Targets {
                 let [x, y] = self.coords((l, t));
                 let [x2, y2] = self.coords((r, b));
                 json!({"id":format!("@{}",i+1),"role":freefall_windows::uia::role(n.kind),
-                "name":n.name.chars().take(name_limit).collect::<String>(),"bounds":[x,y,x2,y2]})
+                "name":if private_text(&n.name) {String::from("[private]")} else {n.name.chars().take(name_limit).collect::<String>()},"bounds":[x,y,x2,y2]})
             })
             .collect()
     }
@@ -351,10 +369,21 @@ impl Targets {
         settings::digest(stable.to_string().as_bytes())
     }
     fn check(&self, a: &Value) -> ResultOf<()> {
+        self.check_request(a, "")
+    }
+    fn check_request(&self, a: &Value, task: &str) -> ResultOf<()> {
         if brain::forbidden_input(a) {
             return Err(BLOCKED.into());
         }
         let v = a["value"].as_str().unwrap_or("");
+        if matches!(a["action"].as_str(), Some("type"|"ax"|"open_url"|"open_path")) &&
+            (session::blocked(v) || (a["action"] != "open_url" && private_text(v))) {
+            return Err(BLOCKED.into());
+        }
+        if a["action"] == "press" && matches!(v,"enter"|"return"|"space")
+            && self.nodes.iter().any(|n| n.focus && session::denied(&n.name, task)) {
+            return Err(BLOCKED.into());
+        }
         if let Some(h) = a.get("highlight") {
             self.annotation(h)?;
         }
@@ -382,11 +411,11 @@ impl Targets {
                 events(a, self.bounds)?;
             }
         }
-        if matches!(a["action"].as_str(), Some("click" | "double_click" | "ax" | "drag")) {
+        if matches!(a["action"].as_str(), Some("click" | "double_click" | "right_click" | "ax" | "drag")) {
             let (x, y) = self.point(a, false)?;
             for n in &self.nodes {
                 let [l, t, r, b] = n.rect;
-                if (l..r).contains(&x) && (t..b).contains(&y) && sensitive(&n.name) {
+                if (l..r).contains(&x) && (t..b).contains(&y) && session::denied(&n.name, task) {
                     return Err(BLOCKED.into());
                 }
             }
@@ -399,6 +428,7 @@ impl Targets {
 }
 
 pub(crate) fn sensitive(name: &str) -> bool {
+    if session::blocked(name) { return true; }
     let s = name.trim().to_lowercase();
     [
         "delete",
@@ -629,7 +659,7 @@ impl Drive {
             return Err("Окно проверки сменилось.".into());
         }
         if !w.is_invalid() && probe::pid_of(w) == std::process::id() {
-            return Err("Фокус вернулся в WinDive. Действие остановлено".into());
+            return self.leave_window();
         }
         Ok(())
     }
@@ -781,6 +811,12 @@ impl Drive {
         }
     }
 
+    pub(crate) fn observation(&self, task: &str, history: Vec<Value>, ui: Vec<Value>,
+        jpeg: Vec<u8>, preview: Option<Vec<u8>>) -> brain::Observation {
+        brain::Observation { task: task.to_owned(), history,
+            session_memory: self.session_memory.snapshot(), ui, jpeg, preview }
+    }
+
     pub(super) fn agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> ResultOf<()> {
         let mut cap = WinCapture::new(None)?;
         let mut history = Vec::new();
@@ -842,21 +878,13 @@ impl Drive {
             };
             let hash = settings::digest(&frame.jpeg)?;
             let detail = malformed || cascade.detailed() || planner.cfg.model.ends_with("gemini-4-hydrogen");
-            let input = brain::Observation {
-                task: task.to_owned(),
-                history: history.clone(),
-                ui: ax.map(),
-                preview: if decision.is_some() {
-                    panorama::preview(&frame).ok()
-                } else {
-                    None
-                },
-                jpeg: if crate::lab::baseline() {
-                    frame.jpeg
-                } else {
-                    panorama::scaled(&frame, if detail { 1440 } else { 1024 })?
-                },
+            let preview = if decision.is_some() { panorama::preview(&frame).ok() } else { None };
+            let jpeg = if crate::lab::baseline() {
+                frame.jpeg
+            } else {
+                panorama::scaled(&frame, if detail { 1440 } else { 1024 })?
             };
+            let input = self.observation(task, history.clone(), ax.map(), jpeg, preview);
             if self.trace {
                 println!(
                     "capture_ms={} ui={} preview={} total_ms={}",
@@ -881,7 +909,7 @@ impl Drive {
                 if !scene.current() {
                     continue 'observe;
                 }
-                match rx.recv_timeout(Duration::from_millis(15)) {
+                match rx.recv_timeout(Duration::from_millis(10)) {
                     Ok(reply) => break reply,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     _ => return Err("Прерван запрос к модели".into()),
@@ -914,7 +942,17 @@ impl Drive {
                 }
                 result => result?,
             };
-            let steps = if guide_only { guide_steps(steps)? } else { steps };
+            let steps = if guide_only {
+                match guide_steps(steps) {
+                    Ok(steps) => steps,
+                    Err(_) if !malformed => {
+                        malformed = true;
+                        history.push(json!({"action":"unavailable","effect":"Guidance only. Return a highlight with current @id or x,y, or answer in words. No input."}));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else { steps };
             malformed = false;
             progress.observe(
                 hash,
@@ -925,11 +963,12 @@ impl Drive {
                 if ["id", "from_id", "to_id"]
                     .iter()
                     .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
-                    && cascade.failed(slot, brain::INVALID_ACTION)
                 {
+                    if retries >= 3 { cascade.failed(slot, brain::INVALID_ACTION); }
+                    self.wait(80)?;
                     continue 'observe;
                 }
-                ax.check(a)?;
+                ax.check_request(a, task)?;
             }
             // An asynchronous Invoke can return before the compositor presents
             // the result. Re-observe once before permitting an intentional second
@@ -942,6 +981,7 @@ impl Drive {
             {
                 last["effect"] =
                     json!("Button already pressed. Inspect the new screen. Do not repeat unless requested.");
+                self.wait(180)?;
                 if self.trace {
                     println!("button_recheck");
                 }
@@ -953,13 +993,20 @@ impl Drive {
                 // A focus witness belongs only to the immediately following step.
                 let previous = confirmed.take();
                 let field = if a["action"] == "type" {
-                    typing_field(previous, || {
+                    match typing_field(previous, || {
                         let now = self.nav.observer().read(180)?;
                         if !guard.valid() || !now.valid() || now.window != window {
                             return Err(STALE.into());
                         }
                         Ok(now.nodes.into_iter().find(|n| n.focus))
-                    })?
+                    }) {
+                        Ok(field) => field,
+                        Err(e) if e == STALE || e == scene::BUSY => {
+                            self.wait(85)?;
+                            continue 'observe;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     None
                 };
@@ -974,6 +1021,7 @@ impl Drive {
                 let v = a["value"].as_str().unwrap_or_default();
                 let tick = Instant::now();
                 if validate(&mut scene, &mut cap, &ax, &a).is_err() {
+                    self.wait(85)?;
                     continue 'observe;
                 }
                 self.active()?;
@@ -987,7 +1035,8 @@ impl Drive {
                         if history.len() == 20 {
                             history.remove(0);
                         }
-                        history.push(json!({"action":"unavailable","target":target.name,"effect":"no input"}));
+                        history.push(json!({"action":"unavailable","effect":"Target changed. No input. Use fresh controls."}));
+                        self.wait(120)?;
                         if self.trace {
                             println!("ax unavailable: recapture");
                         }
@@ -1046,16 +1095,25 @@ impl Drive {
                         confirmed = Some(ax.get(&a["id"])?.clone());
                     }
                 }
-                if v.len() > 512 {
+                if matches!(kind.as_str(), "type"|"open_url"|"open_path") || (kind=="ax" && !v.is_empty()) || private_text(v) {
+                    a["value"] = json!("[private]");
+                } else if v.len() > 512 {
                     a["value"] = json!(v.chars().take(128).collect::<String>());
                 }
                 if let Some(id) = a.get("id") {
-                    a["target"] = json!(ax.get(id)?.name);
+                    let name = &ax.get(id)?.name;
+                    if !private_text(name) { a["target"] = json!(name); }
                 }
                 if history.len() == 20 {
                     history.remove(0);
                 }
                 history.push(a);
+                if matches!(kind.as_str(),"open"|"open_path"|"open_url"|"switch"|"click"|"double_click")
+                    || (kind=="ax" && last_button.is_some()) {
+                    // Never carry coordinates through a transition. Wait in abortable slices.
+                    self.wait(if kind.starts_with("open") {180} else {85})?;
+                    continue 'observe;
+                }
                 if self.trace {
                     println!(
                         "action={kind} ms={} total_ms={}",

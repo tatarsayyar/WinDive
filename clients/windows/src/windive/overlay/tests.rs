@@ -7,14 +7,36 @@ fn premultiplied_surfaces() {
     for dpi in [100, 125, 150, 175, 200, 225, 250] {
         let s = dpi as f32 / 100.;
         for (name, frame) in [
-            ("status", Surface::capsule("Нажимаю «Поиск»…", false, s, 2000).unwrap()),
+            (
+                "idle",
+                Surface::bubble("", Kind::Idle, Lang::Ru, s, 2000, 0., 0.).unwrap(),
+            ),
+            (
+                "active",
+                Surface::bubble("", Kind::Listening, Lang::Ru, s, 2000, 0., 1.).unwrap(),
+            ),
+            (
+                "thinking",
+                Surface::bubble("", Kind::Thinking, Lang::Ru, s, 2000, 0., 0.7).unwrap(),
+            ),
+            (
+                "done",
+                Surface::bubble("1,2 с", Kind::Done, Lang::Ru, s, 2000, 1., 0.).unwrap(),
+            ),
+            (
+                "status",
+                Surface::bubble("Нажимаю «Поиск»…", Kind::Status, Lang::Ru, s, 2000, 1., 0.).unwrap(),
+            ),
             (
                 "answer",
-                Surface::capsule(
+                Surface::bubble(
                     "Поле поиска находится в верхней части окна. Введите название приложения и нажмите Enter.",
-                    true,
+                    Kind::Answer,
+                    Lang::Ru,
                     s,
                     2000,
+                    1.,
+                    0.,
                 )
                 .unwrap(),
             ),
@@ -67,7 +89,7 @@ fn two_layers_on_desktop() {
         let _runtime = render::Runtime::start().unwrap();
         let front = GetForegroundWindow();
         assert!(!front.is_invalid());
-        let status = Status {
+        let mut status = Status {
             owner: front.0 as isize,
             anchor: owner_rect(front.0 as isize),
             physical: user_input_count(),
@@ -77,14 +99,14 @@ fn two_layers_on_desktop() {
             at: Instant::now(),
             kind: Kind::Status,
         };
-        let (pos, image) = capsule(&status).unwrap();
+        let (pos, image) = capsule(&status, 1., 0.).unwrap();
         let (width, height) = (image.size.cx, image.size.cy + 82);
-        let start = POINT {
-            x: pos.x,
-            y: pos.y - 82,
-        };
+        let start = pos;
+        let (work, dpi) = monitor(POINT::default()).unwrap();
+        assert_eq!(pos.y, work.top + (10. * dpi) as i32);
         let x = pos.x + width / 2;
-        let y = pos.y - 41;
+        assert!((x - (work.left + work.right) / 2).abs() <= 1);
+        let y = pos.y + height - 41;
         let test = Backdrop(
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -148,7 +170,8 @@ fn two_layers_on_desktop() {
         for i in 0..100 {
             mark.replace(Some(Surface::mark(Mark::Ring(x, y), 1.).unwrap()));
             mark.present(i % 2, 0, 255).unwrap();
-            bar.replace(capsule(&status));
+            status.kind = [Kind::Listening,Kind::Thinking,Kind::Answer,Kind::Status][i as usize % 4];
+            bar.replace(capsule(&status, (i % 10) as f32 / 9., 0.));
             bar.present(0, 0, 255).unwrap();
         }
         println!("GDI/USER before={base:?} after={:?}", resources());
@@ -165,7 +188,7 @@ fn localized_capsules() {
     let _runtime = render::Runtime::start().unwrap();
     for lang in i18n::ALL {
         let text = format!("{}  ·  {}", lang.name(), i18n::tr(lang, Key::Listening));
-        let frame = Surface::localized(&text, false, 1.5, 1000, lang).unwrap();
+        let frame = Surface::bubble(&text, Kind::Status, lang, 1.5, 1000, 1., 0.).unwrap();
         assert!(frame.bytes().chunks_exact(4).filter(|p| p[0] > 160).count() > 120);
         if let Some(dir) = std::env::var_os("WINDIVE_RENDER_DUMP") {
             let path =

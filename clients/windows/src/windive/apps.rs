@@ -268,6 +268,13 @@ fn menu(map: &mut Map, dir: &Path, depth: u8) {
     }
 }
 
+static DEFAULT_BROWSER: OnceLock<String> = OnceLock::new();
+
+pub(super) fn is_default_browser(image: &str) -> bool {
+    init();
+    DEFAULT_BROWSER.get().is_some_and(|path| path.eq_ignore_ascii_case(image))
+}
+
 pub fn init() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -302,6 +309,7 @@ pub fn init() {
 
         // Register default Windows browser (e.g. Chrome or Edge) under Russian/English aliases.
         if let Some(browser) = detect_default_browser(&apps) {
+            let _ = DEFAULT_BROWSER.set(browser.clone());
             apps.insert("браузер".into(), browser.clone());
             apps.entry("browser".into()).or_insert(browser);
         }

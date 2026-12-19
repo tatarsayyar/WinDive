@@ -1,6 +1,6 @@
 //! Two click-through layers. The capsule stays on the primary display;
 //! only the target follows the foreground owner. Both require capture exclusion.
-use crate::i18n::{self,Key,Lang};
+use crate::i18n::{self, Key, Lang};
 use freefall_windows::win::{monitor::user_input_count, probe};
 use std::{
     sync::{Mutex, mpsc},
@@ -40,9 +40,17 @@ impl Mark {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    Idle,
+    Listening,
+    Thinking,
     Status,
     Done,
     Answer,
+}
+impl Kind {
+    fn compact(self) -> bool {
+        matches!(self, Self::Idle | Self::Listening | Self::Thinking)
+    }
 }
 type BoxPx = [i32; 4];
 struct Status {
@@ -61,12 +69,26 @@ enum Event {
 }
 static CHANNEL: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 pub fn hide() {
-    if let Ok(channel) = CHANNEL.try_lock() && let Some(tx) = channel.as_ref() {
+    if let Ok(channel) = CHANNEL.try_lock()
+        && let Some(tx) = channel.as_ref()
+    {
         let _ = tx.send(Event::Clear);
     }
 }
 pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
-    post(owner, label.into(), target, Kind::Status);
+    let label = label.into();
+    let kind = if target.is_some() {
+        Kind::Status
+    } else if label.is_empty() {
+        Kind::Idle
+    } else if label == i18n::hint(Key::Listening) {
+        Kind::Listening
+    } else if label == i18n::hint(Key::Analyzing) {
+        Kind::Thinking
+    } else {
+        Kind::Status
+    };
+    post(owner, label, target, kind);
 }
 // The one-shot Drive input hook ends before the five-second answer does.
 fn last_input() -> Option<u32> {
@@ -117,11 +139,15 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    if thread::Builder::new().name("WinDive overlay".into()).spawn(move || {
-        if run(rx).is_none() {
-            crate::diagnostic::record("overlay", "DISPLAY_UNAVAILABLE");
-        }
-    }).is_ok() {
+    if thread::Builder::new()
+        .name("WinDive overlay".into())
+        .spawn(move || {
+            if run(rx).is_none() {
+                crate::diagnostic::record("overlay", "DISPLAY_UNAVAILABLE");
+            }
+        })
+        .is_ok()
+    {
         let _ = tx.send(event);
         *channel = Some(tx);
     } else {
@@ -244,7 +270,7 @@ impl Popup {
             return Some(());
         }
         image.upload(self.h, pos, alpha)?;
-        if self.last.is_none() {
+        if self.last.is_none() && !unsafe { IsWindowVisible(self.h).as_bool() } {
             if !excluded(self.h) {
                 self.clear();
                 return None;
@@ -272,13 +298,21 @@ fn monitor(pt: POINT) -> Option<(RECT, f32)> {
         Some((info.rcWork, x.clamp(96, 384) as f32 / 96.))
     }
 }
-fn capsule(s: &Status) -> Option<(POINT, Surface)> {
+fn capsule(s: &Status, reveal: f32, pulse: f32) -> Option<(POINT, Surface)> {
     // Desktop (0,0) is always on the primary display, even with negative virtual coordinates.
     let (work, dpi) = monitor(POINT::default())?;
-    let image = Surface::capsule(&s.label, s.kind == Kind::Answer, dpi, work.right - work.left)?;
+    let image = Surface::bubble(
+        &s.label,
+        s.kind,
+        i18n::hints(),
+        dpi,
+        work.right - work.left,
+        reveal,
+        pulse,
+    )?;
     let pos = POINT {
         x: work.left + (work.right - work.left - image.size.cx) / 2,
-        y: work.bottom - image.size.cy - (14. * dpi) as i32,
+        y: work.top + (10. * dpi) as i32,
     };
     Some((pos, image))
 }
@@ -291,6 +325,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
     let mut active: Option<Status> = None;
     let mut since = Instant::now();
+    let mut listening = false;
+    let mut last_frame = None;
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -303,6 +339,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         }
         match rx.recv_timeout(Duration::from_millis(if active.is_some() { 16 } else { 80 })) {
             Ok(Event::Clear) => {
+                listening = false;
                 bar.clear();
                 highlight.clear();
                 active = None;
@@ -319,7 +356,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 if active.is_none() {
                     since = Instant::now();
                 }
-                bar.replace(capsule(&s));
+                listening |= s.kind == Kind::Listening;
+                last_frame = None;
                 highlight.replace(s.target.and_then(|m| Surface::mark(m, monitor(m.origin())?.1)));
                 active = Some(s);
             }
@@ -329,25 +367,57 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let Some(s) = active.as_mut() else { continue };
         let age = s.at.elapsed().as_millis();
         let ttl = match s.kind {
-            Kind::Done => 1200,
-            Kind::Status => 16000,
+            Kind::Listening => u128::MAX,
+            Kind::Thinking | Kind::Idle => 30000,
+            Kind::Done => 1500,
+            Kind::Status => 2200,
             Kind::Answer => 5000,
         };
-        if age >= ttl
-            || s.physical == u64::MAX
+        let interrupted = s.physical == u64::MAX
             || s.physical != user_input_count()
             || s.input.is_some_and(|stamp| Some(stamp) != last_input())
-            || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
-        {
+            || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        if interrupted || age >= ttl && !listening {
             bar.clear();
             highlight.clear();
             active = None;
             continue;
         }
-        let progress = (since.elapsed().as_millis() as f32 / 130.)
-            .min((ttl - age) as f32 / 230.)
-            .min(1.);
-        let alpha = (255. * progress * progress * (3. - 2. * progress)) as u8;
+        if age >= ttl {
+            s.kind = Kind::Listening;
+            s.label.clear();
+            s.at = Instant::now();
+            s.input = None;
+            s.target = None;
+            highlight.clear();
+            last_frame = None;
+        }
+        let remaining = ttl.saturating_sub(age) as f32;
+        let ease = |v: f32| {
+            let p = v.clamp(0., 1.);
+            p * p * (3. - 2. * p)
+        };
+        let reveal = if s.kind.compact() {
+            0.
+        } else {
+            ease((age as f32 / 165.).min(remaining / 175.))
+        };
+        // Only the tiny active indicator repaints at rest (8 fps). Static
+        // labels reuse their original DIB throughout the hold interval.
+        let tick = if matches!(s.kind, Kind::Listening | Kind::Thinking) {
+            (age / 125) % 12
+        } else {
+            0
+        };
+        let frame = ((reveal * 255.).round() as u8, tick);
+        if last_frame != Some(frame) {
+            let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
+            bar.replace(capsule(s, reveal, pulse));
+            last_frame = Some(frame);
+        }
+        let fade = if listening { 1. } else { remaining / 175. };
+        let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
+        let alpha = (255. * ease(progress)) as u8;
         bar.present(0, 0, alpha)?;
         if s.target.is_some() {
             if s.owner == crate::scene::window()

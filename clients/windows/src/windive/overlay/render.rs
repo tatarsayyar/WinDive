@@ -1,6 +1,6 @@
 //! Top-down DIB. GDI+ draws directly into the premultiplied pixels consumed by USER32.
-use super::Mark;
-use crate::i18n::{self, Key, Lang};
+use super::{Kind, Mark};
+use crate::i18n::Lang;
 use std::ptr::null_mut;
 use windows::{
     Win32::{
@@ -107,7 +107,7 @@ impl Graphics {
             check(gp::GdipDrawPath(self.0, pen.0, path.0))
         }
     }
-    fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32) -> Option<()> {
+    fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32, alpha: u32) -> Option<()> {
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let mut family = null_mut();
@@ -142,7 +142,7 @@ impl Graphics {
                 fmt.0,
                 gp::StringTrimmingEllipsisCharacter,
             ))?;
-            let b = Brush::new(0xfffafafa)?;
+            let b = Brush::new((alpha << 24) | 0xfafafa)?;
             check(gp::GdipDrawString(
                 self.0,
                 PCWSTR(text.as_ptr()),
@@ -230,20 +230,49 @@ impl Surface {
             Some(surface)
         }
     }
-    pub fn capsule(text: &str, answer: bool, s: f32, max_width: i32) -> Option<Self> {
-        Self::localized(text, answer, s, max_width, i18n::hints())
-    }
-    pub(super) fn localized(text: &str, answer: bool, s: f32, max_width: i32, lang: Lang) -> Option<Self> {
-        let width = (((if answer { 504. } else { 438. }) * s).round() as i32).min(max_width);
-        let height = ((if answer { 112. } else { 68. }) * s).round() as i32;
+    // The body is 38 logical pixels across at rest. Padding belongs to the
+    // shadow, not the visible bubble. Keep its center on the same pixel grid.
+    pub(super) fn bubble(
+        text: &str,
+        kind: Kind,
+        lang: Lang,
+        s: f32,
+        max_width: i32,
+        reveal: f32,
+        pulse: f32,
+    ) -> Option<Self> {
+        let answer = kind == Kind::Answer;
+        let compact = kind.compact();
+        let extent: f32 = text
+            .chars()
+            .map(|c| match c {
+                ' ' | '.' | ',' | ':' | 'i' | 'l' | '!' => 4.5,
+                '…' | 'W' | 'M' | 'Ж' | 'Ш' | 'Щ' => 15.,
+                c if c as u32 >= 0x900 => 16.,
+                _ => 9.,
+            })
+            .sum();
+        let goal = if compact {
+            38.
+        } else if answer {
+            (extent + 42.).clamp(112., 408.)
+        } else {
+            (extent + 34.).clamp(78., 362.)
+        };
+        let width = ((62. + (goal - 38.) * reveal) * s).round().min(max_width as f32) as i32;
+        let lines = if answer {
+            (extent / (goal - 38.)).ceil().clamp(1., 3.)
+        } else {
+            1.
+        };
+        let height = ((62. + (lines - 1.) * 23. * reveal) * s).round() as i32;
         let (x, y) = (12. * s, 12. * s);
         let (w, h) = (width as f32 - 2. * x, height as f32 - 2. * y);
-        if w < 80. * s {
+        if w < 30. * s {
             return None;
         }
         Self::draw(width, height, |g| {
-            let r = 22. * s;
-            // One coverage step per physical pixel keeps large DPI shadows smooth.
+            let r = (h * 0.5).min(21. * s);
             let steps = (9. * s).ceil() as u32;
             for i in (1..=steps).rev() {
                 let d = i as f32 - 0.5;
@@ -252,24 +281,44 @@ impl Surface {
                 g.fill(&shadow, opacity << 24)?;
             }
             let body = Path::rounded(x, y, w, h, r)?;
-            g.fill(&body, 0xfa1b1c1f)?;
-            g.stroke(&body, 0x64ffffff, s)?;
-            let label = if answer {
-                text.to_owned()
-            } else {
-                format!("{text}    ·    Esc × 2  {}", i18n::tr(lang, Key::Stop))
+            g.fill(&body, 0xfc17181b)?;
+            g.stroke(&body, 0x52ffffff, s)?;
+            let dot = |offset: f32, radius: f32, color: u32| {
+                let r = radius * s;
+                let p = Path::rounded(
+                    width as f32 / 2. + offset * s - r,
+                    height as f32 / 2. - r,
+                    2. * r,
+                    2. * r,
+                    r,
+                )?;
+                g.fill(&p, color)
             };
-            g.label(
-                lang,
-                &label,
-                gp::RectF {
-                    X: x + 12. * s,
-                    Y: y + 5. * s,
-                    Width: w - 24. * s,
-                    Height: h - 10. * s,
-                },
-                16. * s,
-            )
+            match kind {
+                Kind::Listening => {
+                    dot(0., 7. + pulse * 3., 0x38fa1622)?;
+                    dot(0., 4.5 + pulse * 0.5, 0xffff3540)
+                }
+                Kind::Thinking => {
+                    dot(-7., 2., 0xffc3c4c8)?;
+                    dot(0., 2. + pulse, 0xffff3540)?;
+                    dot(7., 2., 0xffc3c4c8)
+                }
+                Kind::Idle => dot(0., 3.5, 0xffd1d2d4),
+                _ if reveal < 0.70 => dot(0., 3.5, 0xffd1d2d4),
+                _ => g.label(
+                    lang,
+                    text,
+                    gp::RectF {
+                        X: x + 10. * s,
+                        Y: y + 3. * s,
+                        Width: w - 20. * s,
+                        Height: h - 6. * s,
+                    },
+                    15. * s,
+                    (((reveal - 0.70) / 0.30).clamp(0., 1.) * 255.).round() as u32,
+                ),
+            }
         })
     }
     pub fn mark(mark: Mark, s: f32) -> Option<(POINT, Self)> {

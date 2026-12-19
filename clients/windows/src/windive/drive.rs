@@ -1,4 +1,14 @@
 pub(crate) mod agent;
+pub(crate) mod session;
+mod window;
+mod password;
+pub(crate) use session::private_text;
+
+pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
+pub(crate) fn own_command(task: &str) -> bool {
+    matches!(window::command(task), Some(window::Action::Show | window::Action::Hide))
+}
+
 use super::{Settings, apps, brain, settings};
 pub(super) use agent::sensitive;
 use freefall_client_core::{
@@ -26,7 +36,7 @@ use std::{
     thread,
     time::Duration,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_MINIMIZE, ShowWindowAsync};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 // No limit on productive work. Keep only hashes in this rolling window.
 #[derive(Default)]
@@ -336,6 +346,7 @@ fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<Strin
         return false;
     };
     let expected = match (target, file.to_ascii_lowercase().as_str()) {
+        ("браузер", _) => return apps::is_default_browser(image),
         ("блокнот", "notepad.exe") => "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
         ("калькулятор", "win32calc.exe" | "calc.exe" | "calculator.exe" | "calculatorapp.exe") => {
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
@@ -521,6 +532,9 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     if s.is_empty() {
         return None;
     }
+    if let Some(app) = accessory_name(s) {
+        return Some(vec![action("open", app)]);
+    }
     let key = match s {
         "выдели всё" | "выдели все" | "выделить всё" | "выделить все" => {
             "ctrl+a"
@@ -541,7 +555,6 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "следующее окно" | "переключи окно" | "переключись на другое окно" => {
             "alt+tab"
         }
-        "закрой окно" => "alt+f4",
         "закрой вкладку" => "ctrl+w",
         "новая вкладка" | "открой новую вкладку" => "ctrl+t",
         "вправо" | "стрелка вправо" => "right",
@@ -561,6 +574,7 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "вперёд" | "вперед" | "страница вперёд" | "страница вперед" => {
             "alt+right"
         }
+        "закрой окно" => "alt+f4",
         "сверни окно" => "win+down",
         "разверни окно" => "win+up",
         "ctrl+f" | "ctrl + f" | "control+f" | "нажми ctrl+f" | "нажми ctrl + f"
@@ -685,6 +699,14 @@ fn text_commands_are_local_without_any_provider() {
         ui_lang: None,
     };
     assert!(validate_planner(&cfg).unwrap_err().contains("API"));
+    assert!(!ai_configured(&cfg));
+    let mut configured = cfg;
+    configured.provider = settings::Provider::Codex;
+    assert!(ai_configured(&configured));
+    configured.provider = settings::Provider::Api;
+    configured.key = "test".into();
+    configured.model = "test-model".into();
+    assert!(ai_configured(&configured));
 }
 
 fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
@@ -792,6 +814,8 @@ pub struct Drive {
     pub sent_text: bool,
     pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
+    session_memory: session::Memory,
+    planned: bool,
     remote: bool,
     input: WinInput,
     monitor: Monitor,
@@ -819,6 +843,8 @@ impl Drive {
             sent_text: false,
             origin: None,
             local_only: false,
+            session_memory: session::Memory::default(),
+            planned: false,
             remote: false,
             input: WinInput::default(),
             monitor: Monitor::start()?,
@@ -896,9 +922,9 @@ impl Drive {
     }
     fn reuse_window(&mut self, target: &str) -> Result<bool, String> {
         use freefall_windows::win::{input::activate_window, monitor::user_input_count, probe};
-        // Explorer also owns the shell. The generic browser depends on the
-        // registered default. Let Windows resolve both via the normal launcher.
-        if matches!(target, "проводник" | "браузер") {
+        // Explorer also owns the shell. Browsers must match the full path
+        // resolved by the same application registry that launches them.
+        if target == "проводник" {
             return Ok(false);
         }
         let before = user_input_count();
@@ -911,6 +937,7 @@ impl Drive {
         {
             if (!w.iconic && !w.on_screen())
                 || w.class == "#32770"
+                || target == "браузер" && !matches!(w.class.as_str(), "Chrome_WidgetWin_1" | "MozillaWindowClass")
                 || target == "блокнот"
                     && !w.class.eq_ignore_ascii_case("Notepad")
                     && w.class != "ApplicationFrameWindow"
@@ -1013,7 +1040,6 @@ impl Drive {
             return Err("Поле ввода изменилось. Повторите команду.".into());
         }
         if let (Some(value), Some(w)) = (text, witness.as_ref())
-            && self.local_only
             && !self.remote
             && self.origin.is_some()
             && value.chars().count() <= 96
@@ -1048,13 +1074,49 @@ impl Drive {
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         let start = std::time::Instant::now();
         self.caption = None;
+        self.planned = false;
+        if session::reset(task) {
+            self.session_memory = session::Memory::default();
+            self.nav.cancel();
+            self.result = Some("Память сеанса очищена.".into());
+            self.sent_text = false;
+            self.verified_note = false;
+            emit(self.result.clone().unwrap());
+            return Ok(());
+        }
         let result = self.execute_inner(cfg, task, emit);
+        if (!self.sent_text || self.planned) && password::request(task).is_none() {
+            let summary = if result.is_err() {"not completed"} else if self.planned {"AI task completed"}
+                else if let Some(window::Action::Show) = window::command(task) {"WinDive shown"}
+                else if own_command(task) {"WinDive minimized"}
+                else if let Some(action) = local(task).and_then(|list|list.into_iter().next()) {
+                    match action["action"].as_str() {
+                        Some("open"|"open_url") => "opened", Some("switch") => "switched window",
+                        Some("press") => "shortcut sent", _ => "local action completed"
+                    }
+                } else {"local action completed"};
+            self.session_memory.remember(task, &cfg.key, summary);
+        }
         if result.is_ok() && self.physical == freefall_windows::win::monitor::user_input_count() {
             if let Some((owner, label, mark)) = self.caption.take() {
                 crate::overlay::answer(owner, &label, mark);
             } else {
                 crate::overlay::finish(crate::scene::window(), start);
             }
+        } else if let Err(e) = &result
+            && self.origin.is_some()
+            && !self.stop.load(SeqCst)
+            && self.physical == freefall_windows::win::monitor::user_input_count()
+            && !e.contains("прервано") {
+            // Only fixed local labels. Do not echo provider text or credentials.
+            let label = if e.contains("заблокировано") {
+                crate::i18n::bi("Action blocked", "Действие заблокировано")
+            } else if self.local_only && e.contains("подключите ИИ") {
+                crate::i18n::bi("Set up AI in Settings", "Подключите ИИ в настройках")
+            } else {
+                crate::i18n::bi("Check WinDive for details", "Подробности в окне WinDive")
+            };
+            crate::overlay::answer(crate::scene::window(),label,None);
         } else {
             crate::overlay::hide();
         }
@@ -1067,6 +1129,23 @@ impl Drive {
         self.verified_note = false;
         self.sent_text = false;
         self.result = None;
+        if sensitive(task) {
+            return Err("Опасное действие заблокировано.".into());
+        }
+        if let Some(action) = window::command(task) {
+            return self.window_action(action);
+        }
+        let password = password::request(task);
+        if password.is_none() && (private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key))) {
+            return Err("Конфиденциальные данные не отправлены. Для локального ввода выберите поле пароля.".into());
+        }
+        // Minimize only our own UI, then bind input to the newly verified foreground.
+        self.leave_window()?;
+        if let Some(value) = password {
+            self.password(value)?;
+            if let Some(label) = &self.result { emit(label.clone()); }
+            return Ok(());
+        }
         if let Some(addr) = super::excel::parse(task)
             && super::excel::foreground()
         {
@@ -1098,7 +1177,7 @@ impl Drive {
                     Intent::See(_) | Intent::Focus(_) | Intent::Set(_, _) | Intent::Press(_)
                 )
                 && !matches!(&intent,Intent::Press(q) if q.starts_with("номер "));
-            match self.nav.run(intent, guard, &mut self.input) {
+            match self.nav.run(intent, guard, &mut self.input, task) {
                 Ok(result) => {
                     if let Some((window, rect)) = self.nav.hint.take() {
                         self.caption = Some((window, result.clone(), Some(crate::overlay::Mark::Rect(rect))));
@@ -1165,32 +1244,18 @@ impl Drive {
         if steps.is_none() && Self::active_calculator() {
             steps = arithmetic(&task.trim().to_lowercase())
         }
-        // Reject before minimizing or constructing a screen capture. This session
-        // cannot invoke either the saved API provider or the Codex subscription.
+        // An offline session never constructs a capture or invokes a planner.
         if steps.is_none() && self.local_only {
-            return Err("Локальная команда не распознана. Повторите или уточните.".into());
-        }
-        // Never send local blind hotkeys or typing into WinDive's own controls.
-        // For cloud Computer Use tasks (`steps.is_none()`), minimize WinDive so
-        // the underlying desktop/browser becomes visible and actionable immediately.
-        let own_now = freefall_windows::win::probe::pid_of(unsafe { GetForegroundWindow() }) == std::process::id();
-        if own_now {
-            if let Some(ref list) = steps {
-                if !list
-                    .iter()
-                    .all(|a| matches!(a["action"].as_str(), Some("open" | "switch" | "open_url")))
-                {
-                    return Err("Выберите окно приложения и повторите команду.".into());
-                }
-            } else {
-                let fg = unsafe { GetForegroundWindow() };
-                unsafe {
-                    let _ = ShowWindowAsync(fg, SW_MINIMIZE);
-                }
-                self.wait(150)?;
-            }
+            return Err("Для этой команды подключите ИИ в настройках.".into());
         }
         if let Some(steps) = steps {
+            if steps.iter().any(|a| a["action"] == "press" && matches!(a["value"].as_str(),Some("enter"|"space"))) {
+                let frame = self.nav.observer().read(180)?;
+                if !frame.valid() || frame.window != super::scene::window()
+                    || frame.nodes.iter().any(|n| n.focus && session::denied(&n.name, task)) {
+                    return Err("Проверьте активную кнопку. Подтверждение отменено.".into());
+                }
+            }
             // An unresolved app name is safe to replan. Never replay a failed input.
             let mut unresolved = false;
             for a in &steps {
@@ -1213,6 +1278,7 @@ impl Drive {
         self.check(true)?;
         validate_planner(cfg)?;
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());
+        self.planned = true;
         self.remote = true;
         let _motion = freefall_windows::win::monitor::watch_motion();
         let result = self.agent(cfg, task, emit);

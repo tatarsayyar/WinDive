@@ -138,7 +138,6 @@ vocabulary! {
     NoMic => ["Microphone unavailable.","Микрофон недоступен.","麦克风不可用。","माइक्रोफ़ोन उपलब्ध नहीं है।","Micrófono no disponible.","Microfone indisponível.","Microphone indisponible.","Mikrofon nicht verfügbar.","マイクを使用できません。","마이크를 사용할 수 없습니다."],
     Speech => ["GigaAM is Russian only. For other languages use Live WS.","GigaAM для русского языка. Для других языков используйте Live WS.","GigaAM 仅支持俄语。其他语言请用 Live WS。","GigaAM केवल रूसी के लिए है। अन्य भाषाओं के लिए Live WS चुनें।","GigaAM solo admite ruso. Para otros idiomas usa Live WS.","GigaAM só aceita russo. Para outros idiomas, use Live WS.","GigaAM ne gère que le russe. Sinon, utilisez Live WS.","GigaAM erkennt nur Russisch. Sonst Live WS nutzen.","GigaAM はロシア語専用です。他の言語には Live WS を使ってください。","GigaAM은 러시아어 전용입니다. 다른 언어는 Live WS를 사용하세요."],
     Dictate => ["Dictate text","Диктовать текст","听写文本","बोलकर लिखें","Dictar texto","Ditar texto","Dicter du texte","Text diktieren","音声入力","텍스트 받아쓰기"],
-    AI => ["AI commands","Команды с ИИ","AI 指令","AI निर्देश","Órdenes con IA","Comandos com IA","Commandes IA","KI-Befehle","AI コマンド","AI 명령"],
     Run => ["Run","Выполнить","执行","चलाएँ","Ejecutar","Executar","Exécuter","Ausführen","実行","실행"],
     Save => ["Save","Сохранить","保存","सहेजें","Guardar","Salvar","Enregistrer","Speichern","保存","저장"],
     Back => ["Back","Назад","返回","वापस","Volver","Voltar","Retour","Zurück","戻る","뒤로"],
