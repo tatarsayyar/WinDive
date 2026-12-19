@@ -829,6 +829,7 @@ pub struct Drive {
     pub nav: super::navigator::Navigator,
     pub result: Option<String>,
     caption: Option<(isize, String, Option<crate::overlay::Mark>)>,
+    pub(crate) annotation: Option<crate::overlay::Mark>,
     pub trace: bool,
     physical: u64,
 }
@@ -859,6 +860,7 @@ impl Drive {
             nav: Default::default(),
             result: None,
             caption: None,
+            annotation: None,
             trace: false,
             physical: 0,
         })
@@ -1081,6 +1083,7 @@ impl Drive {
     pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         let start = std::time::Instant::now();
         self.caption = None;
+        self.annotation = None;
         self.planned = false;
         if session::reset(task) {
             self.session_memory = session::Memory::default();
@@ -1106,6 +1109,7 @@ impl Drive {
         }
         if result.is_ok() && self.physical == freefall_windows::win::monitor::user_input_count() {
             if let Some((owner, label, mark)) = self.caption.take() {
+                self.annotation = mark;
                 crate::overlay::answer(owner, &label, mark);
             } else {
                 crate::overlay::finish(crate::scene::window(), start);

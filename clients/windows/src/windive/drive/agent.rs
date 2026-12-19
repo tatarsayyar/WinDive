@@ -65,6 +65,81 @@ const BLOCKED: &str = "Опасное действие остановлено. �
 type ResultOf<T> = Result<T, String>;
 type Point = (i32, i32);
 
+// A new window or tab changes the screenshot even when the same shortcut
+// is being replayed. Track the effect across observations of this task.
+fn new_view_key(step: &Value) -> Option<&'static str> {
+    if step["action"] != "press" { return None; }
+    let key = step["value"].as_str()?.to_ascii_lowercase().replace("control", "ctrl").replace(' ', "");
+    match key.as_str() {
+        "ctrl+n" => Some("ctrl+n"),
+        "ctrl+t" => Some("ctrl+t"),
+        "ctrl+shift+n" | "shift+ctrl+n" => Some("ctrl+shift+n"),
+        _ => None,
+    }
+}
+
+// Do not re-open a submitted address in the system browser. The planner
+// sees redacted history, so compare only short-lived digests in this task.
+#[derive(Default)]
+struct Navigation {
+    typed: Option<[u8; 32]>,
+    submitted: Option<[u8; 32]>,
+}
+impl Navigation {
+    fn address(step: &Value) -> ResultOf<Option<[u8; 32]>> {
+        let value = step["value"].as_str().unwrap_or("").trim();
+        if value.starts_with("https://") || value.starts_with("http://") {
+            return settings::digest(value.as_bytes()).map(Some);
+        }
+        Ok(None)
+    }
+    fn duplicate(&self, step: &Value) -> ResultOf<bool> {
+        Ok(step["action"] == "open_url" && self.submitted.is_some()
+            && self.submitted == Self::address(step)?)
+    }
+    fn committed(&mut self, step: &Value) -> ResultOf<()> {
+        match step["action"].as_str() {
+            Some("ax" | "type") => self.typed = Self::address(step)?,
+            Some("open_url") => {
+                self.typed = None;
+                self.submitted = Self::address(step)?;
+            }
+            Some("press") if step["value"].as_str().is_some_and(|k|
+                k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return")) => {
+                if let Some(address) = self.typed.take() { self.submitted = Some(address); }
+            }
+            Some("wait" | "move" | "wait_for") => {}
+            _ => self.typed = None,
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn navigation_does_not_repeat_a_submitted_url() {
+    let mut nav = Navigation::default();
+    let target = json!({"action":"open_url","value":"https://example.org/A"});
+    nav.committed(&json!({"action":"type","value":target["value"]})).unwrap();
+    assert!(!nav.duplicate(&target).unwrap());
+    nav.committed(&json!({"action":"press","value":"Enter"})).unwrap();
+    assert!(nav.duplicate(&target).unwrap());
+    let next = json!({"action":"open_url","value":"https://example.org/a"});
+    assert!(!nav.duplicate(&next).unwrap());
+    nav.committed(&next).unwrap();
+    assert!(nav.duplicate(&next).unwrap());
+    assert!(!nav.duplicate(&target).unwrap());
+}
+
+#[test]
+fn new_view_shortcuts_have_stable_identity() {
+    let key = |s| new_view_key(&json!({"action":"press","value":s}));
+    assert_eq!(key("Control + N"), Some("ctrl+n"));
+    assert_eq!(key("Shift+Ctrl+N"), key("CTRL+SHIFT+N"));
+    assert_ne!(key("Ctrl+T"), key("ctrl+n"));
+    assert_eq!(key("down"), None);
+    assert_eq!(new_view_key(&json!({"action":"type","value":"ctrl+n"})), None);
+}
+
 fn guidance(task: &str) -> bool {
     let lower = task.trim().to_lowercase();
     let q = lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']);
@@ -926,6 +1001,8 @@ impl Drive {
         };
         let mut history = Vec::new();
         let mut progress = Progress::default();
+        let mut opened_view = None;
+        let mut navigation = Navigation::default();
         let started = Instant::now();
         let mut retries = 0;
         let mut turns = 0;
@@ -1162,6 +1239,22 @@ impl Drive {
                 } else {
                     None
                 };
+                let new_view = new_view_key(&a);
+                if (new_view.is_some() && new_view == opened_view) || navigation.duplicate(&a)? {
+                    if self.trace { println!("new_view_repeat_blocked"); }
+                    if let Some(last) = history.last_mut() {
+                        last["duplicate_blocked"] = json!(true);
+                    }
+                    if retries >= 2 {
+                        if cascade.failed(slot, brain::INVALID_ACTION) {
+                            if self.trace { println!("planner slot={} fallback", slot + 1); }
+                            continue 'observe;
+                        }
+                        return Err(crate::i18n::bi("Navigation already requested. Repeat stopped.",
+                            "Команда открытия уже выполнена. Повтор остановлен.").into());
+                    }
+                    continue 'observe;
+                }
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 if cascade.replay(slot, fingerprint) {
                     return Err("Резервная модель повторила выполненный шаг. Повтор отменён.".into());
@@ -1256,7 +1349,9 @@ impl Drive {
                     },
                 }
                 retries = 0;
+                navigation.committed(&a)?;
                 if kind != "wait" {
+                    if kind != "move" { opened_view = new_view; }
                     cascade.commit(slot, fingerprint);
                     last_button = ax.button(&a).map(|n| (window, n.clone()));
                     if kind == "ax" && (a["op"] == "focus" || !v.is_empty()) {
@@ -1280,6 +1375,21 @@ impl Drive {
                     history.remove(0);
                 }
                 history.push(a);
+                if new_view.is_some() {
+                    let until = Instant::now() + Duration::from_millis(600);
+                    while scene.current() && Instant::now() < until {
+                        self.wait(25)?;
+                    }
+                    self.wait(100)?;
+                    if let Some(last) = history.last_mut() {
+                        last["effect"] = if crate::scene::window() != window {
+                            json!("New foreground window confirmed. Do not open another. Inspect it or finish.")
+                        } else {
+                            json!("Shortcut sent once. Inspect the new tab or document. Do not repeat.")
+                        };
+                    }
+                    continue 'observe;
+                }
                 if matches!(kind.as_str(),"open"|"open_path"|"open_url"|"switch"|"click"|"double_click")
                     || (kind=="ax" && last_button.is_some()) {
                     if steps.peek().is_some_and(|next| next["action"]=="wait_for") {

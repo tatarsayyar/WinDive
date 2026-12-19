@@ -214,6 +214,26 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         engine.execute_task(&cfg, task, &mut |s| println!("{s}"))
     };
     println!("total_ms={}", start.elapsed().as_millis());
+    // The CLI owns the overlay thread. Keep a requested visual hint alive
+    // until dismissed, without delaying the GUI or ordinary text commands.
+    if result.is_ok() && let Some(mark) = engine.annotation {
+        let start = Instant::now();
+        let mut shown = false;
+        while start.elapsed().as_millis() < 5100 {
+            if visible_layers().is_some() {
+                if !shown {
+                    println!("visible_annotation={mark:?} excluded=true");
+                    shown = true;
+                }
+            } else if shown || start.elapsed().as_millis() > 800 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !shown {
+            return Err(super::i18n::bi("Could not display the hint.", "Не удалось показать подсказку.").into());
+        }
+    }
     result
 }
 

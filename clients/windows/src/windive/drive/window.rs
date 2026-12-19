@@ -51,9 +51,15 @@ impl Drive {
                 GetForegroundWindow()
             };
             let pid = probe::pid_of(h);
+            // A --task invocation is a different process from the tray owner.
+            // Only allow local show/hide for the same executable and tray class.
+            let sibling = own && self.trace && pid != std::process::id()
+                && probe::image_path(pid).and_then(|p| std::fs::canonicalize(p).ok())
+                    .is_some_and(|path| std::env::current_exe().and_then(|p| p.canonicalize()).ok().as_ref() == Some(&path));
             if h.is_invalid()
                 || pid == 0
-                || (pid == std::process::id()) != own
+                || ((pid == std::process::id()) != own && !sibling)
+                || probe::pid_of(h) != pid
                 || h == GetShellWindow()
                 || h == GetDesktopWindow()
             {
