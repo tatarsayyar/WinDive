@@ -12,6 +12,7 @@ mod feedback;
 mod giga;
 mod giga_source;
 mod hints;
+mod i18n;
 mod install;
 mod lab;
 mod livecheck;
@@ -43,7 +44,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.13";
+const VERSION: &str = "1.0.14";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
 const READY_LOCAL: &str = "Управление голосом · слушаю";
@@ -280,7 +281,7 @@ fn live(
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("ready");
                     health(format_args!("ready"));
-                    overlay::show(scene::window(), "Слушаю…", None);
+                    overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if dictate {

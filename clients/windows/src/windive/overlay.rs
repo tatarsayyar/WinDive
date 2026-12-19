@@ -1,5 +1,6 @@
 //! Two click-through layers. The capsule stays on the primary display;
 //! only the target follows the foreground owner. Both require capture exclusion.
+use crate::i18n::{self,Key,Lang};
 use freefall_windows::win::{monitor::user_input_count, probe};
 use std::{
     sync::{OnceLock, mpsc},
@@ -82,7 +83,11 @@ pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
 pub fn finish(owner: isize, start: Instant) {
     post(
         owner,
-        format!("{:.1} с", start.elapsed().as_secs_f64()).replace('.', ","),
+        if i18n::hints() == Lang::Ru {
+            format!("{:.1} с", start.elapsed().as_secs_f64()).replace('.', ",")
+        } else {
+            format!("{:.1} s", start.elapsed().as_secs_f64())
+        },
         None,
         Kind::Done,
     );
@@ -118,11 +123,7 @@ pub fn point((x, y): (i32, i32)) -> Mark {
     Mark::Ring(x, y)
 }
 pub fn target(owner: isize, name: &str, bounds: BoxPx, focus: bool) {
-    let verb = if focus {
-        "Выбираю поле"
-    } else {
-        "Нажимаю"
-    };
+    let verb = i18n::hint(if focus { Key::Focus } else { Key::Click });
     let name: String = name.chars().filter(|c| !c.is_control()).take(22).collect();
     let label = if name.is_empty() {
         format!("{verb}…")

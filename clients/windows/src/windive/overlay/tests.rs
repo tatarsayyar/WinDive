@@ -159,3 +159,18 @@ fn two_layers_on_desktop() {
         assert!(before == capture());
     }
 }
+
+#[test]
+fn localized_capsules() {
+    let _runtime = render::Runtime::start().unwrap();
+    for lang in i18n::ALL {
+        let text = format!("{}  ·  {}", lang.name(), i18n::tr(lang, Key::Listening));
+        let frame = Surface::localized(&text, false, 1.5, 1000, lang).unwrap();
+        assert!(frame.bytes().chunks_exact(4).filter(|p| p[0] > 160).count() > 120);
+        if let Some(dir) = std::env::var_os("WINDIVE_RENDER_DUMP") {
+            let path =
+                std::path::PathBuf::from(dir).join(format!("{}-{}-{}.bgra", lang.code(), frame.size.cx, frame.size.cy));
+            std::fs::write(path, frame.bytes()).unwrap();
+        }
+    }
+}

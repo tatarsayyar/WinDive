@@ -6,6 +6,7 @@ mod routes;
 mod setup;
 mod tips;
 mod tray;
+use crate::i18n::{self, Key, Lang, bi};
 use super::{Settings, load, save, settings::Provider, work};
 use std::{
     cell::{Cell, RefCell},
@@ -79,6 +80,7 @@ const OC_MODEL: i32 = 148;
 const OC_MODELS: i32 = 149;
 const ROUTES: i32 = 150;
 const CONVERSE: i32 = 151;
+const LANGUAGE: i32 = 152;
 const HOTKEY: i32 = 0x5744;
 const EM_SETLIMITTEXT: u32 = 0x00c5;
 const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
@@ -89,6 +91,7 @@ const ODS_FOCUS: u32 = 16;
 
 type Area = [i32; 4];
 const CONTROLS: &[(i32, &str, Area)] = &[
+    (LANGUAGE, "Language", [32, 432, 182, 27]),
     (SETUP_BTN, "Установка и значок", [238, 19, 170, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
     (TAB, "Настройки", [465, 19, 101, 38]),
@@ -204,9 +207,9 @@ impl Mode {
     }
     fn caption(self) -> &'static str {
         match self {
-            Self::Idle => "Управлять голосом",
-            Self::Stopping => "Останавливаю…",
-            _ => "Остановить",
+            Self::Idle => i18n::tr(i18n::ui(), Key::Start),
+            Self::Stopping => bi("Stopping…", "Останавливаю…"),
+            _ => bi("Stop", "Остановить"),
         }
     }
 }
@@ -278,7 +281,7 @@ fn visible(id: i32, settings: bool) -> bool {
             ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES => PROVIDER.get() == Provider::Api,
             _ => matches!(
                 id,
-                API | PLAN | OPEN_CODE | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE
+                LANGUAGE | API | PLAN | OPEN_CODE | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE
             ),
         };
     }
@@ -461,7 +464,7 @@ fn paint_button(item: &DrawItem) {
         dc,
         area,
         &text(item.hwnd),
-        if row {
+        if row || id == LANGUAGE {
             1
         } else if matches!(id, SETUP_BTN | TYPE_LIVE) {
             0
@@ -535,6 +538,33 @@ fn button_shape(dc: HDC, r: RECT, canvas: u32, fill: u32, stroke: u32, edge: i32
     }
 }
 
+// Keep worker events unchanged for the ready/stop state machine.
+fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow::{Borrowed, Owned};
+    if i18n::ui() == Lang::Ru { return Borrowed(message); }
+    if let Some(answer) = message.strip_prefix("Ответ · ") { return Borrowed(answer); }
+    if message.starts_with(super::STOPPED) {
+        return Owned(message.replace(super::STOPPED, "Voice session ended")
+            .replace("действий", "actions").replace("вводов", "inputs")
+            .replace("подтверждено", "confirmed").replace("сбоев", "errors")
+            .replace("возвратов", "resumes").replace(" мс", " ms"));
+    }
+    Borrowed(match message {
+        super::READY_LOCAL => "Voice control · listening",
+        super::READY_AI => "AI commands · listening",
+        super::READY_TYPE => "Type · listening for the Russian wake word",
+        super::READY_DICTATE => "Dictation · choose an input field and speak",
+        "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
+        "Отменено · слушаю" => "Canceled · listening",
+        "Слушаю продолжение команды…" => "Listening for the rest of the command…",
+        "Проверяю подписанный выпуск…" => "Checking for signed updates…",
+        "Установлена актуальная версия" => "WinDive is up to date.",
+        "Укажите имя модели с поддержкой изображений" => "Enter a model ID with image support.",
+        "Неверный адрес API" => "Check the API URL.",
+        _ => message,
+    })
+}
+
 fn paint(hwnd: HWND) {
     let p = palette();
     // SAFETY: paired BeginPaint/EndPaint during WM_PAINT only.
@@ -564,7 +594,7 @@ fn paint(hwnd: HWND) {
         if catalog::open() {
             line(
                 [32, 78, 534, 36],
-                "Поиск по ID модели или названию провайдера",
+                bi("Search by model ID or provider", "Поиск по ID модели или названию провайдера"),
                 2,
                 p.ink,
             );
@@ -581,34 +611,34 @@ fn paint(hwnd: HWND) {
         } else if prefs {
             line(
                 [32, 73, 534, 24],
-                "ИИ нужен только для сложных задач. Голос и диктовка работают без него.",
+                bi("AI is optional for local Russian speech and dictation.", "ИИ нужен только для сложных задач. Голос и диктовка работают без него."),
                 0,
                 p.ink,
             );
             match PROVIDER.get() {
                 Provider::Api => {
                     for (y, name) in [
-                        (179, "Адрес сервиса · у своего провайдера скопируйте адрес API"),
-                        (237, "Ключ API — ваш код доступа из личного кабинета провайдера"),
-                        (295, "Модель ИИ · выберите ту, которая понимает изображения"),
+                        (179, bi("Service URL · paste the API address from your provider", "Адрес сервиса · у своего провайдера скопируйте адрес API")),
+                        (237, bi("API key · use your own key from your provider’s account", "Ключ API — ваш код доступа из личного кабинета провайдера")),
+                        (295, bi("AI model · choose one that supports images", "Модель ИИ · выберите ту, которая понимает изображения")),
                     ] {
                         line([32, y, 534, 22], name, 0, p.muted);
                     }
                 }
                 Provider::Codex => {
                     rounded(dc, rect([32, 149, 534, 202]), 10, p.panel);
-                    line([52, 158, 490, 32], "ChatGPT помогает разобраться с экраном", 2, p.ink);
+                    line([52, 158, 490, 32], bi("Use ChatGPT to understand your screen", "ChatGPT помогает разобраться с экраном"), 2, p.ink);
                     label(
                         dc,
                         rect([52, 195, 491, 60]),
-                        "Если ваша подписка включает Codex, войдите через него один раз. WinDive запустит Codex CLI в фоне и передаст сложную команду со снимком экрана.",
+                        bi("If your plan includes Codex, sign in once. WinDive runs Codex CLI in the background and sends your task with a screenshot.", "Если ваша подписка включает Codex, войдите через него один раз. WinDive запустит Codex CLI в фоне и передаст сложную команду со снимком экрана."),
                         0,
                         p.muted,
                         DT_WORDBREAK,
                     );
                     line(
                         [52, 311, 492, 29],
-                        "Если вы уже вошли, сразу нажмите «Проверить модель».",
+                        bi("Already signed in? Select Test model.", "Если вы уже вошли, сразу нажмите «Проверить модель»."),
                         0,
                         p.ink,
                     );
@@ -617,21 +647,21 @@ fn paint(hwnd: HWND) {
                     rounded(dc, rect([32, 149, 534, 121]), 10, p.panel);
                     line(
                         [52, 157, 490, 30],
-                        "OpenCode связывает WinDive с выбранным ИИ",
+                        bi("Use your AI provider through OpenCode", "OpenCode связывает WinDive с выбранным ИИ"),
                         2,
                         p.ink,
                     );
                     label(
                         dc,
                         rect([52, 191, 493, 64]),
-                        "Подключите провайдера в OpenCode. Для сложной задачи модель получит команду и снимок экрана. OpenCode может сохранить их в истории.",
+                        bi("Connect a provider in OpenCode. Complex tasks include a screenshot. OpenCode may save the task and image in its history.", "Подключите провайдера в OpenCode. Для сложной задачи модель получит команду и снимок экрана. OpenCode может сохранить их в истории."),
                         0,
                         p.muted,
                         DT_WORDBREAK,
                     );
                     line(
                         [32, 276, 534, 26],
-                        "Выберите в OpenCode модель, которая понимает изображения",
+                        bi("Choose a model in OpenCode that supports images", "Выберите в OpenCode модель, которая понимает изображения"),
                         0,
                         p.ink,
                     );
@@ -639,32 +669,36 @@ fn paint(hwnd: HWND) {
             }
             line(
                 [32, 358, 534, 27],
-                "Голосовые модели на этом компьютере · папки создаются автоматически",
+                if i18n::hints() == Lang::Ru {
+                    bi("Local speech models", "Голосовые модели на этом компьютере · папки создаются автоматически")
+                } else {
+                    bi("GigaAM is Russian only. For other languages use Live WS.", "GigaAM только для русского языка. Для остальных используйте Live WS.")
+                },
                 0,
                 p.muted,
             );
             label(
                 dc,
                 rect([224, 434, 181, 27]),
-                "Обновления WinDive",
+                bi("WinDive updates", "Обновления WinDive"),
                 0,
                 p.muted,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER,
             );
         } else {
-            line([32, 73, 534, 30], "Голосовое управление компьютером", 2, p.ink);
+            line([32, 73, 534, 30], bi("Voice control", "Голосовое управление компьютером"), 2, p.ink);
             for (y, title, desc) in [
-                (109, "Распознавание речи", "GigaAM v4 (Сбер) · команды и диктовка"),
-                (167, "Голосовые ответы", "GigaEdge TTS (Сбер) · озвучка действий"),
+                (109, bi("Speech recognition", "Распознавание речи"), bi("GigaAM v4 · Russian commands and dictation", "GigaAM v4 (Сбер) · команды и диктовка")),
+                (167, bi("Spoken replies", "Голосовые ответы"), bi("GigaEdge TTS · Russian voice", "GigaEdge TTS (Сбер) · озвучка действий")),
             ] {
                 line([32, y, 326, 25], title, 1, p.ink);
                 line([32, y + 24, 326, 23], desc, 0, p.muted);
             }
             rounded(dc, rect([32, 226, 534, 1]), 0, p.edge);
             for (x, width, caption) in [
-                (32, 182, "Открывать окна и меню"),
-                (224, 171, "Говорить вместо печати"),
-                (405, 161, "Разобраться с экраном"),
+                (32, 182, bi("Open windows and menus", "Открывать окна и меню")),
+                (224, 171, bi("Speak instead of typing", "Говорить вместо печати")),
+                (405, 161, bi("Understand the screen", "Разобраться с экраном")),
             ] {
                 label(
                     dc,
@@ -676,27 +710,27 @@ fn paint(hwnd: HWND) {
                 );
             }
             let help = if MODE.get() == Mode::Download {
-                "Ход загрузки показан внизу. Отмена — Esc."
+                bi("Download progress appears below. Press Esc to cancel.", "Ход загрузки показан внизу. Отмена — Esc.")
             } else if MODE.get() != Mode::Idle {
                 if BACKUP.get() {
-                    "Остановить — Ctrl + Shift + F10 или «Компьютер, остановись»."
+                    bi("Press Ctrl + Shift + F10 to stop.", "Остановить — Ctrl + Shift + F10 или «Компьютер, остановись».")
                 } else {
-                    "Остановить — Ctrl + Shift + Пробел или «Компьютер, остановись»."
+                    bi("Press Ctrl + Shift + Space to stop.", "Остановить — Ctrl + Shift + Пробел или «Компьютер, остановись».")
                 }
             } else if !setup::speech_ready() {
-                "Сначала скачайте GigaAM для голосовых команд и диктовки."
+                bi("Download GigaAM for Russian commands or use Live WS.", "Сначала скачайте GigaAM для голосовых команд и диктовки.")
             } else {
-                "Для диктовки нажмите кнопку, щёлкните в поле ввода и говорите."
+                bi("Select Dictate text, click an input field and speak in Russian.", "Для диктовки нажмите кнопку, щёлкните в поле ввода и говорите.")
             };
             line([32, 311, 534, 26], help, 0, p.ink);
-            line([32, 341, 534, 28], "Текстовая команда (что нужно сделать)", 2, p.ink);
+            line([32, 341, 534, 28], bi("Text command", "Текстовая команда (что нужно сделать)"), 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
             let detail = if SHARED_ACTIVE.get() {
-                "Начинайте команды со слова «Компьютер». Отдельную запись Type WinDive может отменить."
+                bi("Start with the Russian word for computer. WinDive may cancel a separate Type recording.", "Начинайте команды со слова «Компьютер». Отдельную запись Type WinDive может отменить.")
             } else if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
-                "ИИ получает экран и названия элементов. Живой разговор также передаёт голос."
+                bi("AI receives your screen and UI labels. Live WS also sends microphone audio.", "ИИ получает экран и названия элементов. Живой разговор также передаёт голос.")
             } else {
-                "Настройте разговор в «Три контура». Во время разговора сервис получает микрофон и экран."
+                bi("Set up Live WS in Connections. It sends microphone audio and screen images.", "Настройте разговор в «Три контура». Во время разговора сервис получает микрофон и экран.")
             };
             label(dc, rect([47, 468, 505, 39]), detail, 0, p.muted, DT_WORDBREAK);
         }
@@ -713,7 +747,7 @@ fn paint(hwnd: HWND) {
             label(
                 dc,
                 rect([54, 534, 512, 49]),
-                msg,
+                &displayed(msg),
                 1,
                 if *error { p.warn } else { p.ink },
                 DT_WORDBREAK,
@@ -742,6 +776,12 @@ fn set(hwnd: HWND, value: &str) {
 }
 
 fn status(hwnd: HWND, message: &str, error: bool) {
+    let message = if error && i18n::hints() != Lang::Ru {
+        if message.contains("429") { i18n::hint(Key::Quota) }
+        else if message.contains("401") || message.contains("403") || message.contains("ключ API") || message.contains("доступ запрещён") || message.contains("формат ключа") { i18n::hint(Key::BadKey) }
+        else if message.starts_with("Микрофон недоступен") { i18n::hint(Key::NoMic) }
+        else { message }
+    } else { message };
     let changed = MODE.get() == Mode::Live && STATUS.with_borrow(|s| tray::phase(&s.0) != tray::phase(message));
     STATUS.with_borrow_mut(|s| *s = (message.to_owned(), error));
     if changed {
@@ -765,12 +805,12 @@ fn render_page(hwnd: HWND, prefs: bool) {
     set(
         child(hwnd, SETUP_BTN),
         if SETUP.get() {
-            "Назад"
+            i18n::tr(i18n::ui(), Key::Back)
         } else {
-            "Установка и значок"
+            i18n::tr(i18n::ui(), Key::Setup)
         },
     );
-    set(child(hwnd, TAB), if prefs { "Назад" } else { "Настройки" });
+    set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
     unsafe {
         for &(id, _, _) in CONTROLS {
             let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
@@ -824,7 +864,7 @@ fn mode(hwnd: HWND, next: Mode) {
     set(
         child(hwnd, LIVE),
         if matches!(next, Mode::Idle | Mode::Download) && (CLOUD.get() || PROVIDER.get() != Provider::Api) {
-            "Команды офлайн"
+            bi("Offline commands", "Команды офлайн")
         } else if next == Mode::Download {
             Mode::Idle.caption()
         } else {
@@ -835,9 +875,9 @@ fn mode(hwnd: HWND, next: Mode) {
     set(
         hwnd,
         match next {
-            Mode::Live | Mode::Task if BACKUP.get() => "WinDive  ·  Остановить  ·  Ctrl + Shift + F10",
-            Mode::Live => "WinDive  ·  Слушаю  ·  Ctrl + Shift + Space",
-            Mode::Task => "WinDive  ·  Выполняю  ·  Ctrl + Shift + Space",
+            Mode::Live | Mode::Task if BACKUP.get() => bi("WinDive  ·  Stop  ·  Ctrl + Shift + F10", "WinDive  ·  Остановить  ·  Ctrl + Shift + F10"),
+            Mode::Live => bi("WinDive  ·  Listening  ·  Ctrl + Shift + Space", "WinDive  ·  Слушаю  ·  Ctrl + Shift + Space"),
+            Mode::Task => bi("WinDive  ·  Running  ·  Ctrl + Shift + Space", "WinDive  ·  Выполняю  ·  Ctrl + Shift + Space"),
             _ => "WinDive",
         },
     );
@@ -848,6 +888,8 @@ fn settings(hwnd: HWND) -> Settings {
         provider: PROVIDER.get(),
         opencode_model: field(OC_MODEL),
         light: LIGHT_MODE.get(),
+        lang: i18n::preferred(),
+        ui_lang: i18n::interface(),
         endpoint: field(ENDPOINT),
         key: field(KEY),
         model: field(MODEL),
@@ -876,7 +918,7 @@ fn refresh_provider(hwnd: HWND) {
         .into_iter()
         .find(|(_, url)| *url == endpoint)
         .map(|x| x.0)
-        .unwrap_or_else(|| "Свой сервер".into());
+        .unwrap_or_else(|| bi("Custom server", "Свой сервер").into());
     set(child(hwnd, CHOOSE), &format!("{}    ▾", name));
 }
 const RESTART_ITEM: usize = 8;
@@ -890,11 +932,11 @@ fn append_restart(menu: HMENU) {
         return;
     }
     if let Some(version) = super::update::pending_version() {
-        let title = wide(&format!("Готово обновление · {version}"));
+        let title = wide(&if i18n::ui() == Lang::Ru { format!("Готово обновление · {version}") } else { format!("Update ready · {version}") });
         unsafe {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(title.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, RESTART_ITEM, w!("Обновить и перезапустить"));
+            let _ = AppendMenuW(menu, MF_STRING, RESTART_ITEM, if i18n::ui() == Lang::Ru { w!("Обновить и перезапустить") } else { w!("Update and restart") });
         }
     }
 }
@@ -904,17 +946,62 @@ fn restart_update(hwnd: HWND) {
         RESTART_UPDATED.set(true);
         if unsafe { DestroyWindow(hwnd) }.is_err() {
             RESTART_UPDATED.set(false);
-            status(hwnd, "Не удалось закрыть WinDive для обновления.", true);
+            status(hwnd, bi("Could not close WinDive to update.", "Не удалось закрыть WinDive для обновления."), true);
         }
     }
 }
+// Language preferences are independent of unsaved API fields.
+fn languages(hwnd: HWND) {
+    let (mut ui, mut lang) = (i18n::interface(), i18n::preferred());
+    let id = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (base, heading, current, choices) in [
+            (1, bi("Interface", "Интерфейс"), ui, &i18n::ALL[..2]),
+            (10, bi("Tips and replies", "Подсказки и ответы"), lang, &i18n::ALL[..]),
+        ] {
+            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(wide(heading).as_ptr()));
+            let options = std::iter::once(None).chain(choices.iter().copied().map(Some));
+            for (n, choice) in options.enumerate() {
+                let flags = if current == choice { MF_CHECKED } else { MF_STRING };
+                let title = choice.map_or(bi("Auto", "Авто"), Lang::name);
+                let _ = AppendMenuW(menu, flags, base + n, PCWSTR(wide(title).as_ptr()));
+            }
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(child(hwnd, LANGUAGE), &mut r);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        choice
+    };
+    match id {
+        1 => ui = None,
+        2 | 3 => ui = Some(i18n::ALL[(id - 2) as usize]),
+        10 => lang = None,
+        11..=20 => lang = Some(i18n::ALL[(id - 11) as usize]),
+        _ => return,
+    }
+    if let Err(e) = crate::settings::save_languages(ui, lang) {
+        return status(hwnd, &e, true);
+    }
+    i18n::select(ui, lang);
+    for &(id, caption, _) in CONTROLS {
+        if !is_edit(id) && !(FIRST..=LAST).contains(&id) {
+            set(child(hwnd, id), caption_for(id, caption));
+        }
+    }
+    refresh_provider(hwnd);
+    mode(hwnd, Mode::Idle);
+    render_page(hwnd, true);
+    status(hwnd, i18n::hint(Key::Ready), false);
+}
+
 fn updates(hwnd: HWND) {
     let enabled = super::update::auto_enabled();
     let option = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Проверить сейчас"));
+        let _ = AppendMenuW(menu, MF_STRING, 1, if i18n::ui() == Lang::Ru { w!("Проверить сейчас") } else { w!("Check for updates") });
         let flags = if enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flags, 2, w!("Автоматически обновлять при выходе"));
+        let _ = AppendMenuW(menu, flags, 2, if i18n::ui() == Lang::Ru { w!("Автоматически обновлять при выходе") } else { w!("Update automatically on exit") });
         append_restart(menu);
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, UPDATE), &mut r);
@@ -926,8 +1013,8 @@ fn updates(hwnd: HWND) {
         id if id == RESTART_ITEM as i32 => restart_update(hwnd),
         1 => start(hwnd, Mode::Update, "::update".into()),
         2 => match super::update::toggle_auto() {
-            Ok(true) => status(hwnd, "Автообновления включены.", false),
-            Ok(false) => status(hwnd, "Автообновления выключены.", false),
+            Ok(true) => status(hwnd, bi("Automatic updates enabled.", "Автообновления включены."), false),
+            Ok(false) => status(hwnd, bi("Automatic updates disabled.", "Автообновления выключены."), false),
             Err(e) => status(hwnd, &e, true),
         },
         _ => {}
@@ -935,7 +1022,7 @@ fn updates(hwnd: HWND) {
 }
 fn choose(hwnd: HWND) {
     let mut choices = super::settings::providers();
-    choices.push(("Другой провайдер · ввести адрес…".into(), String::new()));
+    choices.push((bi("Other provider · enter URL…", "Другой провайдер · ввести адрес…").into(), String::new()));
     // The menu only contains provider labels, never credential values.
     let index = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -971,9 +1058,9 @@ fn choose(hwnd: HWND) {
     status(
         hwnd,
         if !next.key.is_empty() {
-            "Ключ загружен. Проверьте модель и сохраните выбор."
+            bi("Key loaded. Test the model and save your choice.", "Ключ загружен. Проверьте модель и сохраните выбор.")
         } else {
-            "Вставьте ключ провайдера и нажмите «Найти и выбрать». Для своего сервера укажите адрес."
+            bi("Paste your API key and select Browse models. For a custom server, enter its URL.", "Вставьте ключ провайдера и нажмите «Найти и выбрать». Для своего сервера укажите адрес.")
         },
         false,
     );
@@ -1003,7 +1090,7 @@ fn quit(hwnd: HWND) {
     if JOB.with_borrow(|job| job.as_ref().is_some_and(|j| j.downloading)) {
         EXIT_AFTER_CLEANUP.set(true);
         stop(hwnd);
-        status(hwnd, "Удаляю временные файлы перед выходом…", false);
+        status(hwnd, bi("Removing temporary files before quitting…", "Удаляю временные файлы перед выходом…"), false);
     } else {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -1022,7 +1109,7 @@ fn stop(hwnd: HWND) {
         }
     });
     mode(hwnd, Mode::Stopping);
-    status(hwnd, "Останавливаю сеанс…", false);
+    status(hwnd, bi("Stopping session…", "Останавливаю сеанс…"), false);
 }
 fn finish(hwnd: HWND, result: Result<(), String>) {
     let Some(job) = JOB.take() else { return };
@@ -1054,11 +1141,11 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         status(
             hwnd,
             if VOICE_DOWNLOAD.get() {
-                "GigaEdge TTS готова. Для озвучки скажите «Компьютер, включи озвучку»."
+                bi("GigaEdge TTS is ready for Russian speech.", "GigaEdge TTS готова. Для озвучки скажите «Компьютер, включи озвучку».")
             } else if setup::editing() {
-                "GigaAM готова. Сохраните настройки подключения."
+                bi("GigaAM is ready. Save your connection settings.", "GigaAM готова. Сохраните настройки подключения.")
             } else {
-                "Модель распознавания готова. Нажмите «Управлять голосом»."
+                bi("Speech recognition is ready. Select Voice control.", "Модель распознавания готова. Нажмите «Управлять голосом».")
             },
             false,
         );
@@ -1067,7 +1154,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         let report = STATUS
             .with_borrow(|s| (s.0.starts_with("WAV · 5/5 · ") || s.0.starts_with(super::STOPPED)).then(|| s.0.clone()));
         if let Some(report) = report {
-            set(hwnd, &format!("WinDive · {report}"));
+            set(hwnd, &format!("WinDive · {}", displayed(&report)));
         }
     }
     if previous == Mode::Stopping
@@ -1078,12 +1165,12 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
             hwnd,
             if job.downloading {
                 if VOICE_DOWNLOAD.get() {
-                    "Загрузка GigaEdge TTS отменена."
+                    bi("GigaEdge TTS download canceled.", "Загрузка GigaEdge TTS отменена.")
                 } else {
-                    "Установка GigaAM отменена."
+                    bi("GigaAM installation canceled.", "Установка GigaAM отменена.")
                 }
             } else {
-                "Сеанс остановлен."
+                bi("Session stopped.", "Сеанс остановлен.")
             },
             false,
         );
@@ -1094,8 +1181,8 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
-    } else if STATUS.with_borrow(|s| s.0 == "Запускаю…") {
-        status(hwnd, "Готово.", false);
+    } else if STATUS.with_borrow(|s| s.0 == bi("Starting…", "Запускаю…")) {
+        status(hwnd, i18n::tr(i18n::ui(), Key::Done), false);
     }
 }
 
@@ -1154,7 +1241,7 @@ fn receive(hwnd: HWND) {
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        done = Some(Err("Сеанс прерван.".into()));
+                        done = Some(Err(bi("Session interrupted.", "Сеанс прерван.").into()));
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -1164,7 +1251,7 @@ fn receive(hwnd: HWND) {
     });
     if let Some(value) = message {
         if value.starts_with("Ответ · ") && value.chars().count() > 156 {
-            show_answer(&value);
+            show_answer(&displayed(&value));
         }
         if value == super::LOADING {
             status(hwnd, loading_hint(), false);
@@ -1185,9 +1272,9 @@ fn receive(hwnd: HWND) {
 
 fn loading_hint() -> &'static str {
     if tray::available() {
-        "Загружаю речь. Окно скроется, когда можно будет говорить."
+        bi("Loading speech. The window will hide when you can speak.", "Загружаю речь. Окно скроется, когда можно будет говорить.")
     } else {
-        "Загружаю речь. Окно свернётся, когда можно будет говорить."
+        bi("Loading speech. The window will minimize when you can speak.", "Загружаю речь. Окно свернётся, когда можно будет говорить.")
     }
 }
 
@@ -1222,14 +1309,14 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             || cfg.key.is_empty() && !cfg.endpoint.starts_with("http://"))
     {
         page(hwnd, true);
-        status(hwnd, "Укажите адрес API, ключ и модель.", true);
+        status(hwnd, bi("Enter the API URL, key and model.", "Укажите адрес API, ключ и модель."), true);
         return;
     }
     if next == Mode::Live && task != "::conversation" && !is_pack(std::path::Path::new(&cfg.speech)) {
         setup::open(hwnd);
         status(
             hwnd,
-            "Для работы голосом скачайте GigaAM v4 или выберите папку готовой модели.",
+            bi("Download GigaAM v4 for Russian speech or choose its folder.", "Для работы голосом скачайте GigaAM v4 или выберите папку готовой модели."),
             true,
         );
         return;
@@ -1242,13 +1329,13 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 status(
                     hwnd,
-                    "Сочетание занято. Проверьте новую клавишу остановки и повторите запуск.",
+                    bi("Shortcut in use. Check the new stop shortcut and try again.", "Сочетание занято. Проверьте новую клавишу остановки и повторите запуск."),
                     true,
                 );
             } else {
                 status(
                     hwnd,
-                    "Ctrl + Shift + Space и Ctrl + Shift + F10 заняты. Освободите одно сочетание.",
+                    bi("Ctrl + Shift + Space and Ctrl + Shift + F10 are in use. Free one shortcut.", "Ctrl + Shift + Space и Ctrl + Shift + F10 заняты. Освободите одно сочетание."),
                     true,
                 );
             }
@@ -1258,7 +1345,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             if desktop {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
             }
-            status(hwnd, "Не удалось запустить таймер сеанса.", true);
+            status(hwnd, bi("Could not start the session timer.", "Не удалось запустить таймер сеанса."), true);
             return;
         }
     }
@@ -1278,9 +1365,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     status(
         hwnd,
         if next == Mode::Catalog {
-            "Запрашиваю список моделей у провайдера…"
+            bi("Requesting models from the provider…", "Запрашиваю список моделей у провайдера…")
         } else {
-            "Запускаю…"
+            bi("Starting…", "Запускаю…")
         },
         false,
     );
@@ -1324,7 +1411,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         })
         .is_err()
     {
-        finish(hwnd, Err("Не удалось запустить сеанс.".into()));
+        finish(hwnd, Err(bi("Could not start the session.", "Не удалось запустить сеанс.").into()));
     }
 }
 
@@ -1357,7 +1444,7 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
     if !is_pack(path) {
         status(
             hwnd,
-            "Выберите папку GigaAM v4 с файлами модели и библиотекой ONNX Runtime.",
+            bi("Choose a GigaAM v4 folder with the model and ONNX Runtime.", "Выберите папку GigaAM v4 с файлами модели и библиотекой ONNX Runtime."),
             true,
         );
         return;
@@ -1370,7 +1457,7 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
         set(child(hwnd, SPEECH), &path.to_string_lossy());
         super::voice::warm(path);
         setup::labels(hwnd);
-        status(hwnd, "Папка речи выбрана. Теперь можно перейти к командам.", false);
+        status(hwnd, bi("Speech folder selected. You can now use voice control.", "Папка речи выбрана. Теперь можно перейти к командам."), false);
         return;
     }
     set(child(hwnd, SPEECH), &path.to_string_lossy());
@@ -1379,7 +1466,7 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
     } else {
         "Vosk"
     };
-    status(hwnd, &format!("Выбран {name}. Нажмите «Сохранить»."), false);
+    status(hwnd, &if i18n::ui() == Lang::Ru { format!("Выбран {name}. Нажмите «Сохранить».") } else { format!("{name} selected. Click Save.") }, false);
 }
 
 fn pick(hwnd: HWND) {
@@ -1391,7 +1478,7 @@ fn pick(hwnd: HWND) {
             owner: hwnd,
             root: std::ptr::null_mut(),
             display: display.as_mut_ptr(),
-            title: w!("Выберите папку GigaAM v4 с manifest.json и каталогами network и runtime").as_ptr(),
+            title: if i18n::ui() == Lang::Ru { w!("Выберите папку GigaAM v4 с manifest.json и каталогами network и runtime") } else { w!("Select the GigaAM v4 folder with manifest.json, network and runtime") }.as_ptr(),
             flags: 0x51,
             callback: std::ptr::null(),
             data: 0,
@@ -1408,7 +1495,7 @@ fn pick(hwnd: HWND) {
             let value = String::from_utf16_lossy(&path[..path.iter().position(|&c| c == 0).unwrap_or(path.len())]);
             select_pack(hwnd, std::path::Path::new(&value));
         } else {
-            status(hwnd, "Не удаётся открыть папку.", true);
+            status(hwnd, bi("Could not open folder.", "Не удаётся открыть папку."), true);
         }
     }
 }
@@ -1432,6 +1519,7 @@ fn command(hwnd: HWND, id: i32) {
             }
         }
         OPEN_HOME => setup::home(hwnd),
+        LANGUAGE => languages(hwnd),
         INSTALL => setup::install(hwnd),
         VOICE => start(hwnd, Mode::Download, "::voice".into()),
         MODELS | OC_MODELS => start(hwnd, Mode::Catalog, String::new()),
@@ -1455,11 +1543,11 @@ fn command(hwnd: HWND, id: i32) {
             status(
                 hwnd,
                 if id == OPEN_CODE {
-                    "Выберите модель. Для проверки WinDive отправит только тестовую картинку с цифрами."
+                    bi("Choose a model. The test sends only a sample image with digits.", "Выберите модель. Для проверки WinDive отправит только тестовую картинку с цифрами.")
                 } else if id == PLAN {
-                    "Если вы уже вошли, нажмите «Проверить модель». Затем сохраните настройки."
+                    bi("If signed in, select Test model, then save your settings.", "Если вы уже вошли, нажмите «Проверить модель». Затем сохраните настройки.")
                 } else {
-                    "Выберите провайдера. Проверка отправляет только картинку с цифрами."
+                    bi("Choose a provider. The test sends only an image with digits.", "Выберите провайдера. Проверка отправляет только картинку с цифрами.")
                 },
                 false,
             )
@@ -1476,7 +1564,7 @@ fn command(hwnd: HWND, id: i32) {
                 .is_err()
             {
                 page(hwnd, true);
-                status(hwnd, "Укажите адрес и ключ в «Три контура» → «Живой разговор».", true);
+                status(hwnd, bi("Enter the URL and key in Connections → Live WS.", "Укажите адрес и ключ в «Три контура» → «Живой разговор»."), true);
             } else {
                 start(hwnd, Mode::Live, "::conversation".into());
             }
@@ -1488,7 +1576,7 @@ fn command(hwnd: HWND, id: i32) {
             page(hwnd, true);
             status(
                 hwnd,
-                "Выберите один способ подключения ИИ. Обычные команды и диктовка работают без него.",
+                bi("Choose an AI connection. Local Russian commands and dictation work without it.", "Выберите один способ подключения ИИ. Обычные команды и диктовка работают без него."),
                 false,
             );
         }
@@ -1497,7 +1585,7 @@ fn command(hwnd: HWND, id: i32) {
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
             if task.is_empty() || task.starts_with("::") {
-                status(hwnd, "Введите текст команды.", true);
+                status(hwnd, bi("Type a command.", "Введите текст команды."), true);
             } else {
                 start(hwnd, Mode::Task, task);
             }
@@ -1511,9 +1599,9 @@ fn command(hwnd: HWND, id: i32) {
             status(
                 hwnd,
                 if prefs {
-                    "Выберите один способ подключения ИИ. Ключи разных сервисов хранятся отдельно."
+                    bi("Choose one AI connection. Provider keys are stored separately.", "Выберите один способ подключения ИИ. Ключи разных сервисов хранятся отдельно.")
                 } else {
-                    "Готов к работе."
+                    bi("Ready.", "Готов к работе.")
                 },
                 false,
             );
@@ -1525,7 +1613,7 @@ fn command(hwnd: HWND, id: i32) {
                     super::voice::warm(std::path::Path::new(&cfg.speech));
                     fill(hwnd, &load());
                     page(hwnd, false);
-                    status(hwnd, "Настройки сохранены.", false);
+                    status(hwnd, bi("Settings saved.", "Настройки сохранены."), false);
                 }
                 Err(err) => status(hwnd, &scrub(&err, &cfg.key), true),
             }
@@ -1567,7 +1655,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 } else if id == ENDPOINT && code == EN_CHANGE {
                     clear_key(hwnd);
                     set(child(hwnd, MODEL), "");
-                    set(child(hwnd, CHOOSE), "Свой сервер    ▾");
+                    set(child(hwnd, CHOOSE), bi("Custom server    ▾", "Свой сервер    ▾"));
                 } else if code == BN_CLICKED {
                     command(hwnd, id);
                 }
@@ -1673,6 +1761,42 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
     }
 }
 
+fn caption_for(id: i32, original: &'static str) -> &'static str {
+    match id {
+        LANGUAGE => bi("Language    ▾", "Язык    ▾"),
+        SETUP_BTN => i18n::tr(i18n::ui(), Key::Setup),
+        TAB => i18n::tr(i18n::ui(), Key::Settings),
+        HOME_DOWNLOAD => bi("Download · 486 MB", "Скачать · 486 МБ"),
+        VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
+        LIVE => i18n::tr(i18n::ui(), Key::Start),
+        DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
+        CLOUD_LIVE => i18n::tr(i18n::ui(), Key::AI),
+        RUN => i18n::tr(i18n::ui(), Key::Run),
+        TYPE_LIVE => bi("Commands during Type dictation", "Команды при диктовке в Type"),
+        API => i18n::tr(i18n::ui(), Key::Key),
+        CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
+        ROUTES => i18n::tr(i18n::ui(), Key::Routes),
+        CONVERSE => i18n::tr(i18n::ui(), Key::Live),
+        MODELS => i18n::tr(i18n::ui(), Key::Find),
+        OC_MODELS => i18n::tr(i18n::ui(), Key::Find),
+        PREVIOUS => i18n::tr(i18n::ui(), Key::Back),
+        NEXT => i18n::tr(i18n::ui(), Key::Next),
+        LOGIN => i18n::tr(i18n::ui(), Key::Login),
+        SPEECH_FOLDER => bi("Speech and dictation folder", "Речь и диктовка · папка"),
+        VOICE_FOLDER => bi("Spoken replies folder", "Голосовые ответы · папка"),
+        PROBE => i18n::tr(i18n::ui(), Key::Test),
+        UPDATE => i18n::tr(i18n::ui(), Key::Update),
+        SAVE => i18n::tr(i18n::ui(), Key::Save),
+        INSTALL => bi("Install for me", "Установить для меня"),
+        OPEN_HOME => bi("Continue without installing", "Продолжить без установки"),
+        DOWNLOAD => bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"),
+        SPEECH_DIR => bi("Choose speech folder…", "Выбрать папку речи…"),
+        TRAY_SETTINGS => bi("Open taskbar settings", "Открыть настройки панели задач"),
+        QUIT => i18n::tr(i18n::ui(), Key::Exit),
+        _ => original,
+    }
+}
+
 fn create_controls(parent: HWND) -> windows::core::Result<()> {
     for &(id, caption, area) in CONTROLS {
         let [x, y, w, h] = control_bounds(id, area);
@@ -1687,7 +1811,7 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 if edit { w!("EDIT") } else { w!("BUTTON") },
-                PCWSTR(wide(caption).as_ptr()),
+                PCWSTR(wide(caption_for(id, caption)).as_ptr()),
                 WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style as u32),
                 px(x),
                 px(y),
@@ -1772,6 +1896,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
             None,
         )?;
         let cfg = load();
+        i18n::select(cfg.ui_lang, cfg.lang);
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
         tips::attach(hwnd);
@@ -1897,7 +2022,7 @@ pub fn run() -> Result<(), String> {
         if let Some(path) = restart {
             std::process::Command::new(path)
                 .spawn()
-                .map_err(|_| "Запустите WinDive снова.".to_string())?;
+                .map_err(|_| bi("Restart WinDive.", "Запустите WinDive снова.").to_string())?;
         }
         Ok(())
     }

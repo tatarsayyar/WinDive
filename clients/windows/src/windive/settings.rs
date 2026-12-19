@@ -1,4 +1,5 @@
 pub mod routes;
+use super::i18n::Lang;
 use data_encoding::HEXLOWER;
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +30,8 @@ pub struct Settings {
     pub provider: Provider,
     pub opencode_model: String,
     pub light: bool,
+    pub lang: Option<Lang>,
+    pub ui_lang: Option<Lang>,
 }
 const ROUTER_API: &str = "https://routerapi.ru/api/v1";
 pub const ROUTER: &str = "https://routerai.ru/api/v1";
@@ -126,12 +129,14 @@ fn decode(data: &[u8]) -> Result<Settings, String> {
             Provider::Api
         },
         opencode_model: field("opencode_model"),
+        lang: Lang::parse(&field("lang")),
+        ui_lang: Lang::parse(&field("ui_lang")).filter(|l|matches!(l,Lang::En|Lang::Ru)),
         light: obj["light"].as_bool().unwrap_or(true),
     })
 }
 fn encode(s: &Settings) -> Result<Vec<u8>, String> {
     dpapi(
-        json!({"endpoint":s.endpoint,"key":s.key,"model":s.model,"speech":s.speech,"codex":s.provider == Provider::Codex, "opencode":s.provider == Provider::OpenCode,"opencode_model":s.opencode_model,"light":s.light})
+        json!({"endpoint":s.endpoint,"key":s.key,"model":s.model,"speech":s.speech,"codex":s.provider == Provider::Codex, "opencode":s.provider == Provider::OpenCode,"opencode_model":s.opencode_model,"light":s.light,"lang":s.lang.map_or("auto",Lang::code),"ui_lang":s.ui_lang.map_or("auto",Lang::code)})
             .to_string()
             .as_bytes(),
         true,
@@ -166,6 +171,8 @@ fn empty(endpoint: &str) -> Settings {
         provider: Provider::Api,
         opencode_model: String::new(),
         light: true,
+        lang: None,
+        ui_lang: None,
     }
 }
 fn read(path: &Path) -> Option<Settings> {
@@ -253,6 +260,8 @@ fn load_at(root: &Path) -> Settings {
     s.provider = state.provider;
     s.opencode_model = state.opencode_model;
     s.light = state.light;
+    s.lang = state.lang;
+    s.ui_lang = state.ui_lang;
     s
 }
 pub fn load() -> Settings {
@@ -265,6 +274,8 @@ pub fn for_endpoint(endpoint: &str) -> Settings {
         s.speech = a.speech;
         s.opencode_model = a.opencode_model;
         s.light = a.light;
+        s.lang = a.lang;
+        s.ui_lang = a.ui_lang;
     }
     s
 }
@@ -303,7 +314,7 @@ fn list_at(root: Option<&Path>) -> Vec<(String, String)> {
                 .map_or(url.as_str(), |p| p.0)
                 .to_owned();
             if root.is_some_and(|r| !read_api(r, &url).key.is_empty()) {
-                label.push_str(" · ключ сохранён")
+                label.push_str(super::i18n::bi(" · saved key", " · ключ сохранён"))
             }
             (label, url)
         })
@@ -391,6 +402,8 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
         provider: s.provider,
         opencode_model: s.opencode_model.clone(),
         light: s.light,
+        lang: s.lang,
+        ui_lang: s.ui_lang,
     };
     write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)
 }
@@ -411,6 +424,38 @@ fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
     state.model.clear();
     state.speech = pack.to_str().ok_or("Недопустимое имя папки речи.")?.into();
     write_profile(&dest, &state)
+}
+
+// Only update the selector. Never validate or write draft connection fields.
+pub fn save_languages(ui: Option<Lang>, lang: Option<Lang>) -> Result<(), String> {
+    let root = local()?;
+    let path = root.join(r"WinDive\active-v2.dpapi");
+    let mut state = match active(&root) {
+        Some(s) => s,
+        None if path.exists() || root.join(r"WinDive\profile-v1.dpapi").exists() => {
+            return Err(super::i18n::bi("Could not read settings.", "Не удалось прочитать настройки.").into());
+        }
+        None => load_at(&root),
+    };
+    state.key.clear();
+    state.model.clear();
+    state.lang = lang;
+    state.ui_lang = ui;
+    write_profile(&path, &state)
+}
+
+#[test]
+fn legacy_active_v2_language_defaults() {
+    let old = dpapi(br#"{"endpoint":"https://example.invalid","light":false,"speech":"fixture","codex":true}"#, true).unwrap();
+    let mut s = decode(&old).unwrap();
+    assert_eq!((s.lang, s.ui_lang), (None, None));
+    for lang in super::i18n::ALL {
+        s.lang = Some(lang);
+        s.ui_lang = Some(Lang::Ru);
+        let copy = decode(&encode(&s).unwrap()).unwrap();
+        assert_eq!((copy.lang, copy.ui_lang), (Some(lang), Some(Lang::Ru)));
+        assert!(copy.provider == Provider::Codex && !copy.light && copy.speech == "fixture");
+    }
 }
 
 pub fn save_theme(light: bool) {

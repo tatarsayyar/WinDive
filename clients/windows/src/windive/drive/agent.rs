@@ -277,13 +277,14 @@ impl Targets {
             );
             return;
         }
+        use crate::i18n::{hint, Key};
         let label = match action {
-            "type" => "Ввожу текст…",
-            "open" | "open_url" | "open_path" => "Открываю…",
-            "switch" => "Переключаю окно…",
-            "scroll" => "Прокручиваю…",
-            "move" | "drag" => "Перемещаю…",
-            _ => "Нажимаю…",
+            "type" => hint(Key::Typing),
+            "open" | "open_url" | "open_path" => hint(Key::Opening),
+            "switch" => hint(Key::Switching),
+            "scroll" => hint(Key::Scroll),
+            "move" | "drag" => hint(Key::Moving),
+            _ => &format!("{}…", hint(Key::Click)),
         };
         crate::overlay::show(self.window, label, self.point(a, false).ok().map(crate::overlay::point));
     }
@@ -645,7 +646,7 @@ impl Drive {
             let hint = a.get("highlight").unwrap_or(a);
             crate::overlay::answer(
                 g.window,
-                a["value"].as_str().filter(|s| !s.is_empty()).unwrap_or("Здесь"),
+                a["value"].as_str().filter(|s| !s.is_empty()).unwrap_or(crate::i18n::hint(crate::i18n::Key::Here)),
                 Some(targets.annotation(hint)?),
             );
             return Ok(());
@@ -847,8 +848,8 @@ impl Drive {
                     started.elapsed().as_millis()
                 );
             }
-            crate::overlay::show(window, "Анализирую…", None);
-            emit(format!("Анализирую экран {}…", scene.display));
+            crate::overlay::show(window, crate::i18n::hint(crate::i18n::Key::Analyzing), None);
+            emit(format!("{} {}", crate::i18n::hint(crate::i18n::Key::Analyzing), scene.display));
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
             let (tx, rx) = mpsc::sync_channel(1);
@@ -998,9 +999,9 @@ impl Drive {
                         let answer = if !v.is_empty() {
                             v
                         } else if mark.is_some() {
-                            "Здесь"
+                            crate::i18n::hint(crate::i18n::Key::Here)
                         } else {
-                            "Готово."
+                            crate::i18n::hint(crate::i18n::Key::Done)
                         };
                         if self.origin.is_none() || mark.is_some() {
                             self.caption = Some((window, answer.to_owned(), mark));

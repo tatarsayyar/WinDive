@@ -1,5 +1,6 @@
 //! Top-down DIB. GDI+ draws directly into the premultiplied pixels consumed by USER32.
 use super::Mark;
+use crate::i18n::{self, Key, Lang};
 use std::ptr::null_mut;
 use windows::{
     Win32::{
@@ -106,15 +107,24 @@ impl Graphics {
             check(gp::GdipDrawPath(self.0, pen.0, path.0))
         }
     }
-    fn label(&self, text: &str, area: gp::RectF, size: f32) -> Option<()> {
+    fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32) -> Option<()> {
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let mut family = null_mut();
-            check(gp::GdipCreateFontFamilyFromName(
-                w!("Segoe UI"),
-                null_mut(),
-                &mut family,
-            ))?;
+            let face = match lang {
+                Lang::ZhCn => w!("Microsoft YaHei"),
+                Lang::Ja => w!("Yu Gothic"),
+                Lang::Ko => w!("Malgun Gothic"),
+                Lang::Hi => w!("Nirmala UI"),
+                _ => w!("Segoe UI"),
+            };
+            if gp::GdipCreateFontFamilyFromName(face, null_mut(), &mut family) != gp::Ok {
+                check(gp::GdipCreateFontFamilyFromName(
+                    w!("Segoe UI"),
+                    null_mut(),
+                    &mut family,
+                ))?;
+            }
             let family = Family(family);
             let mut font = null_mut();
             check(gp::GdipCreateFont(family.0, size, 0, gp::UnitPixel, &mut font))?;
@@ -221,6 +231,9 @@ impl Surface {
         }
     }
     pub fn capsule(text: &str, answer: bool, s: f32, max_width: i32) -> Option<Self> {
+        Self::localized(text, answer, s, max_width, i18n::hints())
+    }
+    pub(super) fn localized(text: &str, answer: bool, s: f32, max_width: i32, lang: Lang) -> Option<Self> {
         let width = (((if answer { 504. } else { 438. }) * s).round() as i32).min(max_width);
         let height = ((if answer { 112. } else { 68. }) * s).round() as i32;
         let (x, y) = (12. * s, 12. * s);
@@ -244,9 +257,10 @@ impl Surface {
             let label = if answer {
                 text.to_owned()
             } else {
-                format!("{text}    ·    Esc × 2  Стоп")
+                format!("{text}    ·    Esc × 2  {}", i18n::tr(lang, Key::Stop))
             };
             g.label(
+                lang,
                 &label,
                 gp::RectF {
                     X: x + 12. * s,

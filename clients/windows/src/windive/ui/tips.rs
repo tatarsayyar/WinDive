@@ -7,7 +7,50 @@ fn description(id: i32) -> String {
     if (FIRST..=LAST).contains(&id) {
         return catalog::row(id).unwrap_or_default();
     }
+    let lang = i18n::hints();
+    if lang != Lang::Ru {
+        let key = match id {
+            SETUP_BTN if SETUP.get() => Key::Back,
+            SETUP_BTN => Key::Setup,
+            THEME_BTN => Key::Theme,
+            TAB if PREFS.get() => Key::Back,
+            TAB => Key::Prefs,
+            HOME_DOWNLOAD | DOWNLOAD | VOICE if MODE.get() == Mode::Download => Key::Cancel,
+            HOME_DOWNLOAD | DOWNLOAD | DICTATE => Key::Speech,
+            VOICE => Key::Voice,
+            LIVE if MODE.get() != Mode::Idle => Key::StopTip,
+            LIVE => Key::Mic,
+            CLOUD_LIVE | RUN | PLAN | OPEN_CODE => Key::AiTip,
+            CONVERSE => Key::Share,
+            TYPE_LIVE => Key::Type,
+            TASK => Key::Task,
+            API | KEY => Key::KeyTip,
+            ROUTES => Key::Routes,
+            LOGIN => Key::Login,
+            CHOOSE => Key::Choose,
+            ENDPOINT => Key::Address,
+            SEARCH => Key::Model,
+            OC_MODELS | MODELS => Key::Find,
+            MODEL | OC_MODEL => Key::Vision,
+            PREVIOUS => Key::Back,
+            NEXT => Key::Next,
+            SPEECH | SPEECH_FOLDER | VOICE_FOLDER | SPEECH_DIR => Key::Folder,
+            PROBE => Key::Test,
+            UPDATE => Key::Update,
+            SAVE => Key::Save,
+            INSTALL => Key::Install,
+            OPEN_HOME => Key::Back,
+            TRAY_SETTINGS => Key::Tray,
+            QUIT => Key::Exit,
+            LANGUAGE => Key::Language,
+            _ => return String::new(),
+        };
+        return i18n::tr(lang, key).into();
+    }
     let message = match id {
+        LANGUAGE => "Язык интерфейса, подсказок и ответов. Для речи на других языках выберите Live WS.",
+        CONVERSE => i18n::hint(Key::Share),
+        ROUTES => "Выберите модели проверки, исполнения и живого разговора.",
         SETUP_BTN if SETUP.get() => "Вернуться к командам или настройкам.",
         SETUP_BTN => "Установка в Program Files, модели речи, значок у часов и выход.",
         THEME_BTN => "Сменить светлую или тёмную тему. Выбор останется на этом компьютере.",

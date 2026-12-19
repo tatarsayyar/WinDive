@@ -81,15 +81,15 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
     for (i, title, s, modes, models) in [
         (
             1,
-            "1 · Проверка и выбор",
+            bi("1 · Review and route", "1 · Проверка и выбор"),
             &r.router,
             ROUTER,
             &["gemini-decision-2", "gemini-decision-1", "gemini-3.5-flash-lite"][..],
         ),
-        (2, "2 · Исполнение", &planner, PLAN_MODE, PRESETS),
+        (2, bi("2 · Execution", "2 · Исполнение"), &planner, PLAN_MODE, PRESETS),
         (
             3,
-            "3 · Живой разговор",
+            bi("3 · Live WS conversation", "3 · Живой разговор"),
             &r.live,
             LIVE_MODE,
             &["gemini-4-live", "gemini-3.8-live", "gpt-realtime"][..],
@@ -116,7 +116,7 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
             &s.url,
             [110, y + 32, 596, 27],
         )?;
-        control(h, 0, w!("STATIC"), 0, "Ключ", [12, y + 66, 95, 25])?;
+        control(h, 0, w!("STATIC"), 0, bi("Key", "Ключ"), [12, y + 66, 95, 25])?;
         control(
             h,
             n + 3,
@@ -126,14 +126,14 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
             [110, y + 64, 596, 27],
         )?;
     }
-    control(h, 0, w!("STATIC"), 0, "Рассуждение · Gemini", [12, 370, 211, 28])?;
+    control(h, 0, w!("STATIC"), 0, bi("Gemini reasoning", "Рассуждение · Gemini"), [12, 370, 211, 28])?;
     combo(h, LEVEL, &["minimal", "low"], &r.level, [225, 368, 130], false)?;
     control(
         h,
         NOTICE,
         w!("STATIC"),
         0,
-        "Пустой ключ 1 или 3 берётся из блока 2 только для того же сервера. Live передаёт микрофон, экран и названия элементов.",
+        bi("Blank keys in 1 or 3 use key 2 only on the same server. Live WS sends audio, screen images and UI labels.", "Пустой ключ 1 или 3 берётся из блока 2 только для того же сервера. Live передаёт микрофон, экран и названия элементов."),
         [12, 407, 694, 65],
     )?;
     control(
@@ -141,7 +141,7 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
         SAVE_ROUTES,
         w!("BUTTON"),
         BS_DEFPUSHBUTTON as u32,
-        "Сохранить",
+        i18n::tr(i18n::ui(), Key::Save),
         [525, 365, 180, 34],
     )?;
     Ok(())
@@ -168,7 +168,7 @@ fn apply(h: HWND, owner: HWND) -> Result<(), String> {
     };
     crate::settings::validate(&cfg)?;
     if r.native && !cfg.endpoint.starts_with("https://") {
-        return Err("Google REST требует HTTPS.".into());
+        return Err(bi("Google REST requires HTTPS.", "Google REST требует HTTPS.").into());
     }
     r.save(&cfg)?;
     save(&cfg)?;
@@ -189,7 +189,7 @@ extern "system" fn events(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             {
                 match apply(h, owner) {
                     Ok(()) => {
-                        status(owner, "Три контура сохранены на этом компьютере.", false);
+                        status(owner, bi("Connections saved on this PC.", "Три контура сохранены на этом компьютере."), false);
                         let _ = DestroyWindow(h);
                     }
                     Err(e) => set(child(h, NOTICE), &e),
@@ -211,7 +211,7 @@ pub(super) fn show(owner: HWND) -> Result<(), String> {
     let r = Routes::load(&cfg)?;
     unsafe {
         let class = w!("WinDiveRoutes");
-        let instance = GetModuleHandleW(None).map_err(|_| "Модуль WinDive")?.into();
+        let instance = GetModuleHandleW(None).map_err(|_| bi("WinDive module", "Модуль WinDive"))?.into();
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(events),
             hInstance: instance,
@@ -223,7 +223,7 @@ pub(super) fn show(owner: HWND) -> Result<(), String> {
         let h = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class,
-            w!("WinDive · Подключения"),
+            if i18n::ui() == Lang::Ru { w!("WinDive · Подключения") } else { w!("WinDive · Connections") },
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -234,10 +234,10 @@ pub(super) fn show(owner: HWND) -> Result<(), String> {
             Some(instance),
             None,
         )
-        .map_err(|_| "Окно подключений недоступно")?;
+        .map_err(|_| bi("Connections window unavailable", "Окно подключений недоступно"))?;
         if fill_rows(h, &cfg, &r).is_err() {
             let _ = DestroyWindow(h);
-            return Err("Поля настроек недоступны".into());
+            return Err(bi("Settings unavailable", "Поля настроек недоступны").into());
         }
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(h, SW_SHOW);

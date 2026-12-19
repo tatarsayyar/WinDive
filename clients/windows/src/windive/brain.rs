@@ -31,8 +31,12 @@ click/double_click(open file)/right_click/move: integer x,y center 0..1000 whole
 String value: type exact text; press one shortcut.
 End batch on new field/dialog key or:
 drag from_id,to_id or x,y,x2,y2; scroll ±1..30(+up),optional id or x,y; wait 0..5000ms; switch running app; open app no args (браузер default); open_url full http(s) URL (search via browser field); open_path existing absolute local path or Downloads[/suffix],no executables.
-Alone, Russian value: answer/say full factual reply incl exact names/numbers; done short result; error explain missing target/evidence,ask.
+Alone, value: answer/say full factual reply incl exact names/numbers; done short result; error explain missing target/evidence,ask.
 For guidance never act. Use highlight alone (optional value), or add "highlight":{"id":"@3"} to reply. Target id OR x,y; shape rect(x2,y2 if no id),ring,arrow."#;
+
+fn rules(lang: Option<crate::i18n::Lang>) -> String {
+    format!("{RULES} Reply in {}.", lang.map_or("the user's language", |l| l.english()))
+}
 
 #[derive(Debug, PartialEq)]
 struct Endpoint<'a> {
@@ -231,7 +235,7 @@ fn query(
         return google::generate(cfg, level, instruction, prompt, jpeg, stop);
     }
     let mut req = payload(&ep, model, instruction, prompt, jpeg);
-    if instruction == RULES && !ep.responses() && (model.contains("gemini") || model.contains("deepseek")) {
+    if instruction.starts_with(RULES) && !ep.responses() && (model.contains("gemini") || model.contains("deepseek")) {
         req["response_format"] = json!({"type":"json_object"});
     }
     if model.strip_prefix("google/").unwrap_or(model).starts_with("gemini-") {
@@ -465,6 +469,7 @@ fn main_plan(
     report: &mut impl FnMut(String),
 ) -> Result<Vec<Value>, String> {
     let cfg = &planner.cfg;
+    let instructions = rules(cfg.lang);
     let ui = if crate::lab::baseline() {
         json!(view.ui)
     } else {
@@ -476,7 +481,7 @@ fn main_plan(
             "jpeg_bytes={} uia_bytes={} prompt_bytes={}",
             view.jpeg.len(),
             ui.to_string().len(),
-            RULES.len() + prompt.len()
+            instructions.len() + prompt.len()
         ));
     }
     let started = Instant::now();
@@ -488,12 +493,12 @@ fn main_plan(
         };
         (
             name,
-            super::subscription::ask(cfg, &format!("{RULES}\n{prompt}"), Some(&view.jpeg), stop),
+            super::subscription::ask(cfg, &format!("{instructions}\n{prompt}"), Some(&view.jpeg), stop),
         )
     } else {
         (
             cfg.model.as_str(),
-            query(cfg, planner.native, &planner.level, RULES, &prompt, &view.jpeg, stop),
+            query(cfg, planner.native, &planner.level, &instructions, &prompt, &view.jpeg, stop),
         )
     };
     report(format!("{name} {} ms", started.elapsed().as_millis()));
@@ -687,7 +692,12 @@ pub(crate) fn normalize_plan(reply: &str) -> Result<Vec<Value>, String> {
 #[test]
 fn compact_contract_and_passive_highlight() {
     println!("RULES bytes={}", RULES.len());
-    assert!((1100..=1400).contains(&RULES.len()));
+    assert!(rules(None).contains("user's language"));
+    for lang in std::iter::once(None).chain(crate::i18n::ALL.map(Some)) {
+        let instruction = rules(lang);
+        assert!(instruction.starts_with(RULES) && instruction.len() <= 1450);
+        if let Some(l) = lang { assert!(instruction.contains(l.english())); }
+    }
     for name in [
         "ax",
         "click",

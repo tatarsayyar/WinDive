@@ -174,23 +174,23 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
         }
         Err(windows::core::Error::new(
             windows::core::HRESULT(0x800705B4u32 as i32),
-            "Открытая копия WinDive пока не отвечает. Повторите запуск через несколько секунд.",
+            bi("WinDive is not responding. Try again in a few seconds.", "Открытая копия WinDive пока не отвечает. Повторите запуск через несколько секунд."),
         ))
     }
 }
 
 pub(super) fn phase(message: &str) -> &'static str {
     if message.starts_with("Пауза ·") {
-        "Пауза"
-    } else if message == super::super::LOADING || message.starts_with("Загружаю речь") || message == "Запускаю…"
+        i18n::tr(i18n::ui(), Key::Pause)
+    } else if message == super::super::LOADING || message.starts_with("Загружаю речь") || message.starts_with("Loading speech") || message == bi("Starting…", "Запускаю…")
     {
-        "Загрузка"
+        bi("Loading", "Загрузка")
     } else if message.starts_with("Повторите") || message.contains("Повторите команду") {
-        "Повторите команду"
+        bi("Repeat the command", "Повторите команду")
     } else if message.ends_with("· слушаю") {
-        "Слушаю"
+        bi("Listening", "Слушаю")
     } else {
-        "Голосовое управление"
+        bi("Voice control", "Голосовое управление")
     }
 }
 
@@ -199,25 +199,25 @@ fn tip(mode: Mode, backup: bool) -> String {
         let current = if mode == Mode::Live {
             STATUS.with_borrow(|s| phase(&s.0))
         } else {
-            "Задача"
+            bi("Task", "Задача")
         };
-        let current = if SHARED_ACTIVE.get() && current == "Слушаю" {
-            "С Type · скажите «Компьютер»"
+        let current = if SHARED_ACTIVE.get() && current == i18n::tr(i18n::ui(), Key::Listening).trim_end_matches('…') {
+            bi("With Type · use the Russian wake word", "С Type · скажите «Компьютер»")
         } else {
             current
         };
         let key = if backup { "F10" } else { "Space" };
-        return format!("WinDive · {current} · Остановить Ctrl + Shift + {key}");
+        return if i18n::ui() == Lang::Ru { format!("WinDive · {current} · Остановить Ctrl + Shift + {key}") } else { format!("WinDive · {current} · Stop Ctrl + Shift + {key}") };
     }
     match mode {
-        Mode::Idle => "WinDive · Готов к работе",
+        Mode::Idle => bi("WinDive · Ready", "WinDive · Готов к работе"),
         Mode::Live | Mode::Task => "WinDive",
-        Mode::Login => "WinDive · Вход",
-        Mode::Probe => "WinDive · Проверка",
-        Mode::Update => "WinDive · Обновление",
-        Mode::Download => "WinDive · Загрузка модели",
-        Mode::Catalog => "WinDive · Список моделей",
-        Mode::Stopping => "WinDive · Останавливаю…",
+        Mode::Login => bi("WinDive · Signing in", "WinDive · Вход"),
+        Mode::Probe => bi("WinDive · Testing", "WinDive · Проверка"),
+        Mode::Update => bi("WinDive · Updating", "WinDive · Обновление"),
+        Mode::Download => bi("WinDive · Downloading model", "WinDive · Загрузка модели"),
+        Mode::Catalog => bi("WinDive · Model list", "WinDive · Список моделей"),
+        Mode::Stopping => bi("WinDive · Stopping…", "WinDive · Останавливаю…"),
     }
     .to_owned()
 }
@@ -355,35 +355,35 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             show(hwnd);
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Открыть WinDive"));
+        let _ = AppendMenuW(menu, MF_STRING, 1, if i18n::ui() == Lang::Ru { w!("Открыть WinDive") } else { w!("Open WinDive") });
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         match MODE.get() {
             Mode::Idle => {
-                let _ = AppendMenuW(menu, MF_STRING, 2, w!("Управлять голосом"));
-                let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, w!("Диктовать текст"));
-                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Команды с ИИ"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, if i18n::ui() == Lang::Ru { w!("Управлять голосом") } else { w!("Voice control") });
+                let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Диктовать текст") } else { w!("Dictate text") });
+                let _ = AppendMenuW(menu, MF_STRING, 3, if i18n::ui() == Lang::Ru { w!("Команды с ИИ") } else { w!("AI commands") });
                 if setup::has_type() {
                     let _ = AppendMenuW(
                         menu,
                         MF_STRING,
                         TYPE_ITEM as usize,
-                        w!("Команды во время диктовки в Type"),
+                        if i18n::ui() == Lang::Ru { w!("Команды во время диктовки в Type") } else { w!("Commands during Type dictation") },
                     );
                 }
                 append_restart(menu);
             }
             Mode::Live => {
-                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Остановить голосовой сеанс"));
+                let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить голосовой сеанс") } else { w!("Stop voice session") });
             }
             Mode::Stopping => {
-                let _ = AppendMenuW(menu, MF_GRAYED, 0, w!("Останавливаю…"));
+                let _ = AppendMenuW(menu, MF_GRAYED, 0, if i18n::ui() == Lang::Ru { w!("Останавливаю…") } else { w!("Stopping…") });
             }
             _ => {
-                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Остановить"));
+                let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить") } else { w!("Stop") });
             }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Выйти из WinDive"));
+        let _ = AppendMenuW(menu, MF_STRING, 5, if i18n::ui() == Lang::Ru { w!("Выйти из WinDive") } else { w!("Quit WinDive") });
         let mut pt = POINT {
             x: wp.0 as i16 as i32,
             y: (wp.0 >> 16) as i16 as i32,
@@ -417,7 +417,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 show(hwnd);
                 status(
                     hwnd,
-                    "Сохраните настройки или вернитесь к командам перед включением микрофона.",
+                    bi("Save your settings or go back to commands before turning on the microphone.", "Сохраните настройки или вернитесь к командам перед включением микрофона."),
                     true,
                 );
                 return;
@@ -478,7 +478,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             if wp.0 == 1 && !enabled() && MODE.get() == Mode::Idle {
                 status(
                     hwnd,
-                    "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска».",
+                    bi("A portable copy is running. Close it and open WinDive from Start.", "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска»."),
                     false,
                 );
             }

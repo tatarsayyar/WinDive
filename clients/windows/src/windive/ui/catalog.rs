@@ -23,9 +23,9 @@ pub fn show(hwnd: HWND, models: Vec<String>) {
     status(
         hwnd,
         if PROVIDER.get() == Provider::OpenCode {
-            "Модели из OpenCode. Выберите вариант с поддержкой изображений и нажмите «Проверить модель»."
+            bi("Select an OpenCode model that supports images and click Test model.", "Модели из OpenCode. Выберите вариант с поддержкой изображений и нажмите «Проверить модель».")
         } else {
-            "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель."
+            bi("Includes models with unknown image support. Test your choice.", "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель.")
         },
         false,
     );
@@ -63,9 +63,9 @@ pub fn label_text() -> String {
         p.as_ref().map_or_else(String::new, |page| {
             let n = page.matches.len();
             if n == 0 {
-                "Совпадений нет. Измените запрос.".into()
+                bi("No matches. Try a different search.", "Совпадений нет. Измените запрос.").into()
             } else {
-                format!("{}–{} из {n}", page.offset + 1, (page.offset + COUNT).min(n))
+                format!("{}–{} {} {n}", page.offset + 1, (page.offset + COUNT).min(n), bi("of", "из"))
             }
         })
     })
@@ -119,9 +119,9 @@ pub fn action(hwnd: HWND, id: i32) {
             };
             if let Some(model) = value {
                 set(child(hwnd, target), &model);
-                status(hwnd, "Модель выбрана. Проверьте её и нажмите «Сохранить».", false);
+                status(hwnd, bi("Model selected. Test it and click Save.", "Модель выбрана. Проверьте её и нажмите «Сохранить»."), false);
             } else {
-                status(hwnd, "Выбор модели не изменён.", false);
+                status(hwnd, bi("Model selection unchanged.", "Выбор модели не изменён."), false);
             }
             render_page(hwnd, true);
             unsafe {

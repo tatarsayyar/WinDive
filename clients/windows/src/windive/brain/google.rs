@@ -59,7 +59,7 @@ pub(super) fn generate(
         "contents":[{"role":"user","parts":[{"text":prompt},{"inlineData":{"mimeType":"image/jpeg","data":BASE64.encode(jpeg)}}]}],
         "generationConfig":{"maxOutputTokens":1024,"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
     });
-    if instruction == super::RULES {
+    if instruction.starts_with(super::RULES) {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
     }
     let result = post(

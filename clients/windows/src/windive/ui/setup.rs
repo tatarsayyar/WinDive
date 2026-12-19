@@ -54,11 +54,11 @@ fn find_giga() -> Option<PathBuf> {
 
 pub(super) fn speech_label() -> &'static str {
     match () {
-        _ if MODE.get() == Mode::Download => "Установка GigaAM v4",
-        _ if GIGA_SELECTED.get() => "Выбран GigaAM v4",
-        _ if speech_ready() => "Выбран Vosk",
-        _ if !needs_giga() => "GigaAM v4 найден",
-        _ => "Нет пакета речи",
+        _ if MODE.get() == Mode::Download => bi("Installing GigaAM v4", "Установка GigaAM v4"),
+        _ if GIGA_SELECTED.get() => bi("GigaAM v4 selected", "Выбран GigaAM v4"),
+        _ if speech_ready() => bi("Vosk selected", "Выбран Vosk"),
+        _ if !needs_giga() => bi("GigaAM v4 found", "GigaAM v4 найден"),
+        _ => bi("No speech pack", "Нет пакета речи"),
     }
 }
 
@@ -66,13 +66,13 @@ pub(super) fn buttons(hwnd: HWND) {
     let mode = MODE.get();
     let pending = mode == Mode::Download;
     let asr = if pending && !VOICE_DOWNLOAD.get() {
-        "Отменить загрузку"
+        i18n::tr(i18n::ui(), Key::Cancel)
     } else if GIGA_SELECTED.get() {
-        "Скачано · проверить"
+        bi("Downloaded · verify", "Скачано · проверить")
     } else if !needs_giga() {
-        "Выбрать GigaAM"
+        bi("Use GigaAM", "Выбрать GigaAM")
     } else {
-        "Скачать · 486 МБ"
+        bi("Download · 486 MB", "Скачать · 486 МБ")
     };
     set(child(hwnd, HOME_DOWNLOAD), asr);
     set(
@@ -80,17 +80,17 @@ pub(super) fn buttons(hwnd: HWND) {
         if pending || !GIGA_SELECTED.get() {
             asr
         } else {
-            "Проверить GigaAM v4"
+            bi("Verify GigaAM v4", "Проверить GigaAM v4")
         },
     );
     set(
         child(hwnd, VOICE),
         if pending && VOICE_DOWNLOAD.get() {
-            "Отменить загрузку"
+            i18n::tr(i18n::ui(), Key::Cancel)
         } else if super::super::giga::edge::present() {
-            "Скачано · проверить"
+            bi("Downloaded · verify", "Скачано · проверить")
         } else {
-            "Скачать · 201 МБ"
+            bi("Download · 201 MB", "Скачать · 201 МБ")
         },
     );
     for id in [LIVE, DICTATE, CLOUD_LIVE, TYPE_LIVE] {
@@ -115,20 +115,20 @@ pub(super) fn home(hwnd: HWND) {
         page(hwnd, true);
         status(
             hwnd,
-            "Чтобы применить изменения подключения, нажмите «Сохранить».",
+            bi("Click Save to apply connection changes.", "Чтобы применить изменения подключения, нажмите «Сохранить»."),
             false,
         );
         return;
     }
     page(hwnd, false);
     let state = if !speech_ready() && needs_giga() {
-        "Начните с распознавания речи. Для установки нужно 2 ГБ. Голосовые ответы можно скачать отдельно."
+        bi("Local Russian speech needs 2 GB. Spoken replies are optional. For other languages use Live WS.", "Начните с распознавания речи. Для установки нужно 2 ГБ. Голосовые ответы можно скачать отдельно.")
     } else if !speech_ready() {
-        "Выберите скачанную модель GigaAM. Загружать её повторно не нужно."
+        bi("Choose the existing GigaAM model to avoid downloading it again.", "Выберите скачанную модель GigaAM. Загружать её повторно не нужно.")
     } else if !tray::available() {
-        "Значок пока недоступен. Окно останется на панели задач."
+        bi("Tray icon unavailable. The window will stay on the taskbar.", "Значок пока недоступен. Окно останется на панели задач.")
     } else {
-        "Значок W рядом с часами открывает WinDive. Чтобы выйти из программы, нажмите Ctrl + Q."
+        bi("Click W near the clock to open WinDive. Press Ctrl + Q to quit.", "Значок W рядом с часами открывает WinDive. Чтобы выйти из программы, нажмите Ctrl + Q.")
     };
     status(hwnd, state, false);
 }
@@ -145,19 +145,19 @@ pub(super) fn labels(hwnd: HWND) {
     set(
         child(hwnd, INSTALL),
         if super::super::install::machine_here() {
-            "Обновить ярлык в «Пуске»"
+            bi("Refresh Start shortcut", "Обновить ярлык в «Пуске»")
         } else {
-            "Установить в Program Files"
+            bi("Install in Program Files", "Установить в Program Files")
         },
     );
     set(
         child(hwnd, OPEN_HOME),
         if editing() {
-            "Вернуться к настройкам"
+            bi("Back to settings", "Вернуться к настройкам")
         } else if installed() {
-            "Перейти к командам"
+            bi("Go to commands", "Перейти к командам")
         } else {
-            "Открыть без установки"
+            bi("Open without installing", "Открыть без установки")
         },
     );
     set(child(hwnd, TRAY_SETTINGS), tray_caption(tray::enabled()));
@@ -173,11 +173,11 @@ pub(super) fn open(hwnd: HWND) {
     status(
         hwnd,
         if speech_ready() {
-            "Распознавание готово. Перейдите к голосовым командам."
+            bi("Speech is ready. Go to voice control.", "Распознавание готово. Перейдите к голосовым командам.")
         } else if installed() {
-            "Текстовые команды работают без микрофона. Для голосовых команд скачайте GigaAM."
+            bi("Text commands work without a microphone. Download GigaAM for Russian speech.", "Текстовые команды работают без микрофона. Для голосовых команд скачайте GigaAM.")
         } else {
-            "Установка не обязательна. WinDive можно запустить прямо из файла."
+            bi("Installation is optional. You can run WinDive directly.", "Установка не обязательна. WinDive можно запустить прямо из файла.")
         },
         false,
     );
@@ -189,7 +189,7 @@ pub(super) fn install(hwnd: HWND) {
             RESTART.set(true);
             if unsafe { DestroyWindow(hwnd) }.is_err() {
                 RESTART.set(false);
-                status(hwnd, "Установка завершена. Откройте WinDive Live через «Пуск».", false);
+                status(hwnd, bi("Installed. Open WinDive Live from Start.", "Установка завершена. Откройте WinDive Live через «Пуск»."), false);
             }
         }
         Err(err) => status(hwnd, &err, true),
@@ -197,9 +197,9 @@ pub(super) fn install(hwnd: HWND) {
 }
 fn tray_caption(enabled: bool) -> &'static str {
     if enabled {
-        "Открыть настройки панели задач"
+        bi("Open taskbar settings", "Открыть настройки панели задач")
     } else {
-        "Показывать значок у часов"
+        bi("Show tray icon", "Показывать значок у часов")
     }
 }
 pub(super) fn taskbar(hwnd: HWND) {
@@ -212,13 +212,13 @@ pub(super) fn taskbar(hwnd: HWND) {
         if visible {
             status(
                 hwnd,
-                "Значок появится рядом с часами. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q.",
+                bi("W will appear near the clock. Close hides the window. Ctrl + Q quits.", "Значок появится рядом с часами. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q."),
                 false,
             );
         } else {
             status(
                 hwnd,
-                "Значок пока недоступен. WinDive повторит попытку автоматически.",
+                bi("Tray icon unavailable. WinDive will retry automatically.", "Значок пока недоступен. WinDive повторит попытку автоматически."),
                 true,
             );
         }
@@ -236,11 +236,11 @@ pub(super) fn taskbar(hwnd: HWND) {
         )
     };
     if action.0 as isize <= 32 {
-        status(hwnd, "Раскройте стрелку у часов и перетащите W на панель задач.", true);
+        status(hwnd, bi("Expand the arrow near the clock and drag W to the taskbar.", "Раскройте стрелку у часов и перетащите W на панель задач."), true);
     } else {
         status(
             hwnd,
-            "В параметрах панели задач включите WinDive в списке значков области уведомлений.",
+            bi("Enable WinDive in taskbar notification area settings.", "В параметрах панели задач включите WinDive в списке значков области уведомлений."),
             false,
         );
     }
@@ -250,7 +250,7 @@ pub(super) fn model_folder(hwnd: HWND, id: i32) {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     else {
-        return status(hwnd, "Windows не нашла папку профиля.", true);
+        return status(hwnd, bi("Windows profile folder not found.", "Windows не нашла папку профиля."), true);
     };
     let base = base.join(r"WinDive\Models");
     let path = if id == VOICE_FOLDER {
@@ -279,7 +279,7 @@ pub(super) fn model_folder(hwnd: HWND, id: i32) {
     if opened {
         status(hwnd, &path.to_string_lossy(), false);
     } else {
-        status(hwnd, "Не удалось открыть папку модели.", true);
+        status(hwnd, bi("Could not open the model folder.", "Не удалось открыть папку модели."), true);
     }
 }
 pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32)) {
@@ -290,17 +290,17 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     heading(
         82,
         if installed() {
-            "WinDive установлен"
+            bi("WinDive installed", "WinDive установлен")
         } else {
-            "Установка на этом компьютере"
+            bi("Install on this PC", "Установка на этом компьютере")
         },
     );
     line(
         [32, 114, 534, 26],
         if super::super::install::machine_here() {
-            "Программа в Program Files. Модели и настройки в вашем профиле."
+            bi("App in Program Files. Models and settings in your profile.", "Программа в Program Files. Модели и настройки в вашем профиле.")
         } else {
-            "Установка в Program Files требует подтверждения Windows."
+            bi("Windows will ask you to confirm installation in Program Files.", "Установка в Program Files требует подтверждения Windows.")
         },
         0,
         p.muted,
@@ -310,25 +310,25 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     line(
         [32, 256, 534, 26],
         if needs_giga() {
-            "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ."
+            bi("GigaAM v4 by Sber and ONNX Runtime require 2 GB.", "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ.")
         } else {
-            "Можно проверить модель или выбрать другую папку речи."
+            bi("Verify the model or choose a speech folder.", "Можно проверить модель или выбрать другую папку речи.")
         },
         0,
         p.muted,
     );
     rounded(dc, rect([32, 354, 534, 1]), 0, p.edge);
-    heading(368, "Значок рядом с часами");
+    heading(368, bi("System tray icon", "Значок рядом с часами"));
     line(
         [32, 401, 534, 26],
         if !tray::enabled() {
-            "Можно показывать значок у часов до выхода из WinDive."
+            bi("Show the icon near the clock until you quit WinDive.", "Можно показывать значок у часов до выхода из WinDive.")
         } else if !tray::available() && installed() {
-            "× сворачивает окно на панель задач. Для выхода нажмите Ctrl + Q."
+            bi("Close minimizes to the taskbar. Press Ctrl + Q to quit.", "× сворачивает окно на панель задач. Для выхода нажмите Ctrl + Q.")
         } else if !tray::available() {
-            "Значок недоступен. Окно свернётся на панель задач."
+            bi("Tray unavailable. WinDive will minimize to the taskbar.", "Значок недоступен. Окно свернётся на панель задач.")
         } else {
-            "Откройте стрелку у часов и перетащите значок W на панель задач."
+            bi("Expand the arrow near the clock and drag W to the taskbar.", "Откройте стрелку у часов и перетащите значок W на панель задач.")
         },
         0,
         p.muted,
