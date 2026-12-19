@@ -1,3 +1,5 @@
+**English**　/　[Русский](docs/README.ru.md)　·　[WinDive website](https://tatarsayyar.github.io/WinDive/en/)　·　[User guide](clients/windows/PORTABLE.en.md)
+
 [![WinDive · Download voice control and dictation for Windows x64](docs/windive.png)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)
 
 <p align="center">

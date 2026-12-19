@@ -1,4 +1,4 @@
-**Русский** · [English](PORTABLE.en.md)　/　[WinDive на GitHub](../../README.md)
+**Русский** · [English](PORTABLE.en.md)　/　[WinDive на GitHub](../../docs/README.ru.md)
 
 # WinDive для Windows x64
 
