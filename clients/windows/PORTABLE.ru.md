@@ -227,4 +227,4 @@ WinDive оставляет одну последнюю распознанную 
 
 В репозитории WinDive на GitHub ежедневно проверяются изменения в [Freefall](https://github.com/walidboulanouar/freefall). Итоги доступны в GitHub Actions. Патчи можно запросить при ручной проверке. Отметка о проверенной ревизии не означает, что все изменения перенесены в WinDive. Исполняемые файлы Freefall на компьютер не устанавливаются.
 
-WinDive создан как независимый проект на основе [Freefall](https://github.com/walidboulanouar/freefall). Copyright (c) 2026 Freefall contributors. [Лицензия MIT](../../LICENSE) и [сведения о сторонних компонентах](../../THIRD_PARTY.md).
+WinDive создан как независимый проект на основе [Freefall](https://github.com/walidboulanouar/freefall). Copyright (c) 2026 Freefall contributors. [Лицензия MIT](../../LICENSE) и [сведения о сторонних компонентах](../../docs/THIRD_PARTY.md).

@@ -83,7 +83,6 @@ function render(fg, dot) {
 const normal = render(black, red);
 const live = render(red, black);
 writeFileSync(dest('src/windive/windive.ico'),normal);
-writeFileSync(dest('desktop/windive.ico'),normal);
 writeFileSync(dest('src/windive/live.ico'),live);
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">\n' +
   '  <rect width="100" height="100" rx="25" fill="#fafafa"/>\n' +

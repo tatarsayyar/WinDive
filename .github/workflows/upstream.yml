@@ -16,7 +16,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/upstream.yml
-      - scripts/review-freefall.sh
+      - .github/review-freefall.sh
       - clients/windows/desktop/freefall-reviewed.txt
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
         shell: bash
         env:
           DEMONSTRATE: ${{ github.event_name == 'push' || inputs.demonstrate == true }}
-        run: bash scripts/review-freefall.sh "$RUNNER_TEMP/freefall-review"
+        run: bash .github/review-freefall.sh "$RUNNER_TEMP/freefall-review"
       - name: Preserve patches and report for review
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.patches && steps.review.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
