@@ -147,6 +147,20 @@ fn encode(s: &Settings) -> Result<Vec<u8>, String> {
         true,
     )
 }
+// Go subscription only. Console without /go/ is billed separately.
+pub const GO: &str = "https://opencode.ai/inference/go/openai/v1";
+pub const GO_MODELS: [&str; 6] = [
+    "deepseek-v4.1-flash-fast", "deepseek-v4.1-flash", "glm-5.3-flash",
+    "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1",
+];
+pub fn go_effort(model: &str) -> Option<&'static str> {
+    match model {
+        "gpt-6-luna" => Some("none"),
+        "muse-ember-1.1" => Some("minimal"),
+        _ if GO_MODELS.contains(&model) => Some("low"),
+        _ => None,
+    }
+}
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
@@ -162,6 +176,7 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
     ("RouterAPI · routerapi.ru", ROUTER_API, ""),
     ("OpenAI", OPENAI, FAST_OPENAI[0]),
+    ("OpenCode Go · API", GO, GO_MODELS[0]),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
     ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
     ("DeepSeek", "https://api.deepseek.com/v1", ""),

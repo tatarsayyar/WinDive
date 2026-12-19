@@ -487,7 +487,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
             run_task(cfg, task)?
         }
-        (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile"), [_, _, task]) => {
+        (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile" | "--measure-go-stdin"), [_, _, task]) => {
             let stored = args[0] == "--measure-profile";
             // For attended diagnostics only. Never accept credentials in argv or write a profile.
             use std::io::{IsTerminal, Read};
@@ -498,7 +498,12 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             let (model, endpoint) = if args.len() == 4 {
                 let model = args[1].to_str().ok_or("Модель")?;
                 let level = args[2].to_str().ok_or("Режим")?;
-                let endpoint = if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
+                let endpoint = if args[0] == "--measure-go-stdin" {
+                    if settings::go_effort(model) != Some(level) {
+                        return Err("Unknown Go model or effort".into());
+                    }
+                    settings::GO
+                } else if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
                     settings::GOOGLE
                 } else if level == "low" && model.strip_prefix("google/").is_some_and(|id|settings::GOOGLE_MODELS.contains(&id)) {
                     settings::ROUTER

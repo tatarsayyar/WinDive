@@ -86,7 +86,7 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
             ROUTER,
             &["gemini-decision-2", "gemini-decision-1", "gemini-3.5-flash-lite"][..],
         ),
-        (2, bi("2 · Execution", "2 · Исполнение"), &planner, PLAN_MODE, PRESETS),
+        (2, bi("2 · Execution", "2 · Исполнение"), &planner, PLAN_MODE, if cfg.endpoint.trim_end_matches('/') == crate::settings::GO { &crate::settings::GO_MODELS[..] } else { PRESETS }),
         (
             3,
             bi("3 · Live WS conversation", "3 · Живой разговор"),
@@ -128,9 +128,10 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
     }
     control(h, 0, w!("STATIC"), 0, bi("Reasoning effort", "Уровень рассуждения"), [12, 370, 211, 28])?;
     let openai = cfg.endpoint.trim_end_matches('/') == crate::settings::OPENAI;
-    let levels = if openai { ["none", "low"] } else { ["minimal", "low"] };
+    let go = cfg.endpoint.trim_end_matches('/') == crate::settings::GO;
+    let levels: &[&str] = if go { &["auto"] } else if openai { &["none", "low"] } else { &["minimal", "low"] };
     let selected = if levels.contains(&r.level.as_str()) { r.level.as_str() } else { levels[0] };
-    combo(h, LEVEL, &levels, selected, [225, 368, 130], false)?;
+    combo(h, LEVEL, levels, selected, [225, 368, 130], false)?;
     control(
         h,
         NOTICE,
@@ -167,7 +168,9 @@ fn apply(h: HWND, owner: HWND) -> Result<(), String> {
         router: row(10),
         native: planner.protocol == "google-rest",
         live: row(30),
-        level: get(LEVEL),
+        level: if cfg.endpoint.trim_end_matches('/') == crate::settings::GO {
+            crate::settings::go_effort(&cfg.model).unwrap_or("low").into()
+        } else if get(LEVEL) == "auto" { "low".into() } else { get(LEVEL) },
     };
     crate::settings::validate(&cfg)?;
     if r.native && !cfg.endpoint.starts_with("https://") {

@@ -367,6 +367,12 @@ fn display_node(n:&LiveControl)->bool {
         || n.kind==freefall_windows::uia::control::TEXT && label.chars().any(|c|c.is_ascii_digit())
             && label.chars().all(|c|c.is_ascii_digit() || " .,−-+".contains(c))
 }
+fn viewport_jump(a: &Value) -> bool {
+    if a["action"] != "press" { return false; }
+    let key = a["value"].as_str().unwrap_or("").to_ascii_lowercase()
+        .replace("control", "ctrl").replace(' ', "");
+    matches!(key.as_str(), "ctrl+home" | "ctrl+end" | "pagedown" | "pageup")
+}
 fn browser_shortcut(a:&Value)->bool {
     a["action"]=="press" && matches!(a["value"].as_str().unwrap_or("").to_ascii_lowercase()
         .replace("control","ctrl").replace(' ',"").as_str(),"ctrl+t"|"ctrl+l"|"ctrl+tab"|"alt+left"|"ctrl+shift+tab")
@@ -375,6 +381,10 @@ fn browser_shortcut(a:&Value)->bool {
 fn browser_moves_and_calculator_readout() {
     for v in ["Control + T","ctrl+l","Ctrl+Tab","Alt+Left"] {assert!(browser_shortcut(&action("press",v)))}
     assert!(!browser_shortcut(&action("type","ctrl+t")));
+    assert!(viewport_jump(&action("press","Control + Home")));
+    assert!(viewport_jump(&action("press","ctrl+end")));
+    assert!(!viewport_jump(&action("type","ctrl+end")));
+    assert!(!viewport_jump(&action("press","ctrl+l")));
     let mut n=LiveControl {kind:freefall_windows::uia::control::TEXT,name:"408".into(),..Default::default()};
     assert!(display_node(&n));
     n.name="Password 123".into();
@@ -1685,6 +1695,7 @@ impl Drive {
                 if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){
                     transition=Some(Transition::new(window,hash,55));
                 }
+                let jump = viewport_jump(&a) && browser(window);
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 feedback::sanitize(&mut a,target,task);
                 if let Some(before)=sample {
@@ -1695,6 +1706,12 @@ impl Drive {
                     history.remove(0);
                 }
                 history.push(a);
+                if jump {
+                    // A browser may present the old document for the first frame.
+                    // Never apply old coordinates to the newly scrolled page.
+                    transition=Some(Transition::new(window,hash,360));
+                    continue 'observe;
+                }
                 if equals && calculator(window) {transition=None;continue 'observe;}
                 if kind=="drag" {transition=Some(Transition::new(window,hash,95));continue 'observe;}
                 if new_view.is_some() {

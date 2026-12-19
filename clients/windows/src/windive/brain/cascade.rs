@@ -150,7 +150,11 @@ impl Cascade {
                 profile.level
             },
         });
-        if direct && settings::GOOGLE_MODELS.contains(&cfg.model.as_str()) {
+        if origin(&cfg.endpoint) == settings::GO && settings::go_effort(&cfg.model).is_some() {
+            let openai = settings::for_endpoint(settings::OPENAI);
+            let relay = settings::for_endpoint(settings::ROUTER);
+            c.reserves(&settings::for_endpoint(settings::GOOGLE), &relay, &openai, false);
+        } else if direct && settings::GOOGLE_MODELS.contains(&cfg.model.as_str()) {
             let backup = settings::for_endpoint(settings::ROUTER);
             c.reserves(cfg, &backup, &settings::for_endpoint(settings::OPENAI), true);
         } else if relay
@@ -181,6 +185,7 @@ impl Cascade {
     }
 
     fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
+        let go = self.plans.first().is_some_and(|p| origin(&p.cfg.endpoint) == settings::GO);
         let mut add = |cfg: &Settings, model: &str, native: bool| {
             if cfg.key.is_empty()
                 || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else { settings::ROUTER }
@@ -205,7 +210,9 @@ impl Cascade {
                 .into(),
             });
         };
+        if go { add(openai, TERRA, false); }
         add(relay, settings::DEFAULT_MODEL, false);
+        if go { return; }
         add(openai,TERRA,false);
         add(google, LIGHT, true);
         if direct {
@@ -304,6 +311,26 @@ fn terra_is_direct_and_sticky_after_two_rejections(){
     c.commit(0,[1;32]);
     assert!(!c.rejected(0));assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
     c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,1);
+}
+
+#[test]
+fn go_uses_only_configured_reserves_in_order() {
+    let mut cfg = settings::for_endpoint("https://example.invalid");
+    cfg.endpoint = settings::GO.into();
+    cfg.key = "local".into();
+    cfg.model = settings::GO_MODELS[0].into();
+    let mut c = Cascade::new(&cfg).unwrap();
+    c.plans.truncate(1);
+    let relay = Settings { endpoint: settings::ROUTER.into(), ..cfg.clone() };
+    let mut openai = Settings { endpoint: settings::OPENAI.into(), ..cfg.clone() };
+    c.reserves(&cfg, &relay, &openai, false);
+    assert_eq!(c.plans.len(), 3);
+    assert_eq!(c.plans[1].cfg.model, TERRA);
+    assert_eq!(c.plans[2].cfg.model, settings::DEFAULT_MODEL);
+    c.plans.truncate(1);
+    openai.key.clear();
+    c.reserves(&cfg, &relay, &openai, false);
+    assert_eq!(c.plans[1].cfg.endpoint, settings::ROUTER);
 }
 
 #[test]

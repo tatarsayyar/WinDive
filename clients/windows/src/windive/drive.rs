@@ -840,6 +840,7 @@ impl Drop for Drive {
 }
 impl Drive {
     pub fn new(stop: Arc<AtomicBool>) -> Result<Self, String> {
+        crate::brain::new_go_session();
         Ok(Self {
             stop,
             generation: Arc::new(AtomicU64::new(0)),

@@ -89,7 +89,9 @@ impl Routes {
                     model: "gemini-4-live".into(),
                 },
                 native: google && GOOGLE_MODELS.contains(&cfg.model.as_str()),
-                level: if endpoint == OPENAI && FAST_OPENAI.contains(&cfg.model.as_str()) {
+                level: if endpoint == GO {
+                    go_effort(&cfg.model).unwrap_or("low")
+                } else if endpoint == OPENAI && FAST_OPENAI.contains(&cfg.model.as_str()) {
                     "none"
                 } else {
                     "low"
