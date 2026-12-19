@@ -2,6 +2,10 @@ name: Review Freefall updates
 on:
   workflow_dispatch:
     inputs:
+      patches:
+        description: Save a temporary archive for manual review
+        type: boolean
+        default: false
       demonstrate:
         description: Also replay the reviewed Freefall commit against its first parent
         type: boolean
@@ -31,10 +35,10 @@ jobs:
           DEMONSTRATE: ${{ github.event_name == 'push' || inputs.demonstrate == true }}
         run: bash scripts/review-freefall.sh "$RUNNER_TEMP/freefall-review"
       - name: Preserve patches and report for review
-        if: ${{ !cancelled() && steps.review.outcome != 'skipped' }}
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.patches && steps.review.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freefall-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/freefall-review/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

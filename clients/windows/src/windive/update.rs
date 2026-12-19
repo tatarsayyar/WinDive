@@ -198,6 +198,7 @@ pub fn authenticate(json: &[u8]) -> Result<(String, String), String> {
     Ok((ver.into(), hash.to_lowercase()))
 }
 mod cache;
+mod prune;
 mod replace;
 use self::replace::replace;
 use std::{
@@ -304,6 +305,13 @@ pub fn background() {
     }
     let _ = std::thread::Builder::new().name("release-check".into()).spawn(|| {
         let Some(dir) = profile() else { return };
+        static CLEAN: std::sync::Once = std::sync::Once::new();
+        CLEAN.call_once(|| {
+            prune::cache(&dir, super::VERSION);
+            if let Ok(exe) = std::env::current_exe() {
+                prune::images(&exe, super::VERSION);
+            }
+        });
         if !auto_enabled() {
             return;
         }
@@ -413,7 +421,10 @@ fn install(path: &Path, p: Prepared) -> Result<(), String> {
     if image_hash(path)? != p.original {
         return Err("WinDive.exe уже изменён. Обновление пропущено.".into());
     }
-    replace(path, &p.bytes, &p.hash)
+    replace(path, &p.bytes, &p.hash)?;
+    // The elevated updater may be the only process allowed to rotate old images.
+    prune::images(path, &p.version);
+    Ok(())
 }
 pub fn apply_machine() -> Result<(), String> {
     if !super::install::machine_here() {

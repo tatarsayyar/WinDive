@@ -1,108 +1,45 @@
-# WinDive 1.0.10 для Windows x64
+# WinDive · Voice control for Windows
 
-WinDive управляет окнами и вводит текст по-русски. Для голосовых команд и диктовки скачайте в приложении GigaAM v4. Для озвучки действий можно отдельно скачать GigaEdge TTS. Оба режима работают локально без Type. Если подключить ИИ для сложных задач, выбранный сервис может получить команду и снимок экрана.
+**[Download WinDive.exe for Windows x64](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**  ·  [Release history](https://github.com/tatarsayyar/WinDive/releases)  ·  [Русское руководство](clients/windows/PORTABLE.ru.md)  ·  [Build from source](CONTRIBUTING.md)
 
-[Руководство 1.0.10](clients/windows/PORTABLE.ru.md) · [Исходники WinDive](clients/windows/src/windive/) · [Проверка девяти функций](clients/windows/WINDIVE-ACCEPTANCE.ru.md)
+[![Windows builds](https://github.com/tatarsayyar/WinDive/actions/workflows/portable.yml/badge.svg?branch=main)](https://github.com/tatarsayyar/WinDive/actions/workflows/portable.yml)
 
-## Где смотреть изменения
+Switch apps, dictate into a text field or ask WinDive to point to a control without clicking it. The Windows app is a single Rust executable. Speech packs are optional.
 
-[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/download/v1.0.10/WinDive.exe) · [Выпуск 1.0.10](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.10) · [Изменения с 1.0.8](https://github.com/tatarsayyar/WinDive/compare/v1.0.8...v1.0.10)
+**Управляйте Windows голосом или текстом.** Попробуйте команду «Открой Калькулятор». Чтобы найти кнопку на экране, скажите «Покажи номера», затем назовите её номер. [Скачать для Windows x64](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe).
 
-## Сборка из корня репозитория
+## Start in a minute
 
-Понадобятся Rust для Windows x64 MSVC, компоновщик Visual Studio Build Tools и Windows SDK. Выполните в PowerShell
+1. Download **WinDive.exe** and run it from a writable folder. For a Start menu shortcut, choose **Setup and tray → Install in Program Files**. Windows asks for administrator approval.
+2. Open **Settings → Language**. Pick English or Russian for the interface. Choose a separate language for tips and replies, or leave it on Auto.
+3. Select a mode below. Press **Ctrl + Shift + Space** to stop a session. If that shortcut is busy, use the one shown in the window. **Ctrl + Q** quits WinDive.
 
-```powershell
-Set-Location clients
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
-cargo build --locked --release --target x86_64-pc-windows-msvc -p freefall-windows --bin WinDive
-.\target\x86_64-pc-windows-msvc\release\WinDive.exe --self-test | Out-String
-```
+| What you want to do | Where to start | What you need |
+| --- | --- | --- |
+| Run a basic local command | Text command → Run · try `Открой Калькулятор` | Just the EXE. Local commands are in Russian. |
+| Control apps or dictate offline | Download GigaAM v4 → Voice control or Dictate text | Russian speech pack, microphone and about 2 GB of free space for setup |
+| Ask about the screen | Settings → API key, Codex CLI or OpenCode | A compatible vision model and a configured provider |
+| Talk in another language | Settings → API key → Connections → Live WS → Save, then Live WS conversation | A compatible realtime audio endpoint, model, account and microphone |
 
-Встроенная самопроверка не измеряет задержку живой речи. После смены поля диктовка приостанавливается. Для продолжения выберите новое поле и скажите «Компьютер, включи диктовку».
+**Live WS** can send microphone audio, screenshots and interface labels to your provider. Availability, languages and cost depend on the service. Avoid private documents during setup. Local GigaAM recognition and optional GigaEdge spoken replies are Russian only.
+
+## Languages
+
+The interface follows Windows by default. Russian systems use Russian, other systems use English. Built-in tips and overlay messages work offline in **English · Русский · 简体中文 · हिन्दी · Español · Português · Français · Deutsch · 日本語 · 한국어**. Hovering never calls an AI service. In Auto, cloud replies follow your request language.
 
 <details>
-<summary>Архив инструкции для 1.0.8. Ссылки на скачивание ниже ведут к старой версии.</summary>
+<summary>See the ten status capsules rendered by WinDive</summary>
 
-# WinDive 1.0.8 для Windows x64
-
-Управляйте приложениями голосом на русском языке. WinDive открывает программы, переключает окна, вводит и выделяет текст, прокручивает страницы. Для разовой команды можно использовать клавиатуру или диктовку через Type.
-
-**[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/download/v1.0.8/WinDive.exe)** · [Выпуск и SHA-256](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.8) · [Руководство](clients/windows/PORTABLE.ru.md)
-
-## Установка на новом компьютере
-
-1. Скачайте [WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/download/v1.0.8/WinDive.exe) и сверьте SHA-256 со [страницей выпуска](https://github.com/tatarsayyar/WinDive/releases/tag/v1.0.8). У файла нет подписи Authenticode. При несовпадении суммы не запускайте файл. Не отключайте защиту Windows.
-2. Можно работать прямо из EXE. Если нужен ярлык **WinDive Live** в меню «Пуск», выберите **«Установка и трей» → «Установить для меня»**.
-3. Для Live выберите на главном экране **«GigaAM из Type»**, если кнопка доступна. Загрузка не потребуется. Для отдельной модели нажмите **«Скачать GigaAM · 486 МБ»**. Понадобятся интернет и 2 ГБ свободного места. Прогресс виден внизу окна. После проверки программа сохранит выбор.
-4. Нажмите **«Live без облака»**. Дождитесь готовности микрофона. Скажите «Открой Калькулятор», дождитесь его окна и скажите «Умножь шесть на семь». Проверьте, появилось ли 42. Для завершения скажите «Стоп».
-
-## Live с Type
-
-При совместимой установке Type 4 на главном экране доступна кнопка **«Live с Type»**. Для этого сеанса WinDive использует проверенные файлы GigaAM из Type и выполняет команды локально. Настройки обычного Live сохраняются.
-
-1. Нажмите **«Live с Type»**. Начинайте каждую команду со слова **«Компьютер»**. Например, скажите «Компьютер, открой Калькулятор».
-2. **Во время диктовки Type тоже слышит команду и может вставить её в текст.** Чтобы избежать вставки, завершите диктовку в Type перед командой.
-3. Чтобы завершить Live после диктовки, скажите **«Компьютер, стоп»** одной фразой. Если обращение и короткое «стоп» распознаны отдельно, WinDive дополнительно проверяет команду. Если Live продолжает слушать, скажите **«Компьютер, остановись»** или нажмите **Ctrl + Shift + Пробел**. Если сочетание занято, используйте резервное из окна WinDive.
-
-Остановка Live оставляет WinDive открытым. Для полного выхода нажмите **Ctrl + Q** в окне WinDive.
-
-## Разовая команда через Type
-
-Оставьте Live выключенным. Поставьте курсор в поле **«Текстовая команда»**, продиктуйте в Type «Открой Калькулятор», проверьте вставленный текст и нажмите **«Выполнить»**. Команду также можно набрать с клавиатуры. Для этой команды достаточно одного файла `WinDive.exe`.
-
-## Распознавание речи в Live
-
-Оба варианта распознают русские команды локально без API-ключа и Python. Вариант **«GigaAM из Type»** открывает распознаватель из установленного Type. Вариант **«GigaAM WinDive»** использует отдельную потоковую модель GigaAM v4 CTC и работает независимо от Type. Переключиться можно кнопкой нужной модели на главном экране.
-
-Кнопка Type доступна для совместимой установки Type 4 в стандартной папке пользователя. WinDive сверяет SHA-256 и читает файлы GigaAM v4 и ONNX Runtime без копирования. Файлы языковых моделей 600M и 3B, записи и настройки Type не используются. Если после обновления Type состав файлов изменится, можно установить отдельную модель из WinDive. Обновление самого WinDive сохраняет пакет речи. В выпусках GitHub речевых архивов нет.
-
-WinDive получает веса [GigaAM v4](https://github.com/salute-developers/GigaAM) от Giga и библиотеки ONNX Runtime с PyPI. Программа готовит модель локально и проверяет контрольные суммы. [Подробности установки и требования к Windows](clients/windows/PORTABLE.ru.md).
-
-## Обычные режимы Live
-
-**«Live без облака»** выполняет встроенные команды на компьютере. Если фраза не распознана как локальная команда, WinDive просит уточнить её. Снимки экрана и запросы к провайдеру в этом режиме не используются. **«Начать Live»** разрешает обращение к подключённой модели для сложных задач. Ключи и подписку при переключении менять не нужно.
-
-## Запуск с клавиатуры
-
-**Без мыши** выберите «Live без облака» или «Начать Live» клавишами Tab или Shift + Tab и нажмите Enter. Для завершения скажите **«Стоп»**. Из любого окна нажмите **Ctrl + Shift + Пробел** либо резервное сочетание, показанное в WinDive. Голосовое включение из выключенного состояния не предусмотрено.
-
-## Значок рядом с часами
-
-После установки для текущего пользователя WinDive показывает значок в трее при запуске. При запуске прямо из скачанного EXE значок по умолчанию отключён. Чтобы показать значок на время работы, выберите **«Установка и трей» → «Включить трей»**. Без значка кнопка × закрывает WinDive.
-
-Чёрная W с красной точкой обозначает обычный режим. Красная W с чёрной точкой означает, что запущен Live. Наведите указатель на значок, чтобы проверить состояние микрофона. Во время загрузки или паузы дождитесь «Слушаю».
-
-* Если значок включён, но не виден, раскройте стрелку у часов и перетащите W на панель задач. В WinDive кнопка **«Установка и трей» → «Открыть настройки панели задач»** открывает системные параметры. В списке значков области уведомлений можно включить WinDive. [Инструкция Microsoft](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows).
-* Щёлкните W, чтобы вернуть окно. Правой кнопкой можно запустить Live, остановить сеанс и выйти.
-* **При включённом значке «Свернуть» и × скрывают окно. Live продолжает слушать.** Диктуйте в активном приложении. Чтобы полностью закрыть WinDive и установить подготовленное обновление, выберите «Выйти из WinDive» в трее или нажмите Ctrl + Q в открытом окне WinDive.
-
-### Если окно или значок пропали
-
-Снова откройте **WinDive Live** из меню «Пуск» или запустите тот же EXE. Повторный запуск возвращает окно работающей программы. Если после смены монитора или переподключения окно оказалось за пределами экрана, WinDive пытается вернуть его в видимую область. Если открылась переносная копия, а нужна установленная, нажмите **Ctrl + Q** в её окне и запустите WinDive Live из меню «Пуск».
-
-При включённом трее WinDive проверяет значок и пытается восстановить его после перезапуска Проводника. Если значок пока недоступен, ищите окно на панели задач. В этом случае × закрывает программу.
-
-## Пауза обычного Live при диктовке в Type
-
-Во время диктовки в Type обычный Live может приостановить распознавание и уступить микрофон. Закончив диктовку, дождитесь сообщения «слушаю» и произнесите следующую команду. Фразы, сказанные во время паузы, не воспроизводятся повторно.
-
-## Какие данные получает модель
-
-Встроенные команды работают локально. Если вы подключили модель для задач по экрану, WinDive может передать ей текст команды и снимки первого дисплея. Закройте окна с личной информацией перед началом работы. Программа действует в настоящих приложениях, поэтому проверяйте результат перед отправкой сообщений или сохранением изменений.
-
-В «Настройках» можно подключить API в формате OpenAI или доступную подписку ChatGPT через Codex CLI. Порядок подключения, ограничения и примеры команд приведены в [руководстве](clients/windows/PORTABLE.ru.md).
-
-## Обновления
-
-Когда WinDive запущен, он проверяет стабильные выпуски на GitHub и скачивает их в фоне, в том числе в режиме Live. После удачной проверки следующий запрос выполняется через 6 часов, при сетевой ошибке повторная попытка будет через 15 минут. WinDive проверяет подпись RSA и SHA-256, затем сохраняет обновление в профиле пользователя до установки.
-
-Чтобы установить загруженное обновление, полностью выйдите из WinDive или между сеансами выберите в трее **«Обновить и перезапустить»**. При включённом трее кнопка × только скрывает окно. Для полного выхода нажмите Ctrl + Q в окне WinDive. Удалять предыдущую версию вручную не требуется. Настройки обновлений доступны в меню «Настройки» → «Обновления».
-
-В репозитории WinDive на GitHub ежедневно проверяются изменения в [Freefall](https://github.com/walidboulanouar/freefall). Если есть различия, GitHub сохраняет патчи для проверки разработчиками. Отметка о проверенной ревизии не означает, что все изменения перенесены в WinDive. Исполняемые файлы Freefall на компьютер не устанавливаются.
+![WinDive listening status in ten languages, with the stop shortcut](docs/languages.png)
 
 </details>
 
-## Происхождение и лицензия
+## Updates and verification
 
-WinDive создан как независимый проект на основе [Freefall](https://github.com/walidboulanouar/freefall). Copyright (c) 2026 Freefall contributors. Сохраняйте [лицензию MIT](LICENSE) при распространении. [Сторонние компоненты](THIRD_PARTY.md) и пакеты речи распространяются на условиях соответствующих лицензий.
+WinDive checks for signed updates in the background. To check now, open **Settings → Check for updates**. Quit with **Ctrl + Q** to apply a portable update, or choose **Update and restart** in the tray for a machine installation. The updater keeps the newest recognized rollback image and clears obsolete downloads.
+
+For the first download, compare the EXE with [SHA256SUMS.txt](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt). The signed update manifest is separate from Windows Authenticode. This release has no Authenticode signature.
+
+[What's new](https://github.com/tatarsayyar/WinDive/releases/latest) · [Windows source](clients/windows/src/windive/) · [Privacy and security](SECURITY.md) · [Third-party notices](THIRD_PARTY.md)
+
+WinDive is an independent Windows project based on [Freefall](https://github.com/walidboulanouar/freefall), under the [MIT license](LICENSE). Upstream changes are reviewed separately. The app installs only signed WinDive updates.

@@ -22,6 +22,8 @@ jobs:
           persist-credentials: false
       - name: Check shared Freefall behavior
         run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-client-core -p freefall-windows --lib
+      - name: Test the Windows app
+        run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows --bin WinDive
       - name: Build one EXE and run isolated checks without desktop access
         shell: pwsh
         run: |

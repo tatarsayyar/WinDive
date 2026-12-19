@@ -1,63 +1,48 @@
-name: Publish signed WinDive portable
+name: Verify published WinDive release
 on:
-  push:
-    tags: ["v1.*"]
-    branches: ["publish-v1.*-retry*"]
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag
+        description: Published stable tag
         required: true
-        default: v1.0.3
+        type: string
 permissions:
   contents: read
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  publish:
-    if: github.repository == 'tatarsayyar/WinDive'
-    permissions:
-      contents: write
+  verify:
     runs-on: windows-2025
     timeout-minutes: 10
     defaults:
       run:
         shell: pwsh
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - name: Resolve existing release tag
-        id: target
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download the signed release
         env:
-          REQUESTED_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $tag = $env:REQUESTED_TAG }
-          elseif ($env:GITHUB_REF_TYPE -eq 'branch' -and $tag -cmatch '^publish-(v1\.[0-9]+\.[0-9]+)-retry[0-9]+$') { $tag = $Matches[1] }
-          if ($tag -cnotmatch '^v1\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a stable v1.x.y tag' }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: refs/tags/${{ steps.target.outputs.tag }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: delivery-app-${{ steps.target.outputs.tag }}
-          path: release-assets
-          persist-credentials: false
+          if ($env:RELEASE_TAG -cnotmatch '^v1[.][0-9]+[.][0-9]+$') { throw 'Invalid tag' }
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY -D release-assets -p WinDive.exe -p WinDive-Rust.json -p SHA256SUMS.txt
+          if ($LASTEXITCODE) { throw 'Missing release files' }
       - name: Authenticate the exact Windows x64 release before starting it
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           if ($tag -cnotmatch '^v1\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a stable v1.x.y tag' }
           $dir = (Resolve-Path -LiteralPath 'release-assets').Path
-          foreach ($name in 'notes.md','WinDive.exe','WinDive-Rust.json') {
+          foreach ($name in 'SHA256SUMS.txt','WinDive.exe','WinDive-Rust.json') {
             if (!(Test-Path -LiteralPath "$dir\$name" -PathType Leaf)) { throw "Missing $name" }
           }
           $exe = "$dir\WinDive.exe"
           $feed = Get-Content -LiteralPath "$dir\WinDive-Rust.json" -Raw | ConvertFrom-Json
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ((Get-Content -Raw -LiteralPath "$dir\SHA256SUMS.txt").Trim() -ne "$hash  WinDive.exe") { throw 'Checksum mismatch' }
           $version = $tag.Substring(1)
           $product = 'WinDive-Rust-Windows-x64'
           if ($feed.product -cne $product -or $feed.version -cne $version -or $feed.sha256 -cne $hash) { throw 'Manifest mismatch' }
@@ -75,20 +60,4 @@ jobs:
           foreach ($arg in '--self-test','--verify-update "WinDive-Rust.json" "WinDive.exe"') {
             $p = Start-Process -FilePath $exe -ArgumentList $arg -WorkingDirectory $dir -PassThru -Wait -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw 'Release checks failed' }
-          }
-      - name: Publish verified files from this tag only
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          $assets = @('WinDive.exe','WinDive-Rust.json' | ForEach-Object { (Resolve-Path -LiteralPath "release-assets/$_").Path })
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "WinDive $($tag.Substring(1)) Windows x64" --notes-file release-assets/notes.md
-          if ($LASTEXITCODE) { throw 'GitHub release creation failed' }
-          $published = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets,isDraft,isPrerelease | ConvertFrom-Json
-          if ($LASTEXITCODE -or $published.isDraft -or $published.isPrerelease) { throw 'Release not public' }
-          foreach ($file in $assets) {
-            $asset = $published.assets | Where-Object name -CEQ ([IO.Path]::GetFileName($file))
-            if (!$asset -or $asset.size -ne (Get-Item -LiteralPath $file).Length) { throw "Published size mismatch for $file" }
-            if ($asset.digest -and $asset.digest -ne "sha256:$((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)") { throw 'Published checksum mismatch' }
           }

@@ -122,7 +122,7 @@ if [[ $old == "$new" ]]; then
     note "Already reviewed. No new commits or patches." ""
 else
     if upstream merge-base --is-ancestor "$old" "$new"; then
-        echo "::warning::New Freefall commits downloaded. Review the artifact."
+        echo "::warning::New Freefall commits downloaded. See the job summary. Run manually with patches enabled for an archive."
     else
         status=$?
         [[ $status == 1 ]] || fail "Could not determine upstream ancestry."
