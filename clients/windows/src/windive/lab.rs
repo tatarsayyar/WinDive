@@ -222,9 +222,38 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
+    // Replay speech pulses before a bound, attended task. Never delay ordinary usage.
+    if bound_pid().is_some() && !task.starts_with("::") && cfg.provider == settings::Provider::Api
+        && let Some(ms)=std::env::var("WINDIVE_SPEECH_LEAD_MS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).filter(|ms| (100..=3000).contains(ms)) {
+        use freefall_windows::win::monitor::user_input_count;
+        let input=user_input_count();
+        let window=crate::scene::window();
+        let tick=Instant::now();
+        engine.preview=drive::agent::prefetch::Cache::start(cfg.endpoint.clone());
+        while tick.elapsed().as_millis() < u128::from(ms) {
+            if input!=user_input_count() || window!=crate::scene::window() {return Err("Старт отменён".into());}
+            if let Some(c)=&engine.preview { c.request(&engine); }
+            let left=ms.saturating_sub(tick.elapsed().as_millis() as u64);
+            std::thread::sleep(std::time::Duration::from_millis(left.min(550)));
+        }
+        if input!=user_input_count() || window!=crate::scene::window() {return Err("Старт отменён".into());}
+        println!("warmup lead_ms={}",tick.elapsed().as_millis());
+    }
     let start = Instant::now();
     engine.trace = true;
-    let result = if let Some(path) = task.strip_prefix("::live-wav ") {
+    let result = if task=="::app-name" {
+        use freefall_windows::win::probe;
+        let h=crate::scene::window();
+        let pid=probe::pid_of(probe::hwnd(h));
+        if bound_pid()!=Some(pid) {return Err("Окно проверки сменилось".into());}
+        let path=probe::image_path(pid).ok_or("Нет имени приложения")?;
+        let name=path.rsplit('\\').next().ok_or("Нет имени приложения")?;
+        let reply=crate::brain::identify(&cfg,name)?;
+        if crate::scene::window()!=h || probe::pid_of(probe::hwnd(h))!=pid {return Err("Окно проверки сменилось".into());}
+        println!("Ответ · {reply}");
+        Ok(())
+    } else if let Some(path) = task.strip_prefix("::live-wav ") {
         LIVE_WAV.set(path.into()).map_err(|_| "Повтор аудиопроверки")?;
         engine.conversation(&cfg, None, &mut |line| {
             if !line.starts_with("Ответ") {

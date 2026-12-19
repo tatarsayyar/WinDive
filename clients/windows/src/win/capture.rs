@@ -366,6 +366,13 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
+    /// Keep the device on its owning thread, but never keep a preview stream running in silence.
+    pub fn end_preview(&mut self) {
+        self.streams.clear();
+        self.last_encoded = None;
+        self.refresh_layout();
+    }
+
     fn recover_device(&mut self) -> Result<(), String> {
         self.streams.clear();
         self.last_encoded = None;

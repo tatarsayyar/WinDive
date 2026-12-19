@@ -126,6 +126,27 @@ fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
     }
 }
 
+/// Query only the current edit. Large web documents can outlive a complete tree request.
+pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::LiveControl> {
+    let pid=probe::pid_of(probe::hwnd(window));
+    let Field::Automation(_api,element,_)=Field::bind(pid,true)? else { return None };
+    // SAFETY: Field::bind has already verified process, password, enabled and read-only flags.
+    // Read label and geometry only. Never read the text value of an edit.
+    unsafe {
+        if element.CurrentControlType().ok()?!=UIA_EditControlTypeId {return None;}
+        let rect=element.CurrentBoundingRectangle().ok()?;
+        let name=element.CurrentName().ok()?.to_string();
+        if name.is_empty() || rect.left>=rect.right || rect.top>=rect.bottom
+            || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || element.CurrentIsPassword().ok()?.as_bool()
+            || GetForegroundWindow()!=probe::hwnd(window) || probe::pid_of(probe::hwnd(window))!=pid {return None;}
+        Some(freefall_windows::win::ax::LiveControl {
+            name, focus:true, enabled:true, kind:freefall_windows::uia::control::EDIT,
+            rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
+        })
+    }
+}
+
 enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),

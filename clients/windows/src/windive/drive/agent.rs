@@ -299,7 +299,7 @@ fn scoped_clicks() {
     ] {
         let target = Targets {
             window: 1,
-            nodes: vec![LiveControl {name:label.into(), rect:[12,12,60,50], ..Default::default()}],
+            nodes: vec![LiveControl {name:label.into(), enabled:true, kind:freefall_windows::uia::control::BUTTON, rect:[12,12,60,50], ..Default::default()}],
             bounds: [0.,0.,100.,100.],
         };
         for a in [json!({"action":"ax","id":"@1","op":"activate"}),json!({"action":"click","x":320,"y":300})] {
@@ -341,6 +341,49 @@ pub(crate) fn edit_keys() -> ([u8; 32], [u8; 32]) {
     );
     (key(1), key(2))
 }
+fn exe_of(window: isize) -> String {
+    probe::image_path(probe::pid_of(probe::hwnd(window)))
+        .and_then(|s| s.rsplit('\\').next().map(str::to_ascii_lowercase)).unwrap_or_default()
+}
+fn browser(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf=[0u16;64];
+    let n=unsafe {GetClassNameW(probe::hwnd(window),&mut buf)};
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("Chrome_WidgetWin_")
+        || matches!(exe_of(window).as_str(),"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe")
+}
+fn calculator(window:isize)->bool {
+    match exe_of(window).as_str() {
+        "win32calc.exe"|"calc.exe"|"calculator.exe"|"calculatorapp.exe"=>true,
+        "applicationframehost.exe"=>["Calculator","Калькулятор"].iter().any(|s|title_matches(probe::hwnd(window),s)),
+        _=>false,
+    }
+}
+fn display_node(n:&LiveControl)->bool {
+    if private_text(&n.name) || n.name.is_empty() {return false}
+    let label=n.name.trim().to_lowercase();
+    n.id.eq_ignore_ascii_case("CalculatorResults")
+        || ["display is","на экране","выражение"].iter().any(|s|label.starts_with(s))
+        || n.kind==freefall_windows::uia::control::TEXT && label.chars().any(|c|c.is_ascii_digit())
+            && label.chars().all(|c|c.is_ascii_digit() || " .,−-+".contains(c))
+}
+fn browser_shortcut(a:&Value)->bool {
+    a["action"]=="press" && matches!(a["value"].as_str().unwrap_or("").to_ascii_lowercase()
+        .replace("control","ctrl").replace(' ',"").as_str(),"ctrl+t"|"ctrl+l"|"ctrl+tab"|"alt+left"|"ctrl+shift+tab")
+}
+#[test]
+fn browser_moves_and_calculator_readout() {
+    for v in ["Control + T","ctrl+l","Ctrl+Tab","Alt+Left"] {assert!(browser_shortcut(&action("press",v)))}
+    assert!(!browser_shortcut(&action("type","ctrl+t")));
+    let mut n=LiveControl {kind:freefall_windows::uia::control::TEXT,name:"408".into(),..Default::default()};
+    assert!(display_node(&n));
+    n.name="Password 123".into();
+    assert!(!display_node(&n));
+    n.name="На экране 408".into();
+    let mut nodes=[LiveControl{focus:true,..Default::default()},n];
+    Targets::rank(&mut nodes,"",true);
+    assert!(display_node(&nodes[0]));
+}
 impl Targets {
     fn read(
         nav: &mut navigator::Navigator,
@@ -350,22 +393,34 @@ impl Targets {
         opening: bool,
         task: &str,
     ) -> Self {
-        let deadline = Instant::now() + Duration::from_millis(900);
+        let browser = browser(guard.window);
+        let calc=calculator(guard.window);
+        let deadline = Instant::now() + Duration::from_millis(if browser && opening {1100} else {900});
         let mut nodes = Vec::new();
         let watcher = nav.observer();
-        for (attempt, ms) in [350, 230, 230].into_iter().enumerate() {
+        let budgets=if browser { [480,310,260] } else { [350,230,230] };
+        for (attempt, ms) in budgets.into_iter().enumerate() {
             let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             if remaining == 0 || !guard.valid() || !scene.current() {
                 break;
             }
-            if let Ok(f) = watcher.read(ms.min(remaining))
+            if browser && opening && let Some(n)=crate::duplex::focused_edit(guard.window)
+                && view.contains(n.center()) && feedback::focused(&n,&n,task) {
+                nodes=vec![n];
+                break;
+            }
+            let read=watcher.read(ms.min(remaining)).ok().or_else(|| {
+                // Do not enqueue a storm of reads behind a slow Chrome tree build.
+                watcher.cached().filter(|f|browser && f.time>=deadline-Duration::from_millis(if opening {1100}else{900}))
+            });
+            if let Some(f) = read
                 && f.window == guard.window
                 && f.valid()
             {
                 nodes = f.nodes;
                 view.filter(&mut nodes);
-                nodes.retain(|n| n.actionable() && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]);
-                if !nodes.is_empty() || !opening {
+                nodes.retain(|n| (n.actionable() || calc && display_node(n)) && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]);
+                if !nodes.is_empty() || !opening && !browser || browser && !opening && attempt>=1 {
                     break;
                 }
             }
@@ -373,7 +428,7 @@ impl Targets {
                 thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
-        Self::rank(&mut nodes,task);
+        Self::rank(&mut nodes,task,calc);
         // Keep all visible controls for sensitive hit tests. Only expose the ranked prefix.
         Self {
             window: guard.window,
@@ -381,7 +436,7 @@ impl Targets {
             bounds: scene.image_bounds,
         }
     }
-    fn rank(nodes:&mut [LiveControl], task:&str){
+    fn rank(nodes:&mut [LiveControl], task:&str, calc:bool){
         let original = crate::lab::baseline();
         let task = task.to_lowercase();
         let words: Vec<_> = task
@@ -400,7 +455,7 @@ impl Targets {
                 let label = n.name.to_lowercase();
                 words.iter().filter(|w| label.contains(**w)).count()
             };
-            (!n.focus, std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
+            (!(calc && display_node(n)), !n.focus, std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
         });
     }
     fn witness(&self, now: &[LiveControl], field: bool) -> Option<Option<LiveControl>> {
@@ -593,6 +648,7 @@ impl Targets {
             }
             "ax" => {
                 let n = self.get(&a["id"])?;
+                if !n.actionable() {return Err(BLOCKED.into());}
                 if !v.is_empty() && n.kind != freefall_windows::uia::control::EDIT {
                     return Err("Ввод доступен только для поля".into());
                 }
@@ -654,6 +710,37 @@ pub(crate) fn sensitive(name: &str) -> bool {
     })
 }
 
+fn normalized_local(value:&str)->ResultOf<String> {
+    let s=value.replace('/',"\\");
+    if s.starts_with('\\') || s.contains(['"','\0']) || s.chars().any(char::is_control) ||
+       s.split('\\').any(|p|p.ends_with(['.',' ']) || p.trim()=="..") {return Err(BLOCKED.into());}
+    let mut parts=s.split('\\').filter(|p| !p.is_empty());
+    let root=parts.next().ok_or(BLOCKED)?;
+    let alias=root.eq_ignore_ascii_case("Downloads");
+    let b=s.as_bytes();
+    if !alias && (b.len()<3 || !b[0].is_ascii_alphabetic() || b[1]!=b':' || b[2]!=b'\\') {
+        return Err("Нужен абсолютный локальный путь".into());
+    }
+    let mut out=if alias {"Downloads".into()} else {format!("{}:",&s[..1])};
+    for part in parts {
+        if part.contains(':') {return Err(BLOCKED.into());}
+        out.push('\\');out.push_str(part);
+    }
+    if out.len()==2 {out.push('\\');}
+    Ok(out)
+}
+
+#[test]
+fn paths_accept_mixed_slashes_not_traversal() {
+    assert_eq!(normalized_local(r"C:/folder\\дата/").unwrap(),r"C:\folder\дата");
+    assert_eq!(normalized_local("downloads/one").unwrap(),r"Downloads\one");
+    for bad in [r"Downloads\..\file",r"C:/dir/../file",r"//server/share",r"C:relative",r"C:\dir\file:alt"] {
+        assert!(normalized_local(bad).is_err());
+    }
+    let exe=std::env::current_exe().unwrap();
+    assert!(destination(&json!({"action":"open_path","value":exe})).is_err());
+}
+
 fn destination(a: &Value) -> ResultOf<String> {
     let value = a["value"].as_str().ok_or(BLOCKED)?;
     if value.contains(['\0', '"', '\r', '\n']) {
@@ -675,6 +762,8 @@ fn destination(a: &Value) -> ResultOf<String> {
         }
         return Ok(value.into());
     }
+    let normalized=normalized_local(value)?;
+    let value=normalized.as_str();
     let path = if value == "Downloads" || value.starts_with("Downloads\\") {
         // SAFETY: the Known Folder API allocates a caller-owned string.
         unsafe {
@@ -715,7 +804,10 @@ fn destination(a: &Value) -> ResultOf<String> {
     if !local_disk(&path) {
         return Err(invalid.into());
     }
-    let canon = std::fs::canonicalize(&path).map_err(|_| invalid)?;
+    let canon = std::fs::canonicalize(&path).map_err(|e| {
+        if std::env::var_os("WINDIVE_PROFILE").is_some(){println!("path_reject os={} slash={} unicode={}",e.raw_os_error().unwrap_or_default(),path.contains('/'),!path.is_ascii());}
+        invalid
+    })?;
     let s = canon.to_str().ok_or(invalid)?;
     let local = s.strip_prefix(r"\\?\").unwrap_or(s);
     if local.as_bytes().get(1) != Some(&b':') || !matches!(local.as_bytes().get(2), Some(b'\\')) {
@@ -914,6 +1006,25 @@ impl Drive {
         }
     }
 
+    fn wait_display(&mut self, g:&scene::Guard, ax:&Targets)->ResultOf<()> {
+        let t=Instant::now();
+        let old=ax.nodes.iter().find(|n|display_node(n)).map(|n|n.name.as_str());
+        let mut last=None;
+        let mut changed=false;
+        while t.elapsed().as_millis()<380 {
+            self.active()?;
+            if !g.valid(){return Err(STALE.into());}
+            if let Ok(f)=self.nav.observer().read(125) && f.valid() && f.window==g.window
+                && let Some(n)=f.nodes.iter().find(|n|display_node(n)) {
+                changed=old!=Some(n.name.as_str());
+                if changed && last.as_ref()==Some(&n.name) {break;}
+                last=Some(n.name.clone());
+            }
+            self.wait(16)?;
+        }
+        if self.trace {println!("calc_poll wait_ms={} changed={changed} display={}",t.elapsed().as_millis(),last.is_some());}
+        Ok(())
+    }
     fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<()> {
         if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(());}
         let h=probe::hwnd(g.window);
@@ -926,17 +1037,22 @@ impl Drive {
         // An ax focus step can leave a pre-focus snapshot as the witness.
         // Re-resolve it before selecting anything, including after Ctrl+L.
         let refreshed;
-        let n=if !n.focus {
-            refreshed=self.nav.observer().read(250)?;
+        let direct=crate::duplex::focused_edit(g.window);
+        let n=if let Some(m)=direct.as_ref().filter(|m|feedback::focused(m,n,task)) {m}
+        else if !n.focus {
+            refreshed=self.nav.observer().read(480)?;
             if !refreshed.valid() || refreshed.window!=g.window {return Err(STALE.into());}
             refreshed.nodes.iter().find(|m|feedback::focused(m,n,task)).ok_or(STALE)?
         } else {n};
         if !address_field(n,task,value,&exe,rect.top) {return Ok(())}
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
-        let now=self.nav.observer().read(250)?;
-        if !g.valid() || !now.valid() || now.window!=g.window ||
-            !now.nodes.iter().any(|m|feedback::focused(m,n,task) && address_field(m,task,value,&exe,rect.top)) {return Err(STALE.into());}
+        let valid=|m:&LiveControl|feedback::focused(m,n,task) && address_field(m,task,value,&exe,rect.top);
+        if !crate::duplex::focused_edit(g.window).is_some_and(|m|valid(&m)) {
+            let now=self.nav.observer().read(480)?;
+            if !now.valid() || now.window!=g.window || !now.nodes.iter().any(valid) {return Err(STALE.into());}
+        }
+        if !g.valid() {return Err(STALE.into());}
         if self.trace {println!("omnibox_replace");}
         Ok(())
     }
@@ -987,6 +1103,7 @@ impl Drive {
             }
             "ax" => {
                 let n = targets.get(&a["id"])?;
+                if !n.actionable() {return Err(BLOCKED.into());}
                 let typing = !value.is_empty();
                 let focus = typing || a["op"] == "focus";
                 let watcher = self.nav.observer();
@@ -1077,7 +1194,11 @@ impl Drive {
         // A prepared first turn needs no D3D device before the HTTP request.
         let mut device=None;
         let capture=|slot:&mut Option<WinCapture>|->ResultOf<()>{
-            if slot.is_none(){*slot=Some(WinCapture::new(None)?);}
+            if slot.is_none(){
+                let t=Instant::now();
+                *slot=Some(WinCapture::new(None)?);
+                if std::env::var_os("WINDIVE_PROFILE").is_some(){println!("device init_ms={}",t.elapsed().as_millis());}
+            }
             Ok(())
         };
         let mut history = Vec::new();
@@ -1091,6 +1212,7 @@ impl Drive {
         let mut retries = 0;
         let mut turns = 0;
         let mut malformed = false;
+        let mut path_retry=false;
         let mut transition=None::<Transition>;
         let mut fallback=false;
         let mut notice=None::<Instant>;
@@ -1113,7 +1235,7 @@ impl Drive {
             if self.trace && turns==1 {println!("prefetch_read_ms={} ready={}",turn.elapsed().as_millis(),ready.is_some());}
             let mut prepared=None;
             let (mut scene,frame,view)=if let Some(mut p)=ready {
-                Targets::rank(&mut p.targets.nodes,task);
+                Targets::rank(&mut p.targets.nodes,task,calculator(p.scene.window));
                 prepared=Some((p.targets,p.scaled));
                 (p.scene,p.frame,p.view)
             } else {
@@ -1153,7 +1275,7 @@ impl Drive {
                 matches!(
                     last["action"].as_str(),
                     Some("open" | "open_url" | "open_path" | "switch")
-                )
+                ) || browser_shortcut(last)
             });
             let limit=if cascade.detailed(){1440}else{1024};
             let original=crate::lab::baseline();
@@ -1191,7 +1313,13 @@ impl Drive {
             };
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let jpeg = if original {frame.jpeg} else {scaled};
-            let input = self.observation(task, history.clone(), ax.map(), jpeg, preview);
+            let mut context=history.clone();
+            if browser(window) && (ax.nodes.is_empty() || task.contains("https://")) {
+                feedback::note(&mut context,"browser","For requested URL navigation prefer press ctrl+l, type full https URL, press enter without @id. Verify address bar focus. If no UIA use this shortcut, not ax.");
+            } else if calculator(window) {
+                feedback::note(&mut context,"calculator","Read the display, not focused digit keys. For calculations press individual digits, multiply/add/divide/subtract and enter, then verify the result.");
+            }
+            let input = self.observation(task, context, ax.map(), jpeg, preview);
             if self.trace {
                 println!(
                     "capture_ms={} ui={} preview={} total_ms={}",
@@ -1252,6 +1380,18 @@ impl Drive {
                 }
                 result => result?,
             };
+            // Attended folder test: do not send a second frame containing private filenames.
+            let folder_only=self.trace && std::env::var_os("WINDIVE_FOLDER_ONLY").is_some();
+            if folder_only && (steps.len()!=1 || steps[0]["action"]!="open_path" ||
+                !steps[0]["value"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("Downloads"))) {
+                return Err("Ожидалось открытие папки без других действий".into());
+            }
+            let mut steps=steps;
+            if calculator(window) {
+                for step in &mut steps {
+                    if step["action"]=="press" && step["value"]=="=" {step["value"]=json!("enter");}
+                }
+            }
             let steps = if guide_only {
                 match guide_steps(steps) {
                     Ok(steps) => steps,
@@ -1278,6 +1418,12 @@ impl Drive {
                     feedback::note(&mut history,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
                     if self.trace {println!("invalid_plan:missing_target");}
                     self.wait(80)?;
+                    continue 'observe;
+                }
+                if a["action"]=="open_path" && !path_retry && let Err(e)=destination(a) {
+                    if e==BLOCKED {return Err(e);}
+                    path_retry=true;
+                    feedback::note(&mut history,"invalid_path",r"Use Downloads or an exact existing local path C:\Users\...\Folder. In JSON use forward slashes C:/Users/.../Folder. Do not guess a directory.");
                     continue 'observe;
                 }
                 ax.check_request(a, task)?;
@@ -1341,11 +1487,29 @@ impl Drive {
                 let previous = confirmed.take();
                 let field = if a["action"] == "type" {
                     match typing_field(previous, || {
-                        let now = self.nav.observer().read(180)?;
-                        if !guard.valid() || !now.valid() || now.window != window {
-                            return Err(STALE.into());
+                        let is_browser=browser(window);
+                        let start=Instant::now();
+                        loop {
+                            if is_browser && let Some(n)=crate::duplex::focused_edit(window)
+                                && guard.valid() && view.contains(n.center()) && feedback::focused(&n,&n,task) {
+                                return Ok(Some(n));
+                            }
+                            let read=self.nav.observer().read(if is_browser {350} else {180});
+                            if !guard.valid() {return Err(STALE.into());}
+                            match read {
+                                Ok(now) if now.valid() && now.window==window => {
+                                    let node=now.nodes.into_iter().find(|n|n.focus);
+                                    if !is_browser || node.as_ref().is_some_and(|n|n.kind==freefall_windows::uia::control::EDIT) {
+                                        return Ok(node);
+                                    }
+                                }
+                                Err(e) if e!=scene::BUSY || !is_browser =>return Err(e),
+                                Err(_)=>(),
+                                _=>return Err(STALE.into()),
+                            }
+                            if start.elapsed()>=Duration::from_millis(310) {return Err(STALE.into());}
+                            self.wait(20)?;
                         }
-                        Ok(now.nodes.into_iter().find(|n| n.focus))
                     }) {
                         Ok(field) => field,
                         Err(e) if e == STALE || e == scene::BUSY => {
@@ -1400,7 +1564,8 @@ impl Drive {
                         if history.len() == 20 {
                             history.remove(0);
                         }
-                        history.push(json!({"action":"unavailable","effect":"Target changed. No input. Use fresh controls."}));
+                        let hint=if browser(window) {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
+                        history.push(json!({"action":"unavailable","effect":hint}));
                         self.wait(120)?;
                         if self.trace {
                             println!("ax unavailable: recapture");
@@ -1476,6 +1641,14 @@ impl Drive {
                         result=>result?,
                     },
                 }
+                if folder_only {
+                    let target=destination(&a)?;
+                    let name=std::path::Path::new(&target).file_name().and_then(|n|n.to_str()).ok_or(STALE)?;
+                    let h=crate::scene::window();
+                    if exe_of(h)!="explorer.exe" || !title_matches(probe::hwnd(h),name) {return Err(STALE.into());}
+                    println!("folder_confirmed=true");
+                    return Ok(());
+                }
                 retries = 0;
                 navigation.committed(&a)?;
                 if kind != "wait" {
@@ -1489,6 +1662,9 @@ impl Drive {
                         if !v.is_empty() {witnessed=confirmed.clone();}
                     }
                 }
+                let equals=kind=="press" && matches!(v.to_ascii_lowercase().as_str(),"enter"|"return"|"=")
+                    || kind=="ax" && ax.button(&a).is_some_and(|b| matches!(b.name.to_lowercase().as_str(),"equals"|"равно"|"="));
+                if equals && calculator(window) {self.wait_display(&guard,&ax)?;}
                 if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){
                     transition=Some(Transition::new(window,hash,55));
                 }
@@ -1502,6 +1678,7 @@ impl Drive {
                     history.remove(0);
                 }
                 history.push(a);
+                if equals && calculator(window) {transition=None;continue 'observe;}
                 if kind=="drag" {transition=Some(Transition::new(window,hash,95));continue 'observe;}
                 if new_view.is_some() {
                     transition=Some(Transition::new(window,hash,600));

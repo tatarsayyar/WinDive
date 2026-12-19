@@ -22,12 +22,12 @@ impl Job {
     fn fresh(&self) -> bool {
         self.at.elapsed() < Duration::from_millis(850) && self.guard.valid()
     }
-    fn prepare(mut self, nav: &mut navigator::Navigator) -> Option<Prepared> {
+    fn prepare(mut self, nav: &mut navigator::Navigator, cap: &mut WinCapture) -> Option<Prepared> {
         if !self.fresh() || probe::pid_of(probe::hwnd(self.guard.window)) == std::process::id() {
             return None;
         }
         let (scene, frame) =
-            panorama::Scene::capture_mode(&mut WinCapture::new(None).ok()?, self.screen.number().ok()?, true).ok()?;
+            panorama::Scene::capture_mode(cap, self.screen.number().ok()?, true).ok()?;
         #[cfg(test)]
         println!("capture_elapsed_ms={}", self.at.elapsed().as_millis());
         if self.guard.window != scene.window || !self.fresh() {
@@ -60,6 +60,8 @@ impl Job {
 }
 pub(crate) struct Cache {
     tx: mpsc::SyncSender<Job>,
+    endpoint: String,
+    last_head: Mutex<Option<Instant>>,
     last: Arc<Mutex<Option<Prepared>>>,
 }
 impl Cache {
@@ -72,19 +74,21 @@ impl Cache {
             .spawn(move || {
                 let Ok(_apt) = crate::Apartment::new() else { return };
                 let mut nav = navigator::Navigator::default();
-                let mut warm = None::<Instant>;
+                // D3D and WIC initialization only. Capture starts on a speech pulse.
+                let start = Instant::now();
+                let mut device = WinCapture::new(None).ok();
+                if std::env::var_os("WINDIVE_PROFILE").is_some() {
+                    println!("device init_ms={} preview=true",start.elapsed().as_millis());
+                }
                 loop {
                     match rx.recv_timeout(Duration::from_millis(180)) {
                         Ok(job) if job.fresh() => {
-                            if warm.is_none_or(|t| t.elapsed() >= Duration::from_secs(50)) {
-                                warm = Some(Instant::now());
-                                let ep = endpoint.clone();
-                                let stop = job.guard.stop.clone();
-                                let _ = thread::Builder::new()
-                                    .name("WinDive TLS".into())
-                                    .spawn(move || brain::warm(&ep, &stop));
-                            }
-                            let fresh = job.prepare(&mut nav);
+                            if device.is_none() { device=WinCapture::new(None).ok(); }
+                            let fresh = device.as_mut().and_then(|cap| {
+                                let result=job.prepare(&mut nav,cap);
+                                cap.end_preview();
+                                result
+                            });
                             if let Ok(mut dst) = out.lock() {
                                 *dst = fresh;
                             }
@@ -101,7 +105,7 @@ impl Cache {
                 }
             })
             .ok()?;
-        Some(Self { tx, last })
+        Some(Self { tx, last, endpoint, last_head: Mutex::new(None) })
     }
     pub(crate) fn request(&self, d: &Drive) {
         let guard = scene::Guard {
@@ -112,6 +116,15 @@ impl Cache {
             generation: d.generation.clone(),
             epoch: d.generation.load(std::sync::atomic::Ordering::Acquire),
         };
+        // Start the handshake on the speech pulse, even while D3D is starting.
+        if guard.valid() && let Ok(mut last) = self.last_head.try_lock()
+            && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+            *last=Some(Instant::now());
+            let ep=self.endpoint.clone();
+            let stop=d.stop.clone();
+            let _=thread::Builder::new().name("WinDive TLS".into())
+                .spawn(move || brain::warm(&ep, &stop));
+        }
         let _ = self.tx.try_send(Job {
             guard,
             screen: d.nav.screen,

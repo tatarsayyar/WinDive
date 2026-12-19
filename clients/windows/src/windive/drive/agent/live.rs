@@ -37,7 +37,7 @@ fn live_languages_and_stop() {
 fn functions(google: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({"name":"observe_ui","description":"Read current screen, UIA elements and revision."}),
-        json!({"name":"act","description":"Execute 1-6 Windows actions requested by the user on the observed screen.",
+        json!({"name":"act","description":"Execute 1-6 Windows actions requested by the user on the observed screen. Select all: {\"action\":\"press\",\"value\":\"ctrl+a\"}. Use value, never keys.",
             "parameters":{"type":"object","properties":{"revision":{"type":"integer"},"plan":{"type":"string","description":"JSON object encoded as string, e.g. {\"action\":\"ax\",\"id\":\"@1\",\"op\":\"activate\"}"}},"required":["revision","plan"]}}),
         json!({"name":"stop","description":"Stop Live conversation and release devices."}),
     ];
@@ -212,6 +212,40 @@ struct Snapshot {
     revision: u32,
     sent: Instant,
 }
+const RETRY_PLAN: &str = "Invalid Live action schema";
+
+fn live_plan(plan: &str) -> Result<Vec<Value>,String> {
+    if let Ok(steps)=brain::normalize_plan(plan) { return Ok(steps); }
+    // Some clients emit shortcut/keys instead of press/value. Accept only
+    // the exact select-all chord, with no siblings or additional fields.
+    let doc:Value=serde_json::from_str(plan).map_err(|_|RETRY_PLAN)?;
+    let step=match doc.get("steps").and_then(Value::as_array) {
+        Some(list) if list.len()==1 && doc.as_object().is_some_and(|o|o.len()==1) => &list[0],
+        None=>&doc,
+        _=>return Err(RETRY_PLAN.into()),
+    };
+    let obj=step.as_object().ok_or(RETRY_PLAN)?;
+    if obj.len()!=2 || !matches!(step["action"].as_str(),Some("shortcut"|"hotkey"|"press")) {
+        return Err(RETRY_PLAN.into());
+    }
+    let keys=match &step["keys"] {
+        Value::String(s)=>s.clone(),
+        Value::Array(a) if a.len()==2=>format!("{}+{}", a[0].as_str().ok_or(RETRY_PLAN)?,a[1].as_str().ok_or(RETRY_PLAN)?),
+        _=>return Err(RETRY_PLAN.into())
+    };
+    if !matches!(keys.to_ascii_lowercase().as_str(),"ctrl+a"|"control+a") {return Err(RETRY_PLAN.into());}
+    brain::normalize_plan(r#"{"action":"press","value":"ctrl+a"}"#)
+}
+
+#[test]
+fn only_unambiguous_select_all_shortcut() {
+    for p in [r#"{"action":"shortcut","keys":["Control","A"]}"#,r#"{"steps":[{"action":"shortcut","keys":"CTRL+A"}]}"#] {
+        assert_eq!(live_plan(p).unwrap()[0]["value"],"ctrl+a");
+    }
+    for p in [r#"{"action":"shortcut","keys":["ctrl","a","x"]}"#,r#"{"action":"shortcut","keys":"alt+f4"}"#,
+              r#"{"action":"shortcut","keys":"ctrl+a","value":"delete"}"#] {assert!(live_plan(p).is_err());}
+}
+
 impl Snapshot {
     fn read(
         d: &mut Drive,
@@ -292,7 +326,19 @@ impl Snapshot {
             return Err(STALE.into());
         }
         let plan = args["plan"].as_str().ok_or("Нет плана")?;
-        let steps = brain::normalize_plan(plan)?;
+        let steps = live_plan(plan).inspect_err(|_| {
+            if d.trace {
+                let doc = serde_json::from_str::<Value>(plan).unwrap_or_default();
+                let a = doc.pointer("/steps/0").or_else(|| doc.get(0)).unwrap_or(&doc);
+                let kind = match a["action"].as_str() {
+                    Some(k @ ("press"|"ax"|"hotkey"|"select_all"|"type"|"key"|"shortcut")) => k,
+                    _ => "other"
+                };
+                println!("live plan_rejected reason={} kind={kind} array={} value={} keys={} spaces={}",
+                    brain::invalid_reason(plan), doc.is_array(), a["value"].is_string(), a.get("keys").is_some(),
+                    a["value"].as_str().is_some_and(|v|v.contains(' ')));
+            }
+        })?;
         progress.observe(self.hash, &Value::Array(steps.clone()).to_string(), false)?;
         for a in &steps {
             self.targets.check(a)?;
@@ -354,6 +400,7 @@ fn desktop(
     let start = Instant::now();
     let mut allow = None;
     let mut called = false;
+    let mut corrected = None;
     let mut last_turn = None;
     if let Some(task) = task {
         live.text(task)?;
@@ -445,6 +492,13 @@ fn desktop(
                         last_turn=Some(stamp);
                     }
                     let done = match snapshot.apply(d, &mut cap, &args, &mut progress, turn, stamp) {
+                        // RETRY_PLAN can only originate before any action was dispatched.
+                        Err(e) if e==RETRY_PLAN && corrected!=Some(stamp) => {
+                            corrected=Some(stamp);
+                            if d.trace {println!("live plan_retry");}
+                            live.reply(id,name,json!({"error":"Invalid plan. Call observe_ui again. Use press with one value, e.g. ctrl+a for select all. No action was taken."}))?;
+                            continue;
+                        }
                         Err(e) if e == STALE => {
                             d.active()?;
                             live.reply(
