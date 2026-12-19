@@ -138,7 +138,7 @@ impl Session {
             Ok(s) => s,
             Err(e)
                 if slot.protocol == "google-live"
-                    && slot.model == "gemini-4-live"
+                    && slot.model.trim_start_matches("models/") == "gemini-4-live"
                     && !stop.load(SeqCst)
                     && !e.contains("429") =>
             {
@@ -214,35 +214,92 @@ struct Snapshot {
 }
 const RETRY_PLAN: &str = "Invalid Live action schema";
 
+fn revision_matches(revision: &Value, expected: u32) -> bool {
+    revision.as_f64()==Some(f64::from(expected)) ||
+        revision.as_str().is_some_and(|s| s.bytes().all(|b|b.is_ascii_digit()) && s.parse::<u32>()==Ok(expected))
+}
+
 fn live_plan(plan: &str) -> Result<Vec<Value>,String> {
-    if let Ok(steps)=brain::normalize_plan(plan) { return Ok(steps); }
-    // Some clients emit shortcut/keys instead of press/value. Accept only
-    // the exact select-all chord, with no siblings or additional fields.
-    let doc:Value=serde_json::from_str(plan).map_err(|_|RETRY_PLAN)?;
-    let step=match doc.get("steps").and_then(Value::as_array) {
-        Some(list) if list.len()==1 && doc.as_object().is_some_and(|o|o.len()==1) => &list[0],
-        None=>&doc,
-        _=>return Err(RETRY_PLAN.into()),
+    // Parse the entire document first. Do not accidentally extract the first
+    // action from a multi-action array, or ignore a trailing command.
+    let mut doc: Value = serde_json::from_str(plan).map_err(|_| RETRY_PLAN)?;
+    if doc.is_array() { doc = json!({"steps":doc}); }
+    let steps = if let Some(list) = doc.get("steps") {
+        if doc.as_object().is_none_or(|o|o.len()!=1) { return Err(RETRY_PLAN.into()); }
+        list.as_array().ok_or(RETRY_PLAN)?.as_slice()
+    } else {
+        std::slice::from_ref(&doc)
     };
-    let obj=step.as_object().ok_or(RETRY_PLAN)?;
-    if obj.len()!=2 || !matches!(step["action"].as_str(),Some("shortcut"|"hotkey"|"press")) {
-        return Err(RETRY_PLAN.into());
+    if steps.iter().any(|a| matches!(a["action"].as_str(),Some("shortcut"|"hotkey")) ||
+            a["action"]=="press" && a.get("keys").is_some()) {
+        // Alternatives to the press/value contract may only express select-all.
+        let [step]=steps else {return Err(RETRY_PLAN.into())};
+        if step.as_object().is_none_or(|o|o.len()!=2) {return Err(RETRY_PLAN.into());}
+        let chord=match step.get("keys").or_else(||step.get("value")) {
+            Some(Value::String(s))=>s.clone(),
+            Some(Value::Array(a)) if a.len()==2=>format!("{}+{}",a[0].as_str().ok_or(RETRY_PLAN)?,a[1].as_str().ok_or(RETRY_PLAN)?),
+            _=>return Err(RETRY_PLAN.into())
+        };
+        let Some((modifier,key))=chord.split_once('+') else {return Err(RETRY_PLAN.into())};
+        if !matches!(modifier.trim().to_ascii_lowercase().as_str(),"ctrl"|"control") ||
+            !key.trim().eq_ignore_ascii_case("a") {
+            return Err(RETRY_PLAN.into());
+        }
+        doc=json!({"action":"press","value":"ctrl+a"});
     }
-    let keys=match &step["keys"] {
-        Value::String(s)=>s.clone(),
-        Value::Array(a) if a.len()==2=>format!("{}+{}", a[0].as_str().ok_or(RETRY_PLAN)?,a[1].as_str().ok_or(RETRY_PLAN)?),
-        _=>return Err(RETRY_PLAN.into())
-    };
-    if !matches!(keys.to_ascii_lowercase().as_str(),"ctrl+a"|"control+a") {return Err(RETRY_PLAN.into());}
-    brain::normalize_plan(r#"{"action":"press","value":"ctrl+a"}"#)
+    brain::normalize_plan(&doc.to_string()).map_err(|_|RETRY_PLAN.into())
+}
+
+// Only acknowledge actions that actually completed. A failed validation on the
+// next step must never make the model replay a successful prefix.
+fn completed_prefix(count: usize, result: ResultOf<()>) -> ResultOf<usize> {
+    match result {
+        Err(e) if count>0 && (e==STALE || e==scene::BUSY || e==panorama::MOVED) => Ok(count),
+        other => other.map(|_| count),
+    }
+}
+
+fn refreshed_allow(allow: Option<(u32,u64)>, revision: Option<u32>, turn: u64) -> Option<(u32,u64)> {
+    allow.filter(|&(r,t)| t==turn && Some(r)==revision)
+}
+
+#[test]
+fn live_partial_action_and_stable_refresh() {
+    for e in [STALE,scene::BUSY,panorama::MOVED] {
+        assert_eq!(completed_prefix(2,Err(e.into())), Ok(2));
+        assert_eq!(completed_prefix(0,Err(e.into())), Err(e.into()));
+    }
+    assert_eq!(completed_prefix(1,Err(BLOCKED.into())), Err(BLOCKED.into()));
+    let grant=Some((2,8));
+    assert_eq!(refreshed_allow(grant,Some(2),8),grant);
+    assert_eq!(refreshed_allow(grant,Some(3),8),None);
+    assert_eq!(refreshed_allow(grant,None,8),None);
+    assert_eq!(refreshed_allow(grant,Some(2),9),None);
+}
+
+fn hold_observation(stamp: Option<(u32,u64)>, turn:u64, age:Duration) -> bool {
+    stamp.is_some_and(|(_,t)|t==turn) && age<Duration::from_millis(2400)
+}
+
+#[test]
+fn revisions_are_scoped_and_exact() {
+    for v in [json!(2), json!(2.0), json!("2")] { assert!(revision_matches(&v,2)); }
+    for v in [json!(2.1), json!(1), json!("+2"), json!("2.1"),Value::Null] {assert!(!revision_matches(&v,2));}
+    let allow=Some((2,8));
+    assert!(hold_observation(allow,8,Duration::from_millis(910)));
+    assert!(!hold_observation(allow,9,Duration::from_millis(910)));
+    assert!(!hold_observation(allow,8,Duration::from_millis(2400)));
+    assert!(!hold_observation(None,8,Duration::ZERO));
 }
 
 #[test]
 fn only_unambiguous_select_all_shortcut() {
-    for p in [r#"{"action":"shortcut","keys":["Control","A"]}"#,r#"{"steps":[{"action":"shortcut","keys":"CTRL+A"}]}"#] {
+    for p in [r#"{"action":"shortcut","value":"ctrl + a"}"#,r#"[{"action":"press","value":"ctrl + a"}]"#,
+              r#"{"action":"shortcut","keys":["Control","A"]}"#,r#"{"steps":[{"action":"shortcut","keys":"CTRL+A"}]}"#] {
         assert_eq!(live_plan(p).unwrap()[0]["value"],"ctrl+a");
     }
-    for p in [r#"{"action":"shortcut","keys":["ctrl","a","x"]}"#,r#"{"action":"shortcut","keys":"alt+f4"}"#,
+    for p in [r#"[{"action":"shortcut","value":"ctrl+a"},{"action":"press","value":"delete"}]"#,
+              r#"{"action":"shortcut","keys":["ctrl","a","x"]}"#,r#"{"action":"shortcut","keys":"alt+f4"}"#,
               r#"{"action":"shortcut","keys":"ctrl+a","value":"delete"}"#] {assert!(live_plan(p).is_err());}
 }
 
@@ -319,13 +376,18 @@ impl Snapshot {
     ) -> ResultOf<usize> {
         // Some tool APIs encode an integer as a JSON double (e.g. 2.0).
         // u32 revisions are exactly representable. Never round a stale value.
-        if args["revision"].as_f64() != Some(f64::from(self.revision)) || !self.guard.valid() {
+        if !revision_matches(&args["revision"], self.revision) || !self.guard.valid() {
             if d.trace {
                 println!("live revision_mismatch");
             }
             return Err(STALE.into());
         }
-        let plan = args["plan"].as_str().ok_or("Нет плана")?;
+        let encoded;
+        let plan = match &args["plan"] {
+            Value::String(s)=>s.as_str(),
+            v @ (Value::Object(_) | Value::Array(_)) => {encoded=v.to_string(); &encoded}
+            _=>return Err(RETRY_PLAN.into()),
+        };
         let steps = live_plan(plan).inspect_err(|_| {
             if d.trace {
                 let doc = serde_json::from_str::<Value>(plan).unwrap_or_default();
@@ -339,40 +401,46 @@ impl Snapshot {
                     a["value"].as_str().is_some_and(|v|v.contains(' ')));
             }
         })?;
-        progress.observe(self.hash, &Value::Array(steps.clone()).to_string(), false)?;
         for a in &steps {
-            self.targets.check(a)?;
+            self.targets.check(a).map_err(|_| "Live target rejected")?;
         }
+        let mut signature = Some(Value::Array(steps.clone()).to_string());
         let mut count = 0;
         let mut witness=None;
-        for a in steps {
-            d.active()?;
-            if !self.scene.current() {
-                break;
+        let result = (|| -> ResultOf<()> {
+            for a in steps {
+                d.active()?;
+                if !self.scene.current() {
+                    break;
+                }
+                if a["action"]=="wait_for" {
+                    let Some(field)=d.wait_for(&a,&self.targets,&self.guard)? else {break};
+                    witness=field;
+                    continue;
+                }
+                if let Some(n)=&witness {
+                    let Ok(f)=d.nav.observer().read(120) else{break};
+                    if !f.valid() || f.window!=self.guard.window || !f.nodes.iter().any(|target|target.focus && target.same(n)){break}
+                }
+                validate(&mut self.scene, cap, &self.targets, &a).map_err(|_| STALE)?;
+                let t = Instant::now();
+                if turn.load(SeqCst) != expected {
+                    return Err(STALE.into());
+                }
+                if let Some(plan)=signature.take() {
+                    progress.observe(self.hash, &plan, false)?;
+                }
+                progress.clicks.before(&mut self.scene,&self.targets,&a)?;
+                d.apply(&a, &self.targets, &self.guard, "")?;
+                crate::overlay::finish(scene::window(), t);
+                count += 1;
+                if d.trace {
+                    println!("live action={} ms={}", a["action"], t.elapsed().as_millis());
+                }
             }
-            if a["action"]=="wait_for" {
-                let Some(field)=d.wait_for(&a,&self.targets,&self.guard)? else {break};
-                witness=field;
-                continue;
-            }
-            if let Some(n)=&witness {
-                let Ok(f)=d.nav.observer().read(120) else{break};
-                if !f.valid() || f.window!=self.guard.window || !f.nodes.iter().any(|target|target.focus && target.same(n)){break}
-            }
-            validate(&mut self.scene, cap, &self.targets, &a)?;
-            let t = Instant::now();
-            if turn.load(SeqCst) != expected {
-                return Err(STALE.into());
-            }
-            progress.clicks.before(&mut self.scene,&self.targets,&a)?;
-            d.apply(&a, &self.targets, &self.guard, "")?;
-            crate::overlay::finish(scene::window(), t);
-            count += 1;
-            if d.trace {
-                println!("live action={} ms={}", a["action"], t.elapsed().as_millis());
-            }
-        }
-        Ok(count)
+            Ok(())
+        })();
+        completed_prefix(count, result)
     }
 }
 
@@ -400,7 +468,6 @@ fn desktop(
     let start = Instant::now();
     let mut allow = None;
     let mut called = false;
-    let mut corrected = None;
     let mut last_turn = None;
     if let Some(task) = task {
         live.text(task)?;
@@ -410,10 +477,17 @@ fn desktop(
         if task.is_some() && start.elapsed() > Duration::from_secs(65) {
             return Err("Live WS · время проверки вышло.".into());
         }
-        if last.elapsed() >= Duration::from_millis(900) {
-            if let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), false)? {
-                snapshot = new;
-            }
+        // Hold only the explicitly observed snapshot while the tool round trip
+        // is pending. All guard, target and pixel validation still runs at act.
+        if last.elapsed() >= Duration::from_millis(900) &&
+            !hold_observation(allow, turn.load(SeqCst), last.elapsed()) {
+            let revision = match Snapshot::read(d, &mut cap, live, Some(&snapshot), false) {
+                Ok(Some(new))=>{snapshot=new; Some(snapshot.revision)}
+                Ok(None)=>Some(snapshot.revision),
+                Err(e) if e==STALE || e==scene::BUSY || e==panorama::MOVED=>{d.active()?; None}
+                Err(e)=>return Err(e),
+            };
+            allow=refreshed_allow(allow,revision,turn.load(SeqCst));
             last = Instant::now();
         }
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
@@ -454,7 +528,7 @@ fn desktop(
             let args = if live.google {
                 call["args"].clone()
             } else {
-                serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).map_err(|_| "Неверные аргументы")?
+                serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(Value::Null)
             };
             if d.trace {
                 println!(
@@ -472,10 +546,18 @@ fn desktop(
                     return Ok(());
                 }
                 "observe_ui" => {
-                    if !(snapshot.sent.elapsed()<Duration::from_millis(450) && snapshot.guard.valid() && snapshot.scene.current())
-                        && let Some(new) = Snapshot::read(d, &mut cap, live, Some(&snapshot), true)? {
-                        snapshot = new;
+                    allow = None;
+                    if !(snapshot.sent.elapsed()<Duration::from_millis(450) && snapshot.guard.valid() && snapshot.scene.current()) {
+                        match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
+                            Ok(Some(new))=>snapshot=new,
+                            _=>{
+                                d.active()?;
+                                live.reply(id,name,json!({"error":"Observation unavailable. Call observe_ui again."}))?;
+                                continue;
+                            }
+                        }
                     }
+                    last=Instant::now();
                     allow = Some((snapshot.revision, stamp));
                     live.reply(id, name, snapshot.context())?;
                 }
@@ -493,13 +575,16 @@ fn desktop(
                     }
                     let done = match snapshot.apply(d, &mut cap, &args, &mut progress, turn, stamp) {
                         // RETRY_PLAN can only originate before any action was dispatched.
-                        Err(e) if e==RETRY_PLAN && corrected!=Some(stamp) => {
-                            corrected=Some(stamp);
+                        Err(e) if e==RETRY_PLAN => {
                             if d.trace {println!("live plan_retry");}
                             live.reply(id,name,json!({"error":"Invalid plan. Call observe_ui again. Use press with one value, e.g. ctrl+a for select all. No action was taken."}))?;
                             continue;
                         }
-                        Err(e) if e == STALE => {
+                        Err(e) if e=="Live target rejected" => {
+                            live.reply(id,name,json!({"error":"Invalid or protected target. No action taken. Observe again. Never bypass restrictions."}))?;
+                            continue;
+                        }
+                        Err(e) if e == STALE || e == scene::BUSY || e==panorama::MOVED => {
                             d.active()?;
                             live.reply(
                                 id,
@@ -511,9 +596,19 @@ fn desktop(
                         result => result?,
                     };
                     called |= done > 0;
-                    let new = Snapshot::read(d, &mut cap, live, Some(&snapshot), true)?.ok_or(STALE)?;
-                    snapshot = new;
-                    live.reply(id, name, json!({"executed":done,"current":snapshot.context()}))?;
+                    match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
+                        Ok(Some(new))=>{
+                            snapshot=new;
+                            last=Instant::now();
+                            live.reply(id,name,json!({"executed":done,"current":snapshot.context(),
+                                "note":"Verify the result. Do not repeat executed actions."}))?;
+                        }
+                        _=>{
+                            d.active()?;
+                            live.reply(id,name,json!({"executed":done,"error":"Recapture unavailable. Do not repeat actions. Call observe_ui to verify."}))?;
+                            continue;
+                        }
+                    }
                     if task.is_some() && called {
                         return Ok(());
                     }

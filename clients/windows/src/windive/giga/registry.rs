@@ -2,7 +2,13 @@
 //! Both signatures cover the same bytes. RSA pins the delegated Ed25519 key.
 use super::{INVALID, R, Value};
 use crate::update;
-use std::{io::Read, path::Path, sync::atomic::AtomicBool};
+use std::{
+    io::Read,
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::{SystemTime, UNIX_EPOCH},
+};
 const BUNDLED: &[u8] = include_bytes!("models.json");
 const FEED: &str = "/tatarsayyar/WinDive/releases/latest/download/models.json";
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -17,6 +23,53 @@ fn field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
 }
 fn hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn version(s: &str) -> R<[u32; 3]> {
+    let mut parts = s.split('.');
+    let mut v = [0; 3];
+    for n in &mut v {
+        let part = parts.next().ok_or(INVALID)?;
+        *n = part.parse().map_err(|_| INVALID)?;
+        if n.to_string() != part {
+            return Err(INVALID.into());
+        }
+    }
+    if parts.next().is_some() {
+        return Err(INVALID.into());
+    }
+    Ok(v)
+}
+
+// These optional constraints live inside the doubly signed payload.
+// key_id is SHA-256 of the raw Ed25519 public key. not_after is Unix UTC seconds.
+fn policy(d: &Value, signer: &[u8], now: u64) -> R<()> {
+    if d.get("key_id").is_some() && !field(d, "key_id")?.eq_ignore_ascii_case(&crate::sha256(signer)?) {
+        return Err(SIGNATURE.into());
+    }
+    if let Some(expiry) = d.get("not_after") {
+        if now >= expiry.as_u64().ok_or(INVALID)? {
+            return Err("Срок действия реестра GigaAM истёк.".into());
+        }
+    }
+    if d.get("min_app_version").is_some()
+        && version(field(d, "min_app_version")?)? > version(crate::VERSION.split('-').next().ok_or(INVALID)?)?
+    {
+        return Err("Для этой речевой модели обновите WinDive.".into());
+    }
+    Ok(())
+}
+fn normalize_hashes(v: &mut Value) {
+    if let Some(map) = v.as_object_mut() {
+        for (k, v) in map {
+            if k == "sha256" {
+                if let Value::String(s) = v {
+                    s.make_ascii_lowercase();
+                }
+            } else {
+                normalize_hashes(v);
+            }
+        }
+    }
 }
 impl Registry {
     pub fn parse(bytes: &[u8]) -> R<Self> {
@@ -36,7 +89,13 @@ impl Registry {
         let signature = ed25519_dalek::Signature::from_slice(&decode(field(&v, "ed25519")?)?).map_err(|_| SIGNATURE)?;
         let payload = decode(body)?;
         pk.verify_strict(&payload, &signature).map_err(|_| SIGNATURE)?;
-        let data: Value = serde_json::from_slice(&payload).map_err(|_| INVALID)?;
+        let mut data: Value = serde_json::from_slice(&payload).map_err(|_| INVALID)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| INVALID)?
+            .as_secs();
+        policy(&data, pk.as_bytes(), now)?;
+        normalize_hashes(&mut data);
         let r = Self {
             data,
             envelope: bytes.to_vec(),
@@ -65,6 +124,11 @@ impl Registry {
             || p["stream"]["head"] != "raw_ctc"
             || p["dictation"]["context_ms"] != p["stream"]["context_ms"]
             || !matches!(p["dictation"]["head"].as_str(), Some("e2e" | "raw_ctc" | "e2e_rnnt"))
+        {
+            return Err(INVALID.into());
+        }
+        if d["graphs"].as_array().ok_or(INVALID)?.len() != 3
+            || (p["dictation"]["head"] != "e2e_rnnt" && p["dictation"].get("files").is_some())
         {
             return Err(INVALID.into());
         }
@@ -115,6 +179,10 @@ impl Registry {
             {
                 return Err(INVALID.into());
             }
+            // Four graphs plus exactly four metadata files, no unsigned extras.
+            if alt["files"].as_object().ok_or(INVALID)?.len() != 8 {
+                return Err(INVALID.into());
+            }
             for k in self
                 .rnnt()?
                 .into_iter()
@@ -141,10 +209,14 @@ impl Registry {
     pub fn rnnt(&self) -> R<[&str; 4]> {
         let d = &self.data["profiles"]["dictation"];
         let graphs = &d["graphs"];
+        if graphs.as_array().ok_or(INVALID)?.len() != 4 {
+            return Err(INVALID.into());
+        }
         let name = |i: usize| graphs[i].as_str().ok_or_else(|| INVALID.to_string());
         let names = [name(0)?, name(1)?, name(2)?, name(3)?];
-        for g in names {
-            if !g.ends_with(".onnx")
+        for (i, g) in names.iter().copied().enumerate() {
+            if names[..i].iter().any(|s| s.eq_ignore_ascii_case(g))
+                || !g.ends_with(".onnx")
                 || g.len() > 100
                 || !g
                     .trim_end_matches(".onnx")
@@ -179,7 +251,10 @@ impl Registry {
     }
     pub fn installed(path: &Path) -> R<Self> {
         let mut buf = Vec::new();
-        std::fs::File::open(path.join("manifest.json"))
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path.join("manifest.json"))
             .map_err(|_| INVALID)?
             .take((LIMIT + 1) as u64)
             .read_to_end(&mut buf)
@@ -190,7 +265,7 @@ impl Registry {
             .as_array()
             .ok_or(INVALID)?
             .iter()
-            .any(|s| s == &digest)
+            .any(|s| s.as_str().is_some_and(|v| v.eq_ignore_ascii_case(&digest)))
         {
             base.legacy = true;
             return Ok(base);
@@ -202,6 +277,26 @@ impl Registry {
         Ok(signed)
     }
 }
+#[test]
+fn signed_policy_and_closed_dictation_set() {
+    use serde_json::json;
+    let signer = [7; 32];
+    let mut limits = json!({"key_id":crate::sha256(&signer).unwrap(),"min_app_version":"1.0.0","not_after":20});
+    assert!(policy(&limits, &signer, 19).is_ok());
+    assert!(policy(&limits, &[6; 32], 19).is_err());
+    assert!(policy(&limits, &signer, 20).is_err());
+    limits["min_app_version"] = json!("2000.1.1");
+    assert!(policy(&limits, &signer, 1).is_err());
+    let mut r = Registry::parse(BUNDLED).unwrap();
+    let h = r.file("dictation/mel.npy").unwrap().0.to_owned();
+    r.data["profiles"]["dictation"]["files"]["mel.npy"]["sha256"] = json!(h.to_uppercase());
+    normalize_hashes(&mut r.data);
+    assert_eq!(r.file("dictation/mel.npy").unwrap().0, h);
+    assert!(r.validate().is_ok());
+    r.data["profiles"]["dictation"]["files"]["extra"] = json!({});
+    assert!(r.validate().is_err());
+}
+
 #[test]
 fn registry_checks_both_signatures_and_rejects_tampering() {
     let r = Registry::parse(BUNDLED).unwrap();

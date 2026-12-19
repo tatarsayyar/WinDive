@@ -134,6 +134,14 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     if src.width <= max_width {
         return src;
     }
+    downscale_ref(&src, max_width)
+}
+
+/// As downscale, but borrow an image which is also used for hit testing.
+pub fn downscale_ref(src: &Bgra, max_width: u32) -> Bgra {
+    if src.width <= max_width {
+        return src.clone();
+    }
     let w = max_width;
     let h = ((src.height as u64 * w as u64) / src.width as u64).max(1) as u32;
     let mut data = vec![0u8; w as usize * h as usize * 4];

@@ -600,9 +600,8 @@ impl Navigator {
                 if !g.valid() || !before.valid() {
                     return Err(CHANGED.into());
                 }
-                // A second reader must not issue input. Its sole role is observation.
-                let reader = Watcher::new();
-                if let Ok(mut after) = reader.read(135)
+                // Queue observation behind the ambiguous invocation. Never replay it.
+                if let Ok(mut after) = self.observer().read(135)
                     && g.valid()
                 {
                     view.filter(&mut after.nodes);

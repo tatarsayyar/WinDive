@@ -9,16 +9,31 @@ use freefall_client_core::{
     privacy::CapturePlan,
     protocol::DisplayInfo,
 };
-use freefall_windows::win::probe;
+use freefall_windows::{frame::{Bgra, downscale_ref}, win::{capture::WinCapture, jpeg::Jpeg, probe}};
+thread_local! {
+    static JPEG: std::cell::RefCell<Option<Jpeg>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn clear_jpeg() {
+    JPEG.with(|cache| { cache.borrow_mut().take(); });
+}
+fn with_jpeg<T>(f: impl FnOnce(&Jpeg) -> Result<T, String>) -> Result<T, String> {
+    JPEG.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if slot.is_none() { *slot = Some(Jpeg::new()?); }
+        f(slot.as_ref().ok_or(CHANGED)?)
+    })
+}
+fn model_jpeg(image: &Bgra, limit: u32) -> Result<Vec<u8>, String> {
+    with_jpeg(|jpeg| jpeg.encode_quality(image, if limit <= 1024 {0.60} else {0.72}))
+}
 use serde_json::Value;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICImagingFactory, WICConvertBitmapSource,
+        GUID_WICPixelFormat24bppBGR, WICConvertBitmapSource,
         WICDecodeMetadataCacheOnDemand,
     },
-    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowRect},
 };
 
@@ -95,8 +110,7 @@ fn decode(frame: &Frame) -> Result<Vec<u8>, String> {
     // SAFETY: caller is in the WinDive COM apartment. No WIC object escapes
     // this block and the stream's backing memory lives throughout CopyPixels.
     unsafe {
-        let f: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|_| CHANGED)?;
+        let f = with_jpeg(|jpeg| Ok(jpeg.factory().clone()))?;
         let stream = f.CreateStream().map_err(|_| CHANGED)?;
         stream.InitializeFromMemory(&frame.jpeg).map_err(|_| CHANGED)?;
         let decoder = f
@@ -147,6 +161,12 @@ fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
 // Compare only the destination against the frame used for planning. Other
 // windows, animations and intermediate frames never contribute to this score.
 fn changed(a: &[u8], b: &[u8], width: usize, x: usize, y: usize) -> bool {
+    changed_tile(a, b, 3, width, x, y)
+}
+fn changed_raw(a: &[u8], img: &Bgra, x: usize, y: usize) -> bool {
+    changed_tile(a, &img.data, 4, img.width as usize, x, y)
+}
+fn changed_tile(a: &[u8], b: &[u8], stride: usize, width: usize, x: usize, y: usize) -> bool {
     let height = a.len() / (width * 3);
     let radius = TILE / 2;
     let (l, r) = (x.saturating_sub(radius), (x + radius).min(width));
@@ -156,7 +176,7 @@ fn changed(a: &[u8], b: &[u8], width: usize, x: usize, y: usize) -> bool {
     for row in t..bottom {
         for col in l..r {
             let off = (row * width + col) * 3;
-            if (0..3).any(|i| a[off + i].abs_diff(b[off + i]) > 40) {
+            if (0..3).any(|i| a[off + i].abs_diff(b[(row * width + col) * stride + i]) > 40) {
                 count += 1;
                 if count >= threshold {
                     return true;
@@ -202,6 +222,64 @@ fn reference_decode_is_shared_across_readers(){
     assert_eq!(count.into_inner(),1);
 }
 
+fn bgr(img: &Bgra) -> Vec<u8> {
+    let mut out = vec![0u8; img.data.len()/4*3];
+    for (to, from) in out.chunks_exact_mut(3).zip(img.data.chunks_exact(4)) {
+        to.copy_from_slice(&from[..3]);
+    }
+    out
+}
+
+// Only a wait hint. It cannot authorize a click or replace check_point.
+#[derive(Clone, Copy)]
+pub(crate) struct Signal {
+    display: u32,
+    size: [u32; 2],
+    rect: [usize; 4],
+    pub hash: [u8; 32],
+}
+
+impl Signal {
+    fn new(display: u32, [ox,oy,w,h]: [f64;4], [l,t,r,b]: [i32;4], img: &Bgra) -> Self {
+        let col=|x:i32| ((x as f64-ox)*img.width as f64/w).clamp(0.,img.width as f64) as usize;
+        let row=|y:i32| ((y as f64-oy)*img.height as f64/h).clamp(0.,img.height as f64) as usize;
+        let rect=[col(l),row(t),col(r),row(b)];
+        Self { display, size:[img.width,img.height], rect, hash: Self::sample(img,rect) }
+    }
+    fn sample(img: &Bgra, [l,t,r,b]: [usize;4]) -> [u8;32] {
+        let mut hasher=Vec::with_capacity(16384);
+        let mut buf=[0u8;128];
+        for y in (t..b).step_by((b.saturating_sub(t)/80).max(1)) {
+            let mut n=0;
+            for x in (l..r).step_by(r.saturating_sub(l).div_ceil(128).max(1)) {
+                let i=4*(y*img.width as usize+x);
+                let p=&img.data[i..i+3];
+                buf[n]=((u16::from(p[0])+2*u16::from(p[1])+u16::from(p[2]))>>2) as u8;
+                n+=1;
+            }
+            hasher.extend_from_slice(&buf[..n]);
+        }
+        crate::settings::digest(&hasher).unwrap_or([0;32])
+    }
+    pub fn poll(&self, cap: &mut WinCapture) -> Option<[u8;32]> {
+        let img=cap.monitor_pixels(self.display).ok()?;
+        ([img.width,img.height]==self.size).then(|| Self::sample(img,self.rect))
+    }
+}
+
+#[test]
+fn raw_probe_ignores_other_windows_and_checks_pointer_tiles() {
+    let mut img=Bgra::black(400,300);
+    let before=bgr(&img);
+    let a=Signal::new(1,[0.,0.,400.,300.],[0,0,200,200],&img);
+    img.data[4*400*240..].fill(255);
+    assert_eq!(a.hash,Signal::sample(&img,a.rect));
+    assert!(!changed_raw(&before,&img,25,25));
+    img.data[4*400*10..4*400*40].fill(255);
+    assert_ne!(a.hash,Signal::sample(&img,a.rect));
+    assert!(changed_raw(&before,&img,25,25));
+}
+
 pub struct Scene {
     pub bounds: [f64; 4],
     pub image_bounds: [f64; 4],
@@ -213,7 +291,9 @@ pub struct Scene {
     reference: Frame,
     initial_pixels: Decoded,
     // Keep the masked image separate. Unmasked reference pixels are never sent.
-    masked: Option<freefall_windows::frame::Bgra>,
+    masked: Option<Bgra>,
+    small: std::sync::OnceLock<Bgra>,
+    pub(crate) signal: Option<Signal>,
 }
 fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
     cap.grab(
@@ -226,10 +306,16 @@ fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, 
     )
 }
 impl Scene {
-    pub fn capture(cap: &mut dyn Capture, requested: u32) -> Result<(Self, Frame), String> {
+    pub fn capture(cap: &mut WinCapture, requested: u32) -> Result<(Self, Frame), String> {
         Self::capture_mode(cap,requested,false)
     }
-    pub fn capture_mode(cap:&mut dyn Capture,requested:u32,crop:bool)->Result<(Self,Frame),String>{
+    pub fn capture_mode(cap:&mut WinCapture,requested:u32,crop:bool)->Result<(Self,Frame),String>{
+        Self::capture_impl(cap,requested,crop,false)
+    }
+    pub fn planner(cap:&mut WinCapture,requested:u32)->Result<(Self,Frame),String>{
+        Self::capture_impl(cap,requested,true,true)
+    }
+    fn capture_impl(cap:&mut WinCapture,requested:u32,crop:bool,raw:bool)->Result<(Self,Frame),String>{
         cap.refresh();
         cap.discard_pending();
         // SAFETY: the handle is validated by anchor and rechecked after capture.
@@ -241,7 +327,17 @@ impl Scene {
         if !monitor.matches_capture(bounds) {
             return Err(MOVED.into());
         }
-        let frame = grab(cap, display, bounds)?;
+        let mut signal = None;
+        let initial_pixels = Decoded::new();
+        let frame = if raw {
+            let image = cap.monitor_pixels(display)?;
+            if image.width as u64 * image.height as u64 > 22_000_000 { return Err(NO_SCREEN.into()); }
+            signal = Some(Signal::new(display, bounds, owner.rect, image));
+            let _ = initial_pixels.set(Ok(bgr(image)));
+            Frame { width:image.width, height:image.height, owner:None, jpeg:Vec::new() }
+        } else {
+            grab(cap, display, bounds)?
+        };
         if frame.width == 0 || frame.height == 0 || frame.width as u64 * frame.height as u64 > 22_000_000 {
             return Err(NO_SCREEN.into());
         }
@@ -254,7 +350,7 @@ impl Scene {
             image_bounds: bounds,
             region:[0,0,frame.width as usize,frame.height as usize],
             reference: frame.clone(),
-            initial_pixels: Default::default(),
+            initial_pixels, signal, small: Default::default(),
             masked: None,
         };
         scene.check(cap)?;
@@ -275,9 +371,8 @@ impl Scene {
         if left >= right || top >= bottom {
             return Err(NO_SCREEN.into());
         }
-        if (left, top, right, bottom) != (0, 0, width, height) {
-            use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
-            let src = decode(&frame)?;
+        if raw || (left, top, right, bottom) != (0, 0, width, height) {
+            if !raw { let _ = scene.initial_pixels.set(Ok(decode(&frame)?)); }
             // The reference, bounds and check_point stay at full monitor resolution.
             // Crop only the outgoing frame and describe that exact pixel grid to UIA.
             if crop && (right-left)*(bottom-top)*10 < width*height*7 && right-left>=32 && bottom-top>=32 {
@@ -288,6 +383,7 @@ impl Scene {
                 frame.height=(bottom-top) as u32;
             }
             let [dx,dy,stride,_]=scene.region;
+            let src = scene.pixels()?;
             let mut dst = Bgra::black(frame.width, frame.height);
             for y in top..bottom {
                 let start = y * width + left;
@@ -300,24 +396,31 @@ impl Scene {
                     pixel[..3].copy_from_slice(bgr);
                 }
             }
-            frame.jpeg = Jpeg::new()?.encode(&dst)?;
+            if !raw { frame.jpeg = with_jpeg(|j|j.encode(&dst))?; }
             scene.masked=Some(dst);
-            let _=scene.initial_pixels.set(Ok(src));
         }
         Ok((scene, frame))
     }
     fn pixels(&self) -> Result<&[u8],String> {
         cached_pixels(&self.initial_pixels,||decode(&self.reference))
     }
-    pub(crate) fn scale(&self, frame:&Frame,limit:u32)->Result<Vec<u8>,String> {
-        if frame.width.max(frame.height)<=limit {return Ok(frame.jpeg.clone());}
-        if let Some(mask)=&self.masked {
-            use freefall_windows::{frame::{Bgra,downscale},win::jpeg::Jpeg};
-            let w=(frame.width*limit/frame.width.max(frame.height)).max(1);
-            let pixels=Bgra{width:frame.width,height:frame.height,data:mask.data.clone()};
-            return Jpeg::new()?.encode(&downscale(pixels,w));
+    fn reduced(&self, limit:u32)->Result<&Bgra,String> {
+        let mask=self.masked.as_ref().ok_or(CHANGED)?;
+        let side=mask.width.max(mask.height);
+        if side<=limit {return Ok(mask);}
+        let w=(mask.width*limit/side).max(1);
+        Ok(self.small.get_or_init(||downscale_ref(mask,w)))
+    }
+    pub(crate) fn scale(&self,frame:&Frame,limit:u32)->Result<Vec<u8>,String> {
+        if self.masked.is_none() { return scaled(frame,limit); }
+        let img=self.reduced(limit)?;
+        let side=img.width.max(img.height);
+        if side>limit {
+            let w=(img.width*limit/side).max(1);
+            model_jpeg(&downscale_ref(img,w),limit)
+        } else {
+            model_jpeg(img,limit)
         }
-        scale_pixels(frame,limit,self.pixels()?)
     }
     pub fn current(&self) -> bool {
         anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
@@ -380,7 +483,14 @@ impl Scene {
         }
         Ok(bits)
     }
-    fn check_point(&mut self, cap: &mut dyn Capture, x: usize, y: usize) -> Result<(), String> {
+    fn check_point(&mut self, cap: &mut WinCapture, x: usize, y: usize) -> Result<(), String> {
+        if self.signal.is_some() {
+            let now = cap.monitor_pixels(self.display)?;
+            if now.width != self.reference.width || now.height != self.reference.height
+                || x >= now.width as usize || y >= now.height as usize { return Err(MOVED.into()); }
+            if changed_raw(self.pixels()?, now, x, y) { return Err(CHANGED.into()); }
+            return self.check(cap);
+        }
         let now = grab(cap, self.display, self.bounds)?;
         if now.width != self.reference.width
             || now.height != self.reference.height
@@ -402,7 +512,7 @@ impl Scene {
         }
         self.check(cap)
     }
-    pub fn validate(&mut self, cap: &mut dyn Capture, a: &Value) -> Result<(), String> {
+    pub fn validate(&mut self, cap: &mut WinCapture, a: &Value) -> Result<(), String> {
         let kind = a["action"].as_str().ok_or(CHANGED)?;
         let pointer = matches!(kind, "click" | "double_click" | "right_click" | "move" | "scroll");
         self.check(cap)?;

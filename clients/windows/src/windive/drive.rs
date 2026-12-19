@@ -1087,6 +1087,7 @@ impl Drive {
         self.annotation = None;
         self.planned = false;
         if session::reset(task) {
+            crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
             self.nav.cancel();
             self.result = Some("Память сеанса очищена.".into());

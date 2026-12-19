@@ -118,6 +118,13 @@ impl Decoder<'_> {
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
 const END_FRAMES: u32 = 12;
+const DRAIN_QUIET: u32 = 10;
+const DICTATION_END: u32 = 18;
+#[test]
+fn quiet_tail_overlaps_the_pause_guard() {
+    assert!(DRAIN_QUIET * 20 >= 200);
+    assert!(DICTATION_END > 17 && DICTATION_END * 20 <= 380);
+}
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
 
@@ -316,7 +323,17 @@ impl Gate {
                 decoder.accept(&data)?;
             }
         } else {
-            decoder.accept(frame)?;
+            // A 240 ms pause split ordinary dictation. Decode the acoustic
+            // tail at 200 ms, then keep intervening frames until speech resumes.
+            // The final 160 ms cost no extra encoder calls for trailing silence.
+            let defer = !talking && self.quiet >= DRAIN_QUIET
+                && matches!(decoder,Decoder::Giga(g) if g.dictation);
+            if defer {
+                self.pre.push_back(frame.to_vec());
+            } else {
+                for pending in self.pre.drain(..) { decoder.accept(&pending)?; }
+                decoder.accept(frame)?;
+            }
             if talking {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
@@ -324,13 +341,18 @@ impl Gate {
                 self.quiet += 1;
             }
         }
-        let end_frames=if matches!(decoder,Decoder::Giga(g) if g.dictation){24}else{END_FRAMES};
+        let end_frames = if let Decoder::Giga(g) = decoder && g.dictation {
+            if self.quiet == DRAIN_QUIET { g.drain_quiet()?; }
+            DICTATION_END
+        } else { END_FRAMES };
         if self.quiet < end_frames && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
         let keep = self.voiced >= 5;
         let short_reply = self.voiced <= 60 && joint && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
+        let quiet_ms = self.quiet.saturating_mul(20);
+        self.pre.clear();
         self.voiced = 0;
         self.quiet = 0;
         // Do not flush an extra neural inference for an impulse that the
@@ -349,7 +371,10 @@ impl Gate {
                 decoder.accept(&silence)?;
             }
         }
-        let text = decoder.finish()?;
+        let text = match decoder {
+            Decoder::Giga(g) if g.dictation => g.finish_after_quiet(quiet_ms)?,
+            _ => decoder.finish()?,
+        };
         super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
         let wake = self.wake.take();
         if keep && self.addressed && super::addressed::name_only(&text) {
@@ -1066,7 +1091,7 @@ fn play_frames(
         let start = Instant::now();
         let frames = raw
             .chunks(FRAME * 2)
-            .chain(std::iter::repeat_n(&[][..], if matches!(decoder,Decoder::Giga(g) if g.dictation){24}else{END_FRAMES as usize}));
+            .chain(std::iter::repeat_n(&[][..], DICTATION_END as usize));
         for (index, data) in frames.enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("Остановлено".into());

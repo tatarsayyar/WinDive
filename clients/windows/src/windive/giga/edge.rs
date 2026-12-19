@@ -128,7 +128,7 @@ fn runtime(base: &Path) -> PathBuf {
     if local.is_file() {
         local
     } else {
-        base.join("gigaam-v4").join(RUNTIME)
+        crate::speech_setup::default_pack(base).join(RUNTIME)
     }
 }
 pub fn present() -> bool {

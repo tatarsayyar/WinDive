@@ -30,8 +30,31 @@ struct LatestFrame {
     // If the queue was full it already guarantees a wake-up for the writer.
     overflow: bool,
 }
+struct Outbound {
+    bytes: Vec<u8>,
+    tool: bool,
+}
+impl Outbound {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        let tool = value.get("toolResponse").is_some()
+            || value["type"]=="conversation.item.create" && value["item"]["type"]=="function_call_output";
+        Ok(Self { bytes: serde_json::to_vec(value).map_err(|_| "Live JSON")?, tool })
+    }
+    fn deliver(&self, closing: bool) -> bool { !closing || self.tool }
+}
+
+#[test]
+fn flush_only_tool_responses_on_stop() {
+    use serde_json::json;
+    let queue = [json!({"realtimeInput":{"audio":{}}}),json!({"toolResponse":{}}),
+        json!({"type":"conversation.item.create","item":{"type":"function_call_output"}}),
+        json!({"type":"response.create"})].map(|v|Outbound::from_value(&v).unwrap());
+    assert_eq!(queue.iter().filter(|v|v.deliver(false)).count(), 4);
+    assert_eq!(queue.iter().map(|v|v.deliver(true)).collect::<Vec<_>>(), [false,true,true,false]);
+}
 pub(crate) struct Socket {
-    tx: mpsc::SyncSender<Option<Vec<u8>>>,
+    tx: Option<mpsc::SyncSender<Option<Outbound>>>,
+    drained: Mutex<mpsc::Receiver<()>>,
     frame: Arc<Mutex<LatestFrame>>,
     closed: Arc<AtomicBool>,
     rx: std::sync::Mutex<mpsc::Receiver<Result<Value, String>>>,
@@ -132,7 +155,8 @@ impl Socket {
         });
         // A single writer preserves protocol order. An image occupies one
         // slot, and a slow TCP send never stalls capture or audio playback.
-        let (tx, queue) = mpsc::sync_channel::<Option<Vec<u8>>>(64);
+        let (tx, queue) = mpsc::sync_channel::<Option<Outbound>>(64);
+        let (flushed, drained) = mpsc::sync_channel(1);
         let frame = Arc::new(Mutex::new(LatestFrame::default()));
         let images = Arc::clone(&frame);
         let closed = Arc::new(AtomicBool::new(false));
@@ -147,25 +171,25 @@ impl Socket {
                         None
                     }
                 };
-                let bytes = match overflow {
-                    Some(data) => data,
+                let message = match overflow {
+                    Some(bytes) => Outbound { bytes, tool: false },
                     None => match queue.recv() {
                         Ok(Some(data)) => data,
                         Ok(None) => match images.lock().unwrap_or_else(|e| e.into_inner()).bytes.take() {
-                            Some(data) => data,
+                            Some(bytes) => Outbound { bytes, tool: false },
                             None => continue,
                         },
                         Err(_) => break,
                     },
                 };
-                if cancelled.load(Ordering::Acquire) {
-                    break;
+                if !message.deliver(cancelled.load(Ordering::Acquire)) {
+                    continue;
                 }
                 let code = unsafe {
                     WinHttpWebSocketSend(
                         channel.socket.0,
                         WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                        Some(&bytes),
+                        Some(&message.bytes),
                     )
                 };
                 if code != 0 {
@@ -173,10 +197,12 @@ impl Socket {
                     break;
                 }
             }
+            let _ = flushed.try_send(());
             unsafe { WinHttpWebSocketClose(channel.socket.0, 1000, None, 0) };
         });
         Ok(Self {
-            tx,
+            tx: Some(tx),
+            drained: Mutex::new(drained),
             frame,
             closed,
             rx: std::sync::Mutex::new(rx),
@@ -189,9 +215,8 @@ impl Socket {
             .recv_timeout(timeout)
     }
     pub fn send(&self, value: Value) -> Result<(), String> {
-        let data = serde_json::to_vec(&value).map_err(|_| "Live JSON")?;
-        self.tx
-            .try_send(Some(data))
+        self.tx.as_ref().ok_or("Live WS closed")?
+            .try_send(Some(Outbound::from_value(&value)?))
             .map_err(|_| "Live WS · очередь отправки недоступна.".into())
     }
     pub fn image(&self, value: Value) -> Result<(), String> {
@@ -200,7 +225,7 @@ impl Socket {
         // an image: the writer checks overflow before blocking on recv again.
         let mut frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         if frame.bytes.replace(data).is_none() {
-            match self.tx.try_send(None) {
+            match self.tx.as_ref().ok_or("Live WS closed")?.try_send(None) {
                 Ok(()) => (),
                 Err(mpsc::TrySendError::Full(_)) => frame.overflow = true,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -216,6 +241,12 @@ impl Drop for Socket {
     fn drop(&mut self) {
         // Discard queued screenshots and audio on stop, even if the peer is slow.
         self.closed.store(true, Ordering::Release);
+        // Disconnect after the final tool reply. The writer owns the close
+        // handshake, so a stalled peer cannot block the desktop indefinitely.
+        drop(self.tx.take());
+        if let Ok(rx)=self.drained.get_mut() {
+            let _=rx.recv_timeout(std::time::Duration::from_millis(120));
+        }
     }
 }
 impl Channel {

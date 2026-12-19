@@ -60,6 +60,8 @@ impl Apartment {
 }
 impl Drop for Apartment {
     fn drop(&mut self) {
+        crate::duplex::clear_focus_cache();
+        panorama::clear_jpeg();
         unsafe { CoUninitialize() }
     }
 }
@@ -145,7 +147,7 @@ fn live(
     let commands_offline = engine.local_only;
     let mut partial=voice::PARTIAL.load(SeqCst);
     if !dictate && !commands_offline && trial.is_none() && cfg.provider==settings::Provider::Api {
-        engine.preview=drive::agent::prefetch::Cache::start(cfg.endpoint.clone());
+        engine.preview=drive::agent::prefetch::Cache::for_settings(cfg);
     }
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.

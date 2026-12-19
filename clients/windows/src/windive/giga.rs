@@ -34,6 +34,10 @@ unsafe extern "system" {
     fn LoadLibraryExW(path: *const u16, file: P, flags: u32) -> P;
     fn GetProcAddress(module: P, name: *const u8) -> P;
     fn FreeLibrary(module: P) -> i32;
+    fn CreateFileMappingW(file: P, attrs: P, protect: u32, high: u32, low: u32, name: *const u16) -> P;
+    fn MapViewOfFile(mapping: P, access: u32, high: u32, low: u32, size: usize) -> P;
+    fn UnmapViewOfFile(view: P) -> i32;
+    fn CloseHandle(handle: P) -> i32;
 }
 
 // Stream-hash large ONNX/DLL files in 64 KiB chunks while holding a FILE_SHARE_READ
@@ -94,7 +98,7 @@ pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs:
         }
         BCryptFinishHash(hash, &mut digest, 0).ok().map_err(|_| INVALID)?;
     }
-    if HEXLOWER.encode(&digest) != expected {
+    if !HEXLOWER.encode(&digest).eq_ignore_ascii_case(expected) {
         return Err(INVALID.into());
     }
     Ok(file)
@@ -112,7 +116,7 @@ fn verified(path: &Path, expected: &str, max: u64) -> R<(std::fs::File, Vec<u8>)
     }
     let mut buf = Vec::new();
     file.read_to_end(&mut buf).map_err(|_| INVALID)?;
-    if super::sha256(&buf)? != expected {
+    if !super::sha256(&buf)?.eq_ignore_ascii_case(expected) {
         return Err(INVALID.into());
     }
     Ok((file, buf))
@@ -361,6 +365,60 @@ struct Session {
     outputs: Vec<CString>,
 }
 impl Session {
+    // Read the encoder through one locked, read-only mapping. Hash precisely the
+    // bytes passed to ONNX, without trusting an mtime or reopening the 948 MB file.
+    fn from_encoder(env: &Obj, options: &Obj, path: &Path, hash: &str, size: u64) -> R<Self> {
+        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .map_err(|_| INVALID)?;
+        if !(1..=1_000_000_000).contains(&size) || file.metadata().map_err(|_| INVALID)?.len() != size {
+            return Err(INVALID.into());
+        }
+        struct View(P);
+        impl Drop for View {
+            fn drop(&mut self) {
+                unsafe {
+                    UnmapViewOfFile(self.0);
+                }
+            }
+        }
+        // PAGE_READONLY, FILE_MAP_READ. The handle is closed immediately after
+        // mapping. The file lock and the mapped view outlive CreateSessionFromArray.
+        let mapping = unsafe { CreateFileMappingW(file.as_raw_handle(), null_mut(), 2, 0, 0, std::ptr::null()) };
+        if !mapping.is_null() {
+            let ptr = unsafe { MapViewOfFile(mapping, 4, 0, 0, size as usize) };
+            unsafe {
+                CloseHandle(mapping);
+            }
+            if !ptr.is_null() {
+                let view = View(ptr);
+                let bytes = unsafe { std::slice::from_raw_parts(view.0.cast::<u8>(), size as usize) };
+                if !crate::sha256(bytes)?.eq_ignore_ascii_case(hash) {
+                    return Err(INVALID.into());
+                }
+                let mut p = null_mut();
+                let a = &env.1;
+                // Slot 8 copies/deserializes ONNX bytes synchronously, without
+                // external tensor data or use_ort_model_bytes_directly.
+                ort!(
+                    a,
+                    8,
+                    (P, *const u8, usize, P, *mut P),
+                    env.0,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    options.0,
+                    &mut p
+                );
+                return Self::describe(a, p);
+            }
+        }
+        let _guard = verified_file(path, hash, size)?;
+        Self::from_path(env, options, path)
+    }
     fn from_path(env: &Obj, options: &Obj, path: &Path) -> R<Self> {
         let a = &env.1;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -376,6 +434,9 @@ impl Session {
             options.0,
             &mut p
         );
+        Self::describe(a, p)
+    }
+    fn describe(a: &Rc<Api>, p: P) -> R<Self> {
         let session = Obj(p, a.clone(), 95);
         let names = |output: usize| -> R<Vec<CString>> {
             let mut count = 0;
@@ -541,6 +602,35 @@ impl Fft320 {
 
 const E2E: &str = r#" !"%&'+,-./0123456789:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё—№"#;
 
+fn ort_config(rnnt: bool) -> (i32, i32) {
+    if !rnnt {
+        return (1, 2);
+    }
+    let threads = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+        2
+    } else {
+        1
+    };
+    // A/B overrides apply only to explicit file-based diagnostics, never to Live.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--test-dictation-wav" || arg == "--test-asr")
+    {
+        let threads = std::env::var("WINDIVE_ORT_THREADS")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .filter(|t| (1..=4).contains(t))
+            .unwrap_or(threads);
+        let opt = if std::env::var("WINDIVE_ORT_OPT").as_deref() == Ok("2") {
+            2
+        } else {
+            99
+        };
+        return (threads, opt);
+    }
+    (threads, 99)
+}
+
 pub struct Giga {
     pub dictation: bool,
     chunk: usize,
@@ -560,6 +650,8 @@ pub struct Giga {
     vocab: Vec<String>,
     text: String,
     last: Option<usize>,
+    // Drop this lease after all the sessions.
+    _manifest: std::fs::File,
 }
 impl Giga {
     pub fn new(pack: &Path) -> R<Self> {
@@ -567,6 +659,11 @@ impl Giga {
     }
     pub fn profile(pack: &Path, dictation: bool) -> R<Self> {
         let pack = pack.canonicalize().map_err(|_| INVALID)?;
+        let manifest = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(pack.join("manifest.json"))
+            .map_err(|_| INVALID)?;
         let registry = Registry::installed(&pack)?;
         let rnnt = dictation
             && pack.join("dictation").is_dir()
@@ -597,8 +694,9 @@ impl Giga {
         ort!(a, 6, (P), env.0);
         ort!(a, 10, (*mut P), &mut p);
         let opts = Obj(p, a.clone(), 100);
-        ort!(a, 24, (P, i32), opts.0, 2);
-        ort!(a, 25, (P, i32), opts.0, 1);
+        let (threads, optimization) = ort_config(rnnt);
+        ort!(a, 24, (P, i32), opts.0, optimization);
+        ort!(a, 25, (P, i32), opts.0, threads);
         ort!(
             a,
             130,
@@ -609,6 +707,10 @@ impl Giga {
         );
         let session = |name: &str| -> R<Session> {
             let full = pack.join(name);
+            if name == encoder {
+                let (hash, size) = registry.file(name)?;
+                return Session::from_encoder(&env, &opts, &full, hash, size);
+            }
             let _lock = lock_file(name, 1_000_000_000)?;
             Session::from_path(&env, &opts, &full)
         };
@@ -638,6 +740,7 @@ impl Giga {
         };
         let vocab = serde_json::from_slice(&load(&format!("{prefix}/raw.json"), 65536)?.1).map_err(|_| INVALID)?;
         Ok(Self {
+            _manifest: manifest,
             dictation,
             prediction: Vec::new(),
             joint: if rnnt {
@@ -692,12 +795,27 @@ impl Giga {
         Ok(text)
     }
     pub fn finish(&mut self) -> R<String> {
+        self.finish_after_quiet(0)
+    }
+    // Run the tail while VAD is still deciding whether this is a pause.
+    // Keep the decoder and RNN-T predictor state for a continuing utterance.
+    pub(crate) fn drain_quiet(&mut self) -> R<()> {
+        if self.pcm.is_empty() { return Ok(()); }
+        let frames = self.pcm.len().div_ceil(160);
+        if frames > self.chunk { return Err(INVALID.into()); }
+        self.pcm.resize((frames + 1) * 160, 0);
+        self.step(frames)?;
+        self.pcm.clear();
+        Ok(())
+    }
+    pub(crate) fn finish_after_quiet(&mut self, quiet_ms: u32) -> R<String> {
         let result = (|| {
-            if self.pcm.is_empty() {
+            // Empty PCM can also mean an exact chunk boundary with live state.
+            let mut frames = tail_frames(self.pcm.len(), quiet_ms, !self.cache.is_empty());
+            if frames == 0 {
                 return Ok(());
             }
             // One additional hop is lookahead for the 320-sample FFT window.
-            let mut frames = tail_frames(self.pcm.len());
             self.pcm.resize((frames + 1) * 160, 0);
             while frames > 0 {
                 let n = frames.min(self.chunk);
@@ -854,13 +972,26 @@ impl Giga {
     }
 }
 
-fn tail_frames(samples: usize) -> usize {
-    samples.div_ceil(160) + 20
+fn tail_frames(samples: usize, quiet_ms: u32, has_state: bool) -> usize {
+    if samples == 0 && !has_state {
+        return 0;
+    }
+    samples.div_ceil(160) + 20usize.saturating_sub((quiet_ms / 10) as usize)
+}
+#[test]
+fn finish_boundary_reuses_silence_from_gate() {
+    assert_eq!(tail_frames(0, 0, false), 0);
+    assert_eq!(tail_frames(0, 0, true), 20);
+    assert_eq!(tail_frames(0, 120, true), 8);
+    assert_eq!(tail_frames(0, 240, true), 0);
+    assert_eq!(tail_frames(1, 240, true), 1);
+    assert_eq!(tail_frames(160, 180, true), 3);
+    assert_eq!(tail_frames(161, 240, true), 2);
 }
 #[test]
 fn last_hop_and_partial_frame_survive() {
     for n in [1, 159, 160, 161, 320, 2559, 2560, 2719, 10239] {
-        assert_eq!(tail_frames(n) - 20, (n - 1) / 160 + 1);
-        assert!((tail_frames(n) + 1) * 160 >= n + 3200 + 160);
+        assert_eq!(tail_frames(n, 0, false) - 20, (n - 1) / 160 + 1);
+        assert!((tail_frames(n, 0, false) + 1) * 160 >= n + 3200 + 160);
     }
 }

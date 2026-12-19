@@ -102,7 +102,7 @@ fn speech() -> PathBuf {
     let near = env::current_exe().unwrap_or_default().with_file_name("speech");
     if let Ok(appdata) = local() {
         for folder in [
-            appdata.join(r"WinDive\Models\gigaam-v4"),
+            crate::speech_setup::default_pack(&appdata.join(r"WinDive\Models")),
             near.with_file_name("gigaam-v4"),
             appdata.join(r"Freefall\Models\gigaam-v4"),
         ] {
@@ -155,9 +155,8 @@ pub const GO_MODELS: [&str; 6] = [
 ];
 pub fn go_effort(model: &str) -> Option<&'static str> {
     match model {
-        "gpt-6-luna" => Some("none"),
         "muse-ember-1.1" => Some("minimal"),
-        _ if GO_MODELS.contains(&model) => Some("low"),
+        _ if GO_MODELS.contains(&model) => Some("none"),
         _ => None,
     }
 }

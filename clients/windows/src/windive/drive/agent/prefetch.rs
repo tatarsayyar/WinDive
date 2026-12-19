@@ -27,7 +27,7 @@ impl Job {
             return None;
         }
         let (scene, frame) =
-            panorama::Scene::capture_mode(cap, self.screen.number().ok()?, true).ok()?;
+            panorama::Scene::planner(cap, self.screen.number().ok()?).ok()?;
         #[cfg(test)]
         println!("capture_elapsed_ms={}", self.at.elapsed().as_millis());
         if self.guard.window != scene.window || !self.fresh() {
@@ -60,11 +60,50 @@ impl Job {
 }
 pub(crate) struct Cache {
     tx: mpsc::SyncSender<Job>,
-    endpoint: String,
-    last_head: Mutex<Option<Instant>>,
+    hosts: Arc<Mutex<Vec<WarmHost>>>,
     last: Arc<Mutex<Option<Prepared>>>,
 }
+struct WarmHost {
+    endpoint: String,
+    last: Arc<Mutex<Option<Instant>>>,
+}
+impl WarmHost {
+    fn new(endpoint: String) -> Self {
+        Self {endpoint, last: Arc::new(Mutex::new(None))}
+    }
+    fn pulse(&self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+        let Ok(mut last) = self.last.try_lock() else { return };
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) { return; }
+        let ep = self.endpoint.clone();
+        let state = Arc::clone(&self.last);
+        let stop = Arc::clone(stop);
+        *last = Some(Instant::now());
+        if thread::Builder::new().name("WinDive TLS".into()).spawn(move || {
+            let success = brain::warm(&ep, &stop);
+            if let Ok(mut timestamp) = state.lock() {
+                *timestamp = success.then(Instant::now);
+            }
+        }).is_err() {
+            *last = None;
+        }
+    }
+}
 impl Cache {
+    pub(crate) fn for_settings(cfg: &crate::Settings) -> Option<Self> {
+        let cache = Self::start(cfg.endpoint.clone())?;
+        // Resolve saved routes off the speech thread. No keys in the preview cache.
+        let hosts = cache.hosts.clone();
+        let cfg = cfg.clone();
+        let _ = thread::Builder::new().name("WinDive routes".into()).spawn(move || {
+            if let Ok(plan) = brain::Cascade::new(&cfg) {
+                let extra = plan.warm_targets();
+                if let Ok(mut targets) = hosts.lock() {
+                    targets.extend(extra.into_iter().map(WarmHost::new));
+                }
+            }
+        });
+        Some(cache)
+    }
     pub(crate) fn start(endpoint: String) -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let last = Arc::new(Mutex::new(None::<Prepared>));
@@ -105,7 +144,7 @@ impl Cache {
                 }
             })
             .ok()?;
-        Some(Self { tx, last, endpoint, last_head: Mutex::new(None) })
+        Some(Self { tx, last, hosts: Arc::new(Mutex::new(vec![WarmHost::new(endpoint)])) })
     }
     pub(crate) fn request(&self, d: &Drive) {
         let guard = scene::Guard {
@@ -117,13 +156,8 @@ impl Cache {
             epoch: d.generation.load(std::sync::atomic::Ordering::Acquire),
         };
         // Start the handshake on the speech pulse, even while D3D is starting.
-        if guard.valid() && let Ok(mut last) = self.last_head.try_lock()
-            && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-            *last=Some(Instant::now());
-            let ep=self.endpoint.clone();
-            let stop=d.stop.clone();
-            let _=thread::Builder::new().name("WinDive TLS".into())
-                .spawn(move || brain::warm(&ep, &stop));
+        if guard.valid() && let Ok(hosts) = self.hosts.try_lock() {
+            for host in hosts.iter() { host.pulse(&d.stop); }
         }
         let _ = self.tx.try_send(Job {
             guard,

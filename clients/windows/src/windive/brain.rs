@@ -9,13 +9,15 @@ use serde_json::{Value, json};
 use settings::routes::{Routes, Slot};
 use std::ffi::c_void;
 use std::ptr::null;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ASYNC_RESULT, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_HTTP_PROTOCOL_USED,
+    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONNECTION,
     WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING as CLOSED, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE as HEADERS,
     WINHTTP_CALLBACK_STATUS_READ_COMPLETE as READ, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR as FAILED,
     WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE as SENT, WINHTTP_FLAG_ASYNC, WINHTTP_OPTION_CONTEXT_VALUE,
@@ -124,32 +126,45 @@ pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     Endpoint::parse(endpoint).map(|_| ())
 }
 
-// Only one Drive session runs per process. Reuse the conversation ID across
-// planner workers and retries, and rotate it when Drive is started again.
-static GO_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn is_go(endpoint: &str) -> bool {
+    Endpoint::parse(endpoint).is_ok_and(|ep| ep.go())
+}
+fn is_router(endpoint: &str) -> bool {
+    Endpoint::parse(endpoint).is_ok_and(|ep| ep.tls && ep.port == 443
+        && ep.host.eq_ignore_ascii_case("routerai.ru") && ep.base == "/api/v1")
+}
+
+// Store no credential in the pool. The fingerprint only detects credential
+// changes, and is never used as a public identifier or sent to the server.
+static GO_SESSION: Mutex<Option<([u8; 32], String)>> = Mutex::new(None);
 pub(crate) fn new_go_session() {
     *GO_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-fn go_session() -> String {
-    GO_SESSION.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        format!("wd-{:x}-{:x}", std::process::id(), stamp.as_nanos())
-    }).clone()
-}
-fn encode_image(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(24 + bytes.len().div_ceil(3) * 4);
-    out.push_str("data:image/jpeg;base64,");
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        let digit = |s: u32| ABC[((n >> s) & 63) as usize] as char;
-        out.push(digit(18));
-        out.push(digit(12));
-        out.push(if chunk.len() >= 2 { digit(6) } else { '=' });
-        out.push(if chunk.len() == 3 { digit(0) } else { '=' });
+fn go_session(key: &str) -> Result<String, String> {
+    let fingerprint = settings::digest(key.as_bytes())?;
+    let mut current = GO_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((old, id)) = current.as_ref() && *old == fingerprint {
+        return Ok(id.clone());
     }
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = COUNT.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let id = format!("wd-{:x}-{:x}-{seq:x}", std::process::id(), stamp.as_nanos());
+    *current = Some((fingerprint, id.clone()));
+    Ok(id)
+}
+fn expire_go_session(id: &str) {
+    // A delayed 429 from an old session must not invalidate a newer session.
+    let mut current = GO_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_ref().is_some_and(|(_, active)| active == id) {
+        *current = None;
+    }
+}
+
+fn encode_image(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(23 + data_encoding::BASE64.encode_len(bytes.len()));
+    out.push_str("data:image/jpeg;base64,");
+    data_encoding::BASE64.encode_append(bytes, &mut out);
     out
 }
 
@@ -172,6 +187,7 @@ fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, promp
             if !ep.go() { req["prompt_cache_key"] = json!("windive-planner-v1"); }
         }
         if ep.go() {
+            req["stream"] = json!(false);
             req["reasoning"] = json!({"effort":settings::go_effort(model).unwrap_or("low")});
         } else if settings::FAST_OPENAI.contains(&model) {
             // Do not silently override the selected OpenAI effort.
@@ -190,11 +206,12 @@ fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, promp
             ]}]
         });
         if ep.go() {
+            req["stream"] = json!(false);
             req["reasoning_effort"] = json!(settings::go_effort(model).unwrap_or("low"));
             if instruction.starts_with(RULES) {
                 req["response_format"] = json!({"type":"json_object"});
             }
-        } else if matches!(ep.host, "routerapi.ru" | "routerai.ru" | "openrouter.ai") {
+        } else if ["routerapi.ru", "routerai.ru", "openrouter.ai"].iter().any(|h| ep.host.eq_ignore_ascii_case(h)) {
             if matches!(model, "deepseek/deepseek-v4.1-flash-1214" | "qwen/qwen4-35b-a3b") {
                 req["reasoning"] = json!({"effort":"none"});
             } else if model.starts_with("openai/gpt-6.") || model.starts_with("openai/gpt-5.") {
@@ -205,11 +222,22 @@ fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, promp
     }
 }
 
+fn usage(stats: &Value) -> String {
+    let field = |a: &str, b: &str| stats.pointer(a).and_then(Value::as_u64)
+        .or_else(|| stats.pointer(b).and_then(Value::as_u64))
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    format!("usage input_tokens={} cached_tokens={} reasoning_tokens={}",
+        field("/prompt_tokens", "/input_tokens"),
+        field("/prompt_tokens_details/cached_tokens", "/input_tokens_details/cached_tokens"),
+        field("/completion_tokens_details/reasoning_tokens", "/output_tokens_details/reasoning_tokens"))
+}
+
 fn extract(response: &[u8], responses: bool) -> Result<String, String> {
     let doc: Value = serde_json::from_slice(response).map_err(|_| BAD_REPLY)?;
     if !doc["error"].is_null() {
         return Err(BAD_REPLY.into());
     }
+    if crate::lab::MEASURE.get().is_some() { println!("{}", usage(&doc["usage"])); }
     let answer = if responses {
         if doc["status"] != "completed" {
             return Err(BAD_REPLY.into());
@@ -278,7 +306,7 @@ fn query(
     if instruction.starts_with(RULES) && !ep.responses(model) && (model.contains("gemini") || model.contains("deepseek")) {
         req["response_format"] = json!({"type":"json_object"});
     }
-    if model.strip_prefix("google/").unwrap_or(model).starts_with("gemini-") {
+    if !ep.go() && model.strip_prefix("google/").unwrap_or(model).starts_with("gemini-") {
         req["reasoning_effort"] = json!(google::thinking(model, level));
     }
     let bytes = serde_json::to_vec(&req).map_err(|_| BAD_REPLY)?;
@@ -741,6 +769,13 @@ fn normalize_object(obj: &Value) -> Result<Value, String> {
     }
     if action=="press" {
         if let Some(n)=obj["value"].as_u64().filter(|n|*n<=9){value=n.to_string();}
+        if value.len() <= 64 && value.contains('+') && value.contains(' ') {
+            let parts: Vec<_> = value.split('+').map(|s|s.trim_matches(' ')).collect();
+            if parts.iter().any(|s| s.is_empty() || s.contains(' ')) {
+                return Err(INVALID_ACTION.into());
+            }
+            value = parts.join("+");
+        }
         value=match value.as_str(){
             "*"|"×"|"numpad_multiply"=>"multiply".into(),
             "+"|"numpad_add"=>"add".into(),
@@ -1070,9 +1105,14 @@ fn check(success: i32) -> Result<(), String> {
         return Ok(());
     }
     let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
-    Err(format!(
-        "Ошибка сети WinHTTP {code}. Проверьте подключение и адрес сервера."
-    ))
+    Err(http_error(code as u32))
+}
+fn http_error(code: u32) -> String {
+    format!("Ошибка сети WinHTTP {code}. Проверьте подключение и адрес сервера.")
+}
+fn is_reset(e: &str) -> bool {
+    matches!(e.strip_prefix("Ошибка сети WinHTTP ").and_then(|v| v.split('.').next()),
+        Some("12030" | "10054" | "10053" | "64" | "1236"))
 }
 fn handle(raw: Handle) -> Result<Http, String> {
     check(i32::from(!raw.is_null()))?;
@@ -1082,49 +1122,102 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-// A lease owns both parent handles. Child connection drops first. Never
-// pool request headers, buffers, failed/cancelled handles or a WebSocket.
+// WinHttpConnect may run concurrently on one parent. Its options are set
+// before publication and never mutated. Child handles are leased exclusively.
+struct Parent(Handle);
+// SAFETY: shared only for WinHttpConnect. The final Arc closes the parent
+// after every child. Request status callbacks own their own data until CLOSED.
+unsafe impl Sync for Parent {}
+unsafe impl Send for Parent {}
+impl Drop for Parent {
+    fn drop(&mut self) {
+        unsafe { WinHttpCloseHandle(self.0); }
+    }
+}
+static REST_PARENT: Mutex<Option<Arc<Parent>>> = Mutex::new(None);
+const IDLE_TTL: Duration = Duration::from_secs(45);
 struct IdleSession {
     connection: Option<(String, u16, bool, Http)>,
     last_transport: Option<[u64;32]>,
     last_used: Instant,
-    http: Http,
+    http: Arc<Parent>,
 }
-// SAFETY: WinHTTP handles have no thread affinity. A lease is exclusive
-// and contains no request; HANDLE_CLOSING owns any pending callback data.
+// SAFETY: WinHTTP handles have no thread affinity, and a lease is exclusive.
 unsafe impl Send for IdleSession {}
 static IDLE: Mutex<Vec<IdleSession>> = Mutex::new(Vec::new());
 
-fn rest_session(ep: &Endpoint<'_>) -> Result<(IdleSession,bool),String> {
-    {
+impl IdleSession {
+    fn matches(&self, ep: &Endpoint<'_>) -> bool {
+        self.connection.as_ref().is_some_and(|(host,port,tls,_)|
+            host.eq_ignore_ascii_case(ep.host) && *port == ep.port && *tls == ep.tls)
+    }
+}
+
+fn rest_session(ep: &Endpoint<'_>, fresh: bool) -> Result<(IdleSession,bool),String> {
+    if !fresh {
         let mut idle = IDLE.lock().map_err(|_|BAD_REPLY)?;
-        if let Some(i) = idle.iter().rposition(|s| s.connection.as_ref().is_some_and(|(host,port,tls,_)|
-            host.eq_ignore_ascii_case(ep.host) && *port==ep.port && *tls==ep.tls)) {
+        idle.retain(|s| s.last_used.elapsed() < IDLE_TTL);
+        if let Some(i) = idle.iter().rposition(|s| s.matches(ep)) {
             return Ok((idle.swap_remove(i),true));
         }
     }
-    let mut session = lease_session(ep.is_local(),true)?;
+    // On a stale connection, use a separate WinHTTP session for the one retry.
+    // A second Connect on the same session could reuse its internal socket pool.
+    let mut session = if fresh {
+        IdleSession { connection: None, last_transport: None, last_used: Instant::now(),
+            http: open_parent(ep.is_local(), true)? }
+    } else {
+        lease_session(ep.is_local(), true)?
+    };
     let h = unsafe { handle(WinHttpConnect(session.http.0, wide(ep.host).as_ptr(), ep.port, 0))? };
     session.connection=Some((ep.host.to_owned(),ep.port,ep.tls,h));
     Ok((session,false))
 }
 
 fn lease_session(local: bool, asynchronous: bool) -> Result<IdleSession, String> {
-    // Use WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (4) for remote APIs so Windows
-    // system proxy (e.g. relay egress) works transparently, while keeping
-    // loopback/local servers direct (WINHTTP_ACCESS_TYPE_NO_PROXY = 1).
+    let http = if asynchronous && !local {
+        let mut root = REST_PARENT.lock().map_err(|_| BAD_REPLY)?;
+        if let Some(h) = root.as_ref() {
+            Arc::clone(h)
+        } else {
+            let parent = open_parent(local, true)?;
+            *root = Some(Arc::clone(&parent));
+            parent
+        }
+    } else {
+        // WebSockets and loopback servers never share the REST session.
+        open_parent(local, asynchronous)?
+    };
+    Ok(IdleSession { connection: None, last_transport: None, last_used: Instant::now(), http })
+}
+
+fn open_parent(local: bool, asynchronous: bool) -> Result<Arc<Parent>, String> {
     let access = if local { 1 } else { 4 };
     unsafe {
-        let session = handle(WinHttpOpen(
-            wide("WinDive/1.0").as_ptr(),
-            access,
-            null(),
-            null(),
-            if asynchronous { WINHTTP_FLAG_ASYNC } else { 0 },
-        ))?;
-        check(WinHttpSetTimeouts(session.0, 3000, 4000, 5000, 12500))?;
-        Ok(IdleSession { connection: None, last_transport:None, last_used: Instant::now(), http: session })
+        let raw = WinHttpOpen(wide("WinDive/1.0").as_ptr(), access, null(), null(),
+            if asynchronous { WINHTTP_FLAG_ASYNC } else { 0 });
+        check(i32::from(!raw.is_null()))?;
+        let parent = Arc::new(Parent(raw));
+        check(WinHttpSetTimeouts(raw, 3000, 4000, 5000, 12500))?;
+        // ALPN may negotiate HTTP/1.1. Older systems can reject the option.
+        // Explicitly opt the synchronous WebSocket session out of HTTP/2.
+        let protocols = if asynchronous && !local { WINHTTP_PROTOCOL_FLAG_HTTP2 } else { 0 };
+        let _ = WinHttpSetOption(raw, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, (&raw const protocols).cast(), 4);
+        Ok(parent)
     }
+}
+
+fn connection_closing(request: Handle) -> bool {
+    let mut field = [0u16; 128];
+    let mut size = std::mem::size_of_val(&field) as u32;
+    // SAFETY: QueryHeaders writes at most size bytes while request is alive.
+    if unsafe { WinHttpQueryHeaders(request, WINHTTP_QUERY_CONNECTION, null(),
+        field.as_mut_ptr().cast(), &mut size, std::ptr::null_mut()) } == 0 {
+        // Missing header is normal for a persistent HTTP/1.1 or HTTP/2 response.
+        return std::io::Error::last_os_error().raw_os_error() != Some(12150);
+    }
+    String::from_utf16_lossy(&field[..(size as usize / 2).min(field.len())])
+        .trim_end_matches('\0').split(',').any(|s| s.trim().eq_ignore_ascii_case("close"))
 }
 
 pub fn list_models(endpoint: &str, key: &str, stop: &AtomicBool) -> Result<Vec<String>, String> {
@@ -1183,7 +1276,7 @@ struct Transfer {
     buffer: std::cell::UnsafeCell<[u8; 8192]>,
 }
 
-unsafe extern "system" fn completed(_: Handle, context: usize, event: u32, _: *mut c_void, n: u32) {
+unsafe extern "system" fn completed(_: Handle, context: usize, event: u32, info: *mut c_void, n: u32) {
     if context == 0 {
         return;
     }
@@ -1193,32 +1286,55 @@ unsafe extern "system" fn completed(_: Handle, context: usize, event: u32, _: *m
     unsafe {
         if event == CLOSED {
             drop(Box::from_raw(ptr));
-        } else if matches!(event,SENT|HEADERS|READ|FAILED|4|16) {
+        } else if matches!(event,SENT|HEADERS|READ|FAILED|4|8|16) {
             // WinHTTP can also emit companion events (connected, request sent).
             // They are informational, not async operation completions.
-            let _ = (*ptr).tx.send((event, n));
+            let value = if event != FAILED { n }
+                else if !info.is_null() && n as usize >= std::mem::size_of::<WINHTTP_ASYNC_RESULT>() {
+                    // The notification buffer is valid only during this callback.
+                    info.cast::<WINHTTP_ASYNC_RESULT>().read_unaligned().dwError
+                } else { 0 };
+            let _ = (*ptr).tx.send((event, value));
         }
     }
 }
 
 fn warmable(ep: &Endpoint<'_>) -> bool {
-    ep.go() || ep.tls && ep.port == 443 && matches!(ep.host,"api.openai.com"|"routerai.ru"|"generativelanguage.googleapis.com")
+    ep.go() || ep.tls && ep.port == 443 && ["api.openai.com", "routerai.ru", "routerapi.ru",
+        "openrouter.ai", "api.deepseek.com", "generativelanguage.googleapis.com"]
+        .iter().any(|h| h.eq_ignore_ascii_case(ep.host))
 }
 
 #[test]
 fn preview_only_contacts_known_tls_origins() {
-    for endpoint in [settings::OPENAI, settings::ROUTER] {
+    for endpoint in [settings::OPENAI, settings::ROUTER, "https://RouterAPI.ru:443/v1", "https://api.deepseek.com/v1", "https://openrouter.ai/api/v1"] {
         assert!(warmable(&Endpoint::parse(endpoint).unwrap()));
     }
     assert!(!warmable(&Endpoint::parse("https://example.org/v1").unwrap()));
 }
 
 // HEAD carries no credentials, screen data, or conversation content.
-pub(crate) fn warm(endpoint: &str, stop: &AtomicBool) {
-    let Ok(ep)=Endpoint::parse(endpoint) else {return};
-    if !warmable(&ep) || stop.load(Ordering::Acquire) { return; }
-    if IDLE.lock().is_ok_and(|v|v.iter().any(|s|s.last_used.elapsed() < Duration::from_secs(15) && s.connection.as_ref().is_some_and(|(h,p,t,_)|h==ep.host && *p==ep.port && *t))){return}
-    let _=request_inner(&ep,"/models","",None,stop,false,true,true);
+pub(crate) fn warm(endpoint: &str, stop: &AtomicBool) -> bool {
+    let Ok(ep)=Endpoint::parse(endpoint) else {return false};
+    if !warmable(&ep) || stop.load(Ordering::Acquire) { return false; }
+    if IDLE.lock().is_ok_and(|v|v.iter().any(|s|s.last_used.elapsed() < Duration::from_secs(15)
+        && s.matches(&ep))) { return true; }
+    request_inner(&ep,"/models","",None,stop,false,true,true).is_ok()
+}
+
+fn quota_scope(go: bool, body: &[u8]) -> &'static str {
+    // Only a fixed classification is returned. Never propagate response text.
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if ["permodel","per_model","per model","per-model"].iter().any(|s| text.contains(s)) {
+        return "model";
+    }
+    if ["per_key","perkey","api key","api_key","per_project","perproject","key quota"]
+        .iter().any(|s| text.contains(s)) || (go && ["plan","subscription","session","quota","window"]
+        .iter().any(|s| text.split(|c:char| !c.is_ascii_alphabetic()).any(|word| word == *s))) {
+        "key"
+    } else {
+        "model"
+    }
 }
 
 fn request(ep:&Endpoint<'_>, path:&str,key:&str,body:Option<&[u8]>,stop:&AtomicBool,google_auth:bool,quick:bool)->Result<Vec<u8>,String>{
@@ -1235,6 +1351,9 @@ fn request_inner(
     quick: bool,
     warm:bool,
 ) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
+    let retryable = std::cell::Cell::new(false);
+    let run = |fresh| -> Result<Vec<u8>, String> {
     let bytes = body.unwrap_or_default();
     let limit = if body.is_some() {
         2 * 1024 * 1024
@@ -1245,8 +1364,9 @@ fn request_inner(
         return Err("Запрос отменён.".into());
     }
     let size = u32::try_from(bytes.len()).map_err(|_| "Слишком большой запрос.")?;
-    let started = Instant::now();
-    let (mut session,reused) = rest_session(ep)?;
+    let (mut session,reused) = rest_session(ep, fresh)?;
+    retryable.set(reused);
+    let go_id = if ep.go() && !key.is_empty() { Some(go_session(key)?) } else { None };
     let profiling=std::env::var_os("WINDIVE_PROFILE").is_some();
     let connect_start=std::cell::Cell::new(None::<Instant>);
     let connect_ms=std::cell::Cell::new(None::<i64>);
@@ -1275,8 +1395,8 @@ fn request_inner(
         let mut headers = wide("Content-Type: application/json\r\nAccept: application/json\r\n");
         if !key.is_empty() {
             headers.pop();
-            if ep.go() {
-                headers.extend(format!("x-opencode-session: {}\r\n", go_session()).encode_utf16());
+            if let Some(id) = &go_id {
+                headers.extend(format!("x-opencode-session: {id}\r\n").encode_utf16());
             }
             let prefix = if google_auth {
                 "x-goog-api-key: "
@@ -1321,8 +1441,11 @@ fn request_inner(
                 }
                 match rx.recv_timeout(Duration::from_millis(10)) {
                     Ok((event, n)) if event == expected => return Ok(n),
+                    Ok((FAILED, code)) => return Err(http_error(code)),
                     Ok((4,_)) => connect_start.set(Some(Instant::now())),
-                    Ok((16,_)) => if let Some(t)=connect_start.take() {connect_ms.set(Some(t.elapsed().as_millis() as i64))},
+                    // CONNECTED_TO_SERVER marks TCP complete. Some WinHTTP versions
+                    // only send SENDING_REQUEST, so retain that as a fallback.
+                    Ok((8|16,_)) => if let Some(t)=connect_start.take() {connect_ms.set(Some(t.elapsed().as_millis() as i64))},
                     Err(mpsc::RecvTimeoutError::Timeout) => (),
                     _ => return Err("Ошибка сети WinHTTP. Запрос прерван.".into()),
                 }
@@ -1345,6 +1468,7 @@ fn request_inner(
         wait(SENT)?;
         check(WinHttpReceiveResponse(request.0, null()))?;
         wait(HEADERS)?;
+        retryable.set(false); // Never replay a reply whose body read failed.
         let mut status = 0u32;
         let mut len = 4u32;
         check(WinHttpQueryHeaders(
@@ -1355,15 +1479,8 @@ fn request_inner(
             &mut len,
             std::ptr::null_mut(),
         ))?;
-        match status {
-            401|403|404|405 if warm=>(),
-            200 => (),
-            300..=399 => return Err("Перенаправление API запрещено. Проверьте адрес сервера.".into()),
-            401 | 403 => return Err(format!("HTTP {status}. Проверьте ключ API и доступ к модели.")),
-            429 => (),
-            402 => return Err("HTTP 402. Проверьте баланс API.".into()),
-            _ => return Err(format!("Сервер API вернул HTTP {status}. Проверьте модель и адрес.")),
-        }
+        if status == 429 && let Some(id) = &go_id { expire_go_session(id); }
+        let persistent = !connection_closing(request.0);
         let mut out = Vec::new();
         let buf = (*ptr).buffer.get().cast::<u8>();
         loop {
@@ -1378,29 +1495,14 @@ fn request_inner(
             // READ_COMPLETE hands the buffer back until the next read.
             out.extend_from_slice(std::slice::from_raw_parts(buf, count));
         }
-        if crate::lab::MEASURE.get().is_some() { println!("model_http={status}"); }
-        if status == 429 {
-            // Do not propagate the response body (it can contain identifying data).
-            let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
-            let scope = if [
-                "per_key",
-                "perkey",
-                "api key",
-                "api_key",
-                "per_project",
-                "perproject",
-                "key quota",
-            ]
-            .iter()
-            .any(|s| text.contains(s))
-                && !text.contains("permodel")
-                && !text.contains("per_model")
-            {
-                "key"
-            } else {
-                "model"
-            };
-            return Err(format!("HTTP 429 {scope}. Превышен лимит API."));
+        if crate::lab::MEASURE.get().is_some() && !warm {
+            println!("model_http={status}");
+            let mut protocol = 0u32;
+            let mut size = 4u32;
+            let known = WinHttpQueryOption(request.0, WINHTTP_OPTION_HTTP_PROTOCOL_USED,
+                (&raw mut protocol).cast(), &mut size) != 0;
+            println!("protocol={}", if !known { "unknown" }
+                else if protocol & WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 { "h2" } else { "h1" });
         }
         if profiling {
             // WINHTTP_CONNECTION_INFO: cbSize, alignment, two SOCKADDR_STORAGE.
@@ -1431,13 +1533,119 @@ fn request_inner(
                 if ok {span(9,10)+span(11,12)+span(13,14)} else if same {0} else {-1},span(21,25),started.elapsed().as_millis());
         }
         drop(request);
-        session.last_used=Instant::now();
-        if let Ok(mut idle) = IDLE.lock() {
-            if idle.len() >= 4 { idle.remove(0); }
+        // HEAD may be unsupported or require authentication even on a healthy host.
+        let warmed = matches!(status, 200..=299 | 401 | 403 | 404 | 405) && persistent;
+        if persistent && (!warm || warmed) && let Ok(mut idle) = IDLE.lock() {
+            session.last_used = Instant::now();
+            if idle.len() >= 8 { idle.remove(0); }
             idle.push(session);
         }
-        Ok(out)
+        match status {
+            _ if warm => if warmed { Ok(out) } else { Err(BAD_REPLY.into()) },
+            200 => Ok(out),
+            300..=399 => Err("Перенаправление API запрещено. Проверьте адрес сервера.".into()),
+            401 | 403 => Err(format!("HTTP {status}. Проверьте ключ API и доступ к модели.")),
+            429 => Err(format!("HTTP 429 {}. Превышен лимит API.", quota_scope(ep.go(), &out))),
+            402 => Err("HTTP 402. Проверьте баланс API.".into()),
+            _ => Err(format!("Сервер API вернул HTTP {status}. Проверьте модель и адрес.")),
+        }
     }
+    };
+    let result = run(false);
+    if retryable.get() && result.as_ref().is_err_and(|e| is_reset(e))
+        && !stop.load(Ordering::Acquire)
+        && started.elapsed() < Duration::from_secs(if quick { 4 } else { 15 }) {
+        if crate::lab::MEASURE.get().is_some() { println!("transport_retry=1"); }
+        return run(true);
+    }
+    result
+}
+
+#[test]
+fn go_sessions_minimum_effort_and_quota_are_isolated() {
+    let go = "https://OpenCode.ai:443/inference/go/openai/v1/";
+    assert!(is_go(go));
+    assert!(!is_go("https://opencode.ai/inference/GO/openai/v1"));
+    assert!(is_router("https://RouterAI.ru:443/api/v1"));
+    let ep = Endpoint::parse(go).unwrap();
+    for model in settings::GO_MODELS {
+        let req = payload(&ep, model, "high", RULES, "task", &[]);
+        assert_eq!(req["stream"], false);
+        let effort = if ep.responses(model) { &req["reasoning"]["effort"] } else { &req["reasoning_effort"] };
+        assert_eq!(effort, if model == "muse-ember-1.1" { "minimal" } else { "none" });
+    }
+    let relay = Endpoint::parse("https://RouterAI.ru:443/api/v1").unwrap();
+    assert_eq!(payload(&relay, settings::DEFAULT_MODEL, "high", RULES, "task", &[])["reasoning"]["effort"], "none");
+    for message in ["Plan limit", "subscription exhausted", "5h window limit", "session_limit", "quota"] {
+        assert_eq!(quota_scope(true, message.as_bytes()), "key");
+    }
+    assert_eq!(quota_scope(true, b"per_model quota"), "model");
+    assert_eq!(quota_scope(false, b"session_limit"), "model");
+    let first = go_session("fixture1").unwrap();
+    assert!(first == go_session("fixture1").unwrap());
+    let second = go_session("fixture2").unwrap();
+    assert!(first != second);
+    expire_go_session(&first);
+    assert!(second == go_session("fixture2").unwrap());
+    expire_go_session(&second);
+    assert!(second != go_session("fixture2").unwrap());
+    new_go_session();
+}
+
+#[test]
+fn numeric_metrics_and_spaced_shortcuts() {
+    let stats = json!({"input_tokens":99,"input_tokens_details":{"cached_tokens":80},
+        "output_tokens_details":{"reasoning_tokens":0}});
+    assert_eq!(usage(&stats), "usage input_tokens=99 cached_tokens=80 reasoning_tokens=0");
+    assert!(usage(&Value::Null).ends_with("reasoning_tokens=unknown"));
+    let step = normalize_object(&json!({"action":"press","value":"ctrl + a"})).unwrap();
+    assert_eq!(step["value"],"ctrl+a");
+    assert!(normalize_object(&json!({"action":"press","value":"c trl + a"})).is_err());
+    assert_eq!(encode_image(b"abc"),"data:image/jpeg;base64,YWJj");
+    assert!(is_reset(&http_error(12030)));
+    assert!(!is_reset(&http_error(12002)));
+}
+
+#[test]
+fn api_errors_reuse_one_loopback_connection_until_server_close() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let ep = Endpoint::parse(&endpoint).unwrap();
+    let stop = AtomicBool::new(false);
+    listener.set_nonblocking(true).unwrap();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let began = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && began.elapsed() < Duration::from_secs(4) =>
+                        std::thread::sleep(Duration::from_millis(3)),
+                    _ => panic!("loopback accept timeout"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut input = BufReader::new(stream.try_clone().unwrap());
+            for status in ["429 Too Many Requests", "503 Service Unavailable", "200 OK"] {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                }
+                let connection = if status == "200 OK" { "close" } else { "keep-alive" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: {connection}\r\n\r\nok").unwrap();
+            }
+        });
+        let call = || request(&ep, "/test", "", None, &stop, false, true);
+        assert!(call().unwrap_err().starts_with("HTTP 429 model"));
+        assert!(call().unwrap_err().contains("HTTP 503"));
+        assert_eq!(call().unwrap(), b"ok");
+        peer.join().unwrap();
+    });
+    assert!(!IDLE.lock().unwrap().iter().any(|s| s.matches(&ep)));
 }
 
 #[test]

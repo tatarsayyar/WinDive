@@ -367,6 +367,15 @@ fn display_node(n:&LiveControl)->bool {
         || n.kind==freefall_windows::uia::control::TEXT && label.chars().any(|c|c.is_ascii_digit())
             && label.chars().all(|c|c.is_ascii_digit() || " .,−-+".contains(c))
 }
+fn transient_uia(error:&str)->bool {
+    error==scene::BUSY || error==STALE || error==panorama::MOVED || error.contains("0x80131505")
+}
+#[test]
+fn transient_uia_never_includes_denials(){
+    assert!(transient_uia("uia: live tree: 0x80131505"));
+    assert!(transient_uia(scene::BUSY) && transient_uia(STALE));
+    assert!(!transient_uia(BLOCKED));
+}
 fn viewport_jump(a: &Value) -> bool {
     if a["action"] != "press" { return false; }
     let key = a["value"].as_str().unwrap_or("").to_ascii_lowercase()
@@ -976,10 +985,20 @@ impl Drive {
         cap: &mut WinCapture,
         crop: bool,
     ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
+        self.capture_view(cap,crop,false)
+    }
+    fn capture_view(
+        &mut self,
+        cap: &mut WinCapture,
+        crop: bool, planner: bool,
+    ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
         let start = Instant::now();
         loop {
             self.active()?;
-            let result = panorama::Scene::capture_mode(cap,self.nav.screen.number()?,crop).and_then(|(s, f)| {
+            let number=self.nav.screen.number()?;
+            let image=if planner { panorama::Scene::planner(cap,number) }
+                else { panorama::Scene::capture_mode(cap,number,crop) };
+            let result = image.and_then(|(s, f)| {
                 let view = self.nav.screen.bind(s.window)?;
                 if !s.current() {
                     return Err(panorama::MOVED.into());
@@ -1035,6 +1054,32 @@ impl Drive {
         if self.trace {println!("calc_poll wait_ms={} changed={changed} display={}",t.elapsed().as_millis(),last.is_some());}
         Ok(())
     }
+    fn confirm_edit(&mut self, g:&scene::Guard, n:&LiveControl, task:&str, timeout:u64) -> ResultOf<LiveControl> {
+        let started=Instant::now();
+        let mut full_reads=0;
+        loop {
+            self.active()?;
+            if !g.valid() {return Err(STALE.into());}
+            if let Some(m)=crate::duplex::focused_edit(g.window) {
+                if g.valid() && feedback::focused(&m,n,task) {return Ok(m);}
+            } else if full_reads<2 {
+                let left=timeout.saturating_sub(started.elapsed().as_millis() as u64);
+                if left==0 {break;}
+                full_reads+=1;
+                let watcher=self.nav.observer();
+                match watcher.read(left.min(240)) {
+                    Ok(f) if f.valid() && f.window==g.window && g.valid() => {
+                        if let Some(m)=f.nodes.into_iter().find(|m|feedback::focused(m,n,task)) {return Ok(m);}
+                    }
+                    Err(e) if transient_uia(&e)=>(),
+                    _=>return Err(STALE.into()),
+                }
+            }
+            if started.elapsed()>=Duration::from_millis(timeout) {break;}
+            self.wait(20)?;
+        }
+        Err(STALE.into())
+    }
     fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<()> {
         if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(());}
         let h=probe::hwnd(g.window);
@@ -1046,31 +1091,13 @@ impl Drive {
         if !matches!(exe.as_str(),"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe") {return Ok(())}
         // An ax focus step can leave a pre-focus snapshot as the witness.
         // Re-resolve it before selecting anything, including after Ctrl+L.
-        let refreshed;
-        let direct=crate::duplex::focused_edit(g.window);
-        let n=if let Some(m)=direct.as_ref().filter(|m|feedback::focused(m,n,task)) {m}
-        else if !n.focus {
-            refreshed=self.nav.observer().read(480)?;
-            if !refreshed.valid() || refreshed.window!=g.window {return Err(STALE.into());}
-            refreshed.nodes.iter().find(|m|feedback::focused(m,n,task)).ok_or(STALE)?
-        } else {n};
+        let refreshed=self.confirm_edit(g,n,task,480)?;
+        let n=&refreshed;
         if !address_field(n,task,value,&exe,rect.top) {return Ok(())}
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
-        let valid=|m:&LiveControl|feedback::focused(m,n,task) && address_field(m,task,value,&exe,rect.top);
-        let start=Instant::now();
-        loop{
-            self.active()?;
-            if !g.valid(){return Err(STALE.into());}
-            if let Some(m)=crate::duplex::focused_edit(g.window){
-                if !valid(&m){return Err(STALE.into());}
-                break;
-            }
-            if let Ok(now)=self.nav.observer().read(180) && now.valid() && now.window==g.window && now.nodes.iter().any(valid){break;}
-            if start.elapsed()>=Duration::from_millis(700){return Err(STALE.into());}
-            self.wait(20)?;
-        }
-        if !g.valid() {return Err(STALE.into());}
+        let selected=self.confirm_edit(g,n,task,700)?;
+        if !address_field(&selected,task,value,&exe,rect.top) || !g.valid() { return Err(STALE.into()); }
         if self.trace {println!("omnibox_replace");}
         Ok(())
     }
@@ -1131,28 +1158,10 @@ impl Drive {
                     navigator::click(&mut self.input, g, n.center())?;
                 }
                 if typing {
-                    let mut focused = None;
-                    for ms in [350, 175, 175] {
-                        if !g.valid() {
-                            return Err(STALE.into());
-                        }
-                        if let Ok(now) = watcher.read(ms)
-                            && now.window == g.window
-                            && now.valid()
-                            && let Some(m)=now.nodes.into_iter().find(|m| feedback::focused(m,n,task))
-                        {
-                            focused = Some(m);
-                            break;
-                        }
-                    }
-                    if focused.is_none() || !g.valid() {
-                        return Err("Новое поле не подтвердило фокус. Ввод отменён.".into());
-                    }
+                    let focused=self.confirm_edit(g,n,task,700)?;
                     self.active()?;
-                    if !g.valid() {
-                        return Err(STALE.into());
-                    }
-                    self.replace_address(g,&focused.ok_or(STALE)?,value,task,targets.bounds)?;
+                    if !g.valid() {return Err(STALE.into());}
+                    self.replace_address(g,&focused,value,task,targets.bounds)?;
                     self.execute(&action("type", value), targets.bounds)?;
                 }
                 Ok(())
@@ -1227,11 +1236,13 @@ impl Drive {
         let mut pending = Vec::<feedback::Before>::new();
         let mut navigation = Navigation::default();
         let started = Instant::now();
-        let mut retries = 0;
+        let mut retries = 0u32;
+        let mut transient = 0;
         let mut turns = 0;
         let mut malformed = false;
         let mut path_retry=false;
         let mut transition=None::<Transition>;
+        let mut signal=None::<panorama::Signal>;
         let mut fallback=false;
         let mut notice=None::<Instant>;
         let topic=crate::overlay::topic(task);
@@ -1240,6 +1251,20 @@ impl Drive {
         let guide_only = guidance(task);
         'observe: loop {
             self.active()?;
+            if let (Some(t),Some(probe))=(transition.take(),signal) {
+                capture(&mut device)?;
+                let mut changed=false;
+                while t.started.elapsed().as_millis() < u128::from(t.limit) {
+                    self.active()?;
+                    let h=crate::scene::window();
+                    if h!=t.window {changed=true; break;}
+                    let Some(now)=probe.poll(device.as_mut().ok_or(STALE)?) else {break};
+                    let elapsed=t.started.elapsed().as_millis() as u64;
+                    if !t.pending(h,now,elapsed) {changed=t.hash!=now;break;}
+                    self.wait((t.limit-elapsed).min(16))?;
+                }
+                if self.trace {println!("poll wait_ms={} limit_ms={} changed={changed}",t.started.elapsed().as_millis(),t.limit);}
+            }
             let turn = Instant::now();
             turns += 1;
             if turns > 32 {
@@ -1258,8 +1283,14 @@ impl Drive {
                 (p.scene,p.frame,p.view)
             } else {
                 capture(&mut device)?;
-                match self.capture_bound(device.as_mut().ok_or(STALE)?,!crate::lab::baseline()) {
+                match self.capture_view(device.as_mut().ok_or(STALE)?,false,!crate::lab::baseline()) {
                 Ok(s) => s,
+                Err(e) if transient_uia(&e) && transient<6 => {
+                    transient+=1;
+                    retries=retries.saturating_sub(1);
+                    self.wait(35)?;
+                    continue;
+                }
                 Err(_) if retries < 4 => {
                     self.wait(35)?;
                     continue;
@@ -1267,19 +1298,11 @@ impl Drive {
                 Err(e) => return Err(e),
             }};
             self.active()?;
-            let hash=settings::digest(&frame.jpeg)?;
+            signal=scene.signal;
+            let hash=match signal {Some(p)=>p.hash,None=>settings::digest(&frame.jpeg)?};
             let capture_ms=turn.elapsed().as_millis();
-            if let Some(t)=transition.as_ref() {
-                let elapsed=t.started.elapsed().as_millis() as u64;
-                if t.pending(scene.window,hash,elapsed) {
-                    self.wait((t.limit-elapsed).min(16))?;
-                    retries-=1;
-                    turns-=1;
-                    continue;
-                }
-                if self.trace {println!("poll wait_ms={elapsed} limit_ms={} changed={}",t.limit,hash!=t.hash || scene.window!=t.window);}
-                transition=None;
-            }
+            let is_browser=browser(scene.window);
+            let is_calc=calculator(scene.window);
             let window = scene.window;
             let guard = scene::Guard {
                 window,
@@ -1337,9 +1360,9 @@ impl Drive {
                 copy
             }else if original{frame.jpeg}else{scaled};
             let mut context=history.clone();
-            if browser(window) && (ax.nodes.is_empty() || task.contains("https://")) {
+            if is_browser && (ax.nodes.is_empty() || task.contains("https://")) {
                 feedback::note(&mut context,"browser","For requested URL navigation prefer press ctrl+l, type full https URL, press enter without @id. Verify address bar focus. If no UIA use this shortcut, not ax.");
-            } else if calculator(window) {
+            } else if is_calc {
                 feedback::note(&mut context,"calculator","Read the display, not focused digit keys. For calculations press individual digits, multiply/add/divide/subtract and enter, then verify the result.");
             }
             let input = self.observation(task, context, ui, jpeg, preview);
@@ -1410,7 +1433,7 @@ impl Drive {
                 return Err("Ожидалось открытие папки без других действий".into());
             }
             let mut steps=steps;
-            if calculator(window) {
+            if is_calc {
                 for step in &mut steps {
                     if step["action"]=="press" && step["value"]=="=" {step["value"]=json!("enter");}
                 }
@@ -1489,30 +1512,20 @@ impl Drive {
                     witnessed = field;
                     continue;
                 }
-                if a["action"] == "press" && let Some(expected) = witnessed.as_ref()
-                    && !(browser(window) && guard.valid() && crate::duplex::focused_edit(window)
-                        .is_some_and(|n|feedback::focused(&n,expected,task))) {
-                    let start=Instant::now();
-                    let frame=match self.nav.observer().read(175) {
-                        Err(e) if e==scene::BUSY && guard.valid()=>{
-                            self.wait(12)?;
-                            let left=350u64.saturating_sub(start.elapsed().as_millis() as u64);
-                            if left==0 {continue 'observe;}
-                            self.nav.observer().read(left)
+                if a["action"]=="press" && let Some(expected)=witnessed.as_ref() {
+                    if let Err(e)=self.confirm_edit(&guard,expected,task,350) {
+                        if transient_uia(&e) && transient<6 {
+                            retries=retries.saturating_sub(1);
+                            transient+=1;
+                            continue 'observe;
                         }
-                        result=>result,
-                    };
-                    let Ok(frame)=frame else {continue 'observe};
-                    if !guard.valid() || !frame.valid() || frame.window!=window ||
-                        !frame.nodes.iter().any(|n| feedback::focused(n,expected,task)) {
-                        continue 'observe;
+                        return Err(e);
                     }
                 }
                 // A focus witness belongs only to the immediately following step.
                 let previous = confirmed.take();
                 let field = if a["action"] == "type" {
                     match typing_field(previous, || {
-                        let is_browser=browser(window);
                         let start=Instant::now();
                         loop {
                             if is_browser && let Some(n)=crate::duplex::focused_edit(window)
@@ -1537,7 +1550,8 @@ impl Drive {
                         }
                     }) {
                         Ok(field) => field,
-                        Err(e) if e == STALE || e == scene::BUSY => {
+                        Err(e) if transient_uia(&e) => {
+                            if transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                             self.wait(85)?;
                             continue 'observe;
                         }
@@ -1586,12 +1600,13 @@ impl Drive {
                     && let Some(id) = subject.get("id")
                 {
                     let target = ax.get(id)?;
-                    if self.nav.observer().verify(target, &guard).is_err() {
+                    if let Err(e)=self.nav.observer().verify(target, &guard) {
+                        if transient_uia(&e) && transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                         self.active()?;
                         if history.len() == 20 {
                             history.remove(0);
                         }
-                        let hint=if browser(window) {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
+                        let hint=if is_browser {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
                         history.push(json!({"action":"unavailable","effect":hint}));
                         self.wait(120)?;
                         if self.trace {
@@ -1677,6 +1692,7 @@ impl Drive {
                     return Ok(());
                 }
                 retries = 0;
+                transient = 0;
                 navigation.committed(&a)?;
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
@@ -1691,11 +1707,11 @@ impl Drive {
                 }
                 let equals=kind=="press" && matches!(v.to_ascii_lowercase().as_str(),"enter"|"return"|"=")
                     || kind=="ax" && ax.button(&a).is_some_and(|b| matches!(b.name.to_lowercase().as_str(),"equals"|"равно"|"="));
-                if equals && calculator(window) {self.wait_display(&guard,&ax)?;}
+                if equals && is_calc {self.wait_display(&guard,&ax)?;}
                 if kind=="press" && v.eq_ignore_ascii_case("enter") && steps.peek().is_none(){
                     transition=Some(Transition::new(window,hash,55));
                 }
-                let jump = viewport_jump(&a) && browser(window);
+                let jump = viewport_jump(&a) && is_browser;
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 feedback::sanitize(&mut a,target,task);
                 if let Some(before)=sample {
@@ -1712,7 +1728,7 @@ impl Drive {
                     transition=Some(Transition::new(window,hash,360));
                     continue 'observe;
                 }
-                if equals && calculator(window) {transition=None;continue 'observe;}
+                if equals && is_calc {transition=None;continue 'observe;}
                 if kind=="drag" {transition=Some(Transition::new(window,hash,95));continue 'observe;}
                 if new_view.is_some() {
                     transition=Some(Transition::new(window,hash,600));

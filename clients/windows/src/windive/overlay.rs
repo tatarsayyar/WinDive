@@ -424,9 +424,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         } else {
             ease((age as f32 / 165.).min(remaining / 175.))
         };
-        // Only the tiny active indicator repaints at rest (8 fps). Static
-        // labels reuse their original DIB throughout the hold interval.
-        let tick = if matches!(s.kind, Kind::Listening | Kind::Thinking | Kind::Topic(_)) {
+        // The listening dot is static. Animate only during actual processing.
+        let tick = if matches!(s.kind, Kind::Thinking | Kind::Topic(_)) {
             (age / 125) % 12
         } else {
             0

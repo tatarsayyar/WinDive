@@ -70,8 +70,8 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
         if old.revision() == reg.revision() && old.envelope != reg.envelope {
             return Err("Конфликт версии реестра.".into());
         }
-        if old.revision() == reg.revision() && giga::verify_pack(current, stop).is_ok() {
-            if !enhanced || current.join("dictation").is_dir() {
+        if old.data["files"] == reg.data["files"] && giga::verify_pack(current, stop).is_ok() {
+            if old.revision() == reg.revision() && (!enhanced || current.join("dictation").is_dir()) {
                 return settings::save_speech(current);
             }
             reuse = current.join("network/e2e.f32").is_file();
@@ -86,7 +86,12 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
             check(stop)?;
             let out = pack.join(k);
             fs::create_dir_all(out.parent().ok_or(DISK)?).map_err(|_| DISK)?;
-            fs::copy(current.join(k), out).map_err(|_| DISK)?;
+            let src = current.join(k);
+            // Link identical local files. A different volume or a filesystem
+            // without hard links falls back to copy. Both paths are rehashed.
+            if fs::hard_link(&src, &out).is_err() {
+                fs::copy(&src, &out).map_err(|_| DISK)?;
+            }
         }
         fs::write(pack.join("manifest.json"), &reg.envelope).map_err(|_| DISK)?;
         giga::verify_pack(&pack, stop)?;
@@ -112,7 +117,188 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
     activate(&pack, &dest, |path| {
         check(stop)?;
         settings::save_speech(path)
-    })
+    })?;
+    prune(&parent, current, &dest);
+    Ok(())
+}
+
+fn revision_name(dir: &Path) -> Option<(u64, u128)> {
+    let (rev, ts) = dir
+        .file_name()?
+        .to_str()?
+        .strip_prefix("gigaam-v4-r")?
+        .split_once('-')?;
+    if !rev.bytes().chain(ts.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((rev.parse().ok()?, ts.parse().ok()?))
+}
+fn normal(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    path.symlink_metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+}
+fn managed(base: &Path) -> Vec<((u64, u128), PathBuf)> {
+    let mut dirs: Vec<_> = fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let key = revision_name(&path)?;
+            (normal(&path) && selected(&path)).then_some((key, path))
+        })
+        .collect();
+    dirs.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(*k));
+    dirs
+}
+fn expected(reg: &super::giga::registry::Registry, enhanced: bool) -> Option<Vec<(PathBuf, u64)>> {
+    let mut files = vec![(PathBuf::from("manifest.json"), reg.envelope.len() as u64)];
+    for (name, value) in reg.data["files"].as_object()? {
+        files.push((name.into(), value["size"].as_u64()?));
+    }
+    if enhanced {
+        for (name, value) in reg.data["profiles"]["dictation"]["files"].as_object()? {
+            files.push((PathBuf::from("dictation").join(name), value["size"].as_u64()?));
+        }
+    }
+    Some(files)
+}
+// A missing selector can recover the latest complete signed pack. This is
+// discovery only. Loading still hashes each actual DLL and graph.
+pub(crate) fn default_pack(base: &Path) -> PathBuf {
+    for ((rev, _), path) in managed(base) {
+        let Ok(reg) = super::giga::registry::Registry::installed(&path) else {
+            continue;
+        };
+        if !reg.legacy
+            && rev == reg.revision()
+            && expected(&reg, path.join("dictation").is_dir()).is_some_and(|files| {
+                files
+                    .into_iter()
+                    .all(|(k, size)| path.join(k).metadata().is_ok_and(|m| m.len() == size))
+            })
+        {
+            return path;
+        }
+    }
+    base.join("gigaam-v4")
+}
+
+// Never recursively remove an arbitrary directory selected by name. Require
+// signed membership, exact known contents, no reparse points, and a retired
+// generation older than the retained rollback. Unknown files opt out.
+fn known_tree(path: &Path, files: &[(PathBuf, u64)]) -> bool {
+    let mut dirs = vec![PathBuf::new()];
+    let mut count = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(path.join(&dir)) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let name = dir.join(entry.file_name());
+            let Ok(meta) = entry.metadata() else { return false };
+            if !normal(&entry.path()) {
+                return false;
+            }
+            if meta.is_dir() {
+                if !files.iter().any(|(k, _)| k.starts_with(&name) && *k != name) {
+                    return false;
+                }
+                dirs.push(name);
+            } else if files.iter().any(|(k, size)| k == &name && meta.len() == *size) {
+                count += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    count == files.len()
+}
+fn prune(base: &Path, previous: &Path, dest: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (Some((prior, before)), Some((_, now))) = (revision_name(previous), revision_name(dest)) else {
+        return;
+    };
+    if previous.parent() != Some(base) || !normal(base) || before >= now {
+        return;
+    }
+    for ((rev, stamp), path) in managed(base) {
+        if stamp >= before || rev > prior {
+            continue;
+        }
+        let Ok(reg) = super::giga::registry::Registry::installed(&path) else {
+            continue;
+        };
+        if reg.legacy || rev != reg.revision() {
+            continue;
+        }
+        let Some(files) = expected(&reg, path.join("dictation").is_dir()) else {
+            continue;
+        };
+        if !known_tree(&path, &files) {
+            continue;
+        }
+        // Active model instances keep a manifest read lease. An exclusive
+        // probe fails while any are running. Never touch a busy directory.
+        let Ok(lock) = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path.join("manifest.json"))
+        else {
+            continue;
+        };
+        // Remove only the known entries. Never recursively delete an old
+        // directory. The lock prevents a new session from loading partway.
+        let mut dirs = std::collections::BTreeSet::new();
+        for (name, _) in &files {
+            if name == Path::new("manifest.json") {
+                continue;
+            }
+            for dir in name.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
+                dirs.insert(dir);
+            }
+            if name.ancestors().skip(1).all(|dir| normal(&path.join(dir))) {
+                let _ = fs::remove_file(path.join(name));
+            }
+        }
+        for dir in dirs.into_iter().rev() {
+            let _ = fs::remove_dir(path.join(dir));
+        }
+        drop(lock);
+        let _ = fs::remove_file(path.join("manifest.json"));
+        let _ = fs::remove_dir(&path);
+    }
+}
+#[test]
+fn revision_search_prefers_complete_signed_installation() {
+    let root = Scratch::new(&std::env::temp_dir()).unwrap();
+    let chosen = root.0.join("gigaam-v4-r1-9");
+    let partial = root.0.join("gigaam-v4-r1-10");
+    assert!(revision_name(Path::new("gigaam-v4-r1-9.extra")).is_none());
+    assert_eq!(revision_name(&chosen), Some((1, 9)));
+    assert_eq!(default_pack(&root.0), root.0.join("gigaam-v4"));
+    for folder in [&chosen, &partial] {
+        fs::create_dir_all(folder.join("network")).unwrap();
+        fs::create_dir_all(folder.join("runtime/onnxruntime/capi")).unwrap();
+        for name in [
+            "manifest.json",
+            "network/streaming.json",
+            "runtime/onnxruntime/capi/onnxruntime.dll",
+        ] {
+            fs::write(folder.join(name), b"test").unwrap();
+        }
+    }
+    assert_eq!(managed(&root.0)[0].1, partial);
+    assert_eq!(default_pack(&root.0), root.0.join("gigaam-v4"));
+    let files = [
+        ("manifest.json".into(), 4),
+        ("network/streaming.json".into(), 4),
+        ("runtime/onnxruntime/capi/onnxruntime.dll".into(), 4),
+    ];
+    assert!(known_tree(&chosen, &files));
+    fs::write(chosen.join("unrelated"), b"keep").unwrap();
+    assert!(!known_tree(&chosen, &files));
 }
 #[test]
 fn failed_activation_restores_previous_pack() {
@@ -181,7 +367,7 @@ pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), Str
         }
     }
     let dll = "runtime/onnxruntime/capi/onnxruntime.dll";
-    if !models.join("gigaam-v4").join(dll).is_file() && (changed || !target.join(dll).is_file()) {
+    if !default_pack(&models).join(dll).is_file() && (changed || !target.join(dll).is_file()) {
         giga_source::runtime(&scratch.0, stop, emit)?;
         fs::rename(scratch.0.join("runtime"), next.join("runtime")).map_err(|_| DISK)?;
         changed = true;

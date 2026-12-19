@@ -34,7 +34,15 @@ impl Jpeg {
         Ok(Jpeg { factory })
     }
 
+    pub fn factory(&self) -> &IWICImagingFactory {
+        &self.factory
+    }
+
     pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
+        self.encode_quality(img, QUALITY)
+    }
+
+    pub fn encode_quality(&self, img: &Bgra, quality: f32) -> Result<Vec<u8>, String> {
         let (stride, rows) = to_bgr24(img);
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
@@ -61,7 +69,7 @@ impl Jpeg {
                     Anonymous: VARIANT_0 {
                         Anonymous: ManuallyDrop::new(VARIANT_0_0 {
                             vt: VT_R4,
-                            Anonymous: VARIANT_0_0_0 { fltVal: QUALITY },
+                            Anonymous: VARIANT_0_0_0 { fltVal: quality },
                             ..Default::default()
                         }),
                     },

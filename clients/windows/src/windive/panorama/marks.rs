@@ -1,10 +1,5 @@
 //! Draw on a private copy of the already masked planner image, never the desktop.
 use super::*;
-use freefall_windows::{
-    frame::{Bgra, downscale},
-    win::jpeg::Jpeg,
-};
-
 fn paint(img: &mut Bgra, ui: &[Value]) -> usize {
     // Three by five digits at 2x. Last glyph is @.
     const GLYPHS: [[u8; 5]; 11] = [
@@ -80,19 +75,10 @@ fn paint(img: &mut Bgra, ui: &[Value]) -> usize {
     labels.len()
 }
 impl Scene {
-    pub(crate) fn marked(&self, frame: &Frame, limit: u32, ui: &[Value]) -> Result<(Vec<u8>, usize), String> {
-        let mut copy = Bgra::black(frame.width, frame.height);
-        if let Some(mask) = &self.masked {
-            copy.data.clone_from(&mask.data)
-        } else {
-            for (dst, src) in copy.data.chunks_exact_mut(4).zip(self.pixels()?.chunks_exact(3)) {
-                dst[..3].copy_from_slice(src);
-            }
-        }
-        let width = (frame.width * limit / frame.width.max(frame.height)).max(1);
-        let mut small = downscale(copy, width);
+    pub(crate) fn marked(&self, _frame: &Frame, limit: u32, ui: &[Value]) -> Result<(Vec<u8>, usize), String> {
+        let mut small = self.reduced(limit)?.clone();
         let count = paint(&mut small, ui);
-        Ok((Jpeg::new()?.encode(&small)?, count))
+        Ok((model_jpeg(&small, limit)?, count))
     }
 }
 #[test]

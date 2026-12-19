@@ -417,6 +417,14 @@ impl WinCapture {
         Err("capture: Windows.Graphics.Capture sent no frame".into())
     }
 
+    /// Local validation only. Never transmit pixels from this unmasked surface.
+    pub fn monitor_pixels(&mut self, display: u32) -> Result<&Bgra, String> {
+        if self.target.is_some() { return Err("Private capture requires a window".into()); }
+        let (_, key, _) = self.monitor_stream(display)?;
+        self.streams.get(&key).and_then(|s| s.last.as_ref())
+            .ok_or_else(|| "Missing display pixels".into())
+    }
+
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
         if self.d3d.device_removed() {
             self.recover_device()?;

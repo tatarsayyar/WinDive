@@ -126,11 +126,36 @@ fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
     }
 }
 
+thread_local! {
+    // Apartment-local, never cache an element or an edit's contents.
+    static FOCUS_API: std::cell::RefCell<Option<IUIAutomation>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn clear_focus_cache() {
+    let _=FOCUS_API.try_with(|cell| drop(cell.take()));
+}
+
+fn focus_api() -> Option<IUIAutomation> {
+    FOCUS_API.with(|cell| {
+        if let Some(api)=cell.borrow().as_ref() { return Some(api.clone()); }
+        // SAFETY: caller owns an MTA, and releases the client before COM shutdown.
+        let api: IUIAutomation = unsafe {
+            let host:IUIAutomation2=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
+            host.SetConnectionTimeout(300).ok()?;
+            host.SetTransactionTimeout(220).ok()?;
+            host.cast().ok()?
+        };
+        *cell.borrow_mut()=Some(api.clone());
+        Some(api)
+    })
+}
+
 /// Query only the current edit. Large web documents can outlive a complete tree request.
 pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::LiveControl> {
     let pid=probe::pid_of(probe::hwnd(window));
-    let Field::Automation(_api,element,_)=Field::bind(pid,true)? else { return None };
-    // SAFETY: Field::bind has already verified process, password, enabled and read-only flags.
+    if native_edit(pid).ok()?.is_some() {return None;}
+    let element=Field::focused(&focus_api()?,pid,true)?;
+    // SAFETY: Field::focused has already verified process, password, enabled and read-only flags.
     // Read label and geometry only. Never read the text value of an edit.
     unsafe {
         if element.CurrentControlType().ok()?!=UIA_EditControlTypeId {return None;}

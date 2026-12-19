@@ -55,6 +55,8 @@ fn decision_failure_does_not_suppress_planner() {
 fn origin(endpoint: &str) -> &str {
     match endpoint.trim_end_matches('/') {
         settings::GOOGLE => REST,
+        other if super::is_go(other) => settings::GO,
+        other if super::is_router(other) => settings::ROUTER,
         other => other,
     }
 }
@@ -72,6 +74,7 @@ fn network(e: &str) -> bool {
     e.contains("WinHTTP") || e.starts_with("Истекло время") || e.contains("HTTP 408")
 }
 pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
+    if error.is_some_and(super::is_reset) { return; }
     let endpoint = origin(endpoint);
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -144,7 +147,9 @@ impl Cascade {
         c.plans.push(Planner {
             cfg: cfg.clone(),
             native: profile.native,
-            level: if relay && cfg.model == settings::DEFAULT_MODEL {
+            level: if super::is_go(&cfg.endpoint) {
+                settings::go_effort(&cfg.model).unwrap_or("low").into()
+            } else if relay && cfg.model == settings::DEFAULT_MODEL {
                 "none".into()
             } else {
                 profile.level
@@ -222,6 +227,23 @@ impl Cascade {
             add(relay, "google/gemini-helium", false);
             add(google, STRONG, true);
         }
+    }
+
+    pub(crate) fn warm_targets(&self) -> Vec<String> {
+        let mut hosts: Vec<&str> = Vec::new();
+        let mut extra = Vec::new();
+        for endpoint in self.plans.iter().map(|p| p.cfg.endpoint.as_str())
+            .chain(self.decision.iter().map(|s| s.url.as_str())) {
+            let Ok(ep) = super::Endpoint::parse(endpoint) else { continue };
+            if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
+                continue;
+            }
+            hosts.push(ep.host);
+            if endpoint != self.plans[0].cfg.endpoint {
+                extra.push(endpoint.to_owned());
+            }
+        }
+        extra
     }
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
@@ -316,10 +338,11 @@ fn terra_is_direct_and_sticky_after_two_rejections(){
 #[test]
 fn go_uses_only_configured_reserves_in_order() {
     let mut cfg = settings::for_endpoint("https://example.invalid");
-    cfg.endpoint = settings::GO.into();
+    cfg.endpoint = "https://OpenCode.ai:443/inference/go/openai/v1/".into();
     cfg.key = "local".into();
     cfg.model = settings::GO_MODELS[0].into();
     let mut c = Cascade::new(&cfg).unwrap();
+    assert_eq!(c.plans[0].level, "none");
     c.plans.truncate(1);
     let relay = Settings { endpoint: settings::ROUTER.into(), ..cfg.clone() };
     let mut openai = Settings { endpoint: settings::OPENAI.into(), ..cfg.clone() };

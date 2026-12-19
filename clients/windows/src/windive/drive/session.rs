@@ -35,15 +35,7 @@ pub(crate) fn private_text(text: &str) -> bool {
         "secret",
         "bearer",
         "authorization:",
-        "otp",
         "pin code",
-        "sk-",
-        "ghp_",
-        "github_pat_",
-        "aiza",
-        "akia",
-        "xoxb-",
-        "eyj",
         "cookie",
         "cvv",
         "cvc",
@@ -60,6 +52,7 @@ pub(crate) fn private_text(text: &str) -> bool {
     ]
     .iter()
     .any(|k| lower.contains(k))
+        || credential_marker(text)
         || (lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w,"ключ"|"ключа"|"ключом"|"ключи"|"ключей"))
             && ["доступ","api","апи","ssh","авторизац","шифрован","приватн","подпис","активац"].iter().any(|s|lower.contains(s)))
         || lower.contains("ключ:") || lower.contains("ключ=")
@@ -67,6 +60,28 @@ pub(crate) fn private_text(text: &str) -> bool {
             .split(|c:char| !c.is_ascii_alphanumeric() && !matches!(c,'_'|'-'|'+'|'/'|'='))
             .any(opaque_token)
         || protected_number(&lower)
+}
+
+fn credential_marker(text: &str) -> bool {
+    for (i, c) in text.char_indices() {
+        if !c.is_ascii_alphabetic() || text[..i].ends_with(|p: char| p.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let tail = &text[i..];
+        let starts = |s: &str| tail.get(..s.len()).is_some_and(|v| v.eq_ignore_ascii_case(s));
+        if starts("otp") && !tail[3..].starts_with(char::is_alphabetic)
+            || starts("sk-") || starts("ghp_") || starts("github_pat_") || starts("xoxb-")
+            || starts("aizasy")
+            || starts("akia") && tail.get(4..20).is_some_and(|s|s.bytes().all(|b|b.is_ascii_alphanumeric()))
+            || starts("eyj") && {
+                let head=tail[3..].bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(*b,b'_'|b'-')).count();
+                head>=10 && tail.as_bytes().get(3+head)==Some(&b'.')
+            }
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn opaque_token(s:&str)->bool {
@@ -83,7 +98,7 @@ fn opaque_token(s:&str)->bool {
 fn filenames_and_coordinates_are_public_but_credentials_are_not() {
     for s in [r"C:\Downloads\long-file-name-from-last-week-24.txt","my_very_long_descriptive_filename.jpg",
         r#"{"action":"drag","x":144,"y":243,"x2":336,"y2":468}"#] {assert!(!private_text(s));}
-    for s in ["sk-demo","ghp_demo","github_pat_demo","AIzaDemo","AKIADemo","xoxb-demo","eyJdemo",
+    for s in ["sk-demo","ghp_demo","github_pat_demo","AIzaSyDemo","AKIA0000000000000000","xoxb-demo","eyJdemodemodemo.example",
         "A2cDefGh91bKlmN3pqrStUvWxYz45678","cvv","пароль","код 1234","seed phrase","4111 1111 1111 1111"] {assert!(private_text(s));}
 }
 
@@ -91,7 +106,7 @@ fn protected_number(text: &str) -> bool {
     // Grouped card numbers are private even when mistyped or failing a checksum.
     let mut run=0;
     let mut grouped=0;
-    let code=text.split(|c:char|!c.is_alphabetic()).any(|s|matches!(s,"код"|"кодом"|"code"|"pin"|"пин"|"sms"|"смс"));
+    let code=text.split(|c:char|!c.is_alphabetic()).any(|s|matches!(s,"код"|"кодом"|"code"|"pin"|"пин"|"sms"|"смс"|"телефон"|"телефона"|"phone"|"mobile"|"card"|"карта"|"карты"|"карте"));
     for c in text.chars() {
         if c.is_ascii_digit() {
             run+=1;
@@ -102,16 +117,15 @@ fn protected_number(text: &str) -> bool {
             if !(c.is_whitespace() || matches!(c,'-'|'–'|'‑')) {grouped=0;}
         }
     }
-    let raw=text.trim();
-    (5..=8).contains(&raw.len()) && raw.bytes().all(|b|b.is_ascii_digit())
+    false
 }
 
 #[test]
 fn quantities_are_not_credentials() {
-    for s in ["квадрат 200 на 200","отчёт 19.12.2026","800 на 600","ключевые слова","ключ от двери","версия 123456"] {
+    for s in ["Slovakia","botpress","hotpage","12345","100000","12345678","task-list","квадрат 200 на 200","отчёт 19.12.2026","800 на 600","ключевые слова","ключ от двери","версия 123456"] {
         assert!(!private_text(s));
     }
-    for s in ["код 123456","123456789","4111-1111-1111-1111","1234 5678 9123 4567","ключ доступа","ключ SSH","API ключ","password","api_key","cvv","seed phrase","код доступа"] {
+    for s in ["OTP","otp: 12345","PIN 12345","смс 12345","карта 12345","phone 12345","код 123456","123456789","4111-1111-1111-1111","1234 5678 9123 4567","ключ доступа","ключ SSH","API ключ","password","api_key","cvv","seed phrase","код доступа"] {
         assert!(private_text(s));
     }
 }
@@ -297,6 +311,9 @@ impl Memory {
             || lower.contains("://")
             || lower.contains("www.")
             || private_text(task)
+            // A bare quantity may be used immediately, but must not become
+            // an implicit code or identifier in a later request.
+            || lower.bytes().all(|b| b.is_ascii_digit())
             || blocked(task)
             || (!key.is_empty() && task.contains(key))
             || [

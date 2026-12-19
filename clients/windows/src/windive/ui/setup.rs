@@ -36,7 +36,7 @@ fn find_giga() -> Option<PathBuf> {
     use std::env;
     let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     [
-        local.as_ref().map(|p| p.join(r"WinDive\Models\gigaam-v4")),
+        local.as_ref().map(|p| crate::speech_setup::default_pack(&p.join(r"WinDive\Models"))),
         env::current_exe().ok().map(|p| p.with_file_name("gigaam-v4")),
         local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
     ]
@@ -250,7 +250,7 @@ pub(super) fn model_folder(hwnd: HWND, id: i32) {
         if is_pack(&selected) {
             selected
         } else {
-            base.join("gigaam-v4")
+            crate::speech_setup::default_pack(&base)
         }
     };
     let opened = (path.is_dir() || path.starts_with(&base) && std::fs::create_dir_all(&path).is_ok())
