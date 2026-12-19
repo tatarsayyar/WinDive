@@ -201,11 +201,6 @@ fn tip(mode: Mode, backup: bool) -> String {
         } else {
             bi("Task", "Задача")
         };
-        let current = if SHARED_ACTIVE.get() && current == i18n::tr(i18n::ui(), Key::Listening).trim_end_matches('…') {
-            bi("With Type · use the Russian wake word", "С Type · скажите «Компьютер»")
-        } else {
-            current
-        };
         let key = if backup { "F10" } else { "Space" };
         return if i18n::ui() == Lang::Ru { format!("WinDive · {current} · Остановить Ctrl + Shift + {key}") } else { format!("WinDive · {current} · Stop Ctrl + Shift + {key}") };
     }
@@ -333,7 +328,7 @@ pub(super) fn wait_for_audio(hwnd: HWND) {
 }
 pub(super) fn ready(hwnd: HWND) {
     // A user who restored the window explicitly must never lose it on a
-    // later Type hand-off or a reconnect.
+    // later reconnect.
     if WAITING.replace(false) && MODE.get() == Mode::Live {
         if sync(hwnd) {
             hide(hwnd);
@@ -346,8 +341,7 @@ pub(super) fn ready(hwnd: HWND) {
 }
 
 const DICTATE_ITEM: i32 = 6;
-const TYPE_ITEM: i32 = 7;
-const _: () = assert!(RESTART_ITEM > TYPE_ITEM as usize);
+const _: () = assert!(RESTART_ITEM > DICTATE_ITEM as usize);
 
 fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
     let choice = unsafe {
@@ -362,14 +356,6 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 let _ = AppendMenuW(menu, MF_STRING, 2, if i18n::ui() == Lang::Ru { w!("Управлять голосом") } else { w!("Voice control") });
                 let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Диктовать текст") } else { w!("Dictate text") });
                 let _ = AppendMenuW(menu, MF_STRING, 3, if i18n::ui() == Lang::Ru { w!("Команды с ИИ") } else { w!("AI commands") });
-                if setup::has_type() {
-                    let _ = AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        TYPE_ITEM as usize,
-                        if i18n::ui() == Lang::Ru { w!("Команды во время диктовки в Type") } else { w!("Commands during Type dictation") },
-                    );
-                }
                 append_restart(menu);
             }
             Mode::Live => {
@@ -411,7 +397,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             notify(hwnd, shell::NIM_SETFOCUS);
         }
         1 => show(hwnd),
-        2 | 3 | DICTATE_ITEM | TYPE_ITEM if MODE.get() == Mode::Idle => {
+        2 | 3 | DICTATE_ITEM if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
@@ -430,7 +416,6 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 match choice {
                     2 => LIVE,
                     DICTATE_ITEM => DICTATE,
-                    TYPE_ITEM => TYPE_LIVE,
                     _ => CLOUD_LIVE,
                 },
             );

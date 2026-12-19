@@ -66,6 +66,24 @@ fn selector_provider_and_minimal_routes_survive_language_changes() {
 }
 
 #[test]
+fn legacy_asr_paths_are_replaced_without_touching_the_provider() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    let selector = root.join(r"WinDive\active-v2.dpapi");
+    let provider = api_path(root, GOOGLE).unwrap();
+    legacy(&provider, json!({"endpoint":GOOGLE,"key":"fixture"}));
+    let original = fs::read(&provider).unwrap();
+    for path in [r"C:\retired\asr\model", "D:/retired/ASR/Model/", ""] {
+        legacy(&selector, json!({"endpoint":GOOGLE,"speech":path}));
+        let cfg = load_at(root);
+        assert!(cfg.key == "fixture" && Path::new(&cfg.speech) == speech());
+        save_languages_at(root, Some(Lang::Ru), None).unwrap();
+        assert!(read(&selector).unwrap().speech == cfg.speech);
+        assert!(fs::read(&provider).unwrap() == original);
+    }
+}
+
+#[test]
 fn optional_provider_and_routes_can_be_absent() {
     let fixture = Fixture::new();
     let root = &fixture.0;

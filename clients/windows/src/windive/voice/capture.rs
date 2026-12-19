@@ -15,7 +15,6 @@ use windows::{
             Com::*,
             Threading::{CreateEventW, WaitForSingleObject},
         },
-        UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_RWIN},
     },
     core::Interface,
 };
@@ -473,13 +472,6 @@ fn system_mstsc() -> Option<String> {
     Some(format!(r"{}\mstsc.exe", String::from_utf16(&buf[..n]).ok()?))
 }
 
-fn type_image() -> Option<String> {
-    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    if !root.is_absolute() {
-        return None;
-    }
-    root.join(r"Programs\Type\Type.exe").into_os_string().into_string().ok()
-}
 fn verified_recorder(
     expected: Option<&str>,
     actual: Option<&str>,
@@ -493,34 +485,20 @@ fn verified_recorder(
         && before == after
         && expected.zip(actual).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
-fn blocks_recorder(parallel_type: bool, trusted: bool) -> bool {
-    !(parallel_type && trusted)
-}
-fn type_transition(last: &mut Option<bool>, active: bool, complete: bool) -> Option<bool> {
-    // A partial scan can prove presence but cannot establish absence.
-    if (!active && !complete) || *last == Some(active) {
-        return None;
-    }
-    *last = Some(active);
-    Some(active)
-}
 struct Monitor {
     devices: IMMDeviceEnumerator,
     managers: Vec<IAudioSessionManager2>,
     managers_at: Option<Instant>,
     own: u32,
-    parallel_type: bool,
-    expected_type: Option<String>,
     expected_rdp: Option<String>,
     rdp_shared: bool,
-    last_type: Option<bool>,
     inventory_complete: bool,
     warm_hosts: std::collections::HashMap<u32, u64>,
     initial: Option<Instant>,
     _com: ComGuard,
 }
 impl Monitor {
-    fn new(started: Instant, parallel_type: bool) -> Option<Self> {
+    fn new(started: Instant) -> Option<Self> {
         let com = ComGuard::enter_mta().ok()?;
         // SAFETY: dedicated watcher thread owns the COM apartment and cached session managers.
         unsafe {
@@ -529,11 +507,8 @@ impl Monitor {
                 managers: Vec::new(),
                 managers_at: None,
                 own: session(std::process::id())?,
-                parallel_type,
-                expected_type: type_image(),
                 expected_rdp: (!session_rdp()).then(system_mstsc).flatten(),
                 rdp_shared: false,
-                last_type: None,
                 inventory_complete: false,
                 warm_hosts: Default::default(),
                 initial: Some(started),
@@ -551,9 +526,8 @@ impl Monitor {
             let Ok(count) = devices.GetCount() else {
                 return false;
             };
-            if count == 0 {
-                return false;
-            }
+            // A complete empty inventory is valid for offline WAV replay.
+            // Live capture independently requires a Windows input endpoint.
             for i in 0..count {
                 if let Ok(item) = devices.Item(i)
                     && let Ok(mgr) = item.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
@@ -564,12 +538,12 @@ impl Monitor {
             self.inventory_complete = self.managers.len() == count as usize;
         }
         self.managers_at = Some(Instant::now());
-        !self.managers.is_empty()
+        !self.managers.is_empty() || self.inventory_complete
     }
     fn busy(&mut self) -> Option<bool> {
         let stale = self.managers_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if (self.managers.is_empty() || stale) && !self.refresh_managers() {
-            super::super::dictation::observe(false, false);
+            super::super::dictation::observe(false);
             return None;
         }
         // Do not consume the single inventory on an unavailable endpoint.
@@ -580,9 +554,8 @@ impl Monitor {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
         let mut unknown = false;
         let mut busy = false;
-        let mut type_active = false;
         let mut rdp_shared = false;
-        let mut complete = self.inventory_complete && self.expected_type.is_some();
+        let mut complete = self.inventory_complete;
         let mut failed_mgr = false;
         // SAFETY: cached IAudioSessionManager2 proxies live exclusively on this thread.
         unsafe {
@@ -602,7 +575,6 @@ impl Monitor {
                         }
                         if let Some(owner) = session(id) {
                             if owner == self.own {
-                                // Complete the inventory even if Type is enumerated first.
                                 // Never short-circuit the initial scan on another owner.
                                 use freefall_windows::win::probe::{image_path, start_time};
                                 let created = start_time(id);
@@ -616,21 +588,11 @@ impl Monitor {
                                 }
                                 let observed_owner = session(id);
                                 let after = start_time(id);
-                                let is_type = verified_recorder(
-                                    self.expected_type.as_deref(),
-                                    path.as_deref(),
-                                    self.own,
-                                    observed_owner,
-                                    created,
-                                    after,
-                                );
                                 complete &= path.is_some()
                                     && created.is_some()
                                     && created == after
                                     && observed_owner == Some(self.own);
-                                type_active |= is_type;
                                 // A local RDP client can already be forwarding this input.
-                                // The native local RDP client is independent of Type.
                                 // Keep scanning: another capture owner must still pause us.
                                 let rdp = verified_recorder(
                                     self.expected_rdp.as_deref(),
@@ -641,7 +603,7 @@ impl Monitor {
                                     after,
                                 );
                                 rdp_shared |= rdp;
-                                busy |= !rdp && blocks_recorder(self.parallel_type, is_type);
+                                busy |= !rdp;
                             }
                         } else {
                             unknown = true;
@@ -664,17 +626,14 @@ impl Monitor {
             self.rdp_shared = rdp_shared;
             super::super::health(format_args!("rdp_shared={}", u8::from(rdp_shared)));
         }
-        super::super::dictation::observe(type_active, complete && !unknown && !busy);
-        if let Some(active) = type_transition(&mut self.last_type, type_active, complete && !unknown) {
-            super::super::health(format_args!("type_active={}", u8::from(active)));
-        }
+        super::super::dictation::observe(complete && !unknown && !busy);
         if busy { Some(true) } else { (!unknown).then_some(false) }
     }
 }
 // Exercise the same ownership checks during real-time WAV replay. The observer
 // enumerates active sessions, never creates a capture client or acquires PCM.
 pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
-    let Some(mut monitor) = Monitor::new(Instant::now(), true) else {
+    let Some(mut monitor) = Monitor::new(Instant::now()) else {
         return;
     };
     while !done.load(std::sync::atomic::Ordering::Acquire) {
@@ -698,15 +657,6 @@ fn is_host(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(r"\windowspowershell\v1.0\powershell.exe") || lower.ends_with(r"\pwsh.exe")
 }
-fn chord() -> bool {
-    // SAFETY: inspect just the current states of the Type shortcut modifiers.
-    unsafe {
-        GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-            && (GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0)
-    }
-}
-
-// A shortcut can precede the recording session by several audio periods.
 // Once recording has actually started, require two clean polls before reclaiming
 // the microphone. An inconclusive poll cannot release a known recording client.
 #[derive(Default)]
@@ -714,7 +664,6 @@ struct Handoff {
     launching_until: Option<Instant>,
     recording: bool,
     idle_once: bool,
-    chord_held: bool,
 }
 impl Handoff {
     fn starting(started: Instant) -> Self {
@@ -744,13 +693,7 @@ impl Handoff {
             _ => self.idle_once = false,
         }
     }
-    fn paused(&mut self, now: Instant, chord_down: bool) -> bool {
-        // A held stop chord can outlast both clean polls. Do not mistake it
-        // for another start and impose a second launch delay on release.
-        if chord_down && !self.chord_held && !self.recording {
-            self.launching_until = Some(now + Duration::from_millis(180));
-        }
-        self.chord_held = chord_down;
+    fn paused(&mut self, now: Instant) -> bool {
         // If the endpoint inventory is unavailable, do not deadlock startup.
         // A confirmed recorder still requires two distinct clean observations.
         if self
@@ -759,7 +702,7 @@ impl Handoff {
         {
             self.launching_until = None;
         }
-        chord_down || self.recording || self.launching_until.is_some()
+        self.recording || self.launching_until.is_some()
     }
 }
 
@@ -773,11 +716,10 @@ pub(super) fn run(
     quit: &AtomicBool,
     epoch: &AtomicU64,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
-    parallel_type: bool,
 ) -> Result<(), String> {
     let started = Instant::now();
     // Publish the sequence and observation together. A single idle observation
-    // must not count twice when releasing the microphone after Type.
+    // must not count twice when reclaiming the microphone.
     let watch_sample = Arc::new(AtomicU64::new(u64::from(WATCH_UNKNOWN)));
     let watch_fast = Arc::new(AtomicBool::new(false));
     let watch_done = Arc::new(AtomicBool::new(false));
@@ -790,11 +732,11 @@ pub(super) fn run(
         let w_fast = watch_fast.clone();
         let w_done = watch_done.clone();
         let watcher = scope.spawn(move || {
-            let mut monitor = Monitor::new(started, parallel_type);
+            let mut monitor = Monitor::new(started);
 
             while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
                 if monitor.is_none() {
-                    monitor = Monitor::new(started, parallel_type);
+                    monitor = Monitor::new(started);
                 }
                 // A monotonic poll timestamp is also a unique sequence number.
                 // Reserve zero for "no observation yet".
@@ -807,14 +749,9 @@ pub(super) fn run(
                 };
                 w_sample.store(stamp | u64::from(code), Ordering::Release);
                 let fast = w_fast.load(Ordering::Acquire);
-                let cadence = if fast || (parallel_type && super::super::dictation::watching()) {
-                    75
-                } else {
-                    200
-                };
+                let cadence = if fast { 75 } else { 200 };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
                 while Instant::now() < deadline
-                    // Ctrl+Win may arrive just as a slow poll finishes.
                     && (fast || !w_fast.load(Ordering::Acquire))
                     && !stop.load(Ordering::Acquire)
                     && !quit.load(Ordering::Acquire)
@@ -849,9 +786,6 @@ pub(super) fn run(
                     watch_fast.store(true, Ordering::Release);
                     return true;
                 }
-                // Only the explicitly wake-word-gated mode shares Type's chord.
-                // Other recorder sessions and RDP disconnects still suspend it.
-                let chord_down = !parallel_type && chord();
                 let sample = watch_sample.load(Ordering::Acquire);
                 let seq = sample & !3;
                 if seq != last_seq {
@@ -864,7 +798,7 @@ pub(super) fn run(
                     let poll_started = started + Duration::from_micros((seq >> 2) - 1);
                     handoff.observe(obs, poll_started);
                 }
-                let paused = handoff.paused(now, chord_down);
+                let paused = handoff.paused(now);
                 watch_fast.store(paused, Ordering::Release);
                 paused
             },

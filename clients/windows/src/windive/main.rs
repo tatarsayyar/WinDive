@@ -45,9 +45,8 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.15";
+const VERSION: &str = "1.0.16";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
-const READY_TYPE: &str = "С Type · обращение «Компьютер» · слушаю";
 const READY_LOCAL: &str = "Управление голосом · слушаю";
 const READY_AI: &str = "Команды с ИИ · слушаю";
 const LOADING: &str = "Загружаю распознавание речи…";
@@ -112,7 +111,6 @@ fn health(args: std::fmt::Arguments<'_>) {
 enum Listening {
     Commands,
     Dictate,
-    WithType,
 }
 
 fn live(
@@ -123,13 +121,12 @@ fn live(
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
-    let parallel_type = mode == Listening::WithType;
     let dictate = mode == Listening::Dictate;
     if !dictate && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
     health(format_args!(
-        "starting local_only={} shared={parallel_type}",
+        "starting local_only={} dictation={dictate}",
         engine.local_only
     ));
     let stop = engine.stop.clone();
@@ -148,7 +145,7 @@ fn live(
     let commands_offline = engine.local_only;
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.
-    let addressed_only = Arc::new(AtomicBool::new(parallel_type || dictate));
+    let addressed_only = Arc::new(AtomicBool::new(dictate));
     let mut pending: Option<(String, Instant, u64, isize)> = None;
     let mut duplex = duplex::Session::default();
     let typing = duplex.typing.clone();
@@ -163,7 +160,6 @@ fn live(
             duplex::Speech,
             Instant,
             Option<voice::Origin>,
-            dictation::Action,
         ),
         Exit(Result<(), String>),
     }
@@ -182,21 +178,15 @@ fn live(
                     });
                     return;
                 }
-                // Count ordinary speech too, so later commands can never discard it.
-                let take = if parallel_type {
-                    dictation::action(end)
-                } else {
-                    dictation::Action::Direct
-                };
                 let addressed = addressed::addressed(&text).is_some();
                 let speech = if dictate {
                     duplex::dictated(&text)
                 } else {
-                    duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst), take)
+                    duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
                 };
                 let Some(text) = speech else {
                     if trial.is_some() {
-                        println!("ignored_unaddressed recording={}", dictation::watching())
+                        println!("ignored_unaddressed")
                     }
                     health(format_args!("ignored_unaddressed"));
                     return;
@@ -235,15 +225,13 @@ fn live(
                     text,
                     end,
                     origin,
-                    take,
                 ));
             };
             let result = match trial {
-                Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, process),
+                Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, process),
                 _ => voice::timed_with_wake(
                     Path::new(&cfg.speech),
                     &flag,
-                    parallel_type,
                     wake_required.clone(),
                     dictate,
                     process,
@@ -287,8 +275,6 @@ fn live(
                     emit(
                         if dictate {
                             READY_DICTATE
-                        } else if parallel_type {
-                            READY_TYPE
                         } else if engine.local_only {
                             READY_LOCAL
                         } else {
@@ -311,7 +297,7 @@ fn live(
                     println!("live paused t={}", began.elapsed().as_millis());
                     emit("Пауза · жду микрофон или подключение RDP".into())
                 }
-                Ok(Event::Text(n, id, physical, speech, start, origin, take)) => {
+                Ok(Event::Text(n, id, physical, speech, start, origin)) => {
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
                         pending = None;
@@ -334,11 +320,11 @@ fn live(
                         engine.nav.cancel();
                         duplex.cancel();
                         engine.local_only = commands_offline;
-                        addressed_only.store(parallel_type || dictate, SeqCst);
+                        addressed_only.store(dictate, SeqCst);
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    if (parallel_type || dictate || origin.is_some())
+                    if (dictate || origin.is_some())
                         && !origin.as_ref().is_some_and(voice::Origin::valid)
                     {
                         errors += 1;
@@ -403,8 +389,8 @@ fn live(
                     }
                     if let Some(commands::Intent::Dictate(on)) = intent.as_ref() {
                         engine.local_only = commands_offline || *on;
-                        addressed_only.store(parallel_type || *on, SeqCst);
-                        let status = duplex.set(*on, take, engine.origin.as_ref());
+                        addressed_only.store(*on, SeqCst);
+                        let status = duplex.set(*on, engine.origin.as_ref());
                         #[cfg(feature = "desktop-lab")]
                         lab::signal(if !*on {
                             "stop"
@@ -439,16 +425,6 @@ fn live(
                             .unwrap_or_else(|| "context".into())
                     };
                     let passive = duplex::passive(intent.as_ref());
-                    if take != dictation::Action::Direct && !passive {
-                        let local = route != "context"
-                            || (drive::Drive::active_calculator() && drive::arithmetic(&task.to_lowercase()).is_some());
-                        // No Escape during continuous mode, including a suspended binding.
-                        if literal || duplex.active() || !local || !engine.finish_type_command(take) {
-                            health(format_args!("type_preserved"));
-                            emit("Команда пропущена. Завершите диктовку Type и повторите.".into());
-                            continue;
-                        }
-                    }
                     let previous = trial.filter(|t| literal && !t.paths.is_empty()).and_then(|t| t.title());
                     let outcome = if literal {
                         if dictate {
@@ -608,7 +584,6 @@ pub fn work(
     }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
-        "::live-type" => Some(Listening::WithType),
         "::dictate" => Some(Listening::Dictate),
         _ => None,
     };

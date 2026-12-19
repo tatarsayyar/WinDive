@@ -8,11 +8,7 @@ thread_local! {
     static RESTART: Cell<bool> = const { Cell::new(false) };
     static SPEECH_READY: Cell<bool> = const { Cell::new(false) };
     static GIGA_SELECTED: Cell<bool> = const { Cell::new(false) };
-    static TYPE_FOUND:Cell<bool>=const{Cell::new(false)};
     static KNOWN_GIGA: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-pub(super) fn has_type() -> bool {
-    TYPE_FOUND.get()
 }
 pub(super) fn speech_ready() -> bool {
     SPEECH_READY.get()
@@ -93,7 +89,7 @@ pub(super) fn buttons(hwnd: HWND) {
             bi("Download · 201 MB", "Скачать · 201 МБ")
         },
     );
-    for id in [LIVE, DICTATE, CLOUD_LIVE, TYPE_LIVE] {
+    for id in [LIVE, DICTATE, CLOUD_LIVE] {
         unsafe {
             let _ = EnableWindow(child(hwnd, id), enabled(id, mode));
         }
@@ -135,9 +131,6 @@ pub(super) fn home(hwnd: HWND) {
 pub(super) fn labels(hwnd: HWND) {
     let path = text(child(hwnd, SPEECH));
     let speech = Path::new(&path);
-    TYPE_FOUND.set(
-        std::env::var_os("LOCALAPPDATA").is_some_and(|s| PathBuf::from(s).join(r"Programs\Type\Type.exe").is_file()),
-    );
     let selected = giga_present(speech);
     GIGA_SELECTED.set(selected);
     SPEECH_READY.set(selected || is_pack(speech));

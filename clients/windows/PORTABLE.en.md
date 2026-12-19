@@ -28,7 +28,7 @@ Open **Settings → Language**. Auto uses Russian on a Russian Windows interface
 
 ### Install local speech
 
-Select **Download** next to speech recognition. Reserve about 2 GB for setup. WinDive downloads about 486 MB of [GigaAM v4 weights](https://github.com/salute-developers/GigaAM) and [ONNX Runtime](https://pypi.org/project/onnxruntime/1.23.2/) components, verifies hashes and prepares local streaming recognition. It works without Python, Type, an account or a subscription. [Component hashes and file details](PORTABLE.ru.md#что-устанавливает-windive) are shared across both interface languages.
+Select **Download** next to speech recognition. Reserve about 2 GB for setup. WinDive downloads about 486 MB of [GigaAM v4 weights](https://github.com/salute-developers/GigaAM) and [ONNX Runtime](https://pypi.org/project/onnxruntime/1.23.2/) components, verifies hashes and prepares local streaming recognition. It works without Python, an account or a subscription. [Component hashes and file details](PORTABLE.ru.md#что-устанавливает-windive) are shared across both interface languages.
 
 For spoken replies, download [GigaEdge TTS](https://huggingface.co/ai-sage/GigaEdge-Models) separately. Say “Компьютер, включи озвучку” to enable voice feedback. The first model load can take several seconds.
 
@@ -49,7 +49,7 @@ Select the EXE and press Enter. Use Tab or Shift + Tab to reach a button and Ent
 | --- | --- |
 | Cancel the task and keep listening in ordinary voice control | “Отмена” |
 | End ordinary voice control | “Стоп” |
-| End dictation or the Type session in WinDive | “Компьютер, остановись” in one phrase |
+| End dictation in WinDive | “Компьютер, остановись” in one phrase |
 | Stop Live WS | “Stop” or “Стоп” |
 | Stop the session from another window | **Ctrl + Shift + Space** or the alternate shortcut shown by WinDive, typically **Ctrl + Shift + F10** |
 | Quit WinDive | **Ctrl + Q** in WinDive or the tray exit command |
@@ -73,11 +73,11 @@ Use a blank draft to practice editing. The examples below are spoken in Russian.
 | Navigate | “Прокрути вниз”, “В начало документа”, “Переключись на Калькулятор” | Check the foreground app and scroll position. |
 | Recall feedback | “Проверь результат” | Repeats the last control feedback without checking the window again. |
 
-### Dictation and Type
+### Offline dictation
 
 In a normal text field say “Компьютер, включи диктовку”. Wait for confirmation and dictate. To return to commands say “Компьютер, режим команд”. In dictation, the single word “стоп” is text. To finish say “Компьютер, остановись”. Changing fields can pause input. Focus the new field and enable dictation again. Password input is blocked.
 
-If Type is installed in its standard profile folder, use the dedicated commands-during-Type mode. WinDive uses its own GigaAM model. Start WinDive first and begin each command with “Компьютер”. Dictate ordinary text without the wake word. A command at the start of a fresh Type recording can trigger an attempt to cancel that recording with Esc before inserting text. Verify the result and restart Type for a new recording. For one-off use, leave Live off, dictate into **Text command** with Type, review and press Enter.
+For dictation alone, select **Dictate text** and focus the field where your words should appear. After the GigaAM v4 download, dictation runs locally without an API key.
 
 ### Desktop Excel
 

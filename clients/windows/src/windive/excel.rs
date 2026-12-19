@@ -271,10 +271,11 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
     if !super::sha256(&data)?.eq_ignore_ascii_case("04424AEB49A2BCA0B3B909D0F245150F8FE447C82235AC63C9F9137BEC39AAD7") {
         return Err("Контрольная сумма учебной книги не совпала".into());
     }
+    let cfg = load();
     let pack = if clips.is_empty() {
         None
     } else {
-        let model = super::giga::local_asr::installed().ok_or("Нужна GigaAM из Type")?;
+        let model = super::lab::speech_pack(&cfg)?;
         voice::warm(&model);
         Some(model)
     };
@@ -333,7 +334,6 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         call(&target, "Activate", DISPATCH_METHOD, None)?;
         book = Book::bind()?;
     }
-    let cfg = load();
     let stop = Arc::new(AtomicBool::new(false));
     let mut engine = drive::Drive::new(stop.clone())?;
     engine.local_only = true;
@@ -566,7 +566,7 @@ pub fn ribbon(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         return Ok(());
     }
     engine.nav.start();
-    let pack = super::giga::local_asr::installed().ok_or("Нужна GigaAM из Type")?;
+    let pack = super::lab::speech_pack(&cfg)?;
     let mut count = 0;
     voice::replay_mode(&pack, clips, &stop, true, |file, s, end, origin| {
         valid()?;

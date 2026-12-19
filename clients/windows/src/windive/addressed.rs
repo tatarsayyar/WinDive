@@ -1,4 +1,4 @@
-//! In the shared microphone mode only a leading, separate wake name is addressed to us.
+//! In dictation mode only a leading, separate wake name is addressed to us.
 
 fn space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
@@ -133,9 +133,9 @@ pub(super) fn stop_request(raw: &str) -> bool {
         .is_some_and(|(name, rest)| name_only(name) && stop_word(rest))
 }
 
-/// Filter normal Type dictation before planning or changing the current task.
-pub(super) fn command(raw: &str, parallel_type: bool) -> Option<String> {
-    if !parallel_type {
+/// Filter ordinary dictation before planning or changing the current task.
+pub(super) fn command(raw: &str, wake_required: bool) -> Option<String> {
+    if !wake_required {
         return Some(super::drive::spoken(raw));
     }
     if stop_request(raw) {

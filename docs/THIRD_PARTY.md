@@ -15,10 +15,6 @@ WinDive downloads the checkpoint from Giga and the native CPU runtime from
 [Microsoft's ONNX Runtime distribution on PyPI](https://pypi.org/project/onnxruntime/1.23.2/)
 only when requested. The local speech folder retains the GigaAM license
 and ONNX Runtime's LICENSE, ThirdPartyNotices.txt and Privacy.md.
-When explicitly selected, the optional [Type](https://gigatype.app/) integration
-reads a compatible GigaAM ASR graph and ONNX Runtime from an existing local
-installation. The executable contains no Type model, vocabulary, runtime or
-application files. Those components remain subject to their original terms.
 
 The portable Windows app embeds the MIT license and [Rust component notices](../clients/windows/src/windive/notices.zip). Optional GigaEdge TTS has separate model notices, including Apache 2.0 terms for BERT. See the [speech pack inventory](../clients/windows/PORTABLE.ru.md).
 

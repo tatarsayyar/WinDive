@@ -198,7 +198,12 @@ fn active_checked(root: &Path) -> Result<Option<Settings>, &'static str> {
     let path = root.join(r"WinDive\active-v2.dpapi");
     for file in [path, root.join(r"WinDive\profile-v1.dpapi")] {
         if file.try_exists().map_err(|_| unreadable)? {
-            return read(&file).map(Some).ok_or(unreadable);
+            let mut state = read(&file).ok_or(unreadable)?;
+            // Retire obsolete ASR paths before any consumer opens or persists them.
+            if state.speech.is_empty() || Path::new(&state.speech.to_ascii_lowercase()).ends_with(r"asr\model") {
+                state.speech = speech().display().to_string();
+            }
+            return Ok(Some(state));
         }
     }
     Ok(None)
@@ -293,11 +298,7 @@ fn load_at(root: &Path) -> Settings {
         Ok(Some(s)) => s,
     };
     let mut s = read_api(root, &state.endpoint);
-    s.speech = if state.speech.is_empty() || Path::new(&state.speech).ends_with(r"asr\model") {
-        speech().display().to_string()
-    } else {
-        state.speech
-    };
+    s.speech = state.speech;
     s.provider = state.provider;
     s.opencode_model = state.opencode_model;
     s.light = state.light;

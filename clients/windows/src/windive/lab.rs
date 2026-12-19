@@ -292,6 +292,14 @@ fn overlay_check() -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> {
+    let path = Path::new(&cfg.speech);
+    if !super::speech_setup::selected(path) {
+        return Err("Выберите автономный пакет GigaAM v4 в настройках речи.".into());
+    }
+    Ok(path.to_path_buf())
+}
+
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
@@ -333,10 +341,6 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--exercise-mic"), [pid]) if pid == "form" => {
             exercise(pid, &[], false, true)?;
         }
-        (Some("--use-type-gigaam"), []) => {
-            voice::prepare_local(&false.into(), |s| println!("{s}"))?;
-            println!("GigaAM из Type OK");
-        }
         (Some("--install-voice"), []) => {
             super::speech_setup::voice(&false.into(), &mut |s| println!("{s}"))?;
             println!("GigaEdge TTS OK");
@@ -346,25 +350,15 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             println!("GigaAM v4 OK");
         }
         (Some("--check-gigaam"), []) => {
-            let current = load();
-            let path = Path::new(&current.speech);
-            if super::giga::local_asr::installed().as_deref() == Some(path) {
-                let _ = super::giga::local_asr::LocalAsr::open(path)?;
-                println!("GigaAM из Type · SHA-256 OK");
-            } else {
-                if !super::speech_setup::selected(path) {
-                    return Err("GigaAM v4 не выбран.".into());
-                }
-                super::giga::verify_pack(path, &false.into())?;
-                println!("GigaAM v4 · SHA-256 OK");
-            }
+            let pack = speech_pack(&load())?;
+            super::giga::verify_pack(&pack, &false.into())?;
+            println!("GigaAM v4 · SHA-256 OK");
         }
-        (Some("--check-desktop" | "--check-type-desktop"), []) => {
-            let addressed = args[0] == "--check-type-desktop";
-            super::livecheck::desktop(load(), &mut |s| println!("{s}"), addressed)?;
+        (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
+        (Some("--live-check"), []) => super::livecheck::run()?,
+        (Some("--check-dictation"), [pack, clip, expected]) => {
+            super::livecheck::dictate(Path::new(pack), clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
-        (Some("--live-check"), []) => super::livecheck::run(false)?,
-        (Some("--live-check-type"), []) => super::livecheck::run(true)?,
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
         (Some("--routes-stdin"), []) => {
             use std::io::{IsTerminal, Read};
@@ -448,34 +442,16 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
             println!("Signature OK {version}");
         }
-        (Some("--check-wav" | "--check-type-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
-            let shared = args[0] == "--check-type-wav";
-            voice::replay_mode(
-                Path::new(pack),
-                paths,
-                &std::sync::atomic::AtomicBool::new(false),
-                shared,
-                |file, text, end, _| {
-                    let Some(command) = super::addressed::command(text, shared) else {
-                        println!("{}", json!({"sample":file+1,"ignored":true}));
-                        return Ok(());
-                    };
-                    let plan = if shared
-                        && matches!(
-                            command.trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
-                            "стоп" | "остановись" | "стоп виндайв"
-                        ) {
-                        json!({"stop":true})
-                    } else {
-                        replay(&command)?
-                    };
-                    println!(
-                        "{}",
-                        json!({"sample":file+1,"command":command,"plan":plan,"planned_ms":end.elapsed().as_millis()})
-                    );
-                    Ok(())
-                },
-            )?;
+        (Some("--check-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
+            voice::replay_pcm(Path::new(pack), paths, &false.into(), |file, text, end| {
+                let command = drive::spoken(text);
+                let plan = replay(&command)?;
+                println!(
+                    "{}",
+                    json!({"sample":file+1,"command":command,"plan":plan,"planned_ms":end.elapsed().as_millis()})
+                );
+                Ok(())
+            })?;
         }
         (Some("--time-wav"), [pack, paths @ ..]) if !paths.is_empty() => voice::benchmark(Path::new(pack), paths)?,
         (Some("--test-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
@@ -656,11 +632,7 @@ impl Trial<'_> {
             }
         }
         if self.paths.is_empty() {
-            println!(
-                "live_check_ms={observed} recording={} edit={}",
-                super::dictation::watching(),
-                engine.verified_note
-            );
+            println!("live_check_ms={observed} edit={}", engine.verified_note);
         } else if let Some(proof) = proof {
             println!(
                 "{}",
@@ -685,23 +657,11 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
     let halves = cfg!(feature = "desktop-lab") && request == "halves";
     let audit = request == "audit" && !full && !wav;
     let request = if coached || halves || audit { "form" } else { request };
-    let trial_model = if full && (coached || halves) {
-        let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?);
-        let pack = root.join("WinDive").join("Models").join("gigaam-v4");
-        if !pack.join("network/streaming.json").is_file() {
-            return Err("Нет отдельной GigaAM v4".into());
-        }
-        println!("model=standalone_gigaam_v4");
-        Some(pack)
-    } else if full {
-        super::giga::local_asr::installed()
-    } else {
-        None
-    };
-    if let Some(model) = &trial_model {
-        voice::warm(model);
-    }
     let cfg = load();
+    if full || wav {
+        voice::warm(&speech_pack(&cfg)?);
+        println!("model=standalone_gigaam_v4");
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let mut engine = drive::Drive::new(stop.clone())?;
     engine.local_only = true;
@@ -885,8 +845,6 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         return outcome;
     }
     if full && sandbox && (request == "form" || request.starts_with("form-")) {
-        let mut cfg = cfg;
-        cfg.speech = trial_model.ok_or("Нет GigaAM")?.to_string_lossy().to_string();
         let trial = Trial {
             paths: commands,
             voice_only: false,
@@ -922,7 +880,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         let result = super::live(
             engine,
             &cfg,
-            super::Listening::WithType,
+            super::Listening::Commands,
             &mut |msg| {
                 if !commands.is_empty() {
                     println!("status={msg}")
@@ -995,7 +953,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         Ok(())
     };
     if wav {
-        let pack = super::giga::local_asr::installed().ok_or("GigaAM Type")?;
+        let pack = speech_pack(&cfg)?;
         let mut count = 0;
         voice::replay_mode(&pack, commands, &stop, true, |_, s, end, _| {
             count += 1;
@@ -1030,9 +988,8 @@ fn check_voice(owner: &OsString) -> Result<(), String> {
     if trial.title().as_deref() != Some("Голос") {
         return Err("Откройте окно WinDive Lab · Голос".into());
     }
-    let mut cfg = load();
-    let model = Path::new(&std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("WinDive/Models/gigaam-v4");
-    cfg.speech = model.to_string_lossy().into_owned();
+    let cfg = load();
+    let model = speech_pack(&cfg)?;
     voice::warm(&model);
     let pcm = super::feedback::warm()?
         .recv_timeout(std::time::Duration::from_secs(90))
@@ -1046,7 +1003,7 @@ fn check_voice(owner: &OsString) -> Result<(), String> {
     let mut engine = drive::Drive::new(Arc::new(AtomicBool::new(false)))?;
     engine.local_only = true;
     engine.nav.start();
-    let run = super::live(engine, &cfg, super::Listening::WithType, &mut |_| {}, Some(trial));
+    let run = super::live(engine, &cfg, super::Listening::Commands, &mut |_| {}, Some(trial));
     super::feedback::quiet();
     run
 }

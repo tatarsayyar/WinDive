@@ -88,84 +88,86 @@ fn wait(mut ok: impl FnMut() -> bool) -> bool {
     }
     false
 }
-const WARMING: &str = "WinDive   /   Идёт загрузка. Дождитесь надписи «Слушаю»…";
-const GUIDE: &str = concat!(
-    "WinDive   /   Слушаю\r\n\r\n",
-    "1. Включите Type через Ctrl + Win и отпустите клавиши.\r\n",
-    "2. Скажите «Компьютер, напечатай слово маяк».\r\n",
-    "3. Когда слово появится внизу, выключите Type через Ctrl + Win.\r\n",
-    "4. Через секунду скажите «Компьютер, стоп».\r\n\r\n",
-    "Результат\r\n"
-);
-// Narrowly scoped to the new scratch editor. Never touch a pre-existing
-// document or replace text the user added while the model was loading.
-fn guide(edit: HWND, pid: u32, expected: &str, text: &str) -> bool {
-    if probe::pid_of(edit) != pid || field(edit) != expected {
-        return false;
+// A single opt-in test of the production dictation path. The WAV cannot
+// select a target or execute an action. Only the expected literal may be sent.
+pub fn dictate(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
+    use super::{duplex, voice};
+    if !super::speech_setup::selected(pack) || !Path::new(clip).is_file() {
+        return Err("Нужны отдельный пакет GigaAM v4 и тестовый WAV.".into());
     }
-    let value: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    if message(edit, WM_SETTEXT, 0, value.as_ptr() as isize) != 1 || field(edit) != text {
-        return false;
+    if expected.trim().is_empty() || expected.len() > 256 || expected.chars().any(char::is_control) {
+        return Err("Укажите короткую тестовую фразу.".into());
     }
-    let end = value.len() - 1;
-    message(edit, 0xb1, end, end as isize);
-    message(edit, 0xb7, 0, 0);
-    true
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut engine = super::drive::Drive::new(stop.clone())?;
+    engine.local_only = true;
+    let (note, window) = spawn("notepad.exe")?;
+    let edit = unsafe { FindWindowExW(Some(window), None, w!("Edit"), PCWSTR::null()) }
+        .map_err(|_| "Нет отдельного классического Блокнота")?;
+    let owned = || probe::pid_of(window) == note.id() && probe::pid_of(edit) == note.id();
+    let focused = || {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        owned() && unsafe {
+            GetForegroundWindow() == window && GetGUIThreadInfo(0, &mut gui).is_ok() && gui.hwndFocus == edit
+        }
+    };
+    if !owned() || !field(edit).is_empty() {
+        return Err("Пустое поле не найдено.".into());
+    }
+    freefall_windows::win::input::activate_window(window);
+    if !wait(focused) {
+        return Err("Проверьте фокус в Блокноте.".into());
+    }
+    let mut confirmed = false;
+    let mut session = duplex::Session::default();
+    let start = Instant::now();
+    let result = voice::replay_dictation(pack, std::slice::from_ref(clip), &stop, |_, text, end, origin| {
+        let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {
+            return Err("Ожидалась фраза для диктовки.".into());
+        };
+        if confirmed || line != expected || !origin.as_ref().is_some_and(voice::Origin::valid)
+            || !focused() || !field(edit).is_empty() {
+            return Err("Сменилось поле или не совпала тестовая фраза.".into());
+        }
+        engine.origin = origin;
+        session.dictate(&mut engine, &line, end, start)?;
+        confirmed = wait(|| focused() && field(edit) == expected);
+        println!("dictation_verified={confirmed} elapsed_ms={}", end.elapsed().as_millis());
+        if !confirmed { return Err("Тестовая фраза не появилась в Блокноте.".into()); }
+        Ok(())
+    });
+    session.cancel();
+    // Never discard a user's changes, even if the rest of the check failed.
+    let proof = if confirmed { expected } else { "" };
+    if owned() && field(edit) == proof && message(edit, WM_GETTEXTLENGTH, 0, 0) == proof.encode_utf16().count() {
+        message(edit, 0xb9, 0, 0);
+        unsafe {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    result?;
+    if !confirmed {
+        return Err("Фраза не распознана.".into());
+    }
+    Ok(())
 }
-fn guided_scratch(text: &str, last: &str) -> bool {
-    if text == WARMING {
-        return true;
-    }
-    let Some(body) = text.strip_prefix(GUIDE) else {
-        return false;
-    };
-    if body.is_empty() {
-        return true;
-    }
-    // Type can append the spoken test request on its own. Preserve anything
-    // other than the exact check phrase and WinDive's own verified test word.
-    if last.strip_prefix(GUIDE) != Some("маяк") {
-        return false;
-    }
-    let Some(tail) = body.strip_prefix("маяк") else {
-        return false;
-    };
-    let normalized = tail.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    if normalized.is_empty() {
-        return tail.trim().is_empty();
-    }
-    let Some(word) = normalized
-        .strip_prefix("компьютер, напечатай слово ")
-        .or_else(|| normalized.strip_prefix("компьютер напечатай слово "))
-    else {
-        return false;
-    };
-    matches!(word, "маяк" | "«маяк»" | "\"маяк\"")
-}
-pub fn run(parallel_type: bool) -> Result<(), String> {
+
+pub fn run() -> Result<(), String> {
     let _health = super::HealthRun::begin();
     let mut cfg = super::load();
     cfg.key.clear();
     cfg.provider = super::settings::Provider::Api;
-    let pack = cfg.speech.clone();
-    let from_type = super::giga::local_asr::installed().as_deref() == Some(Path::new(&pack));
-    if parallel_type && !from_type {
-        return Err("Выберите «GigaAM из Type» для проверки.".into());
-    }
+    let pack = super::lab::speech_pack(&cfg)?;
     let t = Instant::now();
-    let calc = if parallel_type {
-        None
-    } else {
-        Some(spawn("win32calc.exe")?)
-    };
-    let (calc_id, ch) = calc.as_ref().map_or((0, HWND::default()), |(app, h)| (app.id(), *h));
+    let (calc, ch) = spawn("win32calc.exe")?;
+    let calc_id = calc.id();
     let (note, nh) = spawn("notepad.exe")?;
     let edit = unsafe { FindWindowExW(Some(nh), None, w!("Edit"), PCWSTR::null()) }.map_err(|_| "Нет редактора")?;
     if !field(edit).is_empty() {
         return Err("Поле занято".into());
-    }
-    if parallel_type && !guide(edit, note.id(), "", WARMING) {
-        return Err("Не удалось подготовить новый Блокнот.".into());
     }
     freefall_windows::win::input::activate_window(nh);
     let stop = Arc::new(AtomicBool::new(false));
@@ -183,16 +185,7 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
     let mut engine = super::drive::Drive::new(stop.clone())?;
     engine.local_only = true;
     super::apps::init();
-    println!(
-        "Model={}",
-        if from_type {
-            "GigaAM-Type"
-        } else if Path::new(&pack).join("network").is_dir() {
-            "GigaAM"
-        } else {
-            "Vosk"
-        }
-    );
+    println!("Model=GigaAM");
     println!(
         "TEST note={} calc={} focused={} elapsed={}",
         note.id(),
@@ -201,9 +194,8 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
         t.elapsed().as_millis()
     );
     let mut paused = None;
-    let mut prompted = false;
     let mut last = String::new();
-    let result = super::voice::timed_with_type(Path::new(&pack), &stop, parallel_type, |text, end, origin| {
+    let result = super::voice::timed_with_wake(&pack, &stop, Arc::new(AtomicBool::new(false)), false, |text, end, origin| {
         let log = |s: &str| {
             println!("{} {}", t.elapsed().as_millis(), s);
             let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -216,14 +208,6 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
             return;
         }
         if text.is_empty() {
-            if parallel_type && !prompted {
-                if !guide(edit, note.id(), WARMING, GUIDE) {
-                    log("EDITOR_CHANGED");
-                    stop.store(true, Ordering::Release);
-                    return;
-                }
-                prompted = true;
-            }
             super::health(format_args!("ready"));
             log(&format!(
                 "READY focus_note={} pause_ms={}",
@@ -232,12 +216,9 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
             ));
             return;
         }
-        let Some(task) = super::addressed::command(&text, parallel_type) else {
-            log("UNADDRESSED");
-            return;
-        };
+        let task = super::drive::spoken(&text);
         let s = task.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-        if matches!(s.as_str(), "стоп" | "остановись") || (!parallel_type && s == "отмена") {
+        if matches!(s.as_str(), "стоп" | "остановись" | "отмена") {
             stop.store(true, Ordering::Release);
             super::health(format_args!("voice_stop ms={elapsed}"));
             log("STOP");
@@ -286,7 +267,7 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
         let v = plan[0]["value"].as_str().unwrap_or("");
         if probe::pid_of(nh) != note.id()
             || probe::pid_of(edit) != note.id()
-            || (calc.is_some() && probe::pid_of(ch) != calc_id)
+            || probe::pid_of(ch) != calc_id
         {
             log("TEST_WINDOW_CLOSED");
             stop.store(true, Ordering::Release);
@@ -307,12 +288,11 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
             )
             || act == "press" && v == "ctrl+a")
             && front() != note.id()
-            && !parallel_type
         {
             freefall_windows::win::input::activate_window(nh);
         }
         let fg = front();
-        if fg != note.id() && (calc.is_none() || fg != calc_id) {
+        if fg != note.id() && fg != calc_id {
             log("OTHER_FOCUS");
             return;
         }
@@ -330,16 +310,12 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
             }
             _ => false,
         };
-        if !allowed || (parallel_type && (act != "type" || plan.len() != 1)) || front() != fg {
+        if !allowed || front() != fg {
             log(&format!(
                 "SKIPPED {act} note={} calc={}",
                 fg == note.id(),
                 fg == calc_id
             ));
-            return;
-        }
-        if parallel_type && !origin.as_ref().is_some_and(super::voice::Origin::valid) {
-            log("CHANGED_ORIGIN");
             return;
         }
         engine.origin = origin;
@@ -354,7 +330,6 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
                 front() == note.id()
                     && current != before
                     && current.contains(v)
-                    && (!parallel_type || current == format!("{before}{v}"))
             }
             ("press", "ctrl+a") => {
                 !before.is_empty()
@@ -374,7 +349,7 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
         ));
     });
     stop.store(true, Ordering::Release);
-    if calc.is_some() && probe::pid_of(ch) == calc_id {
+    if probe::pid_of(ch) == calc_id {
         unsafe {
             let _ = PostMessageW(Some(ch), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -382,26 +357,10 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
     let owned = probe::pid_of(nh) == note.id() && probe::pid_of(edit) == note.id();
     let current = if owned { field(edit) } else { String::new() };
     let complete = owned && message(edit, WM_GETTEXTLENGTH, 0, 0) == current.encode_utf16().count();
-    let clear = if parallel_type {
-        guided_scratch(&current, &last)
-    } else {
-        current == last
-            && (last.is_empty()
-                || matches!(
-                    last.as_str(),
-                    "проверка"
-                        | "готово"
-                        | "тест"
-                        | "привет"
-                        | "мир"
-                        | "пример"
-                        | "маяк"
-                        | "маякветер"
-                        | "маякветеррека"
-                        | "ветер"
-                        | "река"
-                ))
-    };
+    let clear = current == last && (last.is_empty() || matches!(
+        last.as_str(), "проверка" | "готово" | "тест" | "привет" | "мир" | "пример" | "маяк"
+            | "маякветер" | "маякветеррека" | "ветер" | "река"
+    ));
     if complete && clear && field(edit) == current {
         message(edit, 0xb9, 0, 0);
         unsafe {
@@ -414,26 +373,23 @@ pub fn run(parallel_type: bool) -> Result<(), String> {
 // Opt-in desktop acceptance run. Only allow the five predefined local actions,
 // never a plan supplied by a file. Keep windows open for independent inspection.
 pub fn fixtures(cfg: super::Settings, stop: Arc<AtomicBool>, emit: &mut impl FnMut(String)) -> Result<(), String> {
-    replay(cfg, stop, emit, false, false)
+    replay(cfg, stop, emit, false)
 }
 
-pub fn desktop(cfg: super::Settings, emit: &mut impl FnMut(String), addressed: bool) -> Result<(), String> {
-    replay(cfg, Arc::new(AtomicBool::new(false)), emit, addressed, true)
+pub fn desktop(cfg: super::Settings, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    replay(cfg, Arc::new(AtomicBool::new(false)), emit, true)
 }
 
 fn replay(
     mut cfg: super::Settings,
     stop: Arc<AtomicBool>,
     emit: &mut impl FnMut(String),
-    addressed: bool,
     close_own: bool,
 ) -> Result<(), String> {
-    if addressed && super::giga::local_asr::installed().as_deref() != Some(Path::new(&cfg.speech)) {
-        return Err("Для этого прогона выберите GigaAM из Type.".into());
-    }
+    let pack = super::lab::speech_pack(&cfg)?;
     let root = std::env::current_exe()
         .map_err(|_| "Нет пути программы")?
-        .with_file_name(if addressed { "SpeechTestType" } else { "SpeechTest" });
+        .with_file_name("SpeechTest");
     let paths: Vec<_> = (1..=5)
         .map(|i| root.join(format!("{i}.wav")).into_os_string())
         .collect();
@@ -443,23 +399,11 @@ fn replay(
     cfg.key.clear();
     cfg.provider = super::settings::Provider::Api;
     cfg.endpoint.clear();
-    let (first, second) = if addressed {
-        ("маяк", "ветер")
-    } else {
-        ("проверка", "готово")
-    };
+    let (first, second) = ("проверка", "готово");
     let expected = [
-        if addressed {
-            "напечатай слово маяк"
-        } else {
-            "напечатай слово проверка"
-        },
+        "напечатай слово проверка",
         "выдели всё",
-        if addressed {
-            "напечатай слово ветер"
-        } else {
-            "напечатай слово готово"
-        },
+        "напечатай слово готово",
         "переключись на калькулятор",
         "умножь шесть на семь",
     ];
@@ -476,14 +420,12 @@ fn replay(
     freefall_windows::win::input::activate_window(nh);
     let mut times = Vec::new();
     let result = super::voice::replay_mode(
-        Path::new(&cfg.speech),
+        &pack,
         &paths,
         &stop,
-        addressed,
+        false,
         |index, text, end, origin| {
-            let s = super::addressed::command(text, addressed)
-                .ok_or_else(|| format!("Шаг {} · нет обращения.", index + 1))?
-                .to_lowercase();
+            let s = super::drive::spoken(text).to_lowercase();
             let plan = |v: &str| super::drive::local(v).or_else(|| super::drive::arithmetic(v));
             let step = index + 1;
             if index != times.len() || plan(&s).is_none() || plan(&s) != plan(expected[index]) {
@@ -500,9 +442,6 @@ fn replay(
                 || (index == 2 && !selected())
             {
                 return Err(format!("Шаг {step} · изменено окно или текст."));
-            }
-            if addressed && !origin.as_ref().is_some_and(super::voice::Origin::valid) {
-                return Err(format!("Шаг {step} · изменились окно, ввод или микрофон."));
             }
             engine.origin = origin;
             engine.execute_task(&cfg, &s, &mut |_| {})?;

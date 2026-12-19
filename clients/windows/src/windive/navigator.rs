@@ -280,7 +280,7 @@ impl Navigator {
         );
     }
     pub fn respond(&self, message: &str) {
-        if self.spoken && !super::dictation::watching() {
+        if self.spoken {
             let _ = feedback::say(message);
         }
     }
@@ -377,7 +377,7 @@ impl Navigator {
         use Intent::*;
         match intent {
             Voice(on) => {
-                if on && !super::dictation::watching() {
+                if on {
                     feedback::say("Голосовые ответы включены")?;
                 }
                 if !on {

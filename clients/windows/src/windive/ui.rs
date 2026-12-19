@@ -61,7 +61,6 @@ const NEXT: i32 = 134;
 const FIRST: i32 = 140;
 const LAST: i32 = 145;
 const COUNT: usize = (LAST - FIRST + 1) as usize;
-const TYPE_LIVE: i32 = 130;
 const RUN: i32 = 102;
 const TASK: i32 = 103;
 const ENDPOINT: i32 = 104;
@@ -102,7 +101,6 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (CLOUD_LIVE, "Команды с ИИ", [405, 238, 161, 46]),
     (TASK, "", [32, 373, 388, 42]),
     (RUN, "Выполнить", [432, 373, 134, 42]),
-    (TYPE_LIVE, "Команды при диктовке в Type", [315, 435, 238, 32]),
     (API, "Ключ API", [32, 101, 142, 36]),
     (PLAN, "ChatGPT (Codex CLI)", [184, 101, 219, 36]),
     (OPEN_CODE, "OpenCode", [413, 101, 153, 36]),
@@ -238,7 +236,6 @@ thread_local! {
     static EXIT_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
     static VOICE_DOWNLOAD: Cell<bool> = const { Cell::new(false) };
     static OFFLINE: Cell<bool> = const {Cell::new(false)};
-    static SHARED_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static SETUP: Cell<bool> = const { Cell::new(false) };
     static PREFS: Cell<bool> = const { Cell::new(false) };
     static BACKUP: Cell<bool> = const { Cell::new(false) };
@@ -293,7 +290,7 @@ fn visible(id: i32, settings: bool) -> bool {
     matches!(
         id,
         HOME_DOWNLOAD | VOICE | LIVE | DICTATE | CLOUD_LIVE | TASK | RUN | CONVERSE
-    ) || (id == TYPE_LIVE && setup::has_type())
+    )
 }
 fn is_edit(id: i32) -> bool {
     matches!(id, TASK | ENDPOINT | KEY | MODEL | OC_MODEL | SPEECH | SEARCH)
@@ -471,7 +468,7 @@ fn paint_button(item: &DrawItem) {
         &text(item.hwnd),
         if row || id == LANGUAGE {
             1
-        } else if matches!(id, SETUP_BTN | TYPE_LIVE) {
+        } else if id == SETUP_BTN {
             0
         } else {
             2
@@ -557,7 +554,6 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
     Borrowed(match message {
         super::READY_LOCAL => "Voice control · listening",
         super::READY_AI => "AI commands · listening",
-        super::READY_TYPE => "Type · listening for the Russian wake word",
         super::READY_DICTATE => "Dictation · choose an input field and speak",
         "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
         "Отменено · слушаю" => "Canceled · listening",
@@ -741,9 +737,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             line([32, 311, 534, 26], help, 0, p.ink);
             line([32, 341, 534, 28], bi("Text command", "Текстовая команда (что нужно сделать)"), 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
-            let detail = if SHARED_ACTIVE.get() {
-                bi("Start with the Russian word for computer. WinDive may cancel a separate Type recording.", "Начинайте команды со слова «Компьютер». Отдельную запись Type WinDive может отменить.")
-            } else if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
+            let detail = if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
                 bi("AI receives your screen and UI labels. Live WS also sends microphone audio.", "ИИ получает экран и названия элементов. Живой разговор также передаёт голос.")
             } else {
                 bi("Set up Live WS in Connections. It sends microphone audio and screen images.", "Настройте разговор в «Три контура». Во время разговора сервис получает микрофон и экран.")
@@ -797,7 +791,7 @@ fn error_code(message: &str) -> &'static str {
         ("http 5", "HTTP_5XX"), ("таймаут", "TIMEOUT"), ("timed out", "TIMEOUT"),
         ("истекло время", "TIMEOUT"), ("ключ", "API_KEY"), ("api key", "API_KEY"),
         ("gigaam", "SPEECH_PACK"), ("микрофон", "MICROPHONE"), ("microphone", "MICROPHONE"),
-        ("текст команды", "EMPTY_TASK"), ("type a command", "EMPTY_TASK"),
+        ("текст команды", "EMPTY_TASK"), ("enter a command", "EMPTY_TASK"),
         ("live ws", "LIVE_CONNECTION"), ("профил", "PROFILE"), ("profile", "PROFILE"),
         ("worker", "WORKER_EXIT"), ("поток", "WORKER_EXIT"),
         ("winhttp", "NETWORK"), ("модел", "MODEL"), ("model", "MODEL"),
@@ -1172,7 +1166,6 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         }
         return;
     }
-    SHARED_ACTIVE.set(false);
     OFFLINE.set(false);
     mode(hwnd, Mode::Idle);
     if job.downloading {
@@ -1281,7 +1274,7 @@ fn receive(hwnd: HWND) {
                     Ok(Event::Status(value)) => {
                         if matches!(
                             value.as_str(),
-                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL | super::READY_TYPE
+                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL
                         ) {
                             ready = true;
                         }
@@ -1378,7 +1371,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         return;
     }
     let mut cfg = settings(hwnd);
-    let sharing = next == Mode::Live && task == "::live-type";
     if local_only {
         cfg.provider = Provider::Api;
         cfg.key.clear();
@@ -1457,7 +1449,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }));
     VOICE_DOWNLOAD.set(next == Mode::Download && task == "::voice");
     OFFLINE.set(local_only);
-    SHARED_ACTIVE.set(sharing);
     mode(hwnd, next);
     crate::diagnostic::step(ACTION.get(), "starting");
     status(
@@ -1499,7 +1490,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 "connecting"
             } else { "executing" });
             let mut emit = |value: String| {
-                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_TYPE) {
+                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE) {
                     crate::diagnostic::step(stage, "listening");
                 }
                 let _ = tx.send(Event::Status(value));
@@ -1622,14 +1613,14 @@ fn command(hwnd: HWND, id: i32) {
     }
     let action = match id {
         RUN => "task", LIVE => "voice", DICTATE => "dictate", CLOUD_LIVE => "ai_voice",
-        TYPE_LIVE => "type_voice", CONVERSE => "live_ws", SAVE => "save", PROBE => "probe",
+        CONVERSE => "live_ws", SAVE => "save", PROBE => "probe",
         LANGUAGE => "language", TAB => "settings", LOGIN => "login", THEME_BTN => "theme",
         ROUTES => "routes", UPDATE => "update", HOME_DOWNLOAD | DOWNLOAD | VOICE => "download",
         MODELS | OC_MODELS => "models", _ => "control",
     };
     ACTION.set(action);
     crate::diagnostic::step(action, "clicked");
-    if matches!(id, RUN | LIVE | DICTATE | CLOUD_LIVE | TYPE_LIVE | CONVERSE | PROBE | SAVE | LANGUAGE | LOGIN | ROUTES) {
+    if matches!(id, RUN | LIVE | DICTATE | CLOUD_LIVE | CONVERSE | PROBE | SAVE | LANGUAGE | LOGIN | ROUTES) {
         status(hwnd, bi("Starting…", "Запускаю…"), false);
     }
     if catalog::open() && id != THEME_BTN {
@@ -1713,11 +1704,10 @@ fn command(hwnd: HWND, id: i32) {
             );
         }
         CLOUD_LIVE => start(hwnd, Mode::Live, String::new()),
-        TYPE_LIVE if setup::has_type() => start_session(hwnd, Mode::Live, "::live-type".into(), true),
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
             if task.is_empty() || task.starts_with("::") {
-                status(hwnd, bi("Type a command.", "Введите текст команды."), true);
+                status(hwnd, bi("Enter a command.", "Введите текст команды."), true);
             } else {
                 start(hwnd, Mode::Task, task);
             }
@@ -1904,7 +1894,6 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
         CLOUD_LIVE => i18n::tr(i18n::ui(), Key::AI),
         RUN => i18n::tr(i18n::ui(), Key::Run),
-        TYPE_LIVE => bi("Commands during Type dictation", "Команды при диктовке в Type"),
         API => i18n::tr(i18n::ui(), Key::Key),
         CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
         ROUTES => i18n::tr(i18n::ui(), Key::Routes),

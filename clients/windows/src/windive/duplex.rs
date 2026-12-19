@@ -1,5 +1,4 @@
-//! A local, opt-in typing stream in Live with Type. The external recorder, if
-//! present, owns its dictation. No saved transcript, clipboard, audio file or undo.
+//! Local dictation with an explicit recipient and a bounded insertion lease.
 use super::{addressed, commands::Intent, dictation, drive::Drive, voice::Origin};
 use freefall_windows::win::probe;
 use std::sync::{
@@ -25,8 +24,6 @@ mod witness;
 pub(super) use witness::TextWitness;
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
-const EXTERNAL: &str = "Запись ведёт Type. Подсказки доступны. WinDive не вставляет текст и не останавливает Type.";
-
 /// Text is never parsed as a command after this decision, even if it begins
 /// with an action like “открой блокнот” or consists solely of “стоп”.
 #[derive(Debug, PartialEq)]
@@ -35,13 +32,12 @@ pub(super) enum Speech {
     Literal(String),
 }
 
-pub(super) fn recognize(raw: &str, shared: bool, typing: bool, take: dictation::Action) -> Option<Speech> {
-    if let Some(cmd) = addressed::command(raw, shared) {
+pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<Speech> {
+    if let Some(cmd) = addressed::command(raw, require_name) {
         return Some(Speech::Command(cmd));
     }
-    if !shared
+    if !require_name
         || !typing
-        || take != dictation::Action::Direct
         || raw.trim().is_empty()
         || addressed::name_only(raw)
         || raw.chars().any(char::is_control)
@@ -233,7 +229,7 @@ impl Stream {
 }
 
 struct Recipient {
-    // A physical interaction, a Type recording, or an unknown audio session
+    // A physical interaction, another recording, or an unknown audio session
     // permanently ends this binding, even if focus later returns to the app.
     focus: addressed::Focus,
     stream: Stream,
@@ -283,9 +279,6 @@ pub(super) struct Session {
     recipient: Option<Recipient>,
 }
 impl Session {
-    pub fn active(&self) -> bool {
-        self.active
-    }
     pub fn suspend(&mut self) {
         self.typing.store(false, SeqCst);
         self.recipient = None;
@@ -295,9 +288,6 @@ impl Session {
         self.active = false;
     }
     fn pause_reason(&self) -> &'static str {
-        if dictation::watching() {
-            return EXTERNAL;
-        }
         if let Some(r) = &self.recipient
             && probe::owner_of(probe::hwnd(addressed::focus().0)).0 == r.pid
             && probe::start_time(r.pid) == Some(r.birth)
@@ -314,15 +304,12 @@ impl Session {
         }
         None
     }
-    pub fn set(&mut self, on: bool, take: dictation::Action, origin: Option<&Origin>) -> &'static str {
+    pub fn set(&mut self, on: bool, origin: Option<&Origin>) -> &'static str {
         self.cancel();
         if !on {
             return "Диктовка WinDive выключена. Слушаю команды.";
         }
         self.active = true;
-        if take != dictation::Action::Direct || dictation::watching() {
-            return if dictation::watching() { EXTERNAL } else { CHANGED };
-        }
         self.recipient = origin.and_then(Recipient::bind);
         if self.recipient.is_none() {
             return PICK;

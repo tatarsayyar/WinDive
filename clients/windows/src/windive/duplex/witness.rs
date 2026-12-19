@@ -217,7 +217,7 @@ impl TextWitness {
     pub fn begin(text: &str) -> Result<Self, String> {
         let start = Instant::now();
         let focus = addressed::focus();
-        let lease = dictation::insert_lease().map_err(|_| "Запись Type или состояние микрофона изменились.")?;
+        let lease = dictation::insert_lease().map_err(|_| "Состояние микрофона изменилось. Повторите диктовку.")?;
         if text.is_empty() || text.contains('\0') || !addressed::valid_focus(focus, focus) {
             return Err(BLOCKED.into());
         }

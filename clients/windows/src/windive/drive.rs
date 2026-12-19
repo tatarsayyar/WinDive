@@ -965,50 +965,6 @@ impl Drive {
         }
         Ok(true)
     }
-    // Type 4 registers Escape during dictation. Cancel a command-only take
-    // once, before editing, and require observed release. Never undo a paste.
-    pub(super) fn finish_type_command(&mut self, take: super::dictation::Action) -> bool {
-        use super::dictation::{Action, checked_after, released, same_recording};
-        let Action::Cancel(start) = take else { return false };
-        if !self.local_only
-            || !self.origin.as_ref().is_some_and(|o| o.valid())
-            || self.check(true).is_err()
-            || !same_recording(start)
-        {
-            return false;
-        }
-        // Require another complete audio-session inventory after recognition.
-        // A stale recording flag must never send Escape into the active app.
-        let request = std::time::Instant::now();
-        while !checked_after(start, request) {
-            if request.elapsed() >= Duration::from_millis(180) || !same_recording(start) || self.check(true).is_err() {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(4));
-        }
-        if self.check(true).is_err() || !same_recording(start) {
-            return false;
-        }
-        let sent = std::time::Instant::now();
-        if dispatch(&mut self.input, &action("press", "escape"), [0.; 4]).is_err() {
-            return false;
-        }
-        while sent.elapsed() < Duration::from_millis(480) {
-            if self.check(true).is_err() {
-                return false;
-            }
-            if released(sent) {
-                super::health(format_args!("type_cancelled wait_ms={}", sent.elapsed().as_millis()));
-                return true;
-            }
-            if !same_recording(start) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(8));
-        }
-        super::health(format_args!("type_cancel_unconfirmed"));
-        false
-    }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch"))
             && !a["value"].as_str().is_some_and(|name| freefall_windows::win::input::system_apps().contains_key(name))
@@ -1084,7 +1040,7 @@ impl Drive {
         self.verified_note = false;
         self.sent_text = false;
         self.result = None;
-        if !self.local_only || !self.origin.as_ref().is_some_and(|o| o.valid()) || super::dictation::watching() {
+        if !self.local_only || !self.origin.as_ref().is_some_and(|o| o.valid()) {
             return Err("Диктовка приостановлена".into());
         }
         self.execute(&action("type", text), [0.; 4])

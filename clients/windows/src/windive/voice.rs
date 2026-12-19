@@ -2,10 +2,7 @@
 mod capture;
 pub(super) use capture::session_rdp;
 mod vosk;
-use super::giga::{
-    Giga,
-    local_asr::{self, LocalAsr},
-};
+use super::giga::Giga;
 use std::{
     collections::VecDeque,
     io::Read,
@@ -25,13 +22,10 @@ use vosk::Model;
 enum Weights {
     Vosk(Model),
     Giga(Box<Giga>),
-    Local(Box<LocalAsr>),
 }
 impl Weights {
     fn open(pack: &Path) -> Result<Self, String> {
-        if pack.join("model.onnx").is_file() && pack.join("model.weights").is_file() {
-            Ok(Self::Local(Box::new(LocalAsr::open(pack)?)))
-        } else if pack.join("network/streaming.json").is_file() {
+        if pack.join("network/streaming.json").is_file() {
             Ok(Self::Giga(Box::new(Giga::new(pack)?)))
         } else {
             Ok(Self::Vosk(Model::open(pack)?))
@@ -44,10 +38,8 @@ impl Weights {
         let mut weights = Self::open(pack)?;
         if !matches!(weights, Self::Vosk(_)) {
             let mut decoder = weights.decoder(RATE)?;
-            // Single 20 ms blocks at the native network rate. One streaming
-            // step for GigaAM v4 or a short utterance for the full graph.
-            let frames = if matches!(decoder, Decoder::Local(_)) { 75 } else { 9 };
-            for _ in 0..frames {
+            // Prime a single GigaAM streaming step at 16 kHz.
+            for _ in 0..9 {
                 decoder.accept(&[0; 320])?;
             }
             decoder.finish()?;
@@ -58,7 +50,6 @@ impl Weights {
     fn decoder(&mut self, rate: u32) -> Result<Decoder<'_>, String> {
         match self {
             Self::Giga(g) => Ok(Decoder::Giga(g.as_mut())),
-            Self::Local(g) => Ok(Decoder::Local(g.as_mut())),
             Self::Vosk(m) => Ok(Decoder::Vosk(m.decoder(rate)?)),
         }
     }
@@ -66,7 +57,6 @@ impl Weights {
 enum Decoder<'a> {
     Vosk(vosk::Decoder<'a>),
     Giga(&'a mut Giga),
-    Local(&'a mut LocalAsr),
 }
 
 // Both paths receive complete 20 ms blocks; each block is exactly 320 samples
@@ -92,22 +82,18 @@ impl Decoder<'_> {
             Self::Vosk(rec) => rec.accept(pcm),
             Self::Giga(rec) if pcm.len() == 320 => rec.accept(pcm),
             Self::Giga(rec) => rec.accept(&resample(pcm)),
-            Self::Local(rec) if pcm.len() == 320 => rec.accept(pcm),
-            Self::Local(rec) => rec.accept(&resample(pcm)),
         }
     }
     fn finish(&mut self) -> Result<String, String> {
         match self {
             Self::Vosk(rec) => rec.finish(),
             Self::Giga(rec) => rec.finish(),
-            Self::Local(rec) => rec.finish(),
         }
     }
     fn reset(&mut self) -> Result<(), String> {
         match self {
             Self::Vosk(rec) => rec.reset(RATE)?,
             Self::Giga(rec) => rec.reset(),
-            Self::Local(rec) => rec.reset(),
         }
         Ok(())
     }
@@ -147,7 +133,7 @@ impl StopAudio {
     // cadence on the full clip preserves context; a bare number cannot stop
     // Live without a separate, explicit transcription of the full request.
     fn retry_cadence(&self, decoder: &mut Decoder<'_>, end: Instant) -> Result<bool, String> {
-        if self.overflow || self.pcm.is_empty() || !matches!(decoder, Decoder::Local(_)) {
+        if self.overflow || self.pcm.is_empty() || !matches!(decoder, Decoder::Giga(_)) {
             return Ok(false);
         }
         for speed in [105, 125] {
@@ -181,7 +167,7 @@ impl StopAudio {
         Ok(false)
     }
     fn retry(&self, decoder: &mut Decoder<'_>) -> Result<bool, String> {
-        if self.pcm.is_empty() || self.overflow || !matches!(decoder, Decoder::Local(_)) {
+        if self.pcm.is_empty() || self.overflow || !matches!(decoder, Decoder::Giga(_)) {
             return Ok(false);
         }
         decoder.reset()?;
@@ -278,7 +264,7 @@ impl Gate {
         if talking {
             self.last_voice = Some(at);
         }
-        let joint = self.addressed && matches!(decoder, Decoder::Local(_));
+        let joint = self.addressed && matches!(decoder, Decoder::Giga(_));
         if self.voiced < 2 && self.wake.is_some_and(|w| w.expired(at)) {
             self.wake = None;
             self.stop_audio.clear();
@@ -440,7 +426,6 @@ impl Origin {
 type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool), String>;
 struct Listening {
     dictate: bool,
-    parallel_type: bool,
     wake: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -450,7 +435,6 @@ struct Listening {
 struct Request {
     pack: PathBuf,
     live: Option<Listening>,
-    ready: Option<mpsc::Sender<Result<(), String>>>,
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -517,18 +501,12 @@ fn owner(rx: mpsc::Receiver<Request>) {
             match loaded {
                 Ok(weights) => cached = Some((req.pack, weights)),
                 Err(error) => {
-                    if let Some(response) = req.ready {
-                        let _ = response.send(Err(error.clone()));
-                    }
                     if let Some(l) = req.live {
                         let _ = l.events.send(Err(error));
                     }
                     continue;
                 }
             }
-        }
-        if let Some(response) = req.ready {
-            let _ = response.send(Ok(()));
         }
         let Some(live) = req.live else { continue };
         if live.cancel.load(Ordering::Acquire) {
@@ -548,14 +526,15 @@ fn owner(rx: mpsc::Receiver<Request>) {
         // Keep speech decoding at normal priority so it never preempts Windows
         // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
         let result = if let Some((paths, ack)) = live.playback {
+            let addressed = live.wake.load(Ordering::SeqCst);
             play_frames(
                 &mut decoder,
                 &paths,
                 &live.cancel,
-                live.parallel_type,
+                addressed,
                 |file, text, end, focus| {
                     live.events
-                        .send(Ok((file as u64, text.to_owned(), end, focus, live.parallel_type)))
+                        .send(Ok((file as u64, text.to_owned(), end, focus, addressed)))
                         .map_err(|_| NO_WORKER)?;
                     ack.recv().map_err(|_| NO_WORKER.to_string())
                 },
@@ -565,7 +544,6 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 &mut decoder,
                 &live.cancel,
                 &live.epoch,
-                live.parallel_type,
                 &live.wake,
                 |generation, text, end, focus, addressed| {
                     if live.events.send(Ok((generation, text, end, focus, addressed))).is_err() {
@@ -592,45 +570,11 @@ fn owner(rx: mpsc::Receiver<Request>) {
     }
 }
 
-// Resolve the read-only Type graph on the existing decoder worker. This
-// operation does not acquire a microphone or listen for speech.
-pub fn prepare_local(stop: &AtomicBool, mut emit: impl FnMut(String)) -> Result<(), String> {
-    let pack = local_asr::installed().ok_or("Совместимая модель Type не найдена. Скачайте GigaAM в WinDive.")?;
-    if stop.load(Ordering::Acquire) {
-        return Err("Отменено".into());
-    }
-    emit("Проверяю и открываю GigaAM из Type…".into());
-    let (tx, rx) = mpsc::channel();
-    submit(Request {
-        pack: pack.clone(),
-        live: None,
-        ready: Some(tx),
-    })?;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Err("Отменено".into());
-        }
-        match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(result) => {
-                result?;
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
-        }
-    }
-    if stop.load(Ordering::Acquire) {
-        return Err("Отменено".into());
-    }
-    super::settings::save_speech(&pack)
-}
 pub fn warm(pack: &Path) {
     if pack.join("network/streaming.json").is_file()
         || pack.join("libvosk.dll").is_file()
-        || (pack.ends_with(r"asr\model") && local_asr::installed().as_deref() == Some(pack))
     {
         let _ = submit(Request {
-            ready: None,
             pack: pack.to_owned(),
             live: None,
         });
@@ -645,27 +589,11 @@ fn forward_event(
     stop: &AtomicBool,
     emit: &mut impl FnMut(String, Instant),
 ) {
-    // A decoded phrase can still be queued when Type takes the device or
+    // A decoded phrase can still be queued when the audio stream breaks or
     // RDP disconnects. Check again on the receiving side before dispatch.
     if !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation {
         emit(text, end)
     }
-}
-
-pub fn timed_with_type(
-    pack: &Path,
-    stop: &AtomicBool,
-    parallel_type: bool,
-    emit: impl FnMut(String, Instant, Option<Origin>),
-) -> Result<(), String> {
-    timed_with_wake(
-        pack,
-        stop,
-        parallel_type,
-        Arc::new(AtomicBool::new(parallel_type)),
-        false,
-        emit,
-    )
 }
 
 pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
@@ -709,10 +637,6 @@ fn microphone_status_is_never_a_silent_success() {
     assert!(await_input(&true.into(), rx, Duration::MAX).is_err());
 }
 
-fn needs_wake(shared: bool, wake: &AtomicBool) -> bool {
-    shared || wake.load(Ordering::SeqCst)
-}
-
 fn bind_origin(addressed: bool, text: &str) -> bool {
     // Enabling dictation itself must be tied to the editor at speech onset.
     addressed
@@ -725,7 +649,6 @@ fn bind_origin(addressed: bool, text: &str) -> bool {
 pub fn timed_with_wake(
     pack: &Path,
     stop: &AtomicBool,
-    parallel_type: bool,
     wake: Arc<AtomicBool>,
     dictate: bool,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
@@ -744,11 +667,9 @@ pub fn timed_with_wake(
     }
     let guard = Cancel(cancel.clone());
     submit(Request {
-        ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
             dictate,
-            parallel_type,
             wake: wake.clone(),
             playback: None,
             cancel,
@@ -766,7 +687,7 @@ pub fn timed_with_wake(
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok(Ok((generation, text, end, focus, addressed))) => {
                 // Never reinterpret a queued dictated sentence as an instruction.
-                if !text.trim().is_empty() && addressed != needs_wake(parallel_type, &wake) {
+                if !text.trim().is_empty() && addressed != wake.load(Ordering::SeqCst) {
                     continue;
                 }
                 forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
@@ -826,19 +747,18 @@ fn stream(
     decoder: &mut Decoder<'_>,
     stop: &AtomicBool,
     epoch: &AtomicU64,
-    parallel_type: bool,
     wake: &AtomicBool,
     mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut gate = Gate::new(needs_wake(parallel_type, wake));
+    let mut gate = Gate::new(wake.load(Ordering::SeqCst));
     let mut switch = ModeSwitch::default();
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
     thread::scope(|scope| {
-        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send, parallel_type));
+        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send));
         struct StopOnExit<'a>(&'a AtomicBool);
         impl Drop for StopOnExit<'_> {
             fn drop(&mut self) {
@@ -877,15 +797,15 @@ fn stream(
             super::lab::acoustic::frame(at, &pcm);
             if current != Some(generation) {
                 if current.is_some() {
-                    gate = Gate::new(needs_wake(parallel_type, wake));
+                    gate = Gate::new(wake.load(Ordering::SeqCst));
                     switch = ModeSwitch::default();
                     decoder.reset()?;
                 }
                 current = Some(generation);
-                // Readiness is signalled by actual PCM, including a fresh lease after Type.
+                // Readiness requires actual PCM, including after a reconnect.
                 emit(generation, String::new(), at, None, gate.addressed);
             }
-            let required = needs_wake(parallel_type, wake);
+            let required = wake.load(Ordering::SeqCst);
             if required != gate.addressed {
                 switch.change(gate.voiced > 0 || gate.wake.is_some(), Instant::now());
                 // Reset only the utterance. Do not recycle the model or microphone.
@@ -895,16 +815,11 @@ fn stream(
             if switch.discard(&mut gate, &pcm, at) {
                 continue;
             }
-            let in_phrase = gate.voiced >= 5;
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
-                if parallel_type && in_phrase && gate.voiced == 0 && gate.wake.is_none() {
-                    // Silence after an undecodable phrase is not proof of an empty recording.
-                    super::dictation::protect();
-                }
                 continue;
             };
             if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                if gate.addressed == needs_wake(parallel_type, wake) {
+                if gate.addressed == wake.load(Ordering::SeqCst) {
                     emit(generation, text, last_voice, gate.onset, gate.addressed);
                 }
             }
@@ -985,7 +900,22 @@ pub(super) fn trial_audio(
     pack: &Path,
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
+    dictate: bool,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
+) -> Result<(), String> {
+    monitored_replay(pack, paths, stop, dictate, |index, text, end, origin| {
+        println!("sample={}", index + 1);
+        emit(text.to_owned(), end, origin);
+        Ok(())
+    })
+}
+
+fn monitored_replay(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    dictate: bool,
+    accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
 ) -> Result<(), String> {
     let done = AtomicBool::new(false);
     thread::scope(|s| {
@@ -997,11 +927,7 @@ pub(super) fn trial_audio(
             }
         }
         let _finish = Finish(&done);
-        replay_mode(pack, paths, stop, true, |index, text, end, origin| {
-            println!("sample={}", index + 1);
-            emit(text.to_owned(), end, origin);
-            Ok(())
-        })
+        playback(pack, paths, stop, true, dictate, accept)
     })
 }
 pub fn replay_pcm(
@@ -1017,7 +943,27 @@ pub fn replay_mode(
     pack: &Path,
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
-    parallel_type: bool,
+    addressed: bool,
+    accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
+) -> Result<(), String> {
+    playback(pack, paths, stop, addressed, false, accept)
+}
+
+pub fn replay_dictation(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
+) -> Result<(), String> {
+    monitored_replay(pack, paths, stop, true, accept)
+}
+
+fn playback(
+    pack: &Path,
+    paths: &[std::ffi::OsString],
+    stop: &AtomicBool,
+    addressed: bool,
+    dictate: bool,
     mut accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
 ) -> Result<(), String> {
     if paths.is_empty() {
@@ -1037,12 +983,10 @@ pub fn replay_mode(
     }
     let _guard = Cancel(cancel.clone());
     submit(Request {
-        ready: None,
         pack: pack.to_owned(),
         live: Some(Listening {
-            dictate: false,
-            parallel_type,
-            wake: Arc::new(AtomicBool::new(parallel_type)),
+            dictate,
+            wake: Arc::new(AtomicBool::new(addressed)),
             cancel,
             epoch: epoch.clone(),
             events,
@@ -1073,7 +1017,7 @@ fn play_frames(
     decoder: &mut Decoder<'_>,
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
-    parallel_type: bool,
+    addressed: bool,
     mut accept: impl FnMut(usize, &str, Instant, Option<super::addressed::Focus>) -> Result<(), String>,
 ) -> Result<(), String> {
     use serde_json::json;
@@ -1089,7 +1033,7 @@ fn play_frames(
             return Err("Для замера нужен WAV PCM 24 кГц, моно, 16 бит.".into());
         }
         decoder.reset()?;
-        let mut gate = Gate::new(parallel_type);
+        let mut gate = Gate::new(addressed);
         let mut count = 0usize;
         let start = Instant::now();
         let frames = raw
@@ -1159,5 +1103,5 @@ pub(crate) fn live_audio(
         }
         return Ok(());
     }
-    capture::run(stop, quit, epoch, tx, false)
+    capture::run(stop, quit, epoch, tx)
 }

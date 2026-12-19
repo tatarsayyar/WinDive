@@ -171,7 +171,7 @@ impl Drop for Audio {
     }
 }
 fn valid(req: &Request) -> Result<(), &'static str> {
-    if GENERATION.load(Ordering::Acquire) != req.ticket || super::dictation::watching() {
+    if GENERATION.load(Ordering::Acquire) != req.ticket {
         return Err(STOPPED);
     }
     if req.issued.elapsed() >= MAX_PLAYBACK {
@@ -356,8 +356,8 @@ struct Held {
     ticket: u64,
     since: Instant,
 }
-fn retain(age: Duration, same: bool, recording: bool) -> bool {
-    same && !recording && age < Duration::from_secs(10)
+fn retain(age: Duration, same: bool) -> bool {
+    same && age < Duration::from_secs(10)
 }
 enum Job {
     Warm(mpsc::Sender<Result<Vec<i16>, String>>),
@@ -376,7 +376,6 @@ fn worker(rx: mpsc::Receiver<Job>) {
                     if !retain(
                         last.since.elapsed(),
                         GENERATION.load(Ordering::Acquire) == last.ticket,
-                        super::dictation::watching(),
                     ) {
                         held = None;
                     }

@@ -1,147 +1,79 @@
-//! Coordination for the single live, wake-word-gated Type session.
-//! Never inspect Type's transcript, clipboard, history or audio files.
+//! Insertion lease for dictation. Bind words to the same uninterrupted
+//! stretch of microphone ownership as the original edit field.
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Action {
-    Direct,
-    Preserve,
-    Cancel(Instant),
-}
+const FRESH: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
-struct Take {
-    active: Option<bool>,
-    checked: Option<Instant>,
+struct Inventory {
     sampled: Option<Instant>,
-    started: Option<Instant>,
     idle: Option<Instant>,
-    spoken: bool,
 }
 
-impl Take {
-    fn observe(&mut self, active: bool, reliable: bool, now: Instant) {
-        self.sampled = Some(now);
-        if !reliable || active {
+impl Inventory {
+    fn fresh(&self, now: Instant) -> bool {
+        self.sampled.is_some_and(|at| now.saturating_duration_since(at) < FRESH)
+    }
+
+    fn observe(&mut self, idle: bool, now: Instant) {
+        if !idle {
             self.idle = None;
         } else if self.idle.is_none() || !self.fresh(now) {
             self.idle = Some(now);
         }
-        if !reliable {
-            self.checked = None;
-            self.spoken = true;
-            return;
-        }
-        if self.active != Some(active) {
-            // A recording already underway when Live started may contain other dictation.
-            self.spoken = self.active != Some(false) || self.checked.is_none();
-            self.started = active.then_some(now);
-            self.active = Some(active);
-        }
-        self.checked = Some(now);
+        self.sampled = Some(now);
     }
 
-    fn fresh(&self, now: Instant) -> bool {
-        self.checked
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(350))
-    }
-
-    fn insert_lease(&self, now: Instant) -> Result<Option<Instant>, ()> {
-        // Ordinary text commands also run without a microphone watcher. A live
-        // watcher must have a recent, complete, idle inventory to allow input.
-        if !self
-            .sampled
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(350))
-        {
+    fn lease(&self, now: Instant) -> Result<Option<Instant>, ()> {
+        // Text-only commands do not start an audio monitor. A currently
+        // monitored input must be known idle before inserting anything.
+        if !self.fresh(now) {
             return Ok(None);
         }
         self.idle.map(Some).ok_or(())
     }
-
-    fn action(&mut self, end: Instant, now: Instant) -> Action {
-        if !self.fresh(now) {
-            return Action::Preserve;
-        }
-        if self.active == Some(false) {
-            return Action::Direct;
-        }
-        let first = !std::mem::replace(&mut self.spoken, true);
-        if first
-            && let Some(start) = self.started
-            && start < end
-            && now.saturating_duration_since(start) < Duration::from_secs(12)
-            && now.saturating_duration_since(end) < Duration::from_millis(950)
-        {
-            return Action::Cancel(start);
-        }
-        Action::Preserve
-    }
 }
 
-// Only one microphone worker exists. Its watcher publishes metadata, never PCM.
-static TAKE: Mutex<Take> = Mutex::new(Take {
-    active: None,
-    checked: None,
-    sampled: None,
-    started: None,
-    idle: None,
-    spoken: false,
-});
+static INVENTORY: Mutex<Inventory> = Mutex::new(Inventory { sampled: None, idle: None });
 
 pub(crate) fn reset() {
-    if let Ok(mut take) = TAKE.lock() {
-        *take = Take::default();
+    if let Ok(mut state) = INVENTORY.lock() {
+        *state = Inventory::default();
     }
 }
 
-pub(crate) fn observe(active: bool, reliable: bool) {
-    if let Ok(mut take) = TAKE.lock() {
-        take.observe(active, reliable, Instant::now());
+pub(crate) fn observe(idle: bool) {
+    if let Ok(mut state) = INVENTORY.lock() {
+        state.observe(idle, Instant::now());
     }
 }
 
-// A fresh observation alone does not prove that Type remained idle for the
-// whole utterance. A recording or an inventory gap changes this token.
 pub(crate) fn idle_since() -> Option<Instant> {
-    TAKE.lock()
-        .ok()
-        .filter(|t| t.fresh(Instant::now()))
-        .and_then(|t| t.idle)
+    insert_lease().ok().flatten()
 }
 
 pub(crate) fn insert_lease() -> Result<Option<Instant>, ()> {
-    TAKE.lock().map_err(|_| ())?.insert_lease(Instant::now())
+    INVENTORY.lock().map_err(|_| ())?.lease(Instant::now())
 }
 
-pub(crate) fn watching() -> bool {
-    TAKE.lock().is_ok_and(|take| take.active == Some(true))
-}
-
-pub(crate) fn protect() {
-    if let Ok(mut take) = TAKE.lock() {
-        take.spoken = true;
-    }
-}
-
-pub(crate) fn action(end: Instant) -> Action {
-    TAKE.lock()
-        .map_or(Action::Preserve, |mut t| t.action(end, Instant::now()))
-}
-
-pub(crate) fn same_recording(start: Instant) -> bool {
-    TAKE.lock()
-        .is_ok_and(|t| t.fresh(Instant::now()) && t.started == Some(start))
-}
-
-pub(crate) fn checked_after(start: Instant, request: Instant) -> bool {
-    TAKE.lock()
-        .is_ok_and(|t| t.started == Some(start) && t.checked.is_some_and(|at| at > request))
-}
-
-pub(crate) fn released(start: Instant) -> bool {
-    TAKE.lock()
-        .is_ok_and(|t| t.active == Some(false) && t.checked.is_some_and(|at| at > start))
+#[test]
+fn recording_and_stale_inventory_invalidate_the_field() {
+    let mut state = Inventory::default();
+    let now = Instant::now();
+    let after = now + Duration::from_millis(100);
+    assert_eq!(state.lease(now), Ok(None));
+    state.observe(true, now);
+    state.observe(true, after);
+    assert_eq!(state.lease(after), Ok(Some(now)));
+    state.observe(false, after);
+    assert!(state.lease(after).is_err());
+    state.observe(true, after);
+    assert_eq!(state.lease(after), Ok(Some(after)));
+    let stale = after + FRESH;
+    assert_eq!(state.lease(stale), Ok(None));
+    state.observe(true, stale);
+    assert_eq!(state.lease(stale), Ok(Some(stale)));
 }
