@@ -1,4 +1,4 @@
-[English](../README.md)　/　**Русский**　·　[Сайт WinDive](https://tatarsayyar.github.io/WinDive/ru/)　·　[Руководство](../clients/windows/PORTABLE.ru.md)
+[English](../README.md)　/　**Русский**　·　[Сайт WinDive](https://windive.sayyar.space/ru/)　·　[Руководство](../clients/windows/PORTABLE.ru.md)
 
 [![WinDive · Скачать программу голосового управления Windows x64](windive.png)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)
 
