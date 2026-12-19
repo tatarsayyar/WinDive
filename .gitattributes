@@ -2,6 +2,12 @@ clients/windows/src/windive/giga/GigaAM-LICENSE -text
 clients/windows/src/windive/giga/manifest.json -text
 clients/windows/src/windive/giga/stream.layout -text -diff
 .github/review-freefall.sh text eol=lf
+
+# Count the native Windows app and shared Rust crates as Rust.
+clients/**/*.rs linguist-language=Rust linguist-detectable
+# This loopback test helper is not part of the desktop application.
+clients/scripts/fake_brain.py -linguist-detectable
+
 # The bilingual Pages site and its assets are documentation.
 docs/** linguist-documentation
 docs/*.html text eol=lf
