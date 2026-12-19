@@ -17,6 +17,49 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+#[derive(Default)]
+pub(super) struct ClickGuard {
+    last: Option<(isize, u128, Vec<Point>)>,
+}
+
+impl ClickGuard {
+    fn check(&mut self, window:isize, layout:u128, at: Point) -> ResultOf<()> {
+        if self.last.as_ref().is_none_or(|(w,prev,_)| {
+            *w!=window || (layout ^ *prev).count_ones()>8
+        }) {
+            self.last = Some((window,layout,Vec::new()));
+        }
+        let (_,_,points)=self.last.as_mut().ok_or(STALE)?;
+        let near=points.iter().filter(|p|p.0.abs_diff(at.0)<=18 && p.1.abs_diff(at.1)<=18).count();
+        if near>=2 || points.len()>=6 {
+            return Err(crate::i18n::bi("Repeated clicks without a visible change. Stopped.",
+                "Экран не меняется. Повторные нажатия остановлены.").into());
+        }
+        points.push(at);
+        Ok(())
+    }
+
+    fn before(&mut self, scene:&mut panorama::Scene, ax:&Targets, step:&Value)->ResultOf<()> {
+        match step["action"].as_str() {
+            Some("click"|"double_click"|"right_click") =>
+                self.check(scene.window,scene.layout_hash()?,ax.point(step,false)?),
+            Some("wait"|"move"|"wait_for")=>Ok(()),
+            _=>{self.last=None; Ok(())}
+        }
+    }
+}
+#[test]
+fn stop_repeated_clicks_despite_jpeg_noise() {
+    let mut c=ClickGuard::default();
+    c.check(1,0,(110,270)).unwrap();
+    c.check(1,1,(115,273)).unwrap();
+    assert!(c.check(1,3,(120,268)).is_err());
+    c.check(1,u128::MAX,(110,270)).unwrap();
+    for x in 1..6 { c.check(1,u128::MAX,(110+x*30,270)).unwrap(); }
+    assert!(c.check(1,u128::MAX,(502,8)).is_err());
+    c.check(2,u128::MAX,(502,8)).unwrap();
+}
+
 const STALE: &str = "Цель устарела. Проверяю экран заново.";
 const BLOCKED: &str = "Опасное действие остановлено. Подтвердите его самостоятельно.";
 type ResultOf<T> = Result<T, String>;
@@ -1202,7 +1245,10 @@ impl Drive {
                         }
                         return Ok(());
                     }
-                    _ => match self.apply(&a,&ax,&guard){
+                    _ => match {
+                        progress.clicks.before(&mut scene,&ax,&a)?;
+                        self.apply(&a,&ax,&guard)
+                    } {
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
                             fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
                         }

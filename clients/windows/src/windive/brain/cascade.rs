@@ -139,7 +139,7 @@ impl Cascade {
         c.plans.push(Planner {
             cfg: cfg.clone(),
             native: profile.native,
-            level: if (relay && cfg.model == settings::DEFAULT_MODEL) || (cfg.endpoint == settings::OPENAI && settings::FAST_OPENAI.contains(&cfg.model.as_str())) {
+            level: if relay && cfg.model == settings::DEFAULT_MODEL {
                 "none".into()
             } else {
                 profile.level

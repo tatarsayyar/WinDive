@@ -290,6 +290,31 @@ impl Scene {
         }
         Ok(())
     }
+    // A coarse difference hash detects an unchanged scene despite a caret,
+    // cursor or recompressed JPEG. It can only reject input, never authorize it.
+    pub(crate) fn layout_hash(&mut self) -> Result<u128, String> {
+        if self.initial_pixels.is_none() {
+            self.initial_pixels = Some(decode(&self.reference)?);
+        }
+        let raw = self.initial_pixels.as_deref().ok_or(CHANGED)?;
+        let stride = self.reference.width as usize;
+        let [x,y,w,h] = self.region;
+        let mut rows = [[0i32;17];8];
+        for dy in (0..h).step_by((h/128).max(1)) {
+            for dx in (0..w).step_by((w/272).max(1)) {
+                let pos = 3*((y+dy)*stride+x+dx);
+                let p = raw.get(pos..pos+3).ok_or(CHANGED)?;
+                rows[dy*8/h][dx*17/w] += i32::from(p[0])+i32::from(p[1])+i32::from(p[2]);
+            }
+        }
+        let mut bits = 0u128;
+        for row in rows {
+            for pair in row.windows(2) {
+                bits = (bits<<1) | u128::from(pair[1]-pair[0]>384);
+            }
+        }
+        Ok(bits)
+    }
     fn check_point(&mut self, cap: &mut dyn Capture, x: usize, y: usize) -> Result<(), String> {
         let now = grab(cap, self.display, self.bounds)?;
         if now.width != self.reference.width

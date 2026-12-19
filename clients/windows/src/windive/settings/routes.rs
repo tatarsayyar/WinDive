@@ -89,7 +89,11 @@ impl Routes {
                     model: "gemini-4-live".into(),
                 },
                 native: google && GOOGLE_MODELS.contains(&cfg.model.as_str()),
-                level: "low".into(),
+                level: if endpoint == OPENAI && FAST_OPENAI.contains(&cfg.model.as_str()) {
+                    "none"
+                } else {
+                    "low"
+                }.into(),
             });
         }
         let invalid = "Не удалось прочитать маршруты API.";
@@ -112,7 +116,7 @@ impl Routes {
             self.router.protocol.as_str(),
             "google-decisions" | "google-decisions-bearer" | "openai-router-fallback" | "off"
         ) || !matches!(self.live.protocol.as_str(), "google-live" | "openai-realtime")
-            || !matches!(self.level.as_str(), "low" | "minimal" | "medium" | "high")
+            || !matches!(self.level.as_str(), "none" | "low" | "minimal" | "medium" | "high")
         {
             return Err("Выберите протокол и уровень рассуждения".into());
         }

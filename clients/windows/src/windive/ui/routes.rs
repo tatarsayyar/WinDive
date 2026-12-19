@@ -126,8 +126,11 @@ fn fill_rows(h: HWND, cfg: &Settings, r: &Routes) -> windows::core::Result<()> {
             [110, y + 64, 596, 27],
         )?;
     }
-    control(h, 0, w!("STATIC"), 0, bi("Gemini reasoning", "Рассуждение · Gemini"), [12, 370, 211, 28])?;
-    combo(h, LEVEL, &["minimal", "low"], &r.level, [225, 368, 130], false)?;
+    control(h, 0, w!("STATIC"), 0, bi("Reasoning effort", "Уровень рассуждения"), [12, 370, 211, 28])?;
+    let openai = cfg.endpoint.trim_end_matches('/') == crate::settings::OPENAI;
+    let levels = if openai { ["none", "low"] } else { ["minimal", "low"] };
+    let selected = if levels.contains(&r.level.as_str()) { r.level.as_str() } else { levels[0] };
+    combo(h, LEVEL, &levels, selected, [225, 368, 130], false)?;
     control(
         h,
         NOTICE,

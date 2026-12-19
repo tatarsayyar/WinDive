@@ -43,17 +43,13 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 struct Progress {
     recent: std::collections::VecDeque<([u8; 32], [u8; 32])>,
     waiting: usize,
+    clicks: agent::ClickGuard,
 }
 impl Progress {
     fn observe(&mut self, image: [u8; 32], plan: &str, waiting: bool) -> Result<(), String> {
         let item = (image, super::settings::digest(plan.as_bytes())?);
-        self.waiting = if !waiting {
-            0
-        } else if self.recent.back().is_some_and(|last| last.0 == image) {
-            self.waiting + 1
-        } else {
-            1
-        };
+        // A caret, spinner or clock must not reset the wait-only loop guard.
+        self.waiting = if waiting { self.waiting + 1 } else { 0 };
         if self.waiting >= 8 || (!waiting && self.recent.iter().filter(|t| **t == item).count() >= 2) {
             return Err("Действия повторяются без результата. Уточните команду.".into());
         }
@@ -63,6 +59,15 @@ impl Progress {
         self.recent.push_back(item);
         Ok(())
     }
+}
+
+#[test]
+fn animation_does_not_restart_a_wait_loop() {
+    let mut progress = Progress::default();
+    for frame in 0..7 { progress.observe([frame;32],"wait",true).unwrap(); }
+    assert!(progress.observe([8;32],"wait",true).is_err());
+    progress.observe([9;32],"press",false).unwrap();
+    progress.observe([10;32],"wait",true).unwrap();
 }
 
 fn validate_planner(cfg: &Settings) -> Result<(), String> {

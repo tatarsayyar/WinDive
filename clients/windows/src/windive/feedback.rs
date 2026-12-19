@@ -544,6 +544,7 @@ pub(crate) struct Stream {
     pending: VecDeque<i16>,
 }
 impl Stream {
+    pub fn queued(&self) -> bool { !self.pending.is_empty() }
     pub fn clear(&mut self) {
         self.audio = None;
         self.pending.clear();

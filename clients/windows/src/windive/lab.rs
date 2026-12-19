@@ -389,11 +389,12 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             println!("DPAPI OK");
         }
         (Some("--task"), [task]) => run_task(load(), task)?,
-        (Some("--google-stdin"), [task]) | (Some("--measure-stdin"), [_, _, task]) => {
+        (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile"), [_, _, task]) => {
+            let stored = args[0] == "--measure-profile";
             // For attended diagnostics only. Never accept credentials in argv or write a profile.
             use std::io::{IsTerminal, Read};
             let input = std::io::stdin();
-            if input.is_terminal() {
+            if !stored && input.is_terminal() {
                 return Err("Нужен перенаправленный ввод.".into());
             }
             let (model, endpoint) = if args.len() == 4 {
@@ -401,7 +402,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 let level = args[2].to_str().ok_or("Режим")?;
                 let endpoint = if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
                     settings::GOOGLE
-                } else if settings::FAST_OPENAI.contains(&model) && level == "none" {
+                } else if level == "low" && model.strip_prefix("google/").is_some_and(|id|settings::GOOGLE_MODELS.contains(&id)) {
+                    settings::ROUTER
+                } else if settings::FAST_OPENAI.contains(&model) && matches!(level, "none" | "low") {
                     settings::OPENAI
                 } else if model == settings::DEFAULT_MODEL && level == "none" {
                     settings::ROUTER
@@ -415,9 +418,11 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             };
             let mut cfg = settings::for_endpoint(endpoint);
             cfg.model = model.into();
-            cfg.key.clear();
-            input.take(8193).read_to_string(&mut cfg.key).map_err(|_| "Нет ключа")?;
-            cfg.key.truncate(cfg.key.trim_end().len());
+            if !stored {
+                cfg.key.clear();
+                input.take(8193).read_to_string(&mut cfg.key).map_err(|_| "Нет ключа")?;
+                cfg.key.truncate(cfg.key.trim_end().len());
+            }
             settings::validate(&cfg)?;
             if cfg.key.is_empty() {
                 return Err("Нет ключа".into());

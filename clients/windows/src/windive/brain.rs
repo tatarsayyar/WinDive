@@ -135,7 +135,7 @@ fn encode_image(bytes: &[u8]) -> String {
     out
 }
 
-fn payload(ep: &Endpoint<'_>, model: &str, instruction: &str, prompt: &str, jpeg: &[u8]) -> Value {
+fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, prompt: &str, jpeg: &[u8]) -> Value {
     let data = encode_image(jpeg);
     if ep.responses() {
         let mut req = json!({
@@ -154,7 +154,9 @@ fn payload(ep: &Endpoint<'_>, model: &str, instruction: &str, prompt: &str, jpeg
             req["prompt_cache_key"] = json!("windive-planner-v1");
         }
         if settings::FAST_OPENAI.contains(&model) {
-            req["reasoning"] = json!({"effort":"none"});
+            // Do not silently override the selected OpenAI effort.
+            let effort = if level == "low" { "low" } else { "none" };
+            req["reasoning"] = json!({"effort":effort});
         } else if model.starts_with("gpt-6.") || model.starts_with("gpt-5.") {
             req["reasoning"] = json!({"effort":"low"});
         }
@@ -244,7 +246,7 @@ fn query(
     if native {
         return google::generate(cfg, level, instruction, prompt, jpeg, stop);
     }
-    let mut req = payload(&ep, model, instruction, prompt, jpeg);
+    let mut req = payload(&ep, model, level, instruction, prompt, jpeg);
     if instruction.starts_with(RULES) && !ep.responses() && (model.contains("gemini") || model.contains("deepseek")) {
         req["response_format"] = json!({"type":"json_object"});
     }
@@ -1292,13 +1294,16 @@ fn request_inner(
 fn direct_planner_envelopes_and_batches() {
     let ep=Endpoint::parse(settings::OPENAI).unwrap();
     for model in settings::FAST_OPENAI {
-        let req=payload(&ep,model,RULES,"task",&[]);
+        let req=payload(&ep,model,"none",RULES,"task",&[]);
+        let low=payload(&ep,model,"low",RULES,"task",&[]);
+        assert_eq!(low["reasoning"]["effort"],"low");
+        assert_eq!(low["instructions"],req["instructions"]);
         assert_eq!(req["text"]["format"]["type"],"json_object");
         assert_eq!(req["reasoning"]["effort"],"none");
         assert_eq!(req["prompt_cache_key"],"windive-planner-v1");
         assert_eq!(req["instructions"],RULES);
         assert!(req["input"][0]["content"][0]["text"].as_str().unwrap().starts_with("JSON\n"));
-        assert!(payload(&ep,model,"Read digits","",&[]).get("text").is_none());
+        assert!(payload(&ep,model,"none","Read digits","",&[]).get("text").is_none());
     }
     let mut ss=vec![json!({"action":"press","value":"left"});6];
     assert_eq!(normalize_plan(&json!({"steps":ss}).to_string()).unwrap().len(),6);

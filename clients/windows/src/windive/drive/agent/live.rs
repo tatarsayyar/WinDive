@@ -72,9 +72,32 @@ fn provider_error(msg: &Value) -> ResultOf<()> {
     }
     Ok(())
 }
+// Realtime VAD signals speech boundaries, not the words. Explicitly opt in
+// to input transcription so a stop command need not wait for a tool call.
+fn realtime_session(rules: &str) -> Value {
+    json!({"type":"session.update","session":{
+        "type":"realtime","instructions":rules,"tools":functions(false),"output_modalities":["audio"],
+        "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},
+            "transcription":{"model":"gpt-4o-mini-transcribe"},
+            "turn_detection":{"type":"server_vad","interrupt_response":true}},
+            "output":{"format":{"type":"audio/pcm","rate":24000}}}
+    }})
+}
+#[test]
+fn realtime_requests_stop_transcripts_and_barge_in() {
+    let update=realtime_session("test");
+    let input=&update["session"]["audio"]["input"];
+    assert!(input["transcription"]["model"].is_string());
+    assert_eq!(input["turn_detection"]["interrupt_response"],true);
+    assert_eq!(input["format"]["rate"],24000);
+}
 impl Session {
     fn setup(s: &Slot, lang: Option<crate::i18n::Lang>, stop: &AtomicBool) -> ResultOf<Self> {
+        let connecting=Instant::now();
         let socket = Socket::connect(s)?;
+        if crate::lab::LIVE_WAV.get().is_some() {
+            println!("live upgrade=101 ms={}",connecting.elapsed().as_millis());
+        }
         let google = s.protocol == "google-live";
         let model = s.model.trim_start_matches("models/").to_string();
         let rules = instructions(lang);
@@ -86,11 +109,7 @@ impl Session {
                 "tools":[{"functionDeclarations":functions(true)}]
             }}))?;
         } else {
-            socket.send(json!({"type":"session.update","session":{
-                "type":"realtime","instructions":rules,"tools":functions(false),"output_modalities":["audio"],
-                "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":{"type":"server_vad","interrupt_response":true}},
-                    "output":{"format":{"type":"audio/pcm","rate":24000}}}
-            }}))?;
+            socket.send(realtime_session(&rules))?;
         }
         let t = Instant::now();
         while !stop.load(SeqCst) && t.elapsed() < Duration::from_secs(12) {
@@ -295,6 +314,7 @@ impl Snapshot {
             if turn.load(SeqCst) != expected {
                 return Err(STALE.into());
             }
+            progress.clicks.before(&mut self.scene,&self.targets,&a)?;
             d.apply(&a, &self.targets, &self.guard)?;
             crate::overlay::finish(scene::window(), t);
             count += 1;
@@ -330,6 +350,7 @@ fn desktop(
     let start = Instant::now();
     let mut allow = None;
     let mut called = false;
+    let mut last_turn = None;
     if let Some(task) = task {
         live.text(task)?;
     }
@@ -413,6 +434,10 @@ fn desktop(
                         live.reply(id, name, json!({"error":"Call observe_ui first. Stale revision."}))?;
                         continue;
                     }
+                    if last_turn != Some(stamp) {
+                        progress=Progress::default();
+                        last_turn=Some(stamp);
+                    }
                     let done = match snapshot.apply(d, &mut cap, &args, &mut progress, turn, stamp) {
                         Err(e) if e == STALE => {
                             d.active()?;
@@ -450,6 +475,9 @@ fn loop_io(
 ) -> ResultOf<()> {
     let _com = crate::Apartment::new()?;
     let mut out = feedback::Stream::default();
+    let clock=Instant::now();
+    let trace=crate::lab::LIVE_WAV.get().is_some();
+    let mut audio_active=false;
     let mut transcript = String::new();
     let mut pulse=None::<Instant>;
     let send = |event| {
@@ -492,9 +520,10 @@ fn loop_io(
             || msg.get("toolCallCancellation").is_some();
         if interrupted {
             crate::overlay::hide();
-            if crate::lab::LIVE_WAV.get().is_some() {
-                println!("live interrupted");
+            if trace {
+                println!("live speech_start ms={} interrupted_audio={}",clock.elapsed().as_millis(),audio_active || out.queued());
             }
+            audio_active=false;
             out.clear();
             turn.fetch_add(1, SeqCst);
             transcript.clear();
@@ -512,9 +541,7 @@ fn loop_io(
         }) {
             if voice_stop(text) {
                 turn.fetch_add(1, SeqCst);
-                if crate::lab::LIVE_WAV.get().is_some() {
-                    println!("live voice_stop");
-                }
+                if trace { println!("live voice_stop ms={}",clock.elapsed().as_millis()); }
                 out.clear();
                 return Ok(());
             }
@@ -539,7 +566,12 @@ fn loop_io(
             }
         }
         if task.is_none() {
-            let mut pcm = |b64: &str| out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?);
+            let mut pcm = |b64: &str| {
+                out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?)?;
+                if trace && !audio_active {println!("live audio_out ms={}",clock.elapsed().as_millis());}
+                audio_active=true;
+                Ok::<(),String>(())
+            };
             if matches!(kind, "response.output_audio.delta" | "response.audio.delta")
                 && let Some(b64) = msg["delta"].as_str()
             {
@@ -551,6 +583,7 @@ fn loop_io(
                 }
             }
         }
+        if content["turnComplete"] == true || kind == "response.done" { audio_active=false; }
         if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
             send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
         }
