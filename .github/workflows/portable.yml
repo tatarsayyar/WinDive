@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['clients/**', '.github/workflows/portable.yml']
+    paths: ['clients/**', 'docs/screens/gallery.txt', '.github/workflows/portable.yml']
   pull_request:
-    paths: ['clients/**', '.github/workflows/portable.yml']
+    paths: ['clients/**', 'docs/screens/gallery.txt', '.github/workflows/portable.yml']
 permissions:
   contents: read
 jobs:
@@ -50,7 +50,7 @@ jobs:
           if ((Get-Item "$dest\WinDive.exe").Length -gt 15MB) {throw 'Size budget exceeded'}
 
       - name: Keep the checked portable binary for interactive acceptance
-        if: github.event_name == 'push' && matrix.os == 'windows-2025'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.os == 'windows-2025'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: WinDive-x64-acceptance
