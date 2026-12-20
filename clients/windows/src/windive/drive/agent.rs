@@ -196,7 +196,7 @@ fn new_view_shortcuts_have_stable_identity() {
     assert_eq!(new_view_key(&json!({"action":"type","value":"ctrl+n"})), None);
 }
 
-fn guidance(task: &str) -> bool {
+pub(super) fn guidance(task: &str) -> bool {
     let lower = task.trim().to_lowercase();
     let q = lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']);
     [
@@ -1350,14 +1350,16 @@ impl Drive {
             Ok(())
         };
         let mut history = Vec::new();
+        let mut notes=Vec::new();
         let request = task.to_lowercase();
         let switch_requested = ["переключи", "перейди в окно", "switch", "перенеси"]
             .iter().any(|s| request.contains(s));
         let named_tab = switch_requested.then(||browsing::requested_title(&request)).flatten();
         let mut switched_to=None;
         let mut readout=None;
-        let transfer = switch_requested && requested_write(&request)
-            && ["блокнот","notepad","editor","редактор"].iter().any(|n|request.contains(n));
+        let transfer = requested_write(&request) && (switch_requested || goal::references(&request));
+        let origin_window=crate::scene::window();
+        let fact=if transfer && goal::references(&request){self.work.token()}else{None};
         let mut written_to = None;
         let mut delivered_to = None;
         let mut saved_in = None;
@@ -1420,8 +1422,8 @@ impl Drive {
             }
             let turn = Instant::now();
             turns += 1;
-            if turns > 32 {
-                return Err("Задача требует уточнения после 32 наблюдений.".into());
+            if turns > if required_drags>0 {52} else {32} {
+                return Err("Задача требует уточнения после серии наблюдений.".into());
             }
             if retries >= 6 {
                 return Err("Экран не стабилизировался. Уточните задачу.".into());
@@ -1476,6 +1478,9 @@ impl Drive {
             let is_browser=browser(scene.window);
             let is_calc=calculator(scene.window);
             let window = scene.window;
+            if transfer && window!=origin_window && history.iter().any(|a:&Value|matches!(a["action"].as_str(),Some("click"|"open"|"switch"|"ax"|"open_path"|"press"))) {
+                switched_to=Some(window);
+            }
             let guard = scene::Guard {
                 window,
                 view: Some(view),
@@ -1495,7 +1500,7 @@ impl Drive {
             let (ax,scaled,uia_ms,scale_ms)=match prepared {
                 Some((ax,scaled))=>(ax,scaled,0,0),
                 None => {
-                    let scale = if original { None } else {
+                    let scale = if original || !strokes.is_empty() { None } else {
                         Some(scene.start_scale(limit, is_calc || required_drags > 0)?)
                     };
                     let t = Instant::now();
@@ -1521,7 +1526,7 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            let decision = if guide_only {
+            let decision = if guide_only || !strokes.is_empty() {
                 None
             } else {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
@@ -1529,27 +1534,45 @@ impl Drive {
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let ui=ax.map();
             let marks=ui.len()>=10 && std::env::var("WINDIVE_SET_OF_MARK").as_deref()==Ok("1");
-            let jpeg=if marks && let Ok((copy,count))=scene.marked(&frame,limit,&ui){
+            let jpeg=if !strokes.is_empty() { Vec::new() }else if marks && let Ok((copy,count))=scene.marked(&frame,limit,&ui){
                 if self.trace{println!("marks={count}");}
                 copy
             }else if original{frame.jpeg}else{scaled};
-            let tools = if required_drags>0 && is_browser && !guide_only {
+            let tools = if required_drags>0 && !guide_only {
                 paper.filter(|p|p.current(&scene,&ax)).or_else(||sketch::Tools::detect(&scene,&ax))
             } else {None};
             let same_paper=paper_owner==Some((ax.window,ax.bounds)) && paper.is_some_and(|p|p.current(&scene,&ax));
-            if !same_paper || no_delta { strokes.clear(); }
+            if !same_paper || no_delta {
+                if self.trace && !strokes.is_empty(){println!("canvas_cancel stable={same_paper} empty={no_delta}");}
+                strokes.clear();
+            }
             // The pressed state and hover tooltip can temporarily hide a bevel.
             // Stop queued input immediately, but retain observed ink for the same
             // document. Only a verified toolbox can authorize another gesture.
             if paper_owner.is_some_and(|o| o != (ax.window,ax.bounds))
-                || paper.is_some() && !title_matches(probe::hwnd(ax.window)," - Paint") {
+                || paper.is_some_and(|p|!p.native_palette()) && !title_matches(probe::hwnd(ax.window)," - Paint") {
                 canvas=feedback::Canvas::default();
                 paper=None;
                 for item in &mut history { if let Some(o)=item.as_object_mut(){o.remove("paper");} }
             }
             paper_owner=Some((ax.window,ax.bounds));
             if tools.is_some() {paper=tools;}
+            if jpeg.is_empty() && strokes.is_empty(){continue 'observe;}
             let mut context=history.clone();
+            context.extend(notes.iter().rev().take(3).rev().cloned());
+            if let Some(id)=&fact{
+                feedback::note(&mut context,"fact",&format!("Verified numeric result {id}. Use {id} literally in type.value only after the destination is confirmed. Never guess a number."));
+            }
+            let mut missing_parts=Vec::new();
+            if strokes.is_empty() && let Some(t)=tools{
+                for a in history.iter().filter(|v|v.get("paper").is_some()){
+                    if !t.visible(&scene,&ax,a){missing_parts.push(json!([a["part"],a["paper"]]));}
+                }
+                if !missing_parts.is_empty(){
+                    if self.trace{println!("missing_parts={}",missing_parts.len());}
+                    feedback::note(&mut context,"inspect",&format!("Contours not verified: {missing_parts:?}. Inspect image and repair only missing parts, never redraw all."));
+                }
+            }
             let need_size = file_details && exe_of(window)=="explorer.exe";
             if need_size {
                 feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
@@ -1569,7 +1592,7 @@ impl Drive {
                 feedback::note(&mut context,"drawing",
                     "Toolbox detected. Use strokes schema for missing parts. History paper contains completed paper coordinates. Verify visually.");
             } else if !is_browser && required_drags>0 && !canvas.witnessed(required_drags) {
-                feedback::note(&mut context,"drawing","Use a drag on the paper if the brush or pen is already active. Do not open property menus (size, color, etc.) unless requested.");
+                feedback::note(&mut context,"freehand","Use a drag on the paper if the brush or pen is already active. Do not open property menus (size, color, etc.) unless requested.");
             } else if canvas.witnessed(required_drags) {
                 feedback::note(&mut context, "verify", "Pixels changed in the requested drag regions. Inspect the current image. If all shapes are visible, answer or done. Do not repeat existing strokes. Report only what you see.");
             } else if is_browser && navigation.submitted.is_some() {
@@ -1610,7 +1633,7 @@ impl Drive {
                     feedback::note(&mut context,"calculator_display",&format!("Observed result after equals: {d}. Use this value for the requested transfer."));
                 }
             }
-            let transfer_pending=transfer && (switched_to!=Some(window) || written_to!=Some(window));
+            let transfer_pending=transfer && ((switch_requested && switched_to!=Some(window)) || written_to!=Some(window));
             if transfer_pending && switched_to==Some(window) {
                 feedback::note(&mut context,"pending_edit","The window is now active. No text was entered here yet. Use type for the requested text, not answer or another switch. Verify after entry.");
             } else if transfer && !transfer_pending {
@@ -1655,9 +1678,9 @@ impl Drive {
                 if cascade.failed(slot, "HTTP 429 key") {continue 'observe;}
                 return Err("HTTP 429 key".into());
             }
-            let queued = strokes.pop_front();
+            let queued = strokes.front().cloned();
             // Carry a continuation across observations only after a successful drag.
-            let mut continuation=std::mem::take(&mut strokes);
+            let mut continuation=strokes.iter().skip(1).cloned().collect::<std::collections::VecDeque<_>>();
             let hedge = cascade.hedge(slot);
             thread::spawn(move || {
                 if let Some(stroke) = queued {
@@ -1696,7 +1719,7 @@ impl Drive {
                     if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
                     if self.trace && !log.iter().any(|s|s.starts_with("invalid_plan:")) {println!("invalid_plan:{reason}");}
                     let hint = brain::invalid_hint(reason);
-                    feedback::note(&mut history,"invalid_plan",&format!("{reason}.{hint} Return exactly one valid JSON object matching schema."));
+                    feedback::note(&mut notes,"invalid_plan",&format!("{reason}.{hint} Return exactly one valid JSON object matching schema."));
                     continue;
                 }
                 Err(e) if cascade.failed(slot, &e) => {
@@ -1722,14 +1745,14 @@ impl Drive {
             if need_size && !guide_only && !recheck_size && steps.len()==1
                 && browsing::final_reply(&steps[0]) && !reports_size(&steps[0]) {
                 recheck_size = true;
-                feedback::note(&mut history,"missing_detail","The reply omitted a numeric file size with units. Verify the actual visible row and answer, or report that the size is unavailable.");
+                feedback::note(&mut notes,"missing_detail","The reply omitted a numeric file size with units. Verify the actual visible row and answer, or report that the size is unavailable.");
                 if self.trace {println!("missing_detail=size");}
                 continue 'observe;
             }
             if !verify_only && !guide_only && (saved_edit || canvas.witnessed(required_drags) || (transfer && !transfer_pending))
                 && steps.len()==1 && steps[0]["action"]=="error" {
                 verify_only = true;
-                feedback::note(&mut history,"verify","Recheck the fresh frame once. Read-only: answer if verified, otherwise return error.");
+                feedback::note(&mut notes,"verify","Recheck the fresh frame once. Read-only: answer if verified, otherwise return error.");
                 if self.trace { println!("{}", if saved_edit {"edit_verify_only"} else if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
                 device = None;
                 continue 'observe;
@@ -1737,20 +1760,21 @@ impl Drive {
             let mut steps=steps;
             if tools.is_some() && steps.len()>1 && steps.iter().all(|s|s["action"]=="drag") {
                 if !continuation.is_empty() {return Err(STALE.into());}
+                strokes=steps.iter().cloned().collect();
                 continuation.extend(steps.drain(1..));
             }
             let paper_drag=steps.iter().any(|s|s["action"]=="drag" && matches!(s["value"].as_str(),
                 Some("line"|"rectangle"|"square"|"ellipse"|"circle")));
             if paper_drag || tools.is_some() && steps.iter().any(|s|s["action"]=="drag") {
                 let Some(expanded)=tools.as_ref().and_then(|t|t.expand(&ax,&steps)) else {
-                    feedback::note(&mut history,"invalid_plan","Only one drag with a known tool per observation. If no toolbox is detected, use plain screen drag with no value.");
+                    feedback::note(&mut notes,"invalid_plan","Only one drag with a known tool per observation. If no toolbox is detected, use plain screen drag with no value.");
                     cascade.rejected(slot);
                     continue 'observe;
                 };
                 steps=expanded;
                 // Adjacent segments use the same active tool. Never hammer its
                 // button or discard the click guard to draw a connected path.
-                if history.last().is_some_and(|s|s["action"]=="drag" && s["value"]==steps[1]["value"] && s.get("paper").is_some()) {
+                if steps.len()==2 && history.last().is_some_and(|s|s["action"]=="drag" && s["value"]==steps[1]["value"] && s.get("paper").is_some()) {
                     steps.remove(0);
                 }
             }
@@ -1760,7 +1784,7 @@ impl Drive {
                 }
             }
             if is_calc && let Some(reason) = arithmetic::mismatch(task, &history, &steps, &ax) {
-                feedback::note(&mut history, "invalid_plan", reason);
+                feedback::note(&mut notes, "invalid_plan", reason);
                 if self.trace { println!("invalid_plan:calculator_mismatch"); }
                 cascade.rejected(slot);
                 continue 'observe;
@@ -1779,19 +1803,22 @@ impl Drive {
             malformed = false;
             if history_readback && navigation.navigated && !guide_only
                 && steps.iter().any(|step| !browsing::readback_step(step)) {
-                feedback::note(&mut history,"duplicate_blocked","History move confirmed. Read only. Report the current page title without any further input.");
+                feedback::note(&mut notes,"duplicate_blocked","History move confirmed. Read only. Report the current page title without any further input.");
                 if self.trace { println!("history_extra_input_blocked"); }
                 cascade.rejected(slot);
                 continue 'observe;
             }
             if !guide_only && transfer_pending && steps.first().is_some_and(browsing::final_reply) {
-                feedback::note(&mut history,"missing_edit","No successful text entry in the destination. Verify the requested window, enter the requested text there first. Do not report success.");
+                feedback::note(&mut notes,"missing_edit","No successful text entry in the destination. Verify the requested window, enter the requested text there first. Do not report success.");
                 if self.trace {println!("invalid_plan:missing_edit");}
                 cascade.rejected(slot);
                 continue 'observe;
             }
+            if !missing_parts.is_empty() && steps.iter().any(browsing::final_reply){
+                return Err("Не удалось подтвердить все контуры на холсте.".into());
+            }
             if !guide_only && canvas.missing(required_drags) && steps.iter().any(browsing::final_reply) {
-                feedback::note(&mut history, "incomplete_drawing",
+                feedback::note(&mut notes, "incomplete_drawing",
                     "No verified stroke for each requested shape yet. Clicking a tool is not drawing. Inspect the canvas, draw only missing shapes using drag with integer x,y,x2,y2.");
                 if self.trace { println!("invalid_plan:missing_stroke"); }
                 cascade.rejected(slot);
@@ -1800,7 +1827,7 @@ impl Drive {
             if !guide_only && require_navigation && !navigation.navigated
                 && steps.iter().any(browsing::final_reply)
             {
-                feedback::note(&mut history, "navigation_required",
+                feedback::note(&mut notes, "navigation_required",
                     "Navigation required before answering. Open the requested destination first. Verify it on screen.");
                 if self.trace { println!("navigation_required"); }
                 cascade.rejected(slot);
@@ -1810,20 +1837,20 @@ impl Drive {
                 && steps.iter().any(browsing::tab_selection)
                 && browsing::one_relative_move(&request) {
                 if self.trace {println!("relative_tab_repeat_blocked");}
-                feedback::note(&mut history,"duplicate_blocked","One relative tab change was already sent. Identical titles are possible. Verify, answer, or report uncertainty. Do not send another key.");
+                feedback::note(&mut notes,"duplicate_blocked","One relative tab change was already sent. Identical titles are possible. Verify, answer, or report uncertainty. Do not send another key.");
                 cascade.rejected(slot);
                 continue 'observe;
             }
             if is_browser && !guide_only && browsing::current_tab(task)
                 && steps.iter().any(|a| a["action"] == "open_url" || new_view_key(a).is_some())
             {
-                feedback::note(&mut history, "invalid_plan", "Remain in the current tab. Use one batch: press ctrl+l, type full URL, press enter.");
+                feedback::note(&mut notes, "invalid_plan", "Remain in the current tab. Use one batch: press ctrl+l, type full URL, press enter.");
                 if self.trace { println!("invalid_plan:current_tab"); }
                 cascade.rejected(slot);
                 continue 'observe;
             }
             if is_browser && browsing::repeated_jump(&history, &steps) {
-                feedback::note(&mut history,"duplicate_blocked",
+                feedback::note(&mut notes,"duplicate_blocked",
                     "Viewport shortcut already executed. Read the current screen and answer. Do not repeat the shortcut.");
                 if self.trace { println!("viewport_duplicate_blocked"); }
                 cascade.rejected(slot);
@@ -1840,7 +1867,7 @@ impl Drive {
                     .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
                 {
                     if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
-                    feedback::note(&mut history,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
+                    feedback::note(&mut notes,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
                     if self.trace {println!("invalid_plan:missing_target");}
                     self.wait(80)?;
                     continue 'observe;
@@ -1848,12 +1875,12 @@ impl Drive {
                 if a["action"]=="open_path" && !path_retry && let Err(e)=destination(a) {
                     if e==BLOCKED {return Err(e);}
                     path_retry=true;
-                    feedback::note(&mut history,"invalid_path",r"Use Downloads or an exact existing local path C:\Users\...\Folder. In JSON use forward slashes C:/Users/.../Folder. Do not guess a directory.");
+                    feedback::note(&mut notes,"invalid_path",r"Use Downloads or an exact existing local path C:\Users\...\Folder. In JSON use forward slashes C:/Users/.../Folder. Do not guess a directory.");
                     continue 'observe;
                 }
                 if let Err(e)=ax.check_request(a,task) {
                     if e=="Нет такого элемента на текущем экране" || e=="Ввод доступен только для поля" {
-                        feedback::note(&mut history,"invalid_plan","No step sent. Invalid target. Check the new @id and role. To type into an already focused edit, use type without id.");
+                        feedback::note(&mut notes,"invalid_plan","No step sent. Invalid target. Check the new @id and role. To type into an already focused edit, use type without id.");
                         cascade.rejected(slot);
                         continue 'observe;
                     }
@@ -1884,9 +1911,19 @@ impl Drive {
             let mut steps = steps.into_iter().peekable();
             while let Some(mut a) = steps.next() {
                 self.active()?;
+                let edit=a["action"]=="type" || a["action"]=="ax" && a["value"].as_str().is_some_and(|v|!v.is_empty());
+                if edit && transfer && switch_requested && switched_to!=Some(window){
+                    feedback::note(&mut notes,"pending_transfer","Switch to the requested target first. No text sent.");
+                    continue 'observe;
+                }
+                if edit && let Some(v)=a["value"].as_str() && v.contains("$fact_") {
+                    if fact.is_none() || !transfer || !guard.valid(){return Err(STALE.into())}
+                    a["value"]=json!(self.work.expand(v)?);
+                }
+                if edit && transfer && delivered_to==Some(window){return Err("Повторный перенос остановлен.".into())}
                 if transfer && delivered_to == Some(window) && writes_result(&a, readout.as_deref()) {
                     if self.trace { println!("transfer_duplicate_blocked"); }
-                    feedback::note(&mut history,"duplicate_blocked","This result was already written here. Read the existing text, do not type again. Answer only if verified.");
+                    feedback::note(&mut notes,"duplicate_blocked","This result was already written here. Read the existing text, do not type again. Answer only if verified.");
                     cascade.rejected(slot);
                     continue 'observe;
                 }
@@ -1919,13 +1956,13 @@ impl Drive {
                 // A focus witness belongs only to the immediately following step.
                 if title_mismatch && !guide_only && browsing::final_reply(&a) {
                     if self.trace {println!("invalid_plan:inactive_tab");}
-                    feedback::note(&mut history,"inactive_tab","Active title not confirmed. Check the tab strip and activate the requested tab first.");
+                    feedback::note(&mut notes,"inactive_tab","Active title not confirmed. Check the tab strip and activate the requested tab first.");
                     cascade.rejected(slot);
                     continue 'observe;
                 }
                 if !guide_only && transfer && browsing::final_reply(&a)
-                    && (switched_to!=Some(window) || written_to!=Some(window)) {
-                    feedback::note(&mut history,"pending_transfer","Entry not yet confirmed in the requested destination.");
+                    && ((switch_requested && switched_to!=Some(window)) || written_to!=Some(window)) {
+                    feedback::note(&mut notes,"pending_transfer","Entry not yet confirmed in the requested destination.");
                     continue 'observe;
                 }
                 let mut previous = confirmed.take();
@@ -1945,7 +1982,7 @@ impl Drive {
                         Err(e) if transient_uia(&e) && transient < 4 => {
                             self.active()?;
                             transient+=1;
-                            feedback::note(&mut history,"pending_focus","No input sent. Verify the current field before typing. Do not select an unrelated control.");
+                            feedback::note(&mut notes,"pending_focus","No input sent. Verify the current field before typing. Do not select an unrelated control.");
                             continue 'observe;
                         }
                         Err(e)=>return Err(e),
@@ -1955,11 +1992,11 @@ impl Drive {
                     match typing_field(previous, || {
                         let start=Instant::now();
                         loop {
-                            if is_browser && let Some(n)=crate::duplex::focused_edit(window)
+                            if let Some(n)=crate::duplex::focused_edit(window)
                                 && guard.valid() && view.contains(n.center()) && feedback::focused(&n,&n,task) {
                                 return Ok(Some(n));
                             }
-                            let read=self.nav.observer().read(if is_browser {350} else {180});
+                            let read=self.nav.observer().read(360);
                             if !guard.valid() {return Err(STALE.into());}
                             match read {
                                 Ok(now) if now.valid() && now.window==window => {
@@ -1983,7 +2020,7 @@ impl Drive {
                                 if self.trace { println!("omnibox_focus_timeout"); }
                                 if !guard.valid() {return Err(STALE.into());}
                                 cascade.rejected(slot);
-                                feedback::note(&mut history, "unavailable", "Edit focus was not confirmed. No text typed. If searching a public site, use its search URL in the address bar via ctrl+l, type, enter instead of retrying the same field. Never include sensitive text.");
+                                feedback::note(&mut notes, "unavailable", "Edit focus was not confirmed. No text typed. If searching a public site, use its search URL in the address bar via ctrl+l, type, enter instead of retrying the same field. Never include sensitive text.");
                             }
                             if transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                             self.wait(85)?;
@@ -1996,7 +2033,7 @@ impl Drive {
                 };
                 if is_browser && navigation.navigated && history_key.is_some() &&
                     a["action"]=="press" && matches!(a["value"].as_str(),Some("alt+left"|"alt+right")) {
-                    feedback::note(&mut history,"duplicate_blocked","History transition already confirmed. Read this page. Do not go back or forward again.");
+                    feedback::note(&mut notes,"duplicate_blocked","History transition already confirmed. Read this page. Do not go back or forward again.");
                     cascade.rejected(slot);
                     continue 'observe;
                 }
@@ -2007,7 +2044,7 @@ impl Drive {
                 let repeated_view=new_view.is_some_and(|k|views.repeat(k,task));
                 if repeated_view || navigation.duplicate(&a)? {
                     if self.trace { println!("{}",if repeated_view {"new_view_repeat_blocked"} else {"open_url_repeat_blocked"}); }
-                    feedback::note(&mut history,"duplicate_blocked","Navigation already requested. Inspect the existing tab or window, verify or finish.");
+                    feedback::note(&mut notes,"duplicate_blocked","Navigation already requested. Inspect the existing tab or window, verify or finish.");
                     let switched=cascade.rejected(slot);
                     if switched || retries >= 2 {
                         if switched {
@@ -2039,9 +2076,9 @@ impl Drive {
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 // An explicitly requested second/third tab is not a replay.
                 // Views::repeat already enforced the task's exact upper bound.
-                if new_view.is_none() && cascade.replay(slot, fingerprint) {
+                if !(paper_drag && a["action"]=="click") && new_view.is_none() && cascade.replay(slot, fingerprint) {
                     if cascade.rejected(slot) {replay.0=false;}
-                    replay.blocked(&mut history)?;
+                    replay.blocked(&mut notes)?;
                     if self.trace {println!("cascade_replay_blocked");}
                     continue 'observe;
                 }
@@ -2053,8 +2090,18 @@ impl Drive {
                 let tick = Instant::now();
                 capture(&mut device)?;
                 if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
+                    if self.trace && paper_drag {println!("canvas_retry={kind}");}
                     self.wait(85)?;
-                    continue 'observe;
+                    if let Some(t)=tools.filter(|t|paper_drag && t.native_palette()){
+                        // The palette and the active outline repaint after each tool change.
+                        // Re-identify the entire adapter, validate this point on the fresh
+                        // surface and never replay earlier clicks to settle the ribbon.
+                        let cap=device.as_mut().ok_or(STALE)?;
+                        let (mut fresh,_,_)=self.capture_view(cap,false,true)?;
+                        if !guard.valid() || fresh.window!=window || !t.current(&fresh,&ax){return Err(STALE.into())}
+                        validate(&mut fresh,cap,&ax,&a)?;
+                        scene=fresh;
+                    } else {continue 'observe;}
                 }
                 self.active()?;
                 let subject = a.get("highlight").unwrap_or(&a);
@@ -2065,11 +2112,8 @@ impl Drive {
                     if let Err(e)=self.nav.observer().verify(target, &guard) {
                         if transient_uia(&e) && transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                         self.active()?;
-                        if history.len() == 20 {
-                            history.remove(0);
-                        }
                         let hint=if is_browser {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
-                        history.push(json!({"action":"unavailable","effect":hint}));
+                        feedback::note(&mut notes,"unavailable",hint);
                         self.wait(120)?;
                         if self.trace {
                             println!("ax unavailable: recapture");
@@ -2089,15 +2133,15 @@ impl Drive {
                 let landing = (is_browser && (history_move || kind == "open_url"
                     || browsing::enter(&a) && navigation.typed.is_some()))
                     .then(|| browsing::Landing::new(browsing::caption(window)));
-                let sample=feedback::Before::sample(&mut scene,&ax,&a)?;
+                let sample=if paper_drag && kind=="click" {None}else{feedback::Before::sample(&mut scene,&ax,&a)?};
                 match kind.as_str() {
                     "error" if !fallback && !guide_only && !sensitive(v) && !private_text(v) &&
                       ["not found","cannot find","not visible","не найден","не наш","не вижу","найти"].iter().any(|m|v.to_lowercase().contains(m))=>{
-                        fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
+                        fallback=true;notice=Some(Instant::now());try_alternative(&mut notes);continue 'observe;
                     }
                     "error" => return Err(v.to_owned()),
                     "done" | "say" | "answer" | "highlight" => {
-                        if kind!="highlight" && canvas.retry(&mut history)? {
+                        if kind!="highlight" && canvas.retry(&mut notes)? {
                             if self.trace {println!("canvas_recheck");}
                             self.wait(100)?;
                             continue 'observe;
@@ -2123,6 +2167,9 @@ impl Drive {
                         {
                             self.nav.respond(answer);
                         }
+                        if !guide_only && matches!(kind.as_str(),"answer"|"say"){
+                            self.work.observe_number(window,task,answer,ax.nodes.iter().filter(|n|n.kind==50020).map(|n|n.name.clone()));
+                        }
                         let text = format!("Ответ · {answer}");
                         self.result = Some(text.clone());
                         if self.origin.is_none() {
@@ -2142,15 +2189,16 @@ impl Drive {
                         if kind=="type" && let Some(n)=field.as_ref() {
                             self.replace_address(&guard,n,v,task,ax.bounds)?;
                         }
+                        if edit {self.verified_note=false;}
                         self.apply_focused(&a,&ax,&guard,task,field.as_ref())
                     } {
                         Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
-                            feedback::note(&mut history,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
+                            feedback::note(&mut notes,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
                             cascade.rejected(slot);
                             continue 'observe;
                         }
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
-                            fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
+                            fallback=true;notice=Some(Instant::now());try_alternative(&mut notes);continue 'observe;
                         }
                         result=>result?,
                     },
@@ -2176,9 +2224,25 @@ impl Drive {
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
                     if kind!="move" {replay.0=false;}
+                    if self.trace && completed_steps==0 {println!("first_action_ms={}",started.elapsed().as_millis());}
                     completed_steps += 1;
                     cascade.commit(slot, fingerprint);
-                    if kind=="drag" {strokes=std::mem::take(&mut continuation);}
+                    if kind=="drag" {
+                        strokes=std::mem::take(&mut continuation);
+                        // Finish a native floating shape before a second gesture can move it.
+                        if paper_drag && let Some(t)=tools && t.native_palette() {
+                            self.wait(35)?;
+                            if !guard.valid() || !scene.current() {return Err(STALE.into());}
+                            let settle=t.settle(&ax,&a).ok_or(STALE)?;
+                            ax.check_request(&settle,task)?;
+                            let cap=device.as_mut().ok_or(STALE)?;
+                            let (mut current,_,_)=self.capture_view(cap,false,true)?;
+                            if !guard.valid() || current.window!=window || !t.current(&current,&ax){return Err(STALE.into())}
+                            validate(&mut current,cap,&ax,&settle)?;
+                            self.apply_focused(&settle,&ax,&guard,task,None)?;
+                            self.wait(55)?;
+                        }
+                    }
                     last_button = ax.button(&a).map(|n| (window, n.clone()));
                     if kind == "ax" && (a["op"] == "focus" || !v.is_empty()) {
                         // apply also confirms the focused field after ax+value.
@@ -2196,10 +2260,13 @@ impl Drive {
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 if kind=="type" || kind=="ax" && !v.is_empty() {
                     saved_in=None;
-                    if transfer && switched_to==Some(window) && writes_result(&a, readout.as_deref()) {
+                    if !self.verified_note && (transfer || requested_write(&request)) {
+                        return Err("Ввод не подтверждён. Повторная отправка отключена.".into());
+                    }
+                    if transfer && self.verified_note && (!switch_requested || switched_to==Some(window)) {
                         delivered_to=Some(window);
                     }
-                    written_to=Some(window);
+                    if self.verified_note {written_to=Some(window);}
                     paint_deadline=Some(Instant::now()+Duration::from_millis(240));
                 } else if kind=="press" && v.eq_ignore_ascii_case("ctrl+s") && written_to==Some(window) {
                     saved_in=Some(window);
@@ -2210,9 +2277,10 @@ impl Drive {
                     a["_pending"]=json!(pending.len());
                     pending.push(before);
                 }
-                if history.len() >= 20 {
+                if history.len() >= if tools.is_some(){128}else{20} {
                     history.remove(0);
                 }
+                notes.clear();
                 history.push(a);
                 if let Some(landing) = landing {
                     let ready = landing.wait(self,window)?;
@@ -2268,7 +2336,7 @@ impl Drive {
                     // A click may select a tool for a coordinate drag. Keep only
                     // the immediately following drag. Its own validation checks
                     // both endpoints against the original frame before input.
-                    if kind == "click" && steps.peek().is_some_and(|next| browsing::point_drag(next))
+                    if kind == "click" && steps.peek().is_some_and(|next| browsing::point_drag(next) || (paper_drag && next["action"]=="click" && tools.is_some_and(|p|p.native_palette())))
                         && scene.current() && guard.valid()
                     {
                         self.wait(35)?;

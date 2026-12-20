@@ -481,6 +481,10 @@ pub(super) fn speech_focus(hotkey: bool) -> super::addressed::Focus {
 // A second hotkey press closes this capture at a fixed PCM timestamp. This
 // is deliberately separate from Esc/Stop, which MUST discard all pending text.
 type Cutoff = OnceLock<Instant>;
+pub(crate) fn finishing(at: Instant) -> bool {
+    DICTATION_END_REQUEST.lock().ok().and_then(|r|r.upgrade())
+        .and_then(|request|request.get().copied()).is_some_and(|end|at<=end)
+}
 static DICTATION_END_REQUEST: Mutex<Weak<Cutoff>> = Mutex::new(Weak::new());
 pub(crate) fn finish_dictation() -> bool {
     let Some(request) = DICTATION_END_REQUEST.lock().ok().and_then(|active| active.upgrade()) else {
@@ -545,7 +549,10 @@ fn owner(rx: mpsc::Receiver<Request>) {
         if req.live.as_ref().is_some_and(|l| l.cancel.load(Ordering::Acquire)) {
             continue;
         }
-        let enhanced=req.live.as_ref().is_some_and(|l|l.dictate)&&req.pack.join("dictation").is_dir();
+        // Prefer offline dictation on cold start. A background refresh must not
+        // evict a ready model after the user has selected a different mode.
+        if req.live.is_none() && cached.as_ref().is_some_and(|(p,_,_)|p==&req.pack){continue;}
+        let enhanced=req.live.as_ref().is_none_or(|l|l.dictate)&&req.pack.join("dictation").is_dir();
         if cached.as_ref().is_none_or(|(path, mode,_)| path != &req.pack || enhanced!=*mode) {
             cached = None;
             // Only throttle silent background warm-up; if the user already pressed
@@ -852,7 +859,7 @@ fn stream(
             let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
                 Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
                 Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some() => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(160)) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };

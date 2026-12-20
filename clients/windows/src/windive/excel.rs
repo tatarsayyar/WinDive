@@ -1,5 +1,6 @@
 //! Named navigation and independent read-back in the foreground desktop Excel.
-//! The production command surface never evaluates formulas, runs macros or writes through COM.
+//! Additional allowlisted object operations live in objects; no macro or formula dispatch.
+pub(crate) mod objects;
 use freefall_windows::win::{monitor::user_input_count, probe};
 use windows::Win32::{
     Foundation::{HWND, LPARAM},
@@ -74,7 +75,13 @@ impl Book {
             return Err("Перейдите в окно Microsoft Excel".into());
         }
         let top = unsafe { GetForegroundWindow() };
+        let b=Self::from_window(top)?;
+        if !b.same(){return Err(CHANGED.into())}
+        Ok(b)
+    }
+    fn from_window(top:HWND)->R<Self>{
         let pid = probe::pid_of(top);
+        if class(top)!="XLMAIN" || !probe::image_path(pid).is_some_and(|s|s.to_lowercase().ends_with(r"\excel.exe")){return Err(CHANGED.into())}
         let mut grid = HWND::default();
         // SAFETY: EnumChildWindows is synchronous. NativeOM returns an owned dispatch
         // for this particular visible EXCEL7 window, not an arbitrary running instance.
@@ -99,7 +106,7 @@ impl Book {
                 sheet,
                 book,
             };
-            if !b.same() {
+            if probe::pid_of(top)!=pid {
                 return Err(CHANGED.into());
             }
             Ok(b)

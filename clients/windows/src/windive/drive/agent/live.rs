@@ -33,7 +33,7 @@ fn fixture_pair() -> Option<Option<[Binding; 2]>> {
     Some(crate::lab::bound_pid().and_then(|pid| parse_pair(raw.to_str()?, pid)))
 }
 
-pub(super) fn fixture_window(h: windows::Win32::Foundation::HWND) -> Option<bool> {
+pub(crate) fn fixture_window(h: windows::Win32::Foundation::HWND) -> Option<bool> {
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let pair = fixture_pair()?;
     Some(pair.is_some_and(|p| p.contains(&(probe::pid_of(h), h.0 as isize)))
@@ -60,7 +60,7 @@ fn fixture_action(a: &Value, owner: isize) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn check_switch(a: &Value, owner: isize) -> Result<(), String> {
+pub(in crate::drive) fn check_switch(a: &Value, owner: isize) -> Result<(), String> {
     if a["action"] == "switch" {
         fixture_action(a, owner).map_err(str::to_owned)?;
     }

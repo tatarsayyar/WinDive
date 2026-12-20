@@ -14,7 +14,7 @@ use windows::Win32::{
             UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
         },
         WindowsAndMessaging::{
-            GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+            GUITHREADINFO, GWL_STYLE, GetDesktopWindow, GetShellWindow, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
             IsWindowVisible,
         },
     },
@@ -90,6 +90,9 @@ pub(super) fn passive(intent: Option<&Intent>) -> bool {
 }
 
 fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
+    native_target(pid, false)
+}
+fn native_target(pid:u32, clipboard:bool) -> Result<Option<isize>, ()> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -119,7 +122,7 @@ fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
         }
         // ES_PASSWORD | ES_READONLY | WS_DISABLED. Do not allow a provider to obscure a protected edit.
         let style = GetWindowLongPtrW(h, GWL_STYLE);
-        if style == 0 || style & (0x20 | 0x800 | 0x08000000) != 0 || !witness::unmasked(h.0 as isize) {
+        if style == 0 || style & 0x20 != 0 || (!clipboard && style & (0x800 | 0x08000000) != 0) || !witness::unmasked(h.0 as isize) {
             return Err(());
         }
         Ok(Some(h.0 as isize))
@@ -142,7 +145,7 @@ fn focus_api() -> Option<IUIAutomation> {
         let api: IUIAutomation = unsafe {
             let host:IUIAutomation2=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
             host.SetConnectionTimeout(300).ok()?;
-            host.SetTransactionTimeout(220).ok()?;
+            host.SetTransactionTimeout(400).ok()?;
             host.cast().ok()?
         };
         *cell.borrow_mut()=Some(api.clone());
@@ -170,15 +173,23 @@ pub(crate) fn focused_label(window:isize) -> Option<String> {
 /// Query only the current edit. Large web documents can outlive a complete tree request.
 pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::LiveControl> {
     let pid=probe::pid_of(probe::hwnd(window));
-    if native_edit(pid).ok()?.is_some() {return None;}
+    if let Some(handle)=native_edit(pid).ok()? {
+        let mut rect=windows::Win32::Foundation::RECT::default();
+        unsafe {windows::Win32::UI::WindowsAndMessaging::GetWindowRect(probe::hwnd(handle),&mut rect).ok()?;}
+        if unsafe{GetForegroundWindow()}!=probe::hwnd(window)||native_edit(pid).ok()?!=Some(handle){return None;}
+        return Some(freefall_windows::win::ax::LiveControl {
+            focus:true, enabled:true, kind:freefall_windows::uia::control::EDIT,
+            rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
+        })
+    }
     let element=Field::focused(&focus_api()?,pid,true)?;
     // SAFETY: Field::focused has already verified process, password, enabled and read-only flags.
     // Read label and geometry only. Never read the text value of an edit.
     unsafe {
-        if element.CurrentControlType().ok()?!=UIA_EditControlTypeId {return None;}
+
         let rect=element.CurrentBoundingRectangle().ok()?;
         let name=element.CurrentName().ok()?.to_string();
-        if name.is_empty() || rect.left>=rect.right || rect.top>=rect.bottom
+        if rect.left>=rect.right || rect.top>=rect.bottom
             || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
             || element.CurrentIsPassword().ok()?.as_bool()
             || GetForegroundWindow()!=probe::hwnd(window) || probe::pid_of(probe::hwnd(window))!=pid {return None;}
@@ -196,6 +207,28 @@ pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
     (name.contains("address and search bar") || name.contains("адресная строка")
         || name.contains("адресная и поисковая строка"))
         && Field::bind(pid, true).is_some_and(|f| f.current(pid) && f.equals(value) && f.current(pid))
+}
+
+fn clipboard_safe()->bool {
+    let owner=unsafe{GetForegroundWindow()};
+    let pid=probe::pid_of(owner);
+    if pid==0 || native_target(pid,true).is_err() {return false;}
+    let mut class = [0u16;64];
+    let len=unsafe{GetClassNameW(owner,&mut class)};
+    if len>0 && matches!(String::from_utf16_lossy(&class[..len as usize]).as_str(),"WorkerW"|"Progman")
+        && pid == probe::pid_of(unsafe{GetShellWindow()}) && unsafe{GetForegroundWindow()}==owner {return true;}
+    let Some(api)=focus_api() else{return false;};
+    unsafe {
+        if owner == GetDesktopWindow() || owner==GetShellWindow() {return true;}
+        let Ok(el)=api.GetFocusedElement().or_else(|_| {
+            std::thread::sleep(Duration::from_millis(35));
+            api.GetFocusedElement()
+        }) else{return false;};
+        if el.CurrentProcessId().ok()!=Some(pid as i32){return false;}
+        el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
+            && el.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
+            && owner==GetForegroundWindow()
+    }
 }
 
 enum Field {
@@ -297,7 +330,7 @@ impl Stream {
         if idle != Some(self.idle)
             || end <= self.last
             || end > now
-            || now.duration_since(end) > Duration::from_millis(1700)
+            || now.duration_since(end) > Duration::from_millis(if super::voice::finishing(end){12000}else{1700})
         {
             return None;
         }
@@ -360,6 +393,7 @@ pub(super) struct Session {
     pub typing: Arc<AtomicBool>,
     active: bool,
     recipient: Option<Recipient>,
+    pub(super) clipboard: crate::clipboard::Pending,
 }
 impl Session {
     pub fn suspend(&mut self) {
@@ -369,6 +403,7 @@ impl Session {
     pub fn cancel(&mut self) {
         self.suspend();
         self.active = false;
+        self.clipboard = Default::default();
     }
     fn pause_reason(&self) -> &'static str {
         if let Some(r) = &self.recipient
@@ -420,11 +455,22 @@ impl Session {
                 return Err(CHANGED.into());
             }
         }
+        // Only a confirmed absence of an edit target permits the clipboard.
+        // Never copy after partial injection, a change of focus, or a password prompt.
+        if self.clipboard.active() {
+            if !clipboard_safe() { return Err(CHANGED.into()); }
+            return self.clipboard.append(text);
+        }
         // The WinDive window still has focus when the button is pressed.
         // Bind on the first phrase only. Never follow focus into another field.
         if !self.active {
             let Some(mut recipient) = engine.origin.as_ref().and_then(Recipient::bind) else {
-                return Err("Щёлкните в обычном поле ввода и повторите фразу.".into());
+                if engine.origin.as_ref().is_some_and(|origin|origin.hotkey && origin.valid())
+                    && dictation::idle_since().is_some() && clipboard_safe()
+                    && engine.origin.as_ref().is_some_and(Origin::valid) {
+                    return self.clipboard.append(text);
+                }
+                return Err("Не удалось проверить поле. Выберите обычное поле ввода и повторите фразу.".into());
             };
             recipient.stream.last = started.max(recipient.stream.idle);
             self.recipient = Some(recipient);
@@ -476,5 +522,60 @@ impl Session {
             r.prefix = None;
             r.stream.append = false
         }
+    }
+}
+
+pub(crate) fn empty_destination(owner:isize)->bool{
+    let pid=probe::pid_of(probe::hwnd(owner));
+    let Some(f)=Field::bind(pid,true) else{return false};
+    if !f.current(pid) || crate::scene::window()!=owner{return false}
+    let empty=match &f{
+        Field::Native(h)=>unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let mut len=usize::MAX;
+            SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXTLENGTH,Default::default(),Default::default(),SMTO_ABORTIFHUNG,200,Some(&mut len)).0!=0 && len==0
+        },
+        _=>f.equals(""),
+    };
+    empty && f.current(pid) && crate::scene::window()==owner
+}
+
+// A receipt identifies both a focused field and the exact value WinDive put
+// there. It confers no authority over a different control or a later manual edit.
+pub(crate) struct Receipt {
+    field: Field, owner: isize, pid: u32, birth:u64, value:String
+}
+impl Receipt {
+    pub fn confirm(owner:isize,value:&str)->Option<Self>{
+        let pid=probe::pid_of(probe::hwnd(owner));
+        let receipt=Self{field:Field::bind(pid,true)?,owner,pid,birth:probe::start_time(pid)?,value:value.into()};
+        receipt.unchanged(owner).then_some(receipt)
+    }
+    pub fn unchanged(&self,owner:isize)->bool{
+        if self.owner!=owner||crate::scene::window()!=owner||probe::start_time(self.pid)!=Some(self.birth)||!self.field.current(self.pid){return false;}
+        let ok=match &self.field{
+            Field::Native(h)=>unsafe{
+                use windows::Win32::{Foundation::{LPARAM,WPARAM},UI::WindowsAndMessaging::*};
+                let mut chars=[0u16;32];let mut len=0;
+                SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXT,WPARAM(chars.len()),LPARAM(chars.as_mut_ptr() as isize),SMTO_ABORTIFHUNG,180,Some(&mut len)).0!=0
+                    && len<chars.len()-1 && self.value.encode_utf16().eq(chars[..len].iter().copied())
+            },
+            f=>f.equals(&self.value)
+        };
+        ok && self.field.current(self.pid) && crate::scene::window()==owner
+    }
+}
+
+pub(crate) fn unique_label(owner:isize,name:&str)->bool{
+    use windows::Win32::{System::Variant::VARIANT,UI::Accessibility::{TreeScope_Descendants,UIA_NamePropertyId,UIA_TextControlTypeId}};
+    let Some(api)=focus_api() else{return false};
+    // No ValuePattern or arbitrary document dumps. Only compare this name.
+    unsafe{
+        let Ok(root)=api.ElementFromHandle(probe::hwnd(owner)) else{return false};
+        let Ok(test)=api.CreatePropertyCondition(UIA_NamePropertyId,&VARIANT::from(name)) else{return false};
+        let Ok(found)=root.FindAll(TreeScope_Descendants,&test) else{return false};
+        found.Length()==Ok(1) && found.GetElement(0).is_ok_and(|n|
+            n.CurrentControlType().ok()==Some(UIA_TextControlTypeId)
+            && n.CurrentIsPassword().is_ok_and(|v|!v.as_bool()) && n.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool()))
     }
 }

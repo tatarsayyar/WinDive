@@ -539,7 +539,7 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
     Borrowed(match message {
         super::READY_LOCAL => "Listening · local only. AI is not configured.",
         super::READY_AI => "Listening · local commands and AI",
-        super::READY_DICTATE => "Dictation · choose an input field and speak",
+        super::READY_DICTATE => "Speak now · no field? Finish and paste with Ctrl+V",
         "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
         "Отменено · слушаю" => "Canceled · listening",
         "Слушаю продолжение команды…" => "Listening for the rest of the command…",
@@ -814,8 +814,14 @@ fn enabled(id: i32, next: Mode) -> bool {
     }
 }
 
+const RESTORE_HOTKEY:i32=0x45b;
 fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
+    crate::overlay::controls(hwnd,match next {
+        Mode::Live=>1, Mode::Task=>4,
+        Mode::Stopping if DICTATING.get()=>5,
+        _=>0,
+    });
     mark::apply(hwnd);
     tray::sync(hwnd);
     unsafe {
@@ -1218,8 +1224,12 @@ fn receive(hwnd: HWND) {
                         // A quiet, connected session is healthy. Only watch its startup.
                         if ready || value.contains(" · HTTP 101 · ") {
                             job.listening = true;
+                            if MODE.get()==Mode::Live {
+                                crate::overlay::controls(hwnd,if DICTATING.get(){2}else{3});
+                            }
                         }
                         if value.starts_with("Пауза ·") {
+                            if MODE.get()==Mode::Live {crate::overlay::controls(hwnd,6);}
                             ready = false;
                         }
                         job.progress = std::time::Instant::now();
@@ -1726,6 +1736,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     command(hwnd, id);
                 }
             }
+            crate::overlay::END_SESSION if MODE.get()==Mode::Live && DICTATING.get()=>toggle_dictation(hwnd),
+            crate::overlay::END_SESSION if MODE.get()==Mode::Live || MODE.get()==Mode::Task=>stop(hwnd),
+            crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task)=>{
+                if MessageBoxW(Some(hwnd),if i18n::ui()==Lang::Ru {w!("Завершить сеанс и выйти из WinDive?")}else{w!("End this session and quit WinDive?")},w!("WinDive"),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES {
+                    if MODE.get()==Mode::Idle {quit(hwnd)} else {
+                        EXIT_AFTER_CLEANUP.set(true);
+                        if MODE.get()==Mode::Live && DICTATING.get(){toggle_dictation(hwnd)}else{stop(hwnd)}
+                    }
+                }
+            }
+            WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
             hotkey::TOGGLE => toggle_dictation(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_dictation(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
@@ -1744,6 +1765,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                crate::overlay::controls(hwnd,0);
+                let _=UnregisterHotKey(Some(hwnd),RESTORE_HOTKEY);
                 hotkey::remove(hwnd);
                 tray::remove(hwnd);
                 if let Some(job) = JOB.take() {
@@ -1969,6 +1992,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         tips::attach(hwnd);
         super::voice::warm(std::path::Path::new(&cfg.speech));
         hotkey::install(hwnd);
+        let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
         // Building the Start menu index can take longer than launching Notepad.
         // Populate the existing OnceLock outside the voice/action threads using STA.
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(|| {

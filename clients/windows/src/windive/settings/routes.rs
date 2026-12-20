@@ -90,6 +90,16 @@ impl Routes {
             _=>return Err("Не удалось прочитать выбор сервиса разговора.".into()),
         }
         routes.live.use_saved_key(&root,cfg);
+        // A hand-configured route (including explicit "off") always wins.
+        // Only the built-in Google host may receive its own provider key.
+        if crate::brain::is_go(&cfg.endpoint)
+            && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?.try_exists().map_err(|_|"Профиль маршрутов недоступен")?
+        {
+            let profile=super::for_endpoint(GOOGLE);
+            if profile.provider==Provider::Api && profile.endpoint==GOOGLE && !profile.key.is_empty(){
+                routes.router=Slot{protocol:"google-decisions".into(),url:REST.into(),key:profile.key,model:DECISION.into()};
+            }
+        }
         Ok(routes)
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {

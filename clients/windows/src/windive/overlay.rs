@@ -262,6 +262,42 @@ impl Indicator {
     }
 }
 
+pub(super) const END_SESSION:u32=WM_APP+54;
+pub(super) const POWER:u32=WM_APP+55;
+static CONTROL_STATE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+static CONTROL_OWNER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
+pub(super) fn controls(hwnd:HWND,state:u32) {
+    CONTROL_OWNER.store(hwnd.0 as isize,Ordering::Release);
+    CONTROL_STATE.store(state,Ordering::Release);
+    if state == 0 { freefall_windows::win::monitor::dictation_panel(0); }
+}
+fn control_action(x:i32,width:i32)->u32 {
+    let x=x*182/width.max(1);
+    if x<100 {crate::ui::RESTORE_MAIN} else if x<138 {END_SESSION} else {POWER}
+}
+#[test]
+fn controls_scale_without_overlapping() {
+    for w in [182,228,273,364]{
+        assert_eq!(control_action(w/3,w),crate::ui::RESTORE_MAIN);
+        assert_eq!(control_action(w*119/182,w),END_SESSION);
+        assert_eq!(control_action(w*156/182,w),POWER);
+    }
+}
+unsafe extern "system" fn action_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
+    match msg{
+        WM_MOUSEACTIVATE=>LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP=>unsafe {
+            let mut r=RECT::default();
+            let owner=HWND(CONTROL_OWNER.load(Ordering::Acquire) as *mut _);
+            if !owner.is_invalid() && CONTROL_STATE.load(Ordering::Acquire)!=0 && GetClientRect(h,&mut r).is_ok(){
+                let action=control_action(lp.0 as i16 as i32,r.right);
+                let _=PostMessageW(Some(owner),action,WPARAM(0),LPARAM(0));
+            }
+            LRESULT(0)
+        },
+        _=>unsafe{DefWindowProcW(h,msg,wp,lp)}
+    }
+}
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => LRESULT(-1),
@@ -295,11 +331,12 @@ impl Drop for Popup {
     }
 }
 impl Popup {
-    fn new(class: windows::core::PCWSTR) -> Option<Self> {
+    fn new(class: windows::core::PCWSTR) -> Option<Self> { Self::create(class,false) }
+    fn create(class: windows::core::PCWSTR, interactive:bool) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let wc = WNDCLASSW {
-                lpfnWndProc: Some(proc),
+                lpfnWndProc: Some(if interactive {action_proc} else {proc}),
                 hInstance: instance.into(),
                 lpszClassName: class,
                 ..Default::default()
@@ -310,7 +347,7 @@ impl Popup {
                 return None;
             }
             let h = CreateWindowExW(
-                FLAGS,
+                if interactive {WINDOW_EX_STYLE(FLAGS.0 & !WS_EX_TRANSPARENT.0)} else {FLAGS},
                 class,
                 w!("WinDive"),
                 WS_POPUP,
@@ -423,6 +460,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let _runtime = render::Runtime::start()?;
     let mut highlight = Popup::new(w!("WinDive.TargetOverlay"))?;
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
+    let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
+    let mut rendered=0;
     let mut active: Option<Status> = None;
     let mut indicator: Option<Indicator> = None;
     let mut since = Instant::now();
@@ -492,6 +531,21 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(_) => (),
         }
+        let state=CONTROL_STATE.load(Ordering::Acquire);
+        if state!=rendered && let Some(panel)=controls.as_mut() {
+            rendered=state;
+            panel.clear();
+            freefall_windows::win::monitor::dictation_panel(0);
+            if state!=0 && let Some((work,dpi))=monitor(POINT::default())
+                && let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
+                let pos=POINT{x:work.left+(work.right-work.left-image.size.cx)/2,y:work.top+(12.*dpi) as i32};
+                panel.replace(Some((pos,image)));
+                if panel.present(0,0,255).is_some(){
+                    freefall_windows::win::monitor::dictation_panel(panel.h.0 as isize);
+                }
+            }
+            last_frame=None;
+        }
         let Some(s) = active.as_mut() else { continue };
         let age = s.at.elapsed().as_millis();
         let ttl = match s.kind {
@@ -550,13 +604,20 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let frame = ((reveal * 255.).round() as u8, tick,(line_alpha*255.) as u8);
         if last_frame != Some(frame) {
             let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
-            bar.replace(with_progress(s,reveal,pulse,&progress,line_alpha));
+            if state==0 || !s.kind.compact(){
+                bar.replace(with_progress(s,reveal,pulse,&progress,line_alpha));
+            }
             last_frame = Some(frame);
         }
         let fade = if listening { 1. } else { remaining / 175. };
         let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
         let alpha = (255. * ease(progress)) as u8;
-        bar.present(0, 0, alpha)?;
+        let strip=state!=0 && controls.as_ref().is_some_and(|c|c.last.is_some());
+        if strip && s.kind.compact(){bar.clear();}
+        else {
+            let offset=if strip {monitor(POINT::default()).map_or(54,|(_,dpi)|(40.*dpi) as i32)}else{0};
+            bar.present(0,offset,alpha)?;
+        }
         if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
             highlight.clear();
             indicator = None;

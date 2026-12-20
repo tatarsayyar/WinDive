@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 const DELAY: Duration = Duration::from_millis(3200);
 const STOP: &str = "Запрос отменён.";
 type Steps = Result<Vec<Value>, String>;
@@ -48,15 +49,23 @@ impl Cascade {
                 }
             };
             let terra = other.cfg.model == super::TERRA;
+            let backup_lane=crate::brain::meter::lane(&other.cfg.model,false);
+            let primary_lane=crate::brain::meter::lane(&primary.cfg.model,false);
+            let launched=Arc::new(AtomicBool::new(false));
+            let active=launched.clone();
             let backup = run(other);
             let notify_and_plan = move |cancel: &AtomicBool, out: &mut Vec<String>| {
                 if cancel.load(Ordering::Acquire) {
                     return Err(STOP.into());
                 }
+                active.store(true,Ordering::Release);
                 crate::overlay::hedging(terra);
                 backup(cancel, out)
             };
-            let (idx, result) = race(DELAY, halt, lines, (slot, run(primary)), (reserve, notify_and_plan));
+            let (idx, result) = race(crate::brain::meter::delay(primary_lane), halt, lines, (slot, run(primary)), (reserve, notify_and_plan));
+            if launched.load(Ordering::Acquire) {
+                crate::brain::meter::lost(if idx==reserve {primary_lane} else {backup_lane});
+            }
             selected.store(idx, Ordering::Release);
             result
         });

@@ -848,14 +848,32 @@ impl Giga {
     // Keep the decoder and RNN-T predictor state for a continuing utterance.
     pub(crate) fn drain_quiet(&mut self) -> R<()> {
         if self.pcm.is_empty() || self.speculative.is_some() { return Ok(()); }
+        // Consume only complete, non-speculative chunks with real lookahead.
+        while self.pcm.len() >= (self.chunk + 1) * 160 {
+            if let Err(e) = self.step(self.chunk) { self.reset(); return Err(e); }
+            self.pcm.drain(..self.chunk * 160);
+        }
+        // A partial lookahead cannot be discarded if the speaker resumes.
+        // Compact speculative input uses a separate PCM backup in that case.
         let frames = self.pcm.len().div_ceil(160);
-        if frames > self.chunk { return Err(INVALID.into()); }
         self.speculative = Some(Checkpoint {
             front: Vec::new(), cache: Vec::new(), prediction: None,
             text_len: self.text.len(), last: self.last, pcm_len: self.pcm.len(),
         });
         self.pcm.resize((frames + 1) * 160, 0);
-        self.step(frames)
+        let saved = (frames > self.chunk).then(||self.pcm.clone());
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(self.chunk);
+            if let Err(e) = self.step(n) {
+                self.reset();
+                return Err(e);
+            }
+            left -= n;
+            if left > 0 { self.pcm.drain(..n*160); }
+        }
+        if let Some(pcm) = saved { self.pcm=pcm; }
+        Ok(())
     }
     pub(crate) fn finish_after_quiet(&mut self, quiet_ms: u32) -> R<String> {
         if self.speculative.take().is_some() { self.pcm.clear(); }
@@ -925,7 +943,7 @@ impl Giga {
         front.append(&mut self.cache);
         let mut enc = self.encoder.run(&front)?;
         self.cache = enc.split_off(2);
-        if let Some(state) = &mut self.speculative {
+        if let Some(state) = &mut self.speculative && state.front.is_empty() {
             state.front = input.split_off(2);
             state.cache = front.split_off(2);
         }

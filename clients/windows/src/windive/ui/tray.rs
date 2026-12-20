@@ -219,7 +219,7 @@ fn tip(mode: Mode, backup: bool) -> String {
         return if i18n::ui() == Lang::Ru { format!("WinDive · {current} · Остановить Ctrl + Shift + {key}") } else { format!("WinDive · {current} · Stop Ctrl + Shift + {key}") };
     }
     match mode {
-        Mode::Idle => bi("WinDive · Ready", "WinDive · Готов к работе"),
+        Mode::Idle => bi("WinDive · Ctrl+Win dictate · Ctrl+Alt+W open", "WinDive · Ctrl+Win диктовка · Ctrl+Alt+W открыть"),
         Mode::Live | Mode::Task => "WinDive",
         Mode::Probe => bi("WinDive · Testing", "WinDive · Проверка"),
         Mode::Update => bi("WinDive · Updating", "WinDive · Обновление"),
@@ -278,11 +278,7 @@ fn auto_tray(name: &str, disabled: bool) -> bool {
     if disabled {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    name == "windive.exe"
-        || name.strip_prefix("windive (")
-            .and_then(|s| s.strip_suffix(").exe"))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    name.to_ascii_lowercase().ends_with(".exe")
 }
 pub(super) fn enable(hwnd: HWND) -> bool {
     if !ENABLED.replace(true) {
@@ -568,12 +564,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normal_downloads_register_but_diagnostic_builds_do_not() {
-        for name in ["WinDive.exe", "WINDIVE.EXE", "WinDive (2).exe"] {
+    fn renamed_downloads_register_unless_disabled() {
+        for name in ["WinDive.exe", "WINDIVE.EXE", "WinDive (2).exe", "WinDive-test.exe", "portable.exe"] {
             assert!(auto_tray(name, false));
             assert!(!auto_tray(name, true));
         }
-        for name in ["WinDive-test.exe", "WinDive (preview).exe", "windive-a42c4c9.exe", ""] {
+        for name in ["other.txt", ""] {
             assert!(!auto_tray(name, false));
         }
     }

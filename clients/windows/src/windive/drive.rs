@@ -2,6 +2,7 @@ pub(crate) mod agent;
 pub(crate) mod session;
 mod window;
 mod password;
+mod goal;
 pub(crate) use session::private_text;
 
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
@@ -538,8 +539,8 @@ fn compound_input(text:&str)->bool {
     let lower=t.to_lowercase();
     [" и сохрани", " затем ", " потом ", ". сохрани", ". затем", ". переключись", " и нажми ", " и прочитай ", " и переключись "]
         .iter().any(|p|lower.contains(p))
-        || ["в блокноте ", "в этом блокноте ", "две строки:", "в поле ", "в адресной строке "]
-        .iter().any(|p|lower.starts_with(p))
+        || ["в ","во ","на ","из ","in ","into ","to ","две строки:"].iter().any(|p|lower.starts_with(*p))
+        || goal::references(&lower)
 }
 #[test]
 fn composed_requests_are_not_blind_dictation() {
@@ -841,6 +842,7 @@ pub struct Drive {
     pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
     session_memory: session::Memory,
+    work:goal::Work,
     pub(crate) preview:Option<agent::prefetch::Cache>,
     planned: bool,
     remote: bool,
@@ -872,6 +874,7 @@ impl Drive {
             origin: None,
             local_only: false,
             session_memory: session::Memory::default(),
+            work:goal::Work::default(),
             preview:None,
             planned: false,
             remote: false,
@@ -1137,6 +1140,7 @@ impl Drive {
         if session::reset(task) {
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
+            self.work=goal::Work::default();
             self.nav.cancel();
             self.result = Some("Память сеанса очищена.".into());
             self.sent_text = false;
@@ -1147,7 +1151,7 @@ impl Drive {
         let result = self.execute_inner(cfg, task, emit);
         if (!self.sent_text || self.planned) && password::request(task).is_none() {
             let summary = if result.is_err() {"not completed"} else if self.planned {
-                session::year_fact(task,self.result.as_deref().unwrap_or_default()).unwrap_or("AI task completed")
+                "AI task completed"
             }
                 else if let Some(window::Action::Show) = window::command(task) {"WinDive shown"}
                 else if own_command(task) {"WinDive minimized"}
@@ -1257,6 +1261,21 @@ impl Drive {
             && self.reuse_window(target)?
         {
             return Ok(());
+        }
+        if !self.local_only && !agent::guidance(task) {
+            let _motion=freefall_windows::win::monitor::watch_motion();
+            self.remote=true;
+            let result=self.document_goal(task);
+            let released=self.input.release_all();
+            self.remote=false;
+            released?;
+            if let Some(status)=result? {
+                if self.trace{println!("local_verified=1 held={}",self.input.held().len());}
+                if self.origin.is_some(){self.nav.respond(if self.verified_note {"Ввод проверен"}else{"Результат проверен"});}
+                self.result=Some(status.clone());
+                emit(status);
+                return Ok(())
+            }
         }
         let mut steps = local(task);
         let foreground = unsafe { GetForegroundWindow() };

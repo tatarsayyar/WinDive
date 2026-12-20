@@ -6,6 +6,7 @@ mod brain;
 mod commands;
 mod diagnostic;
 mod dictation;
+mod clipboard;
 mod drive;
 mod duplex;
 mod excel;
@@ -44,8 +45,8 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.1.1";
-const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
+const VERSION: &str = "1.1.2";
+const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
 const LOADING: &str = "Загружаю распознавание речи…";
@@ -181,6 +182,7 @@ fn live(
     let mut heard_pcm = false;
     let mut badge = ListeningBadge::default();
     let mut missed_dictation = false;
+    let spoken_finish = AtomicBool::new(false);
     let mut times = std::collections::VecDeque::<u128>::new();
     let mut errors = 0usize;
     let mut confirmed = 0usize;
@@ -212,6 +214,7 @@ fn live(
         Exit(Result<(), String>),
     }
     std::thread::scope(|scope| {
+        let finished = &spoken_finish;
         let flag = stop.clone();
         let wake_required = addressed_only.clone();
         scope.spawn(move || {
@@ -248,6 +251,7 @@ fn live(
                         println!("voice_stop_ms={}", end.elapsed().as_millis())
                     }
                     health(format_args!("voice_stop ms={}", end.elapsed().as_millis()));
+                    finished.store(true, SeqCst);
                     flag.store(true, SeqCst);
                     win::monitor::interrupt_typing();
                     return;
@@ -500,6 +504,12 @@ fn live(
                     match outcome {
                         Ok(()) => {
                             missed_dictation = false;
+                            if dictate && duplex.clipboard.active() {
+                                let caption = i18n::bi("No field · stop to copy", "Нет поля · при остановке скопирую");
+                                overlay::show(scene::window(), caption, None);
+                                emit(caption.into());
+                                continue;
+                            }
                             if trial.is_none() {
                                 badge.after(Instant::now(), if engine.result.is_some() { 5100 } else { 1600 },
                                     win::monitor::user_input_count());
@@ -580,7 +590,12 @@ fn live(
                                         i18n::bi("Action failed. Still listening.", "Команда не выполнена. Слушаю дальше."), None);
                                     badge.after(Instant::now(), 5100, win::monitor::user_input_count());
                                 }
-                                engine.nav.respond("Не удалось выполнить");
+                                let hint=if e.contains("HTTP 429"){"Лимит запросов. Повторите позже"}
+                                    else if e.contains("не подтвержд") || e.contains("Проверьте документ"){"Проверьте документ. Повтор остановлен"}
+                                    else if e.contains("Сменилось") || e.contains("изменил"){"Проверьте активное окно"}
+                                    else if e.contains("заблокирован"){"Действие заблокировано"}
+                                    else {"Не получилось. Слушаю дальше"};
+                                engine.nav.respond(hint);
                                 emit(e)
                             }
                         }
@@ -605,8 +620,12 @@ fn live(
         let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
         stop.store(true, SeqCst);
         overlay::hide();
+        let copied = (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
+            && outcome.is_ok() && duplex.clipboard.active();
+        let published=if copied {duplex.clipboard.publish()}else{Ok(())};
         duplex.cancel();
         engine.nav.cancel();
+        published?;
         if outcome.is_ok() {
             if pending.is_some() {
                 errors += 1
@@ -614,8 +633,9 @@ fn live(
             health(format_args!(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
-            if finished_by_toggle {
-                let message = if missed_dictation { dictation_hint() }
+            if finished_by_toggle || copied {
+                let message = if copied {i18n::bi("Copied · paste with Ctrl+V", "В буфере · вставьте Ctrl+V")}
+                    else if missed_dictation { dictation_hint() }
                     else if inputs == 0 { i18n::bi("No speech recognized. Try again.", "Речь не распознана. Попробуйте ещё раз.") }
                     else { i18n::bi("Dictation finished", "Диктовка завершена") };
                 overlay::show(scene::window(), message, None);

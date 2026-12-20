@@ -17,13 +17,12 @@ const TABS: [(i32, &str, &str); 4] = [
 ];
 // Read older preferences until a user explicitly saves an API choice.
 const CUSTOM: i32 = 0;
-const FAST: i32 = 1;
-const ACCURATE: i32 = 2;
-const RU_FAST: i32 = 3;
 const LOCAL: i32 = 4;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 thread_local! { static TAB_ID:Cell<i32>=const{Cell::new(0)}; }
 pub(super) fn restore() {
+    // Profiles 1..3 were written by the old route picker. Their provider
+    // is still resolved once on load, never rewritten merely by opening UI.
     CURRENT.store(settings::ui_route(), Ordering::Release);
 }
 fn selected_mode() -> i32 {
@@ -33,10 +32,10 @@ pub(super) fn selected(id: i32) -> bool {
     id == TAB_ID.get()
 }
 pub(super) fn hybrid() -> bool {
-    selected_mode() == FAST
+    selected_mode() == 1
 }
 pub(super) fn manual() -> bool {
-    matches!(selected_mode(), ACCURATE | RU_FAST)
+    matches!(selected_mode(), 2 | 3)
 }
 pub(super) fn offline() -> bool {
     selected_mode() == LOCAL
@@ -54,8 +53,8 @@ fn resolve(id: i32, base: &Settings, mut read: impl FnMut(&str) -> Settings) -> 
         return Ok(cfg);
     }
     let endpoints: &[&str] = match id {
-        FAST => &[GO, OPENAI, ROUTER],
-        ACCURATE => &[OPENAI],
+        1 => &[GO, OPENAI, ROUTER],
+        2 => &[OPENAI],
         _ => &[ROUTER],
     };
     for &endpoint in endpoints {
@@ -76,8 +75,8 @@ fn resolve(id: i32, base: &Settings, mut read: impl FnMut(&str) -> Settings) -> 
         return Ok(cfg);
     }
     let service = match id {
-        ACCURATE => "OpenAI",
-        RU_FAST => "RouterAI",
+        2 => "OpenAI",
+        3 => "RouterAI",
         _ => "OpenCode Go / OpenAI / RouterAI",
     };
     Err(format!(
@@ -256,12 +255,12 @@ fn routes_do_not_mutate_profiles_or_fall_back_to_cloud_in_offline_mode() {
         provider: Provider::Api,
         ..base.clone()
     };
-    for (mode, endpoint) in [(FAST, GO), (ACCURATE, OPENAI), (RU_FAST, ROUTER)] {
+    for (mode, endpoint) in [(1, GO), (2, OPENAI), (3, ROUTER)] {
         assert_eq!(resolve(mode, &base, fake).unwrap().endpoint, endpoint);
     }
     assert!(resolve(LOCAL, &base, |_| panic!()).unwrap().endpoint.is_empty());
     assert_eq!(resolve(CUSTOM, &base, |_| panic!()).unwrap().model, "manual");
-    assert!(resolve(ACCURATE, &base, |_| base.clone()).is_err());
+    assert!(resolve(2, &base, |_| base.clone()).is_err());
 }
 
 #[test]

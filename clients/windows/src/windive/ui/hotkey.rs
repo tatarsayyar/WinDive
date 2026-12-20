@@ -93,12 +93,22 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let mut chord = CHORD.get();
+        let armed=chord.armed;
         let fire = chord.event(
             event.vkCode,
             matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
             event.dwExtraInfo,
         );
         CHORD.set(chord);
+        // Do not consume either physical modifier: every down must see
+        // its up. Mask the lone Win release using an unassigned key.
+        if !armed && chord.armed && !chord.blocked {
+            use windows::Win32::UI::Input::KeyboardAndMouse::keybd_event;
+            unsafe {
+                keybd_event(0xE8,0,Default::default(),freefall_windows::keys::EXTRA_INFO);
+                keybd_event(0xE8,0,windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,freefall_windows::keys::EXTRA_INFO);
+            }
+        }
         if fire {
             let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(0), LPARAM(0)) };
         }
@@ -211,8 +221,8 @@ pub(super) fn hint() -> String {
             "{}  ·  {}",
             key.label(),
             bi(
-                "Press once to dictate, again to finish.",
-                "Нажмите для диктовки, ещё раз для завершения."
+                "Press again to finish. No field? Paste with Ctrl+V.",
+                "Ещё раз — завершить. Без поля вставьте через Ctrl+V."
             )
         ),
     }

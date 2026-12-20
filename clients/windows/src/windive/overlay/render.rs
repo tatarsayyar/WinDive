@@ -219,6 +219,32 @@ impl Drop for Surface {
     }
 }
 impl Surface {
+    // One stable control strip. Only this surface accepts pointer events.
+    pub(super) fn controls(state:u32, lang:Lang, s:f32)->Option<Self> {
+        let label=match state {
+            1=>crate::i18n::bi("Starting…","Запуск…"),
+            2=>crate::i18n::bi("Dictation","Диктовка"),
+            3=>crate::i18n::bi("Listening","Слушаю"),
+            4=>crate::i18n::bi("Working","Выполняю"),
+            5=>crate::i18n::bi("Finishing","Завершаю"),
+            _=>crate::i18n::bi("Paused","Пауза"),
+        };
+        Self::draw((182.*s).ceil() as i32,(40.*s).ceil() as i32,|g|{
+            let base=Path::rounded(s,s,180.*s,38.*s,19.*s)?;
+            g.fill(&base,0xfc141519)?;
+            g.stroke(&base,0x68ffffff,s)?;
+            g.fill(&Path::rounded(11.*s,16.*s,8.*s,8.*s,4.*s)?,
+                if matches!(state,2|3){0xffff3648}else{0xffaaaaaf})?;
+            g.label(lang,label,gp::RectF{X:19.*s,Y:s,Width:81.*s,Height:38.*s},13.*s,255)?;
+            let stop=Path::rounded(103.*s,4.*s,32.*s,32.*s,16.*s)?;
+            g.fill(&stop,0xffe7172f)?;
+            g.fill(&Path::rounded(113.*s,14.*s,12.*s,12.*s,2.*s)?,0xffffffff)?;
+            g.stroke(&Path::rounded(148.*s,12.*s,16.*s,16.*s,8.*s)?,0xffeeeeef,1.9*s)?;
+            g.fill(&Path::rounded(152.*s,8.*s,8.*s,10.*s,2.*s)?,0xff141519)?;
+            g.fill(&Path::rounded(155.*s,9.*s,2.*s,11.*s,s)?,0xfffafafa)?;
+            Some(())
+        })
+    }
     fn draw(width: i32, height: i32, paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
         if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
             return None;

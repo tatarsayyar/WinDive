@@ -38,6 +38,8 @@ fn now() -> f64 {
 /// tagged input), counted on the hook thread. Drive mode reads it between
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
+static PANEL:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
+pub fn dictation_panel(hwnd:isize){PANEL.store(hwnd,Ordering::Release);}
 static ALT_DICTATION: AtomicBool = AtomicBool::new(false);
 pub fn dictation_alt_shortcut(enabled: bool) {
     ALT_DICTATION.store(enabled,Ordering::Release);
@@ -174,7 +176,10 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        let panel=PANEL.load(Ordering::Acquire);
+        let finishing=panel!=0 && wparam.0==0x201 &&
+            unsafe {windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(m.pt)}.0 as isize==panel;
+        forward_input(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()),finishing);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

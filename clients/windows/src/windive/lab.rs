@@ -132,6 +132,7 @@ fn packaged_self_test() {
 mod soak;
 mod interrupt;
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+pub(crate) static ROUTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 // Only the explicitly requested hybrid measurement may use stored backup profiles.
@@ -282,7 +283,20 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         if turns.is_empty() || turns.len()>32 {return Err("Invalid turn count".into())}
         let soak = turns.len() >= 20;
         if soak {soak::sample(0);}
+        // An independent verifier can inspect a document between turns and
+        // acknowledge the next one. A closed pipe aborts, never auto-continues.
+        let paced=ROUTED.get().is_some() && std::env::var("WINDIVE_STEP_ACK").as_deref()==Ok("1");
         for (i,turn) in turns.iter().enumerate(){
+            if paced{
+                use std::io::{Read,Write};
+                println!("ready={i}");
+                let mut ack=[0;1];
+                std::io::stdout().flush().map_err(|_|"Verifier disconnected")?;
+                std::io::stdin().read_exact(&mut ack).map_err(|_|"Verifier disconnected")?;
+                if ack!=[b'+'] || crate::drive::agent::live::fixture_window(freefall_windows::win::probe::hwnd(crate::scene::window()))!=Some(true){
+                    return Err("Отменено. Нет подтверждения тестового окна.".into())
+                }
+            }
             let outcome=engine.execute_task(&cfg,turn,&mut |s|println!("{s}"));
             if let Err(e)=outcome {println!("total_ms={}",start.elapsed().as_millis());return Err(e)}
             println!("turn={} ms={}",i+1,start.elapsed().as_millis());
@@ -507,6 +521,17 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             println!("DPAPI OK");
         }
         (Some("--check-stream"), [])=>voice::check_stream()?,
+        (Some("--measure-routed"), [task]) if bound_pid().is_some_and(|id|id!=0) => {
+            let mut cfg=settings::for_endpoint(settings::GO);
+            if !crate::brain::is_go(&cfg.endpoint) || cfg.key.is_empty(){return Err("Missing Go profile".into());}
+            cfg.model=settings::GO_MODELS[0].into();
+            settings::validate(&cfg)?;
+            ROUTED.set(()).map_err(|_|"Already measuring")?;
+            MEASURE.set("none".into()).map_err(|_|"Already measuring")?;
+            let outcome=run_task(cfg,task);
+            crate::brain::meter::report();
+            outcome?
+        }
         (Some("--task"), [task]) => {
             let mut cfg=load();
             if std::env::var("WINDIVE_TEST_MODEL").as_deref()==Ok("gpt-6.1-terra") {
@@ -528,7 +553,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 let model = args[1].to_str().ok_or("Модель")?;
                 let level = args[2].to_str().ok_or("Режим")?;
                 let hybrid = args[0] == "--measure-hybrid-stdin";
-                let endpoint = if hybrid || args[0] == "--measure-go-stdin" {
+                let endpoint = if hybrid || args[0] == "--measure-go-stdin" || (stored && settings::GO_MODELS.contains(&model) && model!= "gpt-6-luna") {
                     if hybrid {
                         if model != "deepseek-v4.1-flash-fast" || level != "none" {
                             return Err("Hybrid requires Go Fast none".into());

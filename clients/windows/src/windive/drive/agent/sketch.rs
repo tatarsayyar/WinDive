@@ -11,8 +11,150 @@ pub(super) struct Tools {
     height: i32,
     pitch: f64,
     first: i32,
+    ribbon: Option<Ribbon>,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Ribbon {
+    shapes: [Point; 3],
+    palette: Point,
+    pitch: i32,
 }
 impl Tools {
+    // In a ribbon editor the last shape floats until a DIFFERENT tool is
+    // selected. Re-selecting the same tool can move that shape on the next drag.
+    pub fn settle(&self, ax: &Targets, stroke: &Value) -> Option<Value> {
+        let r = self.ribbon?;
+        let (x, y) = r.shapes[usize::from(stroke["value"] == "line")];
+        let [x, y] = ax.coords((x, y));
+        Some(json!({"action":"click","x":x,"y":y,"value":""}))
+    }
+    pub fn visible(&self, scene: &panorama::Scene, ax: &Targets, a: &Value) -> bool {
+        let Some(l) = scene.lightness() else { return false };
+        let (Ok((x, y)), Ok((u, v))) = (ax.point(a, false), ax.point(a, true)) else {
+            return false;
+        };
+        let outline = |i: i32| {
+            let t = (i as f64 + 0.5) / 40.;
+            let (fx, fy) = match a["value"].as_str() {
+                Some("ellipse" | "circle") => {
+                    let (s, c) = (std::f64::consts::TAU * t).sin_cos();
+                    (0.5 + c * 0.5, 0.5 + s * 0.5)
+                }
+                Some("line") => (t, t),
+                _ => match i / 10 {
+                    0 => (4. * t, 0.),
+                    1 => (1., 4. * t - 1.),
+                    2 => (4. * t - 2., 1.),
+                    _ => (0., 4. * t - 3.),
+                },
+            };
+            let px = x + (fx * (u - x) as f64).round() as i32;
+            let py = y + (fy * (v - y) as f64).round() as i32;
+            (px - 3..=px + 3).any(|i| (py - 3..=py + 3).any(|j| l(i, j) < 215))
+        };
+        (0..40).filter(|&i| outline(i)).count() >= 29
+    }
+    pub fn native_palette(&self) -> bool {
+        self.ribbon.is_some()
+    }
+    // A document surface is a capability, not a title match. Validate the viewport,
+    // paper edges, swatch sequence AND the shape glyphs at the measured scale.
+    fn native(scene: &panorama::Scene, ax: &Targets) -> Option<Self> {
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect},
+        };
+        let h = probe::hwnd(ax.window);
+        if !probe::image_path(probe::pid_of(h))?
+            .to_lowercase()
+            .ends_with(r"\mspaint.exe")
+        {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let child = FindWindowExW(Some(h), None, windows::core::w!("MSPaintView"), None).ok()?;
+            GetWindowRect(child, &mut r).ok()?;
+        }
+        let l = scene.lightness()?;
+        let x = (r.left..r.left + 32).find(|&i| l(i, r.top + 14) > 245)?;
+        let y = (r.top..r.top + 32).find(|&j| l(x + 14, j) > 245)?;
+        let w = (x..r.right).take_while(|&i| l(i, y + 2) > 234).count() as i32;
+        let height = (y..r.bottom).take_while(|&j| l(x + 2, j) > 234).count() as i32;
+        if w < 180 || height < 180 || w + x >= r.right || y + height >= r.bottom {
+            return None;
+        }
+        let [left, top, _, _] = ax.bounds;
+        // Measure the square black swatch using axial runs. Check both rows.
+        for v in (top as i32..r.top).step_by(4) {
+            for u in (left as i32..r.right - 160).step_by(4) {
+                if l(u, v) > 20 {
+                    continue;
+                }
+                let edge = |a, b| (0..50).take_while(|i| l(u + i * a, v + i * b) < 40).count() as i32;
+                let (dx, dy) = (edge(-1, 0), edge(0, -1));
+                let len = edge(1, 0) + dx - 1;
+                if !(13..=43).contains(&len) || (edge(0, 1) + dy - 1 - len).abs() > 2 {
+                    continue;
+                }
+                let (cx, cy) = (u - dx + 1 + len / 2, v - dy + 1 + len / 2);
+                let pitch = (len..=len * 3 / 2).find(|i| {
+                    let a = |n: i32| l(cx + n * i, cy);
+                    (95..165).contains(&a(1))
+                        && a(2) < 85
+                        && (65..141).contains(&a(3))
+                        && a(4) > 110
+                        && a(5) > 153
+                        && a(6) < 180
+                        && a(8) < 165
+                        && l(cx, cy + i) > 230
+                });
+                let Some(estimate) = pitch else { continue };
+                // Clamp pitch to the middle of the two distant swatches.
+                let last = cx + 8 * estimate;
+                let mut lo = last;
+                let mut hi = last;
+                while lo > last - len && l(lo - 1, cy) < 155 {
+                    lo -= 1
+                }
+                while hi < last + len && l(hi + 1, cy) < 155 {
+                    hi += 1
+                }
+                let p = (((hi + lo) / 2 - cx) as f64 / 8.).round() as i32;
+                if !(17..=54).contains(&p) || (p - estimate).abs() > 1 {
+                    continue;
+                }
+                let q = |n: f64| (n * p as f64).round() as i32;
+                let shape_y = cy + q(0.04);
+                let shapes = [-16.55, -13.89, -14.78].map(|n| (cx + q(n), shape_y));
+                if !shapes.iter().all(|&(sx, sy)| {
+                    let d = q(0.41);
+                    (sx - d..=sx + d)
+                        .filter(|&i| (sy - d..=sy + d).any(|j| l(i, j) < 180))
+                        .count() as i32
+                        >= q(0.45)
+                }) {
+                    continue;
+                }
+                return Some(Self {
+                    owner: ax.window,
+                    bounds: ax.bounds,
+                    origin: (x, y),
+                    width: w,
+                    height,
+                    pitch: p as f64,
+                    first: cy,
+                    ribbon: Some(Ribbon {
+                        shapes,
+                        palette: (cx, cy),
+                        pitch: p,
+                    }),
+                });
+            }
+        }
+        None
+    }
+
     fn contains(&self, (x, y): Point) -> bool {
         let [left, top, w, h] = self.bounds;
         (left..left + w).contains(&f64::from(x)) && (top..top + h).contains(&f64::from(y))
@@ -70,6 +212,18 @@ impl Tools {
         if ax.window != self.owner || ax.bounds != self.bounds {
             return false;
         }
+        if self.ribbon.is_some() {
+            return Self::native(scene, ax).is_some_and(|p| {
+                let near = |a: Point, b: Point| a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2;
+                near(p.origin, self.origin)
+                    && p.width.abs_diff(self.width) <= 4
+                    && p.height.abs_diff(self.height) <= 4
+                    && self
+                        .ribbon
+                        .zip(p.ribbon)
+                        .is_some_and(|(a, b)| a.pitch == b.pitch && near(a.palette, b.palette))
+            });
+        }
         if !title_matches(probe::hwnd(ax.window), " - Paint") {
             return false;
         }
@@ -83,6 +237,9 @@ impl Tools {
                 .all(|u| sample(x + u, y + 5) > 230)
     }
     pub fn detect(scene: &panorama::Scene, ax: &Targets) -> Option<Self> {
+        if let Some(p) = Self::native(scene, ax) {
+            return Some(p);
+        }
         if !title_matches(probe::hwnd(ax.window), " - Paint") {
             return None;
         }
@@ -141,6 +298,7 @@ impl Tools {
                             width: len,
                             height: rows,
                             pitch,
+                            ribbon: None,
                             first: top + first,
                         };
                         if !tools.shape_rows(&grey) {
@@ -198,7 +356,9 @@ impl Tools {
         }
         let dx = self.origin.0 + (self.width - side) / 2;
         let dy = self.origin.1 + (self.height - side) / 2;
-        let button = self.button(row);
+        let button = self
+            .ribbon
+            .map_or_else(|| self.button(row), |r| r.shapes[(row - 5) as usize]);
         if ![button, (dx + x, dy + y), (dx + u, dy + v)]
             .into_iter()
             .all(|p| self.contains(p))
@@ -208,11 +368,29 @@ impl Tools {
         let [i, j] = ax.coords(button);
         let [x1, y1] = ax.coords((dx + x, dy + y));
         let [x2, y2] = ax.coords((dx + u, dy + v));
-        Some(vec![
-            json!({"action":"click","x":i,"y":j,"value":""}),
-            json!({"action":"drag","value":a["value"],"x":x1,"y":y1,"x2":x2,"y2":y2,
-                "paper":[a["x"],a["y"],a["x2"],a["y2"]]}),
-        ])
+        let mut out = vec![json!({"action":"click","x":i,"y":j,"value":""})];
+        if let Some(r) = self.ribbon {
+            let color = match a["ink"].as_str().unwrap_or("black") {
+                "gray" => 1,
+                "red" => 3,
+                "orange" => 4,
+                "yellow" => 5,
+                "green" => 6,
+                "cyan" => 7,
+                "blue" => 8,
+                "purple" => 9,
+                _ => 0,
+            };
+            let point = (r.palette.0 + color * r.pitch, r.palette.1);
+            if !self.contains(point) {
+                return None;
+            }
+            let [i, j] = ax.coords(point);
+            out.push(json!({"action":"click","x":i,"y":j,"value":""}));
+        }
+        out.push(json!({"action":"drag","value":a["value"],"x":x1,"y":y1,"x2":x2,"y2":y2,
+                "part":a["part"],"ink":a["ink"],"paper":[a["x"],a["y"],a["x2"],a["y2"]]}));
+        Some(out)
     }
 }
 

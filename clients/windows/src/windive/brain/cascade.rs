@@ -33,7 +33,7 @@ pub(super) fn pause_decision(endpoint: &str, model: &str) {
     slots.push(Failure {
         endpoint: endpoint.into(),
         model: model.into(),
-        until: now + COOLDOWN,
+        until: now + Duration::from_secs(6),
         open: true,
     });
 }
@@ -113,6 +113,8 @@ impl Planner {
 fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Vec<Planner>, String> {
     let order = [
         (settings::GO, settings::GO_MODELS[0]),
+        (settings::GO, settings::GO_MODELS[2]),
+        (settings::GO, settings::GO_MODELS[3]),
         (settings::OPENAI, TERRA),
         (settings::ROUTER, settings::DEFAULT_MODEL),
     ];
@@ -122,7 +124,7 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
     }).ok_or("Проверьте подключения быстрого режима.")?;
     let mut plans = vec![Planner { cfg: cfg.clone(), native: false, level: "none".into() }];
     for &(endpoint, model) in &order[first + 1..] {
-        let mut profile = read(endpoint);
+        let mut profile = if endpoint==settings::GO {cfg.clone()}else{read(endpoint)};
         if profile.provider != Provider::Api || profile.endpoint != endpoint || profile.key.trim().is_empty() {
             continue;
         }
@@ -170,7 +172,7 @@ impl Cascade {
             rejected:None,
             manual: false,
         };
-        if let Some(level) = crate::lab::MEASURE.get() {
+        if let Some(level) = crate::lab::MEASURE.get().filter(|_|crate::lab::ROUTED.get().is_none()) {
             c.decision = None;
             c.plans.push(Planner {
                 cfg: cfg.clone(),
@@ -256,9 +258,10 @@ impl Cascade {
 
     fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
         let go = self.plans.first().is_some_and(|p| origin(&p.cfg.endpoint) == settings::GO);
+        let primary=self.plans.first().map(|p|p.cfg.clone());
         let mut add = |cfg: &Settings, model: &str, native: bool| {
             if cfg.provider != Provider::Api || cfg.key.is_empty()
-                || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else { settings::ROUTER }
+                || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else if settings::GO_MODELS.contains(&model){settings::GO} else { settings::ROUTER }
                 || self
                     .plans
                     .iter()
@@ -272,7 +275,7 @@ impl Cascade {
                     ..cfg.clone()
                 },
                 native,
-                level: if matches!(model,settings::DEFAULT_MODEL|TERRA) {
+                level: if matches!(model,settings::DEFAULT_MODEL|TERRA) || settings::GO_MODELS.contains(&model) {
                     "none"
                 } else {
                     "low"
@@ -280,7 +283,16 @@ impl Cascade {
                 .into(),
             });
         };
-        if go { add(openai, TERRA, false); }
+        if go {
+            if let Some(first)=primary {
+                for &m in &settings::GO_MODELS[2..4] {
+                    if first.model!=m {
+                        add(&first, m, false);
+                    }
+                }
+            }
+            add(openai, TERRA, false);
+        }
         add(relay, settings::DEFAULT_MODEL, false);
         if go { return; }
         add(openai,TERRA,false);
@@ -334,7 +346,9 @@ impl Cascade {
     }
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
-        if !super::google::shortcut(task, history, has_controls) {
+        let needs_check = history.is_empty() || history.last().is_some_and(|v| v["action"]=="type"
+            || v["effect"].as_str().is_some_and(|s|s.contains("No visible change")));
+        if !needs_check && !super::google::shortcut(task, history, has_controls) {
             return None;
         }
         self.decision
@@ -367,16 +381,22 @@ impl Cascade {
                     cfg: Settings { model: settings::GO_MODELS[0].into(), ..cfg },
                     native: false, level: "none".into(),
                 };
-                // Go → Terra → Router for auto mode, leaving the actual profile alone.
-                self.plans.insert(0, go);
-                if self.plans.get(2).is_some_and(|p| p.cfg.model==TERRA) { self.plans.swap(1,2); }
+                // No cross-host credential reuse. Keep the saved profile unchanged.
+                let mut chain=vec![go.clone()];
+                for model in &settings::GO_MODELS[2..4]{
+                    let mut alt=go.clone();alt.cfg.model=(*model).to_owned();
+                    chain.push(alt);
+                }
+                if let Some(i)=self.plans.iter().position(|p|p.cfg.model==TERRA){chain.push(self.plans.remove(i));}
+                chain.append(&mut self.plans);
+                self.plans=chain;
             }
         }
     }
     pub fn hedge(&self, slot: usize) -> Option<(usize,Planner)> {
         if !self.plans[slot].fast() { return None; }
         self.plans.iter().enumerate().skip(slot+1)
-            .find(|(i,p)| matches!(p.cfg.model.as_str(), TERRA | settings::DEFAULT_MODEL)
+            .find(|(i,p)| matches!(p.cfg.model.as_str(), "glm-5.3-flash" | "kimi-k3.1-pro" | TERRA | settings::DEFAULT_MODEL)
                 && !self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
             .map(|(i,p)| (i,p.clone()))
     }
@@ -411,7 +431,7 @@ impl Cascade {
         self.pick().is_some()
     }
     // Count invalid advice, not captures or intervening UI retries. Never switch
-    // back to a rejected planner after a successful reserve action.
+    // back on an ambiguous action; Terra releases a verified step to the fast lane.
     pub fn rejected(&mut self,i:usize)->bool {
         if !self.plans[i].fast() && self.rejected.replace(i)!=Some(i){return false;}
         self.rejected=None;
@@ -430,7 +450,8 @@ impl Cascade {
     }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
-        self.active = i;
+        self.active = if i>0 && self.plans[i].cfg.model==TERRA && self.plans[0].fast()
+            && available(&self.plans[0].cfg.endpoint,&self.plans[0].cfg.model) {0} else {i};
         self.accepted(i);
     }
     pub fn accepted(&mut self, i: usize) {
@@ -471,15 +492,14 @@ fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
     c.unchanged();
     assert_eq!(c.pick().unwrap().0,1);
     c.commit(1,[2;32]);
-    c.unchanged();
-    assert_eq!(c.pick().unwrap().0,1);
+    assert_eq!(c.pick().unwrap().0,0);
     c.plans.remove(1);
     c.active = 0;
     assert_eq!(c.hedge(0).unwrap().1.cfg.model,settings::DEFAULT_MODEL);
 }
 
 #[test]
-fn terra_is_direct_and_sticky_after_one_deepseek_rejection(){
+fn terra_rescues_rejected_step_then_releases_to_fast_route(){
     let mut relay=settings::for_endpoint("https://example.invalid");
     relay.endpoint=settings::ROUTER.into();
     relay.key="local".into();
@@ -496,7 +516,7 @@ fn terra_is_direct_and_sticky_after_one_deepseek_rejection(){
     assert_eq!(c.pick().unwrap().0,0);
     c.commit(0,[1;32]);
     assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
-    c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,1);
+    c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,0);
 }
 
 #[test]
@@ -512,7 +532,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
     let all = |endpoint: &str| profile(endpoint, "custom");
     let models = |plans: Vec<Planner>| plans.into_iter().map(|p| p.cfg.model).collect::<Vec<_>>();
     assert_eq!(models(fast_plans(&go, all).unwrap()),
-        [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL]);
+        [settings::GO_MODELS[0], settings::GO_MODELS[2],settings::GO_MODELS[3], TERRA, settings::DEFAULT_MODEL]);
     assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
     assert_eq!(models(fast_plans(&relay, |_| panic!("no further profiles")).unwrap()),
         [settings::DEFAULT_MODEL]);
@@ -521,7 +541,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
         if endpoint == settings::OPENAI { cfg.key.clear(); }
         cfg
     }).unwrap();
-    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::DEFAULT_MODEL]);
+    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::GO_MODELS[2],settings::GO_MODELS[3], settings::DEFAULT_MODEL]);
     assert_eq!(models(fast_plans(&terra, |_| profile(REST, LIGHT)).unwrap()), [TERRA]);
     assert!(fast_plans(&profile(REST, LIGHT), all).is_err());
 }
@@ -538,13 +558,13 @@ fn go_uses_only_configured_reserves_in_order() {
     let relay = Settings { endpoint: settings::ROUTER.into(), ..cfg.clone() };
     let mut openai = Settings { endpoint: settings::OPENAI.into(), ..cfg.clone() };
     c.reserves(&cfg, &relay, &openai, false);
-    assert_eq!(c.plans.len(), 3);
-    assert_eq!(c.plans[1].cfg.model, TERRA);
-    assert_eq!(c.plans[2].cfg.model, settings::DEFAULT_MODEL);
+    assert_eq!(c.plans.iter().map(|p|p.cfg.model.as_str()).collect::<Vec<_>>(),
+        [settings::GO_MODELS[0],settings::GO_MODELS[2],settings::GO_MODELS[3],TERRA,settings::DEFAULT_MODEL]);
     c.plans.truncate(1);
     openai.key.clear();
     c.reserves(&cfg, &relay, &openai, false);
-    assert_eq!(c.plans[1].cfg.endpoint, settings::ROUTER);
+    assert_eq!(c.plans[3].cfg.endpoint, settings::ROUTER);
+    assert!(c.plans.iter().all(|p|p.cfg.model!=TERRA));
 }
 
 #[test]

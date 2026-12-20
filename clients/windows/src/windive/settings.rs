@@ -423,18 +423,7 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     ) {
         return Err("Устаревшая модель. Выберите модель за последние четыре месяца".into());
     }
-    if let Some((y, m, d)) = match s.model.as_str() {
-        DEFAULT_MODEL => Some((2027, 4, 14)),
-        "qwen/qwen4-35b-a3b" => Some((2027, 4, 4)),
-        "gpt-6.2-sol" | "openai/gpt-6.2-sol" => Some((2027, 3, 17)),
-        "gpt-6.3-astra" | "openai/gpt-6.3-astra" => Some((2027, 4, 11)),
-        _ => None,
-    } {
-        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
-        if (now.wYear, now.wMonth, now.wDay) > (y, m, d) {
-            return Err("Модель старше четырёх месяцев. Выберите свежую модель".into());
-        }
-    }
+    // Model availability is decided by the configured endpoint, not a build date.
     Ok(())
 }
 pub fn save(s: &Settings) -> Result<(), String> {

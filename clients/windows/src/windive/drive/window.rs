@@ -14,13 +14,27 @@ pub(super) enum Action {
     Maximize,
     Close,
     Existing(&'static str),
+    Fold(&'static str),
 }
 
 pub(super) fn command(task: &str) -> Option<Action> {
     use Action::*;
     let s = task.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
+    for (verb, fold) in [("сверни ",true),("спрячь ",true),("minimize ",true),("переключись на ",false),("покажи ",false),("разверни ",false),("switch to ",false),("show ",false)] {
+        if let Some(name)=s.strip_prefix(verb) {
+            let exe=match name.trim() {
+                "кодекс"|"код экс"|"codex"|"codex desktop"|"кодекс десктоп"=>"Codex.exe",
+                "chatgpt"|"чат джипити"|"чат джипити десктоп"|"чат гпт"|"чат gpt"|"чат джи пи ти"=>"ChatGPT.exe",
+                "блокнот"|"notepad"=>"Notepad.exe",
+                "chrome"|"хром"=>"chrome.exe",
+                "excel"|"эксель"=>"EXCEL.EXE",
+                "word"|"ворд"=>"WINWORD.EXE",
+                _=>continue,
+            };
+            return Some(if fold {Fold(exe)}else{Existing(exe)});
+        }
+    }
     Some(match s.as_str() {
-        "переключись на codex desktop" | "switch to codex desktop" => Existing("Codex.exe"),
         "переключись на antigravity" | "switch to antigravity" => Existing("Antigravity.exe"),
         "сверни виндайв"
         | "сверни вин дайв"
@@ -43,32 +57,53 @@ pub(super) fn command(task: &str) -> Option<Action> {
 
 impl Drive {
     // Match Electron by executable, not by the private conversation in its caption.
-    fn existing_window(&mut self, exe: &str) -> Result<(), String> {
+    fn existing_window(&mut self, exe: &str, fold:bool) -> Result<(), String> {
         let mut candidates = Vec::new();
         let mut count = 0;
+        let alias=match exe {"Codex.exe"=>Some("ChatGPT.exe"),"ChatGPT.exe"=>Some("Codex.exe"),_=>None};
+        let mut alternative=Vec::new();
         for w in probe::raw_windows() {
             let Some(path) = probe::image_path(w.pid) else { continue };
-            if !std::path::Path::new(&path).file_name().and_then(|f| f.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case(exe)) {continue;}
+            let Some(name)=std::path::Path::new(&path).file_name().and_then(|f|f.to_str()) else {continue};
+            let exact=name.eq_ignore_ascii_case(exe);
+            if !exact && !alias.is_some_and(|other|name.eq_ignore_ascii_case(other)){continue}
             count += 1;
             if self.trace {
                 println!("exe={exe} class={} visible={} cloaked={} tool={}",w.class,w.visible,w.cloaked,w.tool);
             }
-            if w.visible && !w.cloaked && !w.tool && w.class.starts_with("Chrome_WidgetWin_") {
-                candidates.push((probe::hwnd(w.hwnd),w.pid));
+            let main=match exe {
+                "Notepad.exe"=>w.class.eq_ignore_ascii_case("Notepad"),
+                "EXCEL.EXE"=>w.class=="XLMAIN",
+                "WINWORD.EXE"=>w.class=="OpusApp",
+                _=>w.class.starts_with("Chrome_WidgetWin_"),
+            };
+            if w.visible && !w.cloaked && !w.tool && main {
+                let pair=(probe::hwnd(w.hwnd),w.pid);
+                if exact {candidates.push(pair)}else{alternative.push(pair)}
             }
         }
         if self.trace {println!("exe={exe} raw={count} candidates={}", candidates.len());}
+        if candidates.is_empty(){candidates=alternative;}
+        if candidates.len()>1 {
+            let current=unsafe{GetForegroundWindow()};
+            if candidates.iter().any(|(h,_)|*h==current){candidates.retain(|(h,_)|*h==current);}
+        }
         let [(h,pid)] = candidates.as_slice() else {
             return Err(if candidates.is_empty() {"Видимое окно приложения не найдено."}
                 else {"Открыто несколько окон. Выберите нужное окно."}.into());
         };
         self.check(true)?;
         if probe::pid_of(*h)!=*pid {return Err("Окно изменилось.".into());}
-        freefall_windows::win::input::activate_window(*h);
+        if fold {unsafe{let _=ShowWindowAsync(*h,SW_MINIMIZE);}}
+        else {freefall_windows::win::input::activate_window(*h);}
         let start=Instant::now();
         while start.elapsed()<Duration::from_millis(600) {
             self.check(false)?;
+            if fold {
+                if unsafe {IsIconic(*h).as_bool()} && probe::pid_of(*h)==*pid{return Ok(())}
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             // SAFETY: read-only queries, recheck ownership after activation.
             if unsafe {GetForegroundWindow()==*h && IsWindowVisible(*h).as_bool() && !IsIconic(*h).as_bool()}
                 && probe::pid_of(*h)==*pid {
@@ -88,7 +123,8 @@ impl Drive {
     pub(super) fn window_action(&mut self, action: Action) -> Result<(), String> {
         use Action::*;
         self.check(true)?;
-        if let Existing(exe) = action {return self.existing_window(exe);}
+        if let Existing(exe) = action {return self.existing_window(exe,false);}
+        if let Fold(exe)=action {return self.existing_window(exe,true);}
         let own = matches!(action, Hide | Show);
         // SAFETY: no handles are retained. Only the actual tray owner receives app messages.
         unsafe {
@@ -121,7 +157,7 @@ impl Drive {
                 Maximize => {
                     let _ = ShowWindowAsync(h, SW_MAXIMIZE);
                 }
-                Existing(_) => unreachable!(),
+                Existing(_) | Fold(_) => unreachable!(),
                 Close => {
                     return PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))
                         .map_err(|_| "Окно не принимает команду закрытия.".into());
@@ -187,4 +223,13 @@ fn exact_window_commands() {
     }
     assert_eq!(command("покажи виндайв"), Some(Action::Show));
     assert_eq!(command("напечатай закрой окно"), None);
+}
+
+#[test]
+fn name_only_window_actions_never_launch_or_close() {
+    assert_eq!(command("Сверни Кодекс."),Some(Action::Fold("Codex.exe")));
+    assert_eq!(command("покажи чат джипити"),Some(Action::Existing("ChatGPT.exe")));
+    assert_eq!(command("сверни блокнот"),Some(Action::Fold("Notepad.exe")));
+    assert_eq!(command("закрой кодекс"),None);
+    assert_eq!(command("сверни кодекс и нажми ввод"),None);
 }
