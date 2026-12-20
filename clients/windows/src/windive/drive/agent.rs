@@ -254,6 +254,27 @@ fn requested_write(request:&str)->bool {
     false
 }
 
+// A single-result handoff is not a generic editor operation. A second
+// planner response can target another UIA id for the same document.
+// Keep only the target handle as a receipt, never the text that was sent.
+fn writes_result(step: &Value, result: Option<&str>) -> bool {
+    let Some(n) = result.filter(|n| !n.is_empty()) else { return false; };
+    matches!(step["action"].as_str(), Some("type" | "ax"))
+        && step["value"].as_str().is_some_and(|s|
+            s.split(|c:char| !c.is_ascii_digit() && !matches!(c, '.' | ',' | '-'))
+                .any(|word| word.trim_end_matches(['.', ',']) == n))
+}
+
+#[test]
+fn repeat_result_is_recognized_across_input_methods() {
+    for op in ["type", "ax"] {
+        assert!(writes_result(&json!({"action":op,"value":"Итог 42."}),Some("42")));
+        assert!(!writes_result(&json!({"action":op,"value":"Итог 420"}),Some("42")));
+        assert!(!writes_result(&json!({"action":op,"value":"Сумма"}),None));
+    }
+    assert!(!writes_result(&json!({"action":"answer","value":"42"}),Some("42")));
+}
+
 #[test]
 fn transfer_needs_an_actual_write_before_completion() {
     assert!(requested_write("переключись в блокнот и запиши результат"));
@@ -1305,6 +1326,7 @@ impl Drive {
         let transfer = switch_requested && requested_write(&request)
             && ["блокнот","notepad","editor","редактор"].iter().any(|n|request.contains(n));
         let mut written_to = None;
+        let mut delivered_to = None;
         let mut progress = Progress::default();
         let mut views = feedback::Views::default();
         let mut replay = feedback::Replay::default();
@@ -1811,6 +1833,12 @@ impl Drive {
             let mut steps = steps.into_iter().peekable();
             while let Some(mut a) = steps.next() {
                 self.active()?;
+                if transfer && delivered_to == Some(window) && writes_result(&a, readout.as_deref()) {
+                    if self.trace { println!("transfer_duplicate_blocked"); }
+                    feedback::note(&mut history,"duplicate_blocked","This result was already written here. Read the existing text, do not type again. Answer only if verified.");
+                    cascade.rejected(slot);
+                    continue 'observe;
+                }
                 crate::overlay::step(completed_steps + 1,completed_steps + 1 + steps.len());
                 if a["action"] == "wait_for" {
                     let tick = Instant::now();
@@ -2116,6 +2144,9 @@ impl Drive {
                 let jump = viewport_jump(&a) && is_browser;
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 if kind=="type" || kind=="ax" && !v.is_empty() {
+                    if transfer && switched_to==Some(window) && writes_result(&a, readout.as_deref()) {
+                        delivered_to=Some(window);
+                    }
                     written_to=Some(window);
                     paint_deadline=Some(Instant::now()+Duration::from_millis(240));
                 }
