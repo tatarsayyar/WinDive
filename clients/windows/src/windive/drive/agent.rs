@@ -158,7 +158,8 @@ impl Navigation {
     }
     fn duplicate(&self, step: &Value) -> ResultOf<bool> {
         Ok(matches!(step["action"].as_str(),Some("open_url"|"type"|"ax"))
-            && Self::address(step)?.is_some_and(|url|self.destinations.contains(&url)))
+            && Self::address(step)?.is_some_and(|url| self.destinations.contains(&url)
+                || (step["action"] != "open_url" && self.typed == Some(url))))
     }
     fn committed(&mut self, step: &Value) -> ResultOf<()> {
         self.navigated |= browsing::transition(step);
@@ -186,6 +187,8 @@ fn navigation_does_not_repeat_a_submitted_url() {
     let target = json!({"action":"open_url","value":"https://example.org/A"});
     nav.committed(&json!({"action":"type","value":target["value"]})).unwrap();
     assert!(!nav.duplicate(&target).unwrap());
+    assert!(nav.duplicate(&json!({"action":"type","value":"https://EXAMPLE.org:443/A"})).unwrap());
+    assert!(nav.duplicate(&json!({"action":"ax","value":target["value"]})).unwrap());
     nav.committed(&json!({"action":"press","value":"Enter"})).unwrap();
     assert!(nav.duplicate(&target).unwrap());
     let next = json!({"action":"open_url","value":"https://example.org/a"});
@@ -1318,27 +1321,27 @@ impl Drive {
         }
         first
     }
-    fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<()> {
-        if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(());}
+    fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<bool> {
+        if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(false);}
         let h=probe::hwnd(g.window);
-        let Some(path)=probe::image_path(probe::pid_of(h)) else{return Ok(())};
+        let Some(path)=probe::image_path(probe::pid_of(h)) else{return Ok(false)};
         let exe=path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
         let mut rect=windows::Win32::Foundation::RECT::default();
         // SAFETY: read the owning top-level window bounds, never the field value.
         unsafe{windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h,&mut rect)}.map_err(|_|STALE)?;
-        if !matches!(exe.as_str(),"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe") {return Ok(())}
+        if !matches!(exe.as_str(),"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe") {return Ok(false)}
         // An ax focus step can leave a pre-focus snapshot as the witness.
         // Re-resolve it before selecting anything, including after Ctrl+L.
         if self.trace { println!("omnibox_probe"); }
         let refreshed=self.address_witness(g,n,task,false)?;
         let n=&refreshed;
-        if !address_field(n,task,value,&exe,rect.top) {return Ok(())}
+        if !address_field(n,task,value,&exe,rect.top) {return Ok(false)}
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
         let selected=self.address_witness(g,n,task,true)?;
         if !address_field(&selected,task,value,&exe,rect.top) || !g.valid() { return Err(STALE.into()); }
         if self.trace {println!("omnibox_replace");}
-        Ok(())
+        Ok(true)
     }
     fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard, task:&str) -> ResultOf<()> {
         self.apply_focused(a, targets, g, task, None)
@@ -1409,8 +1412,8 @@ impl Drive {
                     let focused=self.confirm_edit(g,n,task,700)?;
                     self.active()?;
                     if !g.valid() {return Err(STALE.into());}
-                    self.replace_address(g,&focused,value,task,targets.bounds)?;
-                    self.execute(&action("type", value), targets.bounds)?;
+                    let address=self.replace_address(g,&focused,value,task,targets.bounds)?;
+                    self.execute_target(&action("type", value), targets.bounds, address)?;
                 }
                 Ok(())
             }
@@ -1455,6 +1458,13 @@ impl Drive {
                 self.execute(a, targets.bounds)
             }
             "wait" => self.wait(value.parse().map_err(|_| "Неверное время ожидания")?),
+            "type" if field.is_some() => {
+                let address = match self.replace_address(g,field.ok_or(STALE)?,value,task,targets.bounds) {
+                    Err(e) if transient_uia(&e) && g.valid() => return Err(crate::duplex::TextWitness::ADDRESS_BUSY.into()),
+                    other => other?,
+                };
+                self.execute_target(a,targets.bounds,address)
+            }
             _ => self.execute(a, targets.bounds),
         }
     }
@@ -1513,6 +1523,7 @@ impl Drive {
         let started = Instant::now();
         let mut retries = 0u32;
         let mut transient = 0;
+        let mut address_recaptures = 0u8;
         let mut fault_injected=false;
         let mut turns = 0;
         let mut malformed = false;
@@ -2427,18 +2438,6 @@ impl Drive {
                     }
                     _ => match {
                         progress.clicks.before(&mut scene,&ax,&a)?;
-                        if kind=="type" && let Some(n)=field.as_ref() {
-                            if let Err(e)=self.replace_address(&guard,n,v,task,ax.bounds) {
-                                if !transient_uia(&e) || !guard.valid() || transient>=3 {return Err(e);}
-                                // No type was dispatched. Re-observe the page rather
-                                // than acting on the remainder of the stale batch.
-                                self.active()?;
-                                transient+=1;
-                                if self.trace {println!("omnibox_unconfirmed");}
-                                feedback::note(&mut notes,"pending_focus","No text entered. Address bar could not be verified. Re-focus with Ctrl+L before typing the requested URL. Do not use another field.");
-                                continue 'observe;
-                            }
-                        }
                         if edit {self.verified_note=false;}
                         if let Some(p)=&path {
                             self.active()?;
@@ -2448,6 +2447,15 @@ impl Drive {
                             navigator::pencil(&mut self.input,&guard,p)
                         } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())}
                     } {
+                        Err(e) if matches!(kind.as_str(),"type"|"ax")
+                            && e == crate::duplex::TextWitness::ADDRESS_BUSY && guard.valid()
+                            && address_recaptures < 2 => {
+                            self.active()?;
+                            address_recaptures += 1;
+                            if self.trace {println!("omnibox_unconfirmed");}
+                            feedback::note(&mut notes,"pending_focus","No text entered. Address bar could not be verified. Re-focus with Ctrl+L before typing the requested URL. Do not use another field.");
+                            continue 'observe;
+                        }
                         Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
                             feedback::note(&mut notes,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
                             cascade.rejected(slot);

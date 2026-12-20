@@ -233,7 +233,10 @@ pub(crate) struct TextWitness {
 }
 
 impl TextWitness {
-    pub fn begin(text: &str) -> Result<Self, String> {
+    // Emitted exclusively before dispatch. A failed postcondition must never
+    // prompt the planner to insert the same URL again.
+    pub(crate) const ADDRESS_BUSY: &'static str = "Адресная строка занята. Адрес не введён.";
+    pub fn begin(text: &str, address: bool) -> Result<Self, String> {
         let start = Instant::now();
         let focus = addressed::focus();
         let lease = dictation::insert_lease().map_err(|_| "Состояние микрофона изменилось. Повторите диктовку.")?;
@@ -249,21 +252,40 @@ impl TextWitness {
         // whole-value witness. Compare locally without fetching its contents.
         // The same HWND, physical input generation and audio lease are required
         // before and after binding, and again immediately before dispatch.
-        if (text.starts_with("https://") || text.starts_with("http://"))
-            && !text.chars().any(char::is_whitespace)
-            && let Some(field)=Field::browser_address(pid)
-        {
-            let w=Self{focus,lease,pid,birth,field,expected:Expectation::Address};
-            // Chromium can briefly reject CompareElements after Ctrl+A. Retry
-            // the *same bound element* before dispatch only. Never rebind or
-            // resend, even when a new field has the same name and rectangle.
+        let url = (text.starts_with("https://") || text.starts_with("http://"))
+            && !text.chars().any(char::is_whitespace);
+        let mut candidate = url.then(|| Field::browser_address(pid)).flatten();
+        // Ctrl+A has already been sent to a verified browser address bar.
+        // During a large page's UIA rebuild, never fall through to a generic
+        // writable control. Retry the read only, not selection or input.
+        if address {
+            if !url { return Err(BLOCKED.into()); }
+            while candidate.is_none() {
+                if !addressed::valid_focus(focus, addressed::focus())
+                    || dictation::insert_lease() != Ok(lease)
+                    || probe::start_time(pid) != Some(birth)
+                {
+                    return Err(BLOCKED.into());
+                }
+                if start.elapsed() >= LIMIT { return Err(Self::ADDRESS_BUSY.into()); }
+                std::thread::sleep(Duration::from_millis(18));
+                candidate = Field::browser_address(pid);
+            }
+        }
+        if let Some(field) = candidate {
+            let w = Self { focus, lease, pid, birth, field, expected: Expectation::Address };
             loop {
-                let valid=w.valid();
-                if start.elapsed()>Duration::from_millis(1250)
-                    || !addressed::valid_focus(focus,addressed::focus())
-                    || dictation::insert_lease()!=Ok(lease) {return Err(BLOCKED.into());}
-                if valid {return Ok(w);}
-                if start.elapsed()>=Duration::from_millis(350){return Err(BLOCKED.into());}
+                let valid = w.valid();
+                if !addressed::valid_focus(focus, addressed::focus())
+                    || dictation::insert_lease() != Ok(lease)
+                    || probe::start_time(pid) != Some(birth)
+                {
+                    return Err(BLOCKED.into());
+                }
+                if valid && start.elapsed() <= Duration::from_millis(1250) { return Ok(w); }
+                if start.elapsed() >= Duration::from_millis(350) {
+                    return Err(if address { Self::ADDRESS_BUSY } else { BLOCKED }.into());
+                }
                 std::thread::sleep(Duration::from_millis(18));
             }
         }
@@ -314,7 +336,15 @@ impl TextWitness {
     /// Re-query only. An unavailable proof must never cause a second insertion.
     pub fn confirmed(&self, text: &str) -> bool {
         if matches!(self.expected, Expectation::Address) {
-            return self.valid() && self.field.equals(text) && self.valid();
+            // The omnibox value may trail the key events by a UIA update.
+            // Re-read only the original field without sending any further input.
+            let until = Instant::now() + LIMIT;
+            loop {
+                if !self.valid() { return false; }
+                if self.field.equals(text) { return self.valid(); }
+                if Instant::now() >= until { return false; }
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
         if matches!(self.expected, Expectation::Unsupported) {
             return false;

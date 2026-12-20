@@ -1067,6 +1067,9 @@ impl Drive {
         Ok(())
     }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
+        self.execute_target(a, bounds, false)
+    }
+    fn execute_target(&mut self, a: &Value, bounds: [f64; 4], address: bool) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch"))
             && !a["value"].as_str().is_some_and(|name| freefall_windows::win::input::system_apps().contains_key(name))
         {
@@ -1088,7 +1091,7 @@ impl Drive {
             return agent::start_url(a["value"].as_str().ok_or("Неверный адрес")?);
         }
         let text = a["value"].as_str().filter(|_| a["action"] == "type");
-        let witness = text.map(super::duplex::TextWitness::begin).transpose()?;
+        let witness = text.map(|v| super::duplex::TextWitness::begin(v, address)).transpose()?;
         if witness.as_ref().is_some_and(|w| !w.valid()) {
             return Err("Поле ввода изменилось. Повторите команду.".into());
         }
@@ -1132,6 +1135,10 @@ impl Drive {
         if let (Some(value), Some(witness)) = (text, witness) {
             self.sent_text = true;
             self.verified_note = witness.confirmed(value);
+            if address && !self.verified_note {
+                // Input has already been sent. Never retry or press Enter.
+                return Err("Не удалось проверить введённый адрес. Переход отменён.".into());
+            }
         }
         Ok(())
     }
