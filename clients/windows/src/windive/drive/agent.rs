@@ -1158,6 +1158,13 @@ impl Drop for Cancel {
     }
 }
 
+thread_local! { static DEVICE: std::cell::RefCell<Option<WinCapture>>=const{std::cell::RefCell::new(None)}; }
+// WinCapture owns COM references. Dispose them before CoUninitialize rather
+// than letting a TLS destructor release the D3D device under the loader lock.
+pub(crate) fn clear_device() {
+    let _ = DEVICE.try_with(|slot| slot.take());
+}
+
 impl Drive {
     fn active(&mut self) -> ResultOf<()> {
         self.check(true)?;
@@ -1461,7 +1468,6 @@ impl Drive {
     pub(super) fn agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> ResultOf<()> {
         // Reuse the device only on its COM thread. Never retain a WGC stream,
         // owner, JPEG or screen pixels between commands (including errors).
-        thread_local! {static DEVICE: std::cell::RefCell<Option<WinCapture>>=const{std::cell::RefCell::new(None)};}
         let mut device=DEVICE.with(|d|d.take());
         let result=self.plan_turns(cfg,task,emit,&mut device);
         if let Some(mut cap)=device {
@@ -2476,7 +2482,7 @@ impl Drive {
                     if kind!="move" {replay.0=false;}
                     if self.trace && completed_steps==0 {println!("first_action_ms={}",started.elapsed().as_millis());}
                     completed_steps += 1;
-                    if freehand && paper_drag {
+                    if tools.is_some() && paper_drag {
                         cascade.commit_layer(slot,fingerprint);
                     } else {
                         cascade.commit(slot,fingerprint);

@@ -61,6 +61,7 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         crate::duplex::clear_focus_cache();
+        drive::agent::clear_device();
         panorama::clear_jpeg();
         unsafe { CoUninitialize() }
     }
