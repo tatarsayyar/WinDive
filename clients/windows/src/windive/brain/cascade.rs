@@ -448,6 +448,13 @@ impl Cascade {
     pub fn replay(&self, i: usize, key: [u8; 32]) -> bool {
         self.committed.iter().any(|(slot, step)| *slot != i && *step == key)
     }
+    // A contour, its details and its visual check share one perspective. Do
+    // not hand a partially executed gesture list to the text/navigation lane.
+    pub fn commit_layer(&mut self, i: usize, key: [u8; 32]) {
+        self.committed.push((i,key));
+        self.active=i;
+        self.accepted(i);
+    }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
         self.active = if i>0 && self.plans[i].cfg.model==TERRA && self.plans[0].fast()
@@ -491,6 +498,9 @@ fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
     c.commit(0,[1;32]);
     c.unchanged();
     assert_eq!(c.pick().unwrap().0,1);
+    c.commit_layer(1,[9;32]);
+    assert_eq!(c.pick().unwrap().0,1);
+    assert!(c.replay(0,[9;32]));
     c.commit(1,[2;32]);
     assert_eq!(c.pick().unwrap().0,0);
     c.plans.remove(1);

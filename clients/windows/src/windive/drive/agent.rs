@@ -1518,6 +1518,8 @@ impl Drive {
         let mut paper:Option<sketch::Tools>=None;
         let mut strokes = std::collections::VecDeque::<Value>::new();
         let mut paper_owner = None;
+        let mut ink_layers=0usize;
+        let mut ink_review_retry=false;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
         'observe: loop {
@@ -1723,6 +1725,12 @@ impl Drive {
                     "Active canvas. Never reopen or switch editors. Inspect existing parts against the request. Return done if complete, else strokes only for missing parts.");
                 if pencil && let Some(h)=context.last_mut() {
                     h["pencil"]=json!(true);
+                    h["layer"]=json!(ink_layers);
+                    h["effect"]=json!(match ink_layers {
+                        0=>"Compose the silhouette and principal features now. Return paths only.",
+                        1=>"Inspect the rendered contours. Add your last detail pass, without tracing finished lines.",
+                        _=>"Visual review ONLY. Do not draw again. Report whether the requested artwork is recognizable from the current image."
+                    });
                     if self.trace {println!("pencil_adapter=ready");}
                 }
             } else if !is_browser && required_drags>0 && !canvas.witnessed(required_drags) {
@@ -1921,6 +1929,19 @@ impl Drive {
                 if self.trace { println!("{}", if saved_edit {"edit_verify_only"} else if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
                 device = None;
                 continue 'observe;
+            }
+            if freehand && strokes.is_empty() && tools.is_some() {
+                let paths=!steps.is_empty() && steps.iter().all(|a|a["action"]=="drag" && a["value"]=="pencil" && a.get("knots").is_some());
+                let review=steps.len()==1 && matches!(steps[0]["action"].as_str(),Some("done"|"answer"|"say"|"error"));
+                if paths && ink_layers<2 && steps.len()<=21 {
+                    ink_layers+=1;
+                    if self.trace {println!("pencil_layer={ink_layers} count={}",steps.len());}
+                } else if !review {
+                    if ink_review_retry {return Err("Не удалось проверить рисунок. Лишние штрихи остановлены.".into());}
+                    ink_review_retry=true;
+                    feedback::note(&mut notes,"invalid_plan","At most 18 paths per layer. After two layers inspect only. Do not start another drawing.");
+                    continue 'observe;
+                }
             }
             let mut steps=steps;
             if tools.is_some() && steps.len()>1 && steps.iter().all(|s|s["action"]=="drag") {
@@ -2425,7 +2446,11 @@ impl Drive {
                     if kind!="move" {replay.0=false;}
                     if self.trace && completed_steps==0 {println!("first_action_ms={}",started.elapsed().as_millis());}
                     completed_steps += 1;
-                    cascade.commit(slot, fingerprint);
+                    if freehand && paper_drag {
+                        cascade.commit_layer(slot,fingerprint);
+                    } else {
+                        cascade.commit(slot,fingerprint);
+                    }
                     if kind=="drag" {
                         strokes=std::mem::take(&mut continuation);
                         // Finish a native floating shape before a second gesture can move it.
