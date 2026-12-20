@@ -273,6 +273,9 @@ fn live(
                     health(format_args!("ignored_voice_feedback"));
                     return;
                 }
+                if !dictate && let duplex::Speech::Command(cmd)=&text
+                    && let Some(goal)=drive::steer::correction(cmd)
+                    && drive::steer::submit(goal){return;}
                 let id = sequence.fetch_add(1, SeqCst) + 1;
                 let _ = tx.send(Event::Text(
                     generation.load(SeqCst),
@@ -733,7 +736,7 @@ pub fn work(
         let start = Instant::now();
         emit(i18n::bi("Running command…", "Выполняю команду…").into());
         engine.local_only = local_only;
-        engine.execute_task(&cfg, &task, &mut emit)?;
+        engine.gui_task(&cfg, &task, &mut emit)?;
         if engine.verified_note {
             emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));
         } else if engine.result.is_none() {

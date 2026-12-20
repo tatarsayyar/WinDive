@@ -29,6 +29,8 @@ pub(super) struct Frame {
 }
 pub(super) struct Decoded {
     pub pcm: Vec<i16>,
+    pub rate: u32,
+    pub channels: u16,
     pub duration_ms: u64,
     pub video: bool,
     pub width: u32,
@@ -409,6 +411,8 @@ pub(super) fn decode(path: &Path, stop: &AtomicBool) -> Result<Decoded, String> 
         return Err(error(bad()));
     }
     Ok(Decoded {
+        rate: src.hz as u32,
+        channels: src.channels as u16,
         pcm,
         duration_ms: src.duration.div_ceil(TICKS),
         video: src.video.is_some(),
@@ -483,4 +487,110 @@ fn mono_rate_conversion_preserves_constant_level() {
     audio(&raw, 44100, 1, 0, &mut out).unwrap();
     assert_eq!(out.len(), 1600);
     assert!(out.iter().all(|v| *v == -500));
+}
+
+// Stream a second decode in the source format. Never re-export the ASR proxy.
+// All offsets are source sample frames (not individual channels).
+pub(super) fn export_wave(
+    path: &Path,
+    dst: &Path,
+    mix: &super::Mix,
+    keep: &[(u64, u64)],
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    let rt = Runtime::new()?;
+    let src = Source::open(&rt, path).map_err(error)?;
+    let hz = src.hz as u64;
+    let frame = src.channels * 2;
+    if src.audio.is_none() || hz == 0 || frame == 0 {
+        return Err(super::BAD.into());
+    }
+    let segments: Vec<_> = keep.iter().map(|&(a, b)| (a * hz / 1000, b * hz / 1000)).collect();
+    let size = segments.iter().map(|&(a, b)| b - a).sum::<u64>() * frame as u64;
+    let header = wave_header(hz as u32, src.channels as u16, size).ok_or(super::BAD)?;
+    let mut out = BufWriter::new(File::create_new(dst).map_err(|_| super::IO)?);
+    out.write_all(&header).map_err(|_| super::IO)?;
+    let mut cursor = 0;
+    let mut written = 0u64;
+    let mut block = Vec::new();
+    src.samples(stop, src.duration, |video, t, sample| {
+        if video {
+            return Ok(());
+        }
+        bytes(&sample, |raw| {
+            if raw.len() % frame != 0 {
+                return Err(bad());
+            }
+            let pts = (t * hz + 5_000_000) / 10_000_000;
+            let first = if pts.abs_diff(cursor) <= 1 { cursor } else { pts };
+            let last = first + (raw.len() / frame) as u64;
+            for &(a, b) in &segments {
+                if a >= last {
+                    break;
+                }
+                if b <= cursor {
+                    continue;
+                }
+                let start = a.max(cursor);
+                let end = b.min(last);
+                if end <= start {
+                    continue;
+                }
+                let gap = first.min(end).saturating_sub(start);
+                if gap > 0 {
+                    out.seek(SeekFrom::Current((gap * frame as u64) as i64))
+                        .map_err(|_| bad())?;
+                    written += gap * frame as u64;
+                }
+                let from = start.max(first);
+                if from >= end {
+                    continue;
+                }
+                let chunk = &raw[(from - first) as usize * frame..(end - first) as usize * frame];
+                if mix.envelopes.is_empty() {
+                    out.write_all(chunk).map_err(|_| bad())?
+                } else {
+                    block.clear();
+                    for (i, row) in chunk.chunks_exact(frame).enumerate() {
+                        let ms = (from + i as u64) * 1000 / hz;
+                        for v in row.chunks_exact(2) {
+                            block.extend_from_slice(&mix.apply(ms, i16::from_le_bytes([v[0], v[1]])).to_le_bytes());
+                        }
+                    }
+                    out.write_all(&block).map_err(|_| bad())?;
+                }
+                written += chunk.len() as u64;
+            }
+            cursor = cursor.max(last);
+            Ok(())
+        })
+    })
+    .map_err(error)?;
+    if written == 0 || written > size || size - written > hz * frame as u64 / 4 {
+        return Err(super::BAD.into());
+    }
+    out.flush().map_err(|_| super::IO)?;
+    out.get_ref()
+        .set_len(size + 44)
+        .and_then(|_| out.get_ref().sync_all())
+        .map_err(|_| super::IO.to_owned())
+}
+fn wave_header(rate: u32, channels: u16, bytes: u64) -> Option<[u8; 44]> {
+    let data = u32::try_from(bytes).ok()?;
+    let mut h = *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\x10\0data\0\0\0\0";
+    h[4..8].copy_from_slice(&data.checked_add(36)?.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    h[28..32].copy_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+    h[32..34].copy_from_slice(&(channels * 2).to_le_bytes());
+    h[40..44].copy_from_slice(&data.to_le_bytes());
+    Some(h)
+}
+#[test]
+fn wave_export_matches_native_sample_frame() {
+    let h = wave_header(44100, 2, 176400).unwrap();
+    assert_eq!(&h[22..24], &2u16.to_le_bytes());
+    assert_eq!(&h[28..32], &176400u32.to_le_bytes());
+    assert!(wave_header(48000, 2, u32::MAX as u64).is_none());
 }

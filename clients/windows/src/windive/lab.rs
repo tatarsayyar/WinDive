@@ -283,6 +283,17 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
         if turns.is_empty() || turns.len()>200 {return Err("Invalid turn count".into())}
         let soak = turns.len() >= 20;
+        // Opt-in bounded stdin control for a local operator. No IPC listener.
+        if std::env::var("WINDIVE_STEER_INPUT").as_deref()==Ok("1") && bound_pid().is_none() && std::env::var_os("WINDIVE_STEP_ACK").is_none() {
+            std::thread::spawn(||{
+                use std::io::{BufRead,Read};
+                let mut msg=String::new();
+                if std::io::stdin().lock().take(2049).read_line(&mut msg).is_ok() && msg.len()<=2048{
+                    let accepted=drive::steer::submit(&msg);
+                    println!("steer accepted={accepted}");
+                }
+            });
+        }
         if soak {soak::sample(0);}
         // An independent verifier can inspect a document between turns and
         // acknowledge the next one. A closed pipe aborts, never auto-continues.
@@ -302,6 +313,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             if let Err(e)=outcome {println!("total_ms={}",start.elapsed().as_millis());return Err(e)}
             println!("turn={} ms={}",i+1,start.elapsed().as_millis());
             if soak {soak::sample(i+1);}
+            if engine.redirected {println!("steer tail_dropped={}",turns.len()-i-1);break}
         }
         Ok(())
         };
@@ -548,6 +560,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             if std::env::var("WINDIVE_TEST_MODEL").as_deref()==Ok("gpt-6.1-terra") {
                 cfg=settings::for_endpoint(settings::OPENAI);
                 cfg.model="gpt-6.1-terra".into();
+                MEASURE.set("none".into()).map_err(|_|"Повтор замера")?;
+            }
+            if task.to_str().is_some_and(|t|t.starts_with("::turns ")) && MEASURE.get().is_none(){
                 MEASURE.set("none".into()).map_err(|_|"Повтор замера")?;
             }
             run_task(cfg, task)?

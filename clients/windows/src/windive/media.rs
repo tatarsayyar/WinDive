@@ -67,16 +67,21 @@ fn write_new(p: &Path, bytes: &[u8]) -> R<()> {
 // the shared free-space safety margin independently.
 const SIDECARS: u64 = 8 * 1024 * 1024;
 fn video_bitrate(width: u32, height: u32) -> u32 {
-    width.saturating_mul(height).saturating_mul(4).clamp(500_000, 15_000_000)
+    width
+        .saturating_mul(height)
+        .saturating_mul(4)
+        .clamp(500_000, 15_000_000)
 }
-fn output_budget(ms: u64, video: Option<(u32, u32)>) -> u64 {
+fn output_budget(ms: u64, video: Option<(u32, u32)>, rate: u32, channels: u16) -> u64 {
     let bytes_per_second = if let Some((width, height)) = video {
         // Allow for variable H.264 rate, AAC and MP4 container overhead.
         (u64::from(video_bitrate(width, height)) / 8 + 16_000) * 5 / 4
     } else {
-        32_000 // PCM16, mono, 16 kHz
+        u64::from(rate) * u64::from(channels) * 2 // Interleaved PCM16 at native sample rate
     };
-    ms.div_ceil(1000).saturating_mul(bytes_per_second).saturating_add(SIDECARS)
+    ms.div_ceil(1000)
+        .saturating_mul(bytes_per_second)
+        .saturating_add(SIDECARS)
 }
 fn room(run: &Run, dest: &Path, bytes: u64) -> R<()> {
     check_space(run.path(), bytes)?;
@@ -94,7 +99,9 @@ fn publish(run: &Run, files: &[(PathBuf, PathBuf)], stop: &AtomicBool) -> R<()> 
     };
     for (staged, dst) in files {
         if staged.parent() != Some(run.path())
-            || !staged.symlink_metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+            || !staged
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
             || dst.try_exists().map_err(|_| IO)?
         {
             return Err(IO.into());
@@ -107,8 +114,13 @@ fn publish(run: &Run, files: &[(PathBuf, PathBuf)], stop: &AtomicBool) -> R<()> 
         let (from, to) = (wide(staged), wide(dst));
         // SAFETY: nul-terminated buffers remain valid throughout the synchronous call.
         unsafe {
-            MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)
-        }.map_err(|_| IO)?;
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|_| IO)?;
     }
     Ok(())
 }
@@ -257,25 +269,6 @@ fn check(stop: &AtomicBool) -> R<()> {
     } else {
         Ok(())
     }
-}
-fn write_wave(dst: &Path, mix: &Mix, pcm: &[i16], keep: &[(u64, u64)], stop: &AtomicBool) -> R<()> {
-    let mut bytes =
-        Vec::from(*b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0");
-    for &(a, b) in keep {
-        check(stop)?;
-        for (i, &x) in pcm
-            .get(a as usize * 16..(b as usize * 16).min(pcm.len()))
-            .ok_or(BAD)?
-            .iter()
-            .enumerate()
-        {
-            bytes.extend(mix.apply(a + i as u64 / 16, x).to_le_bytes());
-        }
-    }
-    let n = bytes.len() as u32;
-    bytes[4..8].copy_from_slice(&(n - 8).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(n - 44).to_le_bytes());
-    write_new(dst, &bytes)
 }
 fn plan(media: &mf::Decoded, tl: &dsp::Timeline, words: &[Value], jpg: Option<&[u8]>, stop: &AtomicBool) -> R<Cuts> {
     let cfg = crate::settings::for_endpoint(crate::settings::GO);
@@ -462,24 +455,31 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         }
         check(stop)?;
         let expected: u64 = keep.iter().map(|(a, b)| b - a).sum();
-        room(&run, &dst, output_budget(expected, video.then_some((media.width, media.height))))?;
+        let needed = output_budget(
+            expected,
+            video.then_some((media.width, media.height)),
+            media.rate,
+            media.channels,
+        );
+        room(&run, &dst, needed)?;
         let staged = run.path().join(if video { "clip.mp4" } else { "clip.wav" });
         if video {
             mf::render(src, &staged, &keep, &mix, stop)?
         } else {
-            write_wave(&staged, &mix, &media.pcm, &keep, stop)?
+            mf::export_wave(src, &staged, &mix, &keep, stop)?
         }
         check(stop)?;
         let copy = mf::decode(&staged, stop)?;
         files.push((staged, dst));
         if copy.duration_ms.abs_diff(expected) > 350
+            || !video && (copy.channels != media.channels || copy.rate != media.rate)
             || copy.video != video
             || !media.pcm.is_empty() && copy.pcm.is_empty()
             || (video && copy.frames.is_empty())
         {
             return Err("export_verification_failed".into());
         }
-        verified = json!({"duration_ms":copy.duration_ms,"audio_samples":copy.pcm.len(),"frames":copy.frames.len(),"verified":true});
+        verified = json!({"rate":copy.rate,"channels":copy.channels,"duration_ms":copy.duration_ms,"audio_samples":copy.pcm.len(),"frames":copy.frames.len(),"verified":true});
     }
     if save_sheet {
         let staged = run.path().join("frames.jpg");
@@ -586,9 +586,9 @@ fn mix_uses_original_timestamps_and_rejects_commands() {
 
 #[test]
 fn media_space_budget_accounts_for_audio_video_and_sidecars() {
-    assert_eq!(output_budget(1001, None), SIDECARS + 64_000);
-    assert!(output_budget(300_000, Some((1280, 534))) > SIDECARS + 100_000_000);
-    assert_eq!(output_budget(u64::MAX, Some((8192, 8192))), u64::MAX);
+    assert_eq!(output_budget(1001, None, 44100, 2), SIDECARS + 352_800);
+    assert!(output_budget(300_000, Some((1280, 534)), 44100, 2) > SIDECARS + 100_000_000);
+    assert_eq!(output_budget(u64::MAX, Some((8192, 8192)), 44100, 2), u64::MAX);
 }
 #[test]
 fn media_cancel_collision_and_success_leave_no_scratch() {

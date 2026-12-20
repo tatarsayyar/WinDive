@@ -1,5 +1,6 @@
 pub(crate) mod agent;
 mod cdp;
+pub(crate) mod steer;
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
@@ -857,6 +858,8 @@ pub struct Drive {
     pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
     session_memory: session::Memory,
+    pub(crate) redirected:bool,
+    browser:cdp::Browser,
     work:goal::Work,
     pub(crate) preview:Option<agent::prefetch::Cache>,
     planned: bool,
@@ -893,6 +896,8 @@ impl Drive {
             origin: None,
             local_only: false,
             session_memory: session::Memory::default(),
+            redirected:false,
+            browser:Default::default(),
             work:goal::Work::default(),
             preview:None,
             planned: false,
@@ -1158,7 +1163,7 @@ impl Drive {
         }
         self.execute(&action("type", text), [0.; 4])
     }
-    pub fn execute_task(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    fn run_once(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         let start = std::time::Instant::now();
         self.caption = None;
         self.annotation = None;
@@ -1180,7 +1185,39 @@ impl Drive {
             emit(format!("Ответ · {reply}"));
             return Ok(());
         }
+        if matches!(task.trim().to_lowercase().as_str(),"повтори последний ответ со страницы"|"repeat last web answer")
+            && let Some(reply)=self.browser.previous_answer(){
+            self.result=Some(reply.to_owned());
+            emit(format!("Ответ · {reply}"));
+            return Ok(())
+        }
+        if !self.local_only && !crate::lab::baseline()
+            && let Some(request)=cdp::natural(task,self.browser.active()){
+            if private_text(task)||sensitive(task)||(!cfg.key.is_empty()&&task.contains(&cfg.key)){return Err("Защищённое содержимое.".into())}
+            self.physical=freefall_windows::win::monitor::user_input_count();
+            self.check(false)?;
+            self.sent_text=false;
+            self.verified_note=false;
+            self.result=None;
+            self.remote=true;
+            let stop=self.stop.clone();
+            let mut browser=std::mem::take(&mut self.browser);
+            let trace=self.trace;
+            emit(crate::i18n::bi("Reading page…","Читаю страницу…").into());
+            let res=browser.run(request,cfg,&stop,||self.check(true),trace);
+            self.remote=false;
+            if !self.stop.load(SeqCst){ self.browser=browser; }
+            let answer=res?;
+            self.result=Some(answer.clone());
+            if self.epoch==self.generation.load(SeqCst) {
+                self.session_memory.remember("Opened public document",&cfg.key,"read verified web document");
+            }
+            crate::overlay::answer(crate::scene::window(),&answer,None);
+            emit(format!("Ответ · {answer}"));
+            return Ok(())
+        }
         if session::reset(task) {
+            self.browser=Default::default();
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
             self.work=goal::Work::default();
@@ -1195,7 +1232,7 @@ impl Drive {
             return Ok(());
         }
         let result = self.execute_inner(cfg, task, emit);
-        if (!self.sent_text || self.planned) && password::request(task).is_none() {
+        if self.epoch==self.generation.load(SeqCst) && (!self.sent_text || self.planned) && password::request(task).is_none() {
             let summary = if result.is_err() {"not completed"} else if self.planned {
                 "AI task completed"
             }

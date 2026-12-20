@@ -5,10 +5,7 @@ use freefall_windows::win::probe;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
-    io::{Read, Write},
-    os::windows::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -237,6 +234,7 @@ struct Entry {
     researched: bool,
     retry_after: u64,
 }
+#[cfg(test)]
 fn score(v: &Value) -> i8 {
     v.as_i64().unwrap_or_default().clamp(-2, 2) as i8
 }
@@ -289,10 +287,12 @@ impl Entry {
         });
         true
     }
+#[cfg(test)]
     fn encode(&self) -> Value {
         json!({"schema":1,"id":self.id,"kind":self.kind,"zones":self.zones,"proof":self.proof,
             "keys":self.keys,"scores":self.scores,"ready":self.researched,"retry_after":self.retry_after})
     }
+#[cfg(test)]
     fn restore(&mut self, v: &Value) -> bool {
         if v["schema"] != 1 || v["id"] != self.id || !self.merge(v) {
             return false;
@@ -315,53 +315,6 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn location(id: &str) -> Option<PathBuf> {
-    let mut p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    if !p.is_absolute() {
-        return None;
-    }
-    for component in ["WinDive", "Playbooks"] {
-        p.push(component);
-        if !p.exists() {
-            let _ = fs::create_dir(&p);
-        }
-        let m = fs::symlink_metadata(&p).ok()?;
-        if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return None;
-        }
-    }
-    Some(p.join(format!("{id}.bin")))
-}
-fn load(e: &mut Entry) -> Option<()> {
-    let path = location(&e.id)?;
-    let m = fs::symlink_metadata(&path).ok()?;
-    if !m.is_file() || m.len() > 8192 || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path).ok()?.take(8193).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 8192 {
-        return None;
-    }
-    let data = settings::dpapi(&bytes, false).ok()?;
-    let v = serde_json::from_slice(&data).ok()?;
-    e.restore(&v).then_some(())
-}
-fn store(e: &Entry) -> Option<()> {
-    let path = location(&e.id)?;
-    let bytes = settings::dpapi(&serde_json::to_vec(&e.encode()).ok()?, true).ok()?;
-    let run = crate::runtime_tmp::Run::new().ok()?;
-    let tmp = run.path().join("playbook.tmp");
-    let mut file = fs::File::create_new(&tmp).ok()?;
-    let result = file.write_all(&bytes);
-    drop(file);
-    if result.and_then(|()| fs::rename(&tmp, &path)).is_err() {
-        let _ = fs::remove_file(tmp);
-        return None;
-    }
-    Some(())
-}
-
 static CACHE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 static RESEARCH: AtomicBool = AtomicBool::new(false);
 struct Lease;
@@ -395,12 +348,7 @@ pub(crate) fn discover(window: isize, ui: &[Value], cfg: Option<&Settings>, trac
     let (mut entry, src) = if let Some(i) = entries.iter().position(|e| e.id == id) {
         (entries.remove(i)?, "memory")
     } else {
-        let mut entry = Entry::new(id.clone(), &layout);
-        let src = if load(&mut entry).is_some() { "disk" } else { "local" };
-        if src == "local" {
-            let _ = store(&entry);
-        }
-        (entry, src)
+        (Entry::new(id.clone(), &layout), "local")
     };
     if !entry.researched && !layout.roles.is_empty() && layout.kind() != KINDS[2] {
         // A launcher/splash may initially expose no controls. Prefer the
@@ -455,9 +403,8 @@ pub(crate) fn discover(window: isize, ui: &[Value], cfg: Option<&Settings>, trac
                 if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
                     e.researched = reply.as_ref().is_some_and(|v| e.merge(v));
                     e.retry_after = if e.researched { 0 } else { now() + 120 };
-                    let saved = store(e).is_some();
                     if trace {
-                        println!("discovery research={} saved={saved}", e.researched);
+                        println!("discovery research={} cache=memory", e.researched);
                     }
                 }
             });
@@ -509,7 +456,7 @@ impl Card {
             return;
         };
         if method(step, e).as_deref() == Some(key.as_str()) && e.update(&key, verified) {
-            let _ = store(e);
+
             self.entry = e.clone();
         }
     }

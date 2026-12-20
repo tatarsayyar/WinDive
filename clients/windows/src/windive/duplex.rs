@@ -602,19 +602,21 @@ impl Session {
     }
 }
 
-pub(crate) fn empty_destination(owner:isize)->bool{
+// Foreground activation can precede WM_SETFOCUS. Unknown is not non-empty.
+pub(crate) fn empty_destination(owner:isize)->Option<bool>{
     let pid=probe::pid_of(probe::hwnd(owner));
-    let Some(f)=Field::bind(pid,true) else{return false};
-    if !f.current(pid) || crate::scene::window()!=owner{return false}
+    let f=Field::bind(pid,true)?;
+    if !f.current(pid) || crate::scene::window()!=owner{return None}
     let empty=match &f{
         Field::Native(h)=>unsafe{
             use windows::Win32::UI::WindowsAndMessaging::*;
             let mut len=usize::MAX;
-            SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXTLENGTH,Default::default(),Default::default(),SMTO_ABORTIFHUNG,200,Some(&mut len)).0!=0 && len==0
+            if SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXTLENGTH,Default::default(),Default::default(),SMTO_ABORTIFHUNG,200,Some(&mut len)).0==0{return None}
+            len==0
         },
         _=>f.equals(""),
     };
-    empty && f.current(pid) && crate::scene::window()==owner
+    (f.current(pid) && crate::scene::window()==owner).then_some(empty)
 }
 
 // A receipt identifies both a focused field and the exact value WinDive put

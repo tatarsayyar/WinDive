@@ -80,7 +80,7 @@ impl Drop for OwnedBrowser {
         // Run::drop owns only this new profile.
     }
 }
-fn spawn() -> Result<OwnedBrowser> {
+fn spawn(visible: bool) -> Result<OwnedBrowser> {
     let run = Run::new()?;
     runtime_tmp::check_space(run.path(), 100 * 1024 * 1024)?;
     let exe = [
@@ -98,7 +98,11 @@ fn spawn() -> Result<OwnedBrowser> {
     let child = Command::new(exe)
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([
-            "--headless=new",
+            if visible {
+                "--no-startup-window"
+            } else {
+                "--headless=new"
+            },
             "--window-size=1280,850",
             "--no-first-run",
             "--no-default-browser-check",
@@ -190,6 +194,7 @@ struct Tab {
     serial: u64,
     context: Option<String>,
     owned: Option<OwnedBrowser>,
+    others: Vec<String>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
@@ -221,10 +226,13 @@ impl Drop for Tab {
 impl Tab {
     fn open(port: Option<u16>, check: &mut Check) -> Result<Self> {
         check()?;
+        Self::launch(port, false, check)
+    }
+    fn launch(port: Option<u16>, visible: bool, check: &mut Check) -> Result<Self> {
         let (port, url, owned) = if let Some(p) = port {
             (p, explicit(p)?, None)
         } else {
-            let child = spawn()?;
+            let child = spawn(visible)?;
             let (p, u) = started(&child, check)?;
             (p, u, Some(child))
         };
@@ -242,6 +250,7 @@ impl Tab {
             serial: 0,
             context: None,
             owned,
+            others: Vec::new(),
         };
         let id = t.call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
             .as_str()
@@ -253,6 +262,17 @@ impl Tab {
             json!({"behavior":"deny","browserContextId":t.context}),
             check,
         )?;
+        t.add(check)?;
+        Ok(t)
+    }
+    fn add(&mut self, check: &mut Check) -> Result<()> {
+        if self.others.len() >= 7 {
+            return Err("Закройте лишние вкладки сеанса.".into());
+        }
+        if let Some(s) = self.session.take() {
+            self.others.push(s)
+        }
+        let t = self;
         let target = t.call(
             "Target.createTarget",
             json!({"url":"about:blank","browserContextId":t.context}),
@@ -262,7 +282,7 @@ impl Tab {
         let link = t.call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
         t.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
         t.call("Page.enable", json!({}), check)?;
-        Ok(t)
+        Ok(())
     }
     fn call(&mut self, method: &'static str, params: Value, check: &mut Check) -> Result<Value> {
         check()?;
@@ -403,7 +423,11 @@ const READ: &str = r#"(()=>{
  const text=(root)=>{if(!root)return '';let a=[],n=0,i=0,w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);while(w.nextNode()&&++i<5000&&n<6500){let e=w.currentNode.parentElement;if(!e||e.closest('script,style,noscript,template,input,select,textarea,form,[contenteditable],[hidden],[aria-hidden=true]')||!visible(e))continue;let s=w.currentNode.textContent.slice(0,6500-n).trim();if(s){a.push(s);n+=s.length}}return a.join('\n')};
  const heading=[...document.querySelectorAll('h1,[role=heading][aria-level="1"],pre .h1')].find(visible);
  const title=document.title.trim()||text(heading);
- return {ready:true,title:title.slice(0,240),body:text(document.body),pre:text(pre)};
+ const authors=[...document.querySelectorAll('.authors .author')].filter(visible);
+ const editors=authors.filter(e=>e.querySelector('.editor')&&visible(e.querySelector('.editor')));
+ const pub=document.querySelector('dd.published time, .published time, time[itemprop="datePublished"], dd.published');
+ const date=pub&&visible(pub)?text(pub):'';
+ return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre),authors:authors.length,editors:editors.length};
 })()"#;
 const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
 const SEARCH: &str = r#"(()=>{
@@ -481,6 +505,62 @@ fn plain(v: &str, max: usize) -> String {
         .take(max)
         .collect()
 }
+mod session_browser;
+pub(super) use session_browser::{Browser, natural};
+fn publication(date: &str, q: &str) -> Option<String> {
+    let months = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let month = q.contains("месяц") || q.contains("month");
+    if !month && !q.contains("год") && !q.contains("year") {
+        return None;
+    }
+    let mut parts = date.split(|c: char| !c.is_alphanumeric()).filter(|t| {
+        if month {
+            months.iter().any(|m| m.eq_ignore_ascii_case(t))
+        } else {
+            t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n))
+        }
+    });
+    let v = parts.next()?;
+    parts.next().is_none().then(|| v.to_owned())
+}
+fn public_heading(raw: &str) -> String {
+    // A heading is display-only. Exempt complete protocol terms in prose,
+    // never their neighbouring data or a credential assignment.
+    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut screened = title.clone();
+    for term in ["Hypertext Transfer Protocol", "JSON Web Token"] {
+        if let Some((left, right)) = title.split_once(term)
+            && (left.is_empty() || left.ends_with([' ', ':']))
+            && (right.is_empty()
+                || right.starts_with(" (")
+                || right.starts_with(" --")
+                || right.starts_with(" Version"))
+        {
+            screened = title.replacen(term, "standard", 1);
+        }
+    }
+    if super::private_text(&screened)
+        || super::sensitive(&screened)
+        || super::session::denied(&screened, "")
+        || title.chars().any(char::is_control)
+    {
+        return String::new();
+    }
+    title.chars().take(180).collect()
+}
 pub(super) fn run(
     request: &str,
     cfg: &Settings,
@@ -493,8 +573,18 @@ pub(super) fn run(
     if op == "reload" {
         document = tab.load(url, true, &mut check)?;
     }
+    respond(document, op, cfg, stop, check, Box::new(tab))
+}
+fn respond(
+    document: Value,
+    op: &str,
+    cfg: &Settings,
+    stop: &AtomicBool,
+    mut check: impl FnMut() -> Result<()>,
+    mut tab: impl std::ops::DerefMut<Target = Tab>,
+) -> Result<String> {
     let text = |key: &str, len| plain(document[key].as_str().unwrap_or_default(), len);
-    let title = text("title", 180);
+    let title = public_heading(document["title"].as_str().unwrap_or_default());
     if let Some(input) = op.strip_prefix("search ") {
         return tab.search(input, &mut check);
     }
@@ -515,6 +605,30 @@ pub(super) fn run(
             {
                 return Err(DENIED.into());
             }
+            let q = question.to_lowercase();
+            let date = text("date", 60);
+            if !date.is_empty()
+                && (q.contains("публикац") || q.contains("опублик") || q.contains("выпуска") || q.contains("published"))
+            {
+                let tokens = crate::drive::cdp::publication(&date, &q);
+                if let Some(value) = tokens {
+                    check()?;
+                    return Ok(value);
+                }
+            }
+            if q.starts_with("сколько ") || q.starts_with("how many ") {
+                let role = if q.contains("редактор") || q.contains("editor") {
+                    "editors"
+                } else if q.contains("автор") || q.contains("author") {
+                    "authors"
+                } else {
+                    ""
+                };
+                if let Some(n) = document[role].as_u64().filter(|v| *v > 0 && *v < 1000) {
+                    check()?;
+                    return Ok(n.to_string());
+                }
+            }
             let body = text("body", 3800);
             if body.is_empty() || (!cfg.key.is_empty() && [&body, &title].iter().any(|s| s.contains(&cfg.key))) {
                 return Err(DENIED.into());
@@ -530,7 +644,22 @@ pub(super) fn run(
             std::thread::Builder::new()
                 .name("cdp-quote".into())
                 .spawn(move || {
-                    let _ = tx.send(brain::quote_document(&planner, &input, &cancel));
+                    let result = brain::quote_document(&planner, &input, &cancel).and_then(|first| {
+                        let rows = [
+                            input["document"]["title"].as_str().unwrap_or("").to_owned(),
+                            input["document"]["body"].as_str().unwrap_or("").to_owned(),
+                        ];
+                        if super::agent::qa::proves(&rows, &plain(&first, 300)) || cancel.load(Ordering::Acquire) {
+                            return Ok(first);
+                        }
+                        // Retry only a non-matching quotation, never a rejected action or HTTP failure.
+                        let mut retry = input;
+                        retry["format"] = json!(
+                            "Use exactly one literal substring of the visible document, including original spelling."
+                        );
+                        brain::quote_document(&planner, &retry, &cancel)
+                    });
+                    let _ = tx.send(result);
                 })
                 .map_err(|_| BAD)?;
             let answer = loop {
@@ -579,7 +708,7 @@ mod tests {
     #[test]
     #[ignore = "local integration: requires Chromium"]
     fn explicit_port_never_closes_existing_browser() {
-        let browser = spawn().unwrap();
+        let browser = spawn(false).unwrap();
         let profile = browser._run.path().to_owned();
         let (port, _) = started(&browser, &mut || Ok(())).unwrap();
         let mut tab = Tab::open(Some(port), &mut || Ok(())).unwrap();
@@ -590,6 +719,27 @@ mod tests {
         assert!(explicit(port).is_ok());
         drop(browser);
         assert!(!profile.exists());
+    }
+    #[test]
+    fn read_only_terms_do_not_authorize_secrets() {
+        for s in ["JSON Web Token (JWT)", "Hypertext Transfer Protocol -- HTTP/1.1"] {
+            assert_eq!(public_heading(s), s)
+        }
+        for s in [
+            "JSON Web Token: private",
+            "JSON Web Token (JWT) password: private",
+            "Hypertext Transfer Protocol -- HTTP/1.1 4111 1111 1111 1111",
+            "Transfer 1000",
+            "Token = private",
+        ] {
+            assert!(public_heading(s).is_empty())
+        }
+    }
+    #[test]
+    fn publication_date_needs_unambiguous_metadata() {
+        assert_eq!(publication("March 2023", "which month").as_deref(), Some("March"));
+        assert!(publication("2014 2015", "what year").is_none());
+        assert!(publication("2020", "which author").is_none());
     }
     #[test]
     fn only_local_browser_endpoint() {

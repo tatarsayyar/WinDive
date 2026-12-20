@@ -204,6 +204,7 @@ pub(super) fn references(s: &str) -> bool {
     })
 }
 impl Work {
+    pub(super) fn fact_count(&self)->usize {self.facts.len()}
     pub(super) fn observe_number(
         &mut self,
         owner: isize,
@@ -752,7 +753,18 @@ impl Drive {
                 self.work.receipt = Some(record);
                 self.verified_note = true;
             } else {
-                if !crate::duplex::empty_destination(peer)
+                let until=Instant::now()+Duration::from_millis(350);
+                let mut waits=0;
+                let empty=loop{
+                    self.check(true)?;
+                    if !matches(){return Err(STALE.into())}
+                    if let Some(value)=crate::duplex::empty_destination(peer){break value}
+                    if Instant::now()>=until{return Err("Блокнот не передал фокус полю. Ввод отменён.".into())}
+                    waits+=1;
+                    self.wait(12)?;
+                };
+                if self.trace {println!("doc_guard=bound waits={waits} empty={empty}");}
+                if !empty
                     || self
                         .work
                         .documents

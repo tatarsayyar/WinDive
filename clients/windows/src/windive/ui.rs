@@ -811,6 +811,7 @@ fn enabled(id: i32, next: Mode) -> bool {
             }
         }
         Mode::Stopping => false,
+        Mode::Task if matches!(id, TASK | RUN) => true,
         _ => id == LIVE || id == DICTATE && DICTATING.get() && next == Mode::Live,
     }
 }
@@ -1203,6 +1204,7 @@ fn show_answer(text: &str) {
 }
 
 fn receive(hwnd: HWND) {
+    crate::drive::steer::expire_browser(false);
     // Only the UI thread consumes the receiver. Release its borrow before any
     // window calls, which may synchronously deliver additional notifications.
     let mut models = None;
@@ -1671,7 +1673,14 @@ fn command(hwnd: HWND, id: i32) {
                     set(child(hwnd, TASK), "");
                     unsafe { let _ = SendMessageW(child(hwnd, TASK), 0x00cd, None, None); }
                 }
-                start(hwnd, Mode::Task, task);
+                if MODE.get()==Mode::Task {
+                    if crate::drive::steer::submit(&task) {
+                        status(hwnd,bi("Changing goal…","Меняю цель…"),false);
+                        unsafe{let _=ShowWindow(hwnd,SW_MINIMIZE);}
+                    }else{
+                        status(hwnd,bi("Correction not accepted","Поправка не принята"),true);
+                    }
+                }else { start(hwnd, Mode::Task, task); }
             }
         }
         TAB => {
@@ -1734,7 +1743,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_COMMAND => {
                 let id = (wp.0 & 0xffff) as i32;
                 let code = (wp.0 >> 16) as u32;
-                if id == SEARCH && code == EN_CHANGE && catalog::open() {
+                if id==TASK && code==EN_SETFOCUS && MODE.get()==Mode::Task {
+                    crate::drive::steer::editing();
+                    status(hwnd,bi("Enter a new goal","Введите новую цель"),false);
+                } else if id == SEARCH && code == EN_CHANGE && catalog::open() {
                     catalog::filter(hwnd);
                 } else if id == ENDPOINT && code == EN_CHANGE {
                     clear_key(hwnd);
@@ -1773,6 +1785,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                crate::drive::steer::expire_browser(true);
                 crate::overlay::controls(hwnd,0);
                 let _=UnregisterHotKey(Some(hwnd),RESTORE_HOTKEY);
                 hotkey::remove(hwnd);

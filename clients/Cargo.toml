@@ -25,6 +25,16 @@ tungstenite = { version = "=0.30.0", default-features = false, features = ["hand
 regex = { version = "=1.13.2", default-features = false, features = ["std", "unicode", "perf"] }
 fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 
+# Reuse clients/target across checks. Production workstations need no PDBs
+# or incremental object trees. Developers may override with CARGO_PROFILE_*.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
 [profile.release]
 lto = true
 codegen-units = 1
