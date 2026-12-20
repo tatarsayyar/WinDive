@@ -145,7 +145,7 @@ impl Planner {
         self.cfg.model=registry::id(role,model);
         if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
     }
-    fn spatial(&self)->bool {
+    pub(crate) fn spatial(&self)->bool {
         self.cfg.model==TERRA || self.cfg.model==registry::id("planner.spatial",TERRA)
     }
     fn fast(&self) -> bool {

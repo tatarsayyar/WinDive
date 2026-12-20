@@ -1572,6 +1572,7 @@ impl Drive {
         let mut navigation = Navigation::default();
         let mut address_owner = None;
         let mut waited_after_submit = false;
+        let mut read_rejections=0u8;
         let mut base=UiBase::default();
         let started = Instant::now();
         let mut retries = 0u32;
@@ -1911,6 +1912,16 @@ impl Drive {
                 if self.trace {println!("ui_delta rows={}",ui.len());}
                 feedback::note(&mut context,"ui_delta","Full screenshot, UI lists changed controls and anchors. Use only listed IDs.");
             }
+            let visible_read = is_browser && !title_mismatch && !guide_only && !transfer
+                && !switch_requested && !requested_write(&request) && required_drags==0
+                && (!require_navigation || navigation.submitted.is_some())
+                && browsing::visible_read(task,navigation.submitted.is_some());
+            if visible_read {
+                // Use a fresh, read-only contract, not the history of gestures
+                // that opened this document. Preserve the real history locally.
+                context=vec![json!({"action":"read_visible","submitted":navigation.submitted.is_some(),
+                    "recheck":read_rejections>0,"scrolled":history.iter().any(|h|h["action"]=="scroll")})];
+            }
             let input = self.observation(task, context, ui, jpeg, preview);
             if self.trace {
                 println!(
@@ -1922,7 +1933,7 @@ impl Drive {
                 );
             }
             if previous_slot.replace(slot).is_some_and(|old| old!=slot) {
-                crate::overlay::hedging(planner.cfg.model=="gpt-6.1-terra");
+                crate::overlay::hedging(planner.spatial());
             } else if notice.is_none_or(|t|t.elapsed()>=Duration::from_millis(1400)){
                 crate::overlay::analyzing(window,topic,started);
             }
@@ -2109,6 +2120,17 @@ impl Drive {
                 }
             } else { steps };
             malformed = false;
+            if visible_read && (steps.len()!=1 || !matches!(steps[0]["action"].as_str(),Some("answer"|"error"))
+                && !(steps[0]["action"]=="scroll" && !history.iter().any(|h|h["action"]=="scroll"))) {
+                // A planner's suggestion to wait is not evidence of a
+                // transition. Reobserve once; never dispatch clicks/keys.
+                read_rejections+=1;
+                if self.trace {println!("invalid_plan:read_only");}
+                if read_rejections>=3 {return Err("Не удалось подтвердить ответ по текущей странице.".into());}
+                if read_rejections>1 {cascade.rejected(slot);}
+                self.wait(120)?;
+                continue 'observe;
+            }
             if history_readback && navigation.navigated && !guide_only
                 && steps.iter().any(|step| !browsing::readback_step(step)) {
                 feedback::note(&mut notes,"duplicate_blocked","History move confirmed. Read only. Report the current page title without any further input.");

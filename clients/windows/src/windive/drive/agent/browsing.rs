@@ -363,6 +363,26 @@ pub(super) fn needs_readback(task:&str)->bool{
     task.contains('?') || ["назови","прочитай","заголовок","сообщи","какой год","сколько","read ","tell me","report ","title","what is","which "].iter().any(|cue|task.contains(cue))
 }
 
+// Once a direct transition is complete the remaining goal is observation.
+// Keep this conservative: mixed instructions still go through the planner.
+pub(super) fn visible_read(task:&str,submitted:bool)->bool {
+    let q=task.trim().to_lowercase();
+    if !needs_readback(&q) || q.contains(';') || q.contains('\n') {return false;}
+    if submitted {return direct_navigation(task).is_some();}
+    if requested(task) || q.contains("://") {return false;}
+    let mut words=q.split(|c:char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let first=words.next().unwrap_or("");
+    let question=q.contains('?') || matches!(first,"read"|"tell"|"report"|"прочитай"|"назови"|"сообщи");
+    question && !words.any(|w|matches!(w,"затем"|"потом"|"нажми"|"запиши"|"найди"|"введи"|"покажи"|"отправь"|"сохрани"|"переключи"|"then"|"click"|"write"|"enter"|"send"|"save"|"find"|"switch"|"show"|"highlight"))
+}
+#[test]
+fn passive_read_is_not_an_instruction_to_change_the_page(){
+    assert!(visible_read("Каков заголовок документа?",false));
+    assert!(visible_read("В этой вкладке открой https://example.org и назови заголовок",true));
+    assert!(!visible_read("Открой сайт и назови заголовок",false));
+    assert!(!visible_read("Read the header then click next",false));
+    assert!(!visible_read("В каком году? Затем сохрани в файл",false));
+}
 pub(super) fn empty_reply(step:&Value)->bool{
     matches!(step["action"].as_str(),Some("done"|"say"|"answer"))
         && matches!(step["value"].as_str().unwrap_or_default().trim().trim_end_matches(['.','!']).to_lowercase().as_str(),
