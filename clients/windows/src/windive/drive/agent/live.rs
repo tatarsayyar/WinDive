@@ -15,10 +15,47 @@ fn instructions(lang: Option<crate::i18n::Lang>) -> String {
     format!("{voice} {INSTRUCTIONS}Tool plan schema only (answer by audio in this session): {}", brain::RULES)
 }
 
+const STOP_WORDS: &[&str] = &[
+    "стоп", "отмена", "остановись", "компьютер, остановись", "компьютер остановись",
+    "stop", "cancel", "stop now", "abort",
+];
 fn voice_stop(text: &str) -> bool {
-    matches!(text.trim().trim_end_matches(['.', '!', '?']).trim_end().to_lowercase().as_str(),
-        "стоп" | "отмена" | "остановись" | "компьютер, остановись" | "компьютер остановись"
-        | "stop" | "cancel" | "stop now" | "abort")
+    STOP_WORDS.contains(&text.trim().trim_end_matches(['.', '!', '?']).trim_end().to_lowercase().as_str())
+}
+
+// Gemini may split input transcription even within a word. Retain only
+// known command prefixes, and never combine utterances across a turn.
+#[derive(Default)]
+struct StopPrefix(String);
+impl StopPrefix {
+    fn feed(&mut self, text: &str) -> bool {
+        if voice_stop(text) { return true; }
+        if text.len() > 64 { self.0.clear(); return false; }
+        let word = text.to_lowercase();
+        let combined = format!("{}{word}", self.0);
+        if voice_stop(&combined) { return true; }
+        self.0.clear();
+        for prefix in [combined.trim_start(), word.trim_start()] {
+            if STOP_WORDS.iter().any(|cmd| cmd.starts_with(prefix)) {
+                self.0.push_str(prefix);
+                break;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn stop_handles_streamed_fragments_without_retaining_dictation() {
+    let mut stop = StopPrefix::default();
+    assert!(!stop.feed(" Сто"));
+    assert!(stop.feed("п!"));
+    assert!(!stop.feed(" Напечатай слово"));
+    assert!(stop.0.is_empty());
+    assert!(!stop.feed("Ca"));
+    assert!(stop.feed("ncel."));
+    assert!(!stop.feed("ordinary transcript"));
+    assert!(stop.0.is_empty());
 }
 
 #[test]
@@ -459,7 +496,7 @@ fn desktop(
     events: mpsc::Receiver<Event>,
     turn: &AtomicU64,
     emit: &mut impl FnMut(String),
-) -> ResultOf<()> {
+) -> ResultOf<&'static str> {
     let mut cap = WinCapture::new(None)?;
     crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
@@ -484,7 +521,11 @@ fn desktop(
             let revision = match Snapshot::read(d, &mut cap, live, Some(&snapshot), false) {
                 Ok(Some(new))=>{snapshot=new; Some(snapshot.revision)}
                 Ok(None)=>Some(snapshot.revision),
-                Err(e) if e==STALE || e==scene::BUSY || e==panorama::MOVED=>{d.active()?; None}
+                Err(e) if e==STALE || e==scene::BUSY || e==panorama::MOVED=>{
+                    d.active()?;
+                    if d.trace {println!("live_event=refresh_stale");}
+                    None
+                }
                 Err(e)=>return Err(e),
             };
             allow=refreshed_allow(allow,revision,turn.load(SeqCst));
@@ -506,7 +547,7 @@ fn desktop(
             }
             Ok(Event::Call(stamp, msg)) if stamp == turn.load(SeqCst) => (stamp, msg),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok("io_finished"),
         };
         let kind = msg["type"].as_str().unwrap_or("");
         let calls = if kind == "response.function_call_arguments.done" {
@@ -543,7 +584,7 @@ fn desktop(
             match name {
                 "stop" => {
                     live.reply(id, name, json!({"stopped":true}))?;
-                    return Ok(());
+                    return Ok("tool_stop");
                 }
                 "observe_ui" => {
                     allow = None;
@@ -552,6 +593,7 @@ fn desktop(
                             Ok(Some(new))=>snapshot=new,
                             _=>{
                                 d.active()?;
+                                if d.trace {println!("live_event=observation_unavailable");}
                                 live.reply(id,name,json!({"error":"Observation unavailable. Call observe_ui again."}))?;
                                 continue;
                             }
@@ -605,12 +647,13 @@ fn desktop(
                         }
                         _=>{
                             d.active()?;
+                            if d.trace {println!("live_event=recapture_unavailable");}
                             live.reply(id,name,json!({"executed":done,"error":"Recapture unavailable. Do not repeat actions. Call observe_ui to verify."}))?;
                             continue;
                         }
                     }
                     if task.is_some() && called {
-                        return Ok(());
+                        return Ok("task_done");
                     }
                 }
                 _ => return Err("Неизвестный инструмент Live".into()),
@@ -619,21 +662,68 @@ fn desktop(
     }
 }
 
+// WASAPI endpoint activation and teardown can block. Keep the mic clock
+// independent of rendering while retaining the same generation and age guard.
+fn upload_audio(
+    rx: mpsc::Receiver<voice::LiveAudio>,
+    epoch: &AtomicU64,
+    quit: &AtomicBool,
+    trace: bool,
+    mut send: impl FnMut(&[i16]) -> ResultOf<()>,
+    mut pause: impl FnMut() -> ResultOf<()>,
+) -> ResultOf<()> {
+    let mut peak_ms = 0;
+    while !quit.load(SeqCst) {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok((generation, Some((time, samples)))) => {
+                let age = time.elapsed();
+                peak_ms = peak_ms.max(age.as_millis());
+                if generation != epoch.load(SeqCst) || age >= Duration::from_millis(500) {
+                    if trace { return Err("Потерян кадр Live".into()); }
+                    continue;
+                }
+                if !quit.load(SeqCst) { send(&samples)?; }
+            }
+            Ok((_, None)) => pause()?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) if quit.load(SeqCst) => break,
+            Err(_) => return Err("Остановлен микрофон Live".into()),
+        }
+    }
+    if trace { println!("live upload_peak_ms={peak_ms}"); }
+    Ok(())
+}
+
+#[test]
+fn upload_respects_epoch_handoff_and_deadline_without_output_pump() {
+    let (tx, rx) = mpsc::sync_channel::<voice::LiveAudio>(5);
+    let epoch = AtomicU64::new(1);
+    let quit = AtomicBool::new(false);
+    for (gen_id, ms) in [(0,0), (1,550), (1,0)] {
+        tx.send((gen_id,Some((Instant::now()-Duration::from_millis(ms),std::array::from_fn(|_|1))))).unwrap();
+    }
+    tx.send((1,None)).unwrap();
+    let mut sent = 0;
+    upload_audio(rx, &epoch, &quit, false, |_| {sent+=1; Ok(())},
+        || {quit.store(true,SeqCst); Ok(())}).unwrap();
+    assert_eq!(sent,1);
+}
+
 fn loop_io(
     live: &Session,
     task: Option<&str>,
-    rx: mpsc::Receiver<voice::LiveAudio>,
-    epoch: &AtomicU64,
+    notices: mpsc::Receiver<ResultOf<()>>,
     turn: &AtomicU64,
     quit: &AtomicBool,
     events: mpsc::SyncSender<Event>,
-) -> ResultOf<()> {
+) -> ResultOf<&'static str> {
     let _com = crate::Apartment::new()?;
     let mut out = feedback::Stream::default();
     let clock=Instant::now();
     let trace=crate::lab::LIVE_WAV.get().is_some();
     let mut audio_active=false;
     let mut transcript = String::new();
+    let mut stop_prefix = StopPrefix::default();
     let mut pulse=None::<Instant>;
     let send = |event| {
         events
@@ -643,23 +733,15 @@ fn loop_io(
     while !quit.load(SeqCst) {
         out.pump()?;
         if task.is_none() {
-            for _ in 0..12 {
-                match rx.try_recv() {
-                    Ok((generation, Some((time, samples))))
-                        if generation == epoch.load(SeqCst) && time.elapsed() < Duration::from_millis(500) =>
-                    {
-                        live.pcm(&samples)?
-                    }
-                    Ok((_, None)) => {
-                        turn.fetch_add(1, SeqCst);
-                        out.clear();
-                        send(Event::Text("Микрофон занят. Поток приостановлен.".into()))?;
-                    }
-                    Ok(_) if crate::lab::LIVE_WAV.get().is_some() => return Err("Потерян кадр Live".into()),
-                    Ok(_) => (),
-                    Err(mpsc::TryRecvError::Disconnected) => return Err("Остановлен микрофон Live".into()),
-                    Err(mpsc::TryRecvError::Empty) => break,
+            match notices.try_recv() {
+                Ok(Ok(())) => {
+                    out.clear();
+                    send(Event::Text("Микрофон занят. Поток приостановлен.".into()))?;
                 }
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::TryRecvError::Disconnected) if !quit.load(SeqCst) =>
+                    return Err("Остановлен микрофон Live".into()),
+                Err(_) => (),
             }
         }
         let msg = match live.socket.recv(Duration::from_millis(6)) {
@@ -682,6 +764,7 @@ fn loop_io(
             out.clear();
             turn.fetch_add(1, SeqCst);
             transcript.clear();
+            stop_prefix.0.clear();
         }
         if content["inputTranscription"]["text"].as_str().or_else(||
             (kind=="conversation.item.input_audio_transcription.delta").then(||msg["delta"].as_str()).flatten()
@@ -694,12 +777,16 @@ fn loop_io(
                 .then(|| msg["transcript"].as_str())
                 .flatten()
         }) {
-            if voice_stop(text) {
+            if stop_prefix.feed(text) {
                 turn.fetch_add(1, SeqCst);
                 if trace { println!("live voice_stop ms={}",clock.elapsed().as_millis()); }
                 out.clear();
-                return Ok(());
+                return Ok("voice_stop");
             }
+        }
+        if content["turnComplete"] == true || content["inputTranscription"]["finished"] == true
+            || kind == "conversation.item.input_audio_transcription.completed" {
+            stop_prefix.0.clear();
         }
         if interrupted {
             continue;
@@ -746,7 +833,67 @@ fn loop_io(
             send(Event::Call(turn.load(SeqCst), msg))?;
         }
     }
-    Ok(())
+    Ok("canceled")
+}
+
+// Never interpolate provider messages, window titles, tool arguments or transcripts.
+// The only variable suffix allowed in a trace is a numeric transport status.
+fn failure_tag(error: &str) -> String {
+    for (prefix, tag) in [
+        ("Live WS Receive ", "ws_receive"), ("Live WS Send ", "ws_send"),
+        ("Live WS close ", "ws_closed"), ("Live HTTP ", "upgrade"),
+        ("Ошибка сети WinHTTP ", "winhttp"),
+    ] {
+        if let Some(code) = error.strip_prefix(prefix)
+            .and_then(|s| s.split([' ', '.']).next())
+            .and_then(|s| s.parse::<u32>().ok()) {
+            return format!("{tag}_{code}");
+        }
+    }
+    match error {
+        "Действие прервано" => "canceled",
+        "Окно проверки сменилось." => "stale_window",
+        "Окно, ввод или микрофон изменились. Повторите команду в нужном окне." => "origin_changed",
+        STALE | scene::BUSY | panorama::MOVED => "stale_scene",
+        BLOCKED => "blocked",
+        RETRY_PLAN => "invalid_plan",
+        "Live WS не подтвердил подключение." => "setup_timeout",
+        "Live WS · время проверки вышло." => "tool_timeout",
+        "Live WS · очередь команд недоступна." => "event_queue",
+        "Live WS · очередь отправки переполнена." => "send_backpressure",
+        "Live WS разорван" | "Live WS closed" => "ws_closed",
+        "Live WS JSON" => "ws_invalid_json",
+        "Сервер Live завершает сеанс." => "go_away",
+        "Потерян кадр Live" => "audio_frame_lost",
+        "Остановлен микрофон Live" if crate::lab::LIVE_WAV.get().is_some() => "wav_eof",
+        "Остановлен микрофон Live" => "mic_closed",
+        "Windows не подтвердила воспроизведение речи" => "playback_failed",
+        "Live PCM" | "Неверный буфер Live PCM" => "bad_pcm",
+        "Нет ID инструмента" | "Нет имени инструмента" | "Неизвестный инструмент Live" => "invalid_tool",
+        e if e.starts_with("Live WS ") => "provider_error",
+        e if e.starts_with("capture:") => "capture_failure",
+        _ => "other",
+    }.into()
+}
+
+// A worker shutting down can disconnect its queue. Keep the original cause,
+// not the secondary failure in the peer that tried to send to that queue.
+fn finished(desktop: ResultOf<&'static str>, audio: ResultOf<&'static str>, mic: ResultOf<()>) -> ResultOf<&'static str> {
+    let desktop = desktop?;
+    mic?;
+    let audio = audio?;
+    Ok(if desktop == "io_finished" {audio} else {desktop})
+}
+
+#[test]
+fn live_terminal_reason_is_sanitized_and_keeps_first_error() {
+    assert_eq!(failure_tag("Live WS close 1008 rejected"), "ws_closed_1008");
+    assert_eq!(failure_tag("Live WS Send 12030"), "ws_send_12030");
+    assert_eq!(failure_tag("Live WS Receive unexpected"), "provider_error");
+    assert_eq!(failure_tag("personal message"), "other");
+    assert_eq!(finished(Ok("io_finished"), Ok("voice_stop"), Ok(())).unwrap(), "voice_stop");
+    assert_eq!(finished(Err(STALE.into()), Err("queue".into()), Ok(())).unwrap_err(), STALE);
+    assert_eq!(finished(Ok("io_finished"), Err("queue".into()), Err("mic".into())).unwrap_err(), "mic");
 }
 
 impl Drive {
@@ -756,12 +903,15 @@ impl Drive {
         task: Option<&str>,
         emit: &mut impl FnMut(String),
     ) -> ResultOf<()> {
-        self.check(false)?;
-        self.physical = monitor::user_input_count();
-        self.remote = true;
-        let _moves = monitor::watch_motion();
+        let mut stage = "start";
         let result = (|| {
+            self.check(false)?;
+            self.physical = monitor::user_input_count();
+            self.remote = true;
+            let _moves = monitor::watch_motion();
+            stage = "setup";
             let live = Session::open(cfg, &self.stop, emit)?;
+            stage = "connected";
             self.active()?;
             let (tx, rx) = mpsc::sync_channel(24);
             let epoch = AtomicU64::new(0);
@@ -782,24 +932,56 @@ impl Drive {
                     }
                 }
                 let finish = Finish(&quit);
+                let (notice, notices) = mpsc::sync_channel(4);
+                let upload = task.is_none().then(|| {
+                    let (epoch, quit, live, turn) = (&epoch, &quit, &live, &turn);
+                    scope.spawn(move || {
+                        let pause = || {
+                            turn.fetch_add(1, SeqCst);
+                            notice.try_send(Ok(())).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
+                        };
+                        let trace = crate::lab::LIVE_WAV.get().is_some();
+                        if let Err(e) = upload_audio(rx, epoch, quit, trace, |s| live.pcm(s), pause) {
+                            let _ = notice.try_send(Err(e));
+                        }
+                    })
+                });
                 let audio = scope.spawn(|| {
-                    let result = loop_io(&live, task, rx, &epoch, &turn, &quit, events);
+                    let result = loop_io(&live, task, notices, &turn, &quit, events);
+                    quit.store(true, SeqCst);
                     turn.fetch_add(1, SeqCst);
                     result
                 });
                 let result = desktop(self, &live, task, commands, &turn, emit);
                 drop(finish);
-                audio.join().map_err(|_| "Сбой аудиопотока Live")??;
-                if let Some(mic) = mic {
-                    mic.join().map_err(|_| "Сбой микрофона Live")??;
+                let audio = audio.join().map_err(|_| "Сбой аудиопотока Live")?;
+                if let Some(upload) = upload {
+                    upload.join().map_err(|_| "Сбой отправки Live")?;
                 }
-                result
+                let mic = match mic {
+                    Some(mic) => mic.join().map_err(|_| "Сбой микрофона Live")?,
+                    None => Ok(()),
+                };
+                stage = match result.as_ref() {
+                    Err(_) => "desktop",
+                    _ if mic.is_err() => "mic",
+                    Ok(&"io_finished") => "audio",
+                    _ if audio.is_err() => "audio",
+                    _ => "desktop",
+                };
+                finished(result, audio, mic)
             })
         })();
         self.remote = false;
         crate::overlay::hide();
         let release = self.input.release_all();
         if self.trace {
+            let tag = match &result {
+                Err(e) => failure_tag(e),
+                Ok(_) if release.is_err() => "release_failed".to_string(),
+                Ok(done) => done.to_string(),
+            };
+            println!("live_exit_reason={tag} stage={stage}");
             println!("live release_all={} held={}", release.is_ok(), self.input.held().len());
         }
         result.and(release.map(|_| ()))

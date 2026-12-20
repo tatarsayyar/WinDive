@@ -590,28 +590,40 @@ impl Targets {
             _ => return Err(STALE.into()),
         })
     }
-    fn indicate(&self, a: &Value) {
-        let action = a["action"].as_str().unwrap_or_default();
-        let id = if action == "drag" { "from_id" } else { "id" };
-        if let Some(n) = a.get(id).and_then(|id| self.get(id).ok()) {
-            crate::overlay::target(
-                self.window,
-                &n.name,
-                n.rect,
-                a["value"].as_str().is_some_and(|v| !v.is_empty()) || a["op"] == "focus",
-            );
-            return;
-        }
-        use crate::i18n::{hint, Key};
-        let label = match action {
-            "type" => hint(Key::Typing),
+    fn indicate(&self, a:&Value, focused:Option<&LiveControl>) {
+        use crate::{i18n::{bi,hint,Key}, overlay::{self,Mark}};
+        let action=a["action"].as_str().unwrap_or_default();
+        let value=a["value"].as_str().unwrap_or_default();
+        let label=match action {
+            "ax" if value.is_empty() && a["op"]=="focus" => hint(Key::Focus),
+            "type" | "ax" if !value.is_empty() => {
+                if value.starts_with("https://") || value.starts_with("http://") {
+                    bi("Entering address","Ввожу адрес")
+                } else {hint(Key::Typing)}
+            }
             "open" | "open_url" | "open_path" => hint(Key::Opening),
             "switch" => hint(Key::Switching),
             "scroll" => hint(Key::Scroll),
-            "move" | "drag" => hint(Key::Moving),
-            _ => &format!("{}…", hint(Key::Click)),
+            "move" => hint(Key::Moving),
+            "drag" => bi("Drawing / dragging","Рисую / тяну"),
+            "ax" | "click" | "double_click" | "right_click" => hint(Key::Click),
+            "press" => bi("Pressing keys","Нажимаю клавиши"),
+            _ => return,
         };
-        crate::overlay::show(self.window, label, self.point(a, false).ok().map(crate::overlay::point));
+        // Never carry a task, UIA name, URL, path or typed data to the action caption.
+        let mark=match action {
+            "drag" => self.point(a,false).ok().zip(self.point(a,true).ok()).map(|((x,y),(u,v))| {
+                Mark::Rect([x.min(u)-3,y.min(v)-3,x.max(u)+3,y.max(v)+3])
+            }),
+            "type" => focused.or_else(||self.nodes.iter().find(|n|n.focus)).map(|n|Mark::Rect(n.rect)),
+            "click" | "double_click" | "right_click" | "ax" | "move" | "scroll" => {
+                self.get(&a["id"]).ok().map(|n|Mark::Rect(n.rect))
+                    .or_else(||self.point(a,false).ok().map(|(x,y)|Mark::Ring(x,y)))
+            }
+            // Shell launches and shortcuts have no physical hit target.
+            _ => None,
+        };
+        overlay::show(self.window,label,mark);
     }
     // UIA @numbers are local to one frame. Remember the target, not its number.
     fn signature(&self, a: &Value, focused: Option<&LiveControl>) -> ResultOf<[u8; 32]> {
@@ -1107,6 +1119,9 @@ impl Drive {
         Ok(())
     }
     fn apply(&mut self, a: &Value, targets: &Targets, g: &scene::Guard, task:&str) -> ResultOf<()> {
+        self.apply_focused(a, targets, g, task, None)
+    }
+    fn apply_focused(&mut self, a:&Value, targets:&Targets, g:&scene::Guard, task:&str, field:Option<&LiveControl>) -> ResultOf<()> {
         self.active()?;
         if !g.valid() {
             return Err(STALE.into());
@@ -1120,7 +1135,7 @@ impl Drive {
             );
             return Ok(());
         }
-        targets.indicate(a);
+        targets.indicate(a,field);
         let value = a["value"].as_str().unwrap_or_default();
         match a["action"].as_str().unwrap_or_default() {
             "open_url" | "open_path" => {
@@ -1254,6 +1269,7 @@ impl Drive {
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
         cascade.route(task);
+        let mut previous_slot = None;
         let require_navigation = browsing::requested(task);
         let required_drags = feedback::requested_strokes(task);
         let mut verify_drawing = false;
@@ -1403,7 +1419,9 @@ impl Drive {
                     started.elapsed().as_millis()
                 );
             }
-            if notice.is_none_or(|t|t.elapsed()>=Duration::from_millis(1400)){
+            if previous_slot.replace(slot).is_some_and(|old| old!=slot) {
+                crate::overlay::hedging(planner.cfg.model=="gpt-6.1-terra");
+            } else if notice.is_none_or(|t|t.elapsed()>=Duration::from_millis(1400)){
                 crate::overlay::analyzing(window,topic,started);
             }
             emit(format!("{} {}", crate::i18n::hint(crate::i18n::Key::Analyzing), scene.display));
@@ -1763,7 +1781,7 @@ impl Drive {
                         if kind=="type" && let Some(n)=field.as_ref() {
                             self.replace_address(&guard,n,v,task,ax.bounds)?;
                         }
-                        self.apply(&a,&ax,&guard,task)
+                        self.apply_focused(&a,&ax,&guard,task,field.as_ref())
                     } {
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
                             fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;

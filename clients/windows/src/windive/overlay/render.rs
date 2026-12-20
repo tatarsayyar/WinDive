@@ -4,7 +4,7 @@ use crate::i18n::Lang;
 use std::ptr::null_mut;
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, SIZE},
+        Foundation::{HWND, POINT, RECT, SIZE},
         Graphics::{Gdi::*, GdiPlus as gp},
         UI::WindowsAndMessaging::*,
     },
@@ -57,7 +57,51 @@ resource!(Family, GpFontFamily, GdipDeleteFontFamily);
 resource!(Font, GpFont, GdipDeleteFont);
 resource!(Format, GpStringFormat, GdipDeleteStringFormat);
 
+const STROKE_MS: u32 = 192;
+pub(super) const REVEAL_MS: u32 = STROKE_MS + 112;
+
+fn label_rect(text:&str, scale:f32, work:RECT, [x,y,w,h]:[i32;4], gap:i32) -> Option<(i32,i32,i32,i32)> {
+    if text.is_empty() {return None;}
+    let cw=((text.chars().map(|c|if c as u32>=0x900{14.}else{8.}).sum::<f32>()+28.)*scale).round() as i32;
+    let ch=(30.*scale).round() as i32;
+    let (l,t,r,b) = (work.left+2,work.top+2,work.right-2-cw,work.bottom-2-ch);
+    if r<l || b<t {return None;}
+    let cx=(x+(w-cw)/2).clamp(l,r);
+    let cy=(y+(h-ch)/2).clamp(t,b);
+    [(cx,y-gap-ch),(cx,y+h+gap),(x+w+gap,cy),(x-gap-cw,cy)].into_iter()
+        .find(|(u,v)| (l..=r).contains(u)&&(t..=b).contains(v))
+        .map(|(u,v)|(u,v,cw,ch))
+}
+
 impl Path {
+    // Walk along four straight sections and quarter arcs by distance, not by segment.
+    fn outline(x:f32,y:f32,w:f32,h:f32,r:f32,progress:f32)->Option<Self>{
+        if progress>=1. {return Self::rounded(x,y,w,h,r);}
+        let path=Self::new()?;
+        let d=(2.*r).min(w).min(h);
+        let r=d/2.;
+        let arc=r*std::f32::consts::FRAC_PI_2;
+        let mut left=progress*(2.*(w+h-2.*d)+4.*arc);
+        for (u,v,dx,dy,l,t,angle) in [
+            (x+r,y,w-d,0.,x+w-d,y,-90.),
+            (x+w,y+r,0.,h-d,x+w-d,y+h-d,0.),
+            (x+w-r,y+h,d-w,0.,x,y+h-d,90.),
+            (x,y+h-r,0.,d-h,x,y,180.),
+        ] {
+            let len=dx.abs()+dy.abs();
+            if len>0. {
+                let portion=(left/len).min(1.);
+                unsafe {check(gp::GdipAddPathLine(path.0,u,v,u+dx*portion,v+dy*portion))?;}
+                left-=len;
+            }
+            if left<=0. {break;}
+            unsafe {check(gp::GdipAddPathArc(path.0,l,t,d,d,angle,90.*(left/arc).min(1.)))?;}
+            left-=arc;
+            if left<=0. {break;}
+        }
+        Some(path)
+    }
+
     fn new() -> Option<Self> {
         let mut p = null_mut();
         unsafe {
@@ -341,11 +385,19 @@ impl Surface {
             }
         })
     }
+    #[cfg(test)]
     pub fn mark(mark: Mark, s: f32) -> Option<(POINT, Self)> {
         Self::annotated(mark,s,"",Default::default())
     }
-    pub fn annotated(mark:Mark,s:f32,label:&str,work:windows::Win32::Foundation::RECT)->Option<(POINT,Self)>{
+    #[cfg(test)]
+    pub fn annotated(mark: Mark, s: f32, label: &str, work: RECT) -> Option<(POINT, Self)> {
+        Self::animated(mark,s,label,work,REVEAL_MS)
+    }
+
+    pub fn animated(mark: Mark, s: f32, label: &str, work: RECT, ms: u32) -> Option<(POINT, Self)> {
         let pad = (10. * s).ceil() as i32;
+        let edge = (32. * s).round() as i32;
+        let (mut dx, mut dy) = (1., -1.);
         let (left, top, w, h) = match mark {
             Mark::Rect([l, t, r, b]) if r > l && b > t => (l - 3, t - 3, r - l + 6, b - t + 6),
             Mark::Rect(_) => return None,
@@ -354,45 +406,50 @@ impl Surface {
                 (x - r, y - r, 2 * r, 2 * r)
             }
             Mark::Arrow(x, y) => {
-                let n = (32. * s).round() as i32;
-                (x, y - n, n, n)
+                if work.right > work.left && x + edge + pad > work.right { dx = -1.; }
+                if work.bottom > work.top && y - edge - pad < work.top { dy = 1.; }
+                (if dx < 0. {x-edge} else {x}, if dy < 0. {y-edge} else {y}, edge, edge)
             }
         };
         let mut pos=POINT{x:left-pad,y:top-pad};
         let (mut right,mut bottom)=(left+w+pad,top+h+pad);
-        let mut label_box=None;
-        if !label.is_empty() && work.right>work.left {
-            let cw=((label.chars().map(|c|if c as u32>=0x900{14.}else{8.}).sum::<f32>()+28.)*s).round() as i32;
-            let ch=(30.*s).round() as i32;
-            let cx=(left+w/2-cw/2).clamp(work.left,(work.right-cw).max(work.left));
-            let cy=if top-ch-pad>=work.top {top-ch-pad} else {top+h+pad};
-            if cy+ch<=work.bottom {
-                pos.x=pos.x.min(cx-2);pos.y=pos.y.min(cy-2);
-                right=right.max(cx+cw+2);bottom=bottom.max(cy+ch+2);
-                label_box=Some(((cx-pos.x) as f32,(cy-pos.y) as f32,cw as f32,ch as f32));
-            }
+        // Allocate final bounds from the first frame so revealing the label never shifts the stroke.
+        let label_box = label_rect(label,s,work,[left,top,w,h],pad);
+        if let Some((cx,cy,cw,ch))=label_box {
+            pos.x=pos.x.min(cx-2); pos.y=pos.y.min(cy-2);
+            right=right.max(cx+cw+2); bottom=bottom.max(cy+ch+2);
         }
+        let progress = (ms as f32 / STROKE_MS as f32).clamp(0.,1.);
+        let alpha = (ms.saturating_sub(STROKE_MS) as f32 / (REVEAL_MS-STROKE_MS) as f32).min(1.);
         let image = Self::draw(right-pos.x,bottom-pos.y, |g| {
-            if let Some((x,y,w,h))=label_box {
+            if alpha > 0. && let Some((cx,cy,cw,ch))=label_box {
+                let (x,y,w,h)=((cx-pos.x) as f32,(cy-pos.y) as f32,cw as f32,ch as f32);
                 let body=Path::rounded(x,y,w,h,h/2.)?;
-                g.fill(&body,0xfa17181b)?;
-                g.stroke(&body,0x70ffffff,s)?;
-                g.label(crate::i18n::hints(),label,gp::RectF{X:x+6.*s,Y:y+2.*s,Width:w-12.*s,Height:h-4.*s},13.*s,255)?;
+                let fade=|v:f32| ((v*alpha).round() as u32)<<24;
+                g.fill(&body,fade(250.)|0x17181b)?;
+                g.stroke(&body,fade(112.)|0xffffff,s)?;
+                g.label(crate::i18n::hints(),label,gp::RectF{X:x+6.*s,Y:y+2.*s,Width:w-12.*s,Height:h-4.*s},13.*s,(255.*alpha) as u32)?;
             }
+            if progress == 0. {return Some(());}
             let (p,q,w,h)=((left-pos.x) as f32,(top-pos.y) as f32,w as f32,h as f32);
             let path = match mark {
-                Mark::Arrow(..) => {
+                Mark::Arrow(x,y) => {
+                    let (x,y)=((x-pos.x) as f32,(y-pos.y) as f32);
                     let path = Path::new()?;
+                    let stem = 1. - (progress/0.70).min(1.);
+                    let tip = ((progress-0.70)/0.30).clamp(0.,1.) * s;
                     unsafe {
-                        check(gp::GdipAddPathLine(path.0, p + w, q, p, q + h))?;
-                        check(gp::GdipAddPathLine(path.0, p, q + h, p + 13. * s, q + h - s))?;
-                        check(gp::GdipStartPathFigure(path.0))?;
-                        check(gp::GdipAddPathLine(path.0, p, q + h, p + s, q + h - 13. * s))?;
+                        check(gp::GdipAddPathLine(path.0,x+dx*w,y+dy*h,x+dx*w*stem,y+dy*h*stem))?;
+                        if tip>0. {
+                            check(gp::GdipAddPathLine(path.0,x,y,x+dx*13.*tip,y+dy*tip))?;
+                            check(gp::GdipStartPathFigure(path.0))?;
+                            check(gp::GdipAddPathLine(path.0,x,y,x+dx*tip,y+dy*13.*tip))?;
+                        }
                     }
                     path
                 }
-                Mark::Rect(_) => Path::rounded(p, q, w, h, 8. * s)?,
-                Mark::Ring(..) => Path::rounded(p, q, w, h, w / 2.)?,
+                Mark::Rect(_) => Path::outline(p,q,w,h,8.*s,progress)?,
+                Mark::Ring(..) => Path::outline(p,q,w,h,w/2.,progress)?,
             };
             let steps = (6. * s).ceil() as u32;
             for i in (1..=steps).rev() {
@@ -458,3 +515,7 @@ impl Surface {
         frame.bytes().to_owned()
     }
 }
+
+#[cfg(test)]
+#[path = "showcase.rs"]
+pub(super) mod showcase;

@@ -357,7 +357,7 @@ fn overlay_check() -> Result<(), String> {
         );
         let start = Instant::now();
         let layers = loop {
-            if start.elapsed().as_millis() >= 180
+            if start.elapsed().as_millis() >= 380
                 && let Some(layers) = visible_layers()
             {
                 break layers;
@@ -379,9 +379,17 @@ fn overlay_check() -> Result<(), String> {
         let through = WindowFromPoint(point) == under && !layers.contains(&under);
         let visible = layers.into_iter().all(|h| IsWindowVisible(h).as_bool());
         let equal = before.jpeg == during.jpeg;
+        let diff = before.jpeg.len().abs_diff(during.jpeg.len())
+            + before.jpeg.iter().zip(during.jpeg.iter()).filter(|(a, b)| a != b).count();
+        overlay::show(front.0 as isize, "", None);
+        std::thread::sleep(std::time::Duration::from_millis(460));
+        let idle = overlay::presented();
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        let idle_draws = overlay::presented() - idle;
+        let idle_visible = layers.iter().any(|&h| IsWindowVisible(h).as_bool());
         overlay::hide();
-        println!("wda={wda} styles={styles} focus={focus} clickthrough={through} visible={visible} jpeg_equal={equal}");
-        if !(wda && styles && focus && through && visible && equal) {
+        println!("wda={wda} styles={styles} focus={focus} clickthrough={through} visible={visible} jpeg_equal={equal} diff={diff} idle_draws={idle_draws} idle_visible={idle_visible}");
+        if !(wda && styles && focus && through && visible && equal && idle_visible && idle_draws == 0) {
             return Err("Проверка слоя не подтверждена".into());
         }
     }

@@ -141,18 +141,18 @@ static GO_SESSION: Mutex<Option<([u8; 32], String)>> = Mutex::new(None);
 pub(crate) fn new_go_session() {
     *GO_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-fn go_session(key: &str) -> Result<String, String> {
+fn go_session(key: &str) -> Result<(String, bool), String> {
     let fingerprint = settings::digest(key.as_bytes())?;
     let mut current = GO_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((old, id)) = current.as_ref() && *old == fingerprint {
-        return Ok(id.clone());
+        return Ok((id.clone(), true));
     }
     static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = COUNT.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("wd-{:x}-{:x}-{seq:x}", std::process::id(), stamp.as_nanos());
     *current = Some((fingerprint, id.clone()));
-    Ok(id)
+    Ok((id, false))
 }
 fn expire_go_session(id: &str) {
     // A delayed 429 from an old session must not invalidate a newer session.
@@ -678,10 +678,14 @@ fn main_plan(
     let prompt = view.prompt(&ui);
     if crate::lab::MEASURE.get().is_some() {
         report(format!(
-            "jpeg_bytes={} uia_bytes={} prompt_bytes={}",
+            "jpeg_bytes={} uia_bytes={} prompt_bytes={} base64_bytes={} rules_bytes={} instructions_bytes={} history_bytes={}",
             view.jpeg.len(),
             ui.to_string().len(),
-            instructions.len() + prompt.len()
+            instructions.len() + prompt.len(),
+            data_encoding::BASE64.encode_len(view.jpeg.len()),
+            RULES.len(),
+            instructions.len(),
+            serde_json::to_vec(&view.history).map_or(0, |v| v.len())
         ));
     }
     if crate::lab::MEASURE.get().is_some() {
@@ -1486,7 +1490,12 @@ fn request_inner(
     let size = u32::try_from(bytes.len()).map_err(|_| "Слишком большой запрос.")?;
     let (mut session,reused) = rest_session(ep, fresh)?;
     retryable.set(reused);
-    let go_id = if ep.go() && !key.is_empty() { Some(go_session(key)?) } else { None };
+    let (go_id, go_reused) = if ep.go() && !key.is_empty() {
+        let (id, cached) = go_session(key)?;
+        (Some(id), cached)
+    } else {
+        (None, false)
+    };
     let profiling=std::env::var_os("WINDIVE_PROFILE").is_some();
     let connect_start=std::cell::Cell::new(None::<Instant>);
     let connect_ms=std::cell::Cell::new(None::<i64>);
@@ -1647,10 +1656,10 @@ fn request_inner(
                 (ticks[j].saturating_sub(ticks[i])*1000/freq as u64) as i64
             };
             let category=if warm {"warmup"} else {"transport"};
-            println!("{category} pooled={reused} same_socket={same} lease_ms={lease_ms} http_connect_ms={} tls={} tls_ms={} response_ms={} http_ms={}",
+            println!("{category} pooled={reused} same_socket={same} lease_ms={lease_ms} http_connect_ms={} tls={} tls_ms={} response_ms={} http_ms={} go_session_header={} go_session_reused={go_reused}",
                 connect_ms.get().unwrap_or_else(||if same {0} else {span(7,8)}),
                 if ticks[9..15].iter().any(|t|*t>0) {"new"} else if same && connect_ms.get().is_none() {"reused"} else {"unknown"},
-                if ok {span(9,10)+span(11,12)+span(13,14)} else if same {0} else {-1},span(21,25),started.elapsed().as_millis());
+                if ok {span(9,10)+span(11,12)+span(13,14)} else if same {0} else {-1},span(21,25),started.elapsed().as_millis(),go_id.is_some());
         }
         drop(request);
         // HEAD may be unsupported or require authentication even on a healthy host.
@@ -1701,14 +1710,16 @@ fn go_sessions_minimum_effort_and_quota_are_isolated() {
     }
     assert_eq!(quota_scope(true, b"per_model quota"), "model");
     assert_eq!(quota_scope(false, b"session_limit"), "model");
-    let first = go_session("fixture1").unwrap();
-    assert!(first == go_session("fixture1").unwrap());
-    let second = go_session("fixture2").unwrap();
-    assert!(first != second);
+    let (first, reused) = go_session("fixture1").unwrap();
+    assert!(!reused);
+    assert!((first.clone(), true) == go_session("fixture1").unwrap());
+    let (second, reused) = go_session("fixture2").unwrap();
+    assert!(!reused && first != second);
     expire_go_session(&first);
-    assert!(second == go_session("fixture2").unwrap());
+    assert!((second.clone(), true) == go_session("fixture2").unwrap());
     expire_go_session(&second);
-    assert!(second != go_session("fixture2").unwrap());
+    let (third, reused) = go_session("fixture2").unwrap();
+    assert!(!reused && second != third);
     new_go_session();
 }
 

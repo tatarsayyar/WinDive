@@ -3,7 +3,7 @@
 use crate::i18n::{self, Key, Lang};
 use freefall_windows::win::{monitor::user_input_count, probe};
 use std::{
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, atomic::{AtomicU64, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -68,6 +68,10 @@ enum Event {
     Show(Status),
     Clear,
 }
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+pub(super) fn presented() -> u64 {
+    PRESENTED.load(Ordering::Relaxed)
+}
 static CHANNEL: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 pub fn hide() {
     if let Ok(channel) = CHANNEL.try_lock()
@@ -96,7 +100,9 @@ pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
 pub fn topic(task:&str)->&'static str {
     let lower=task.to_lowercase();
     let has=|stems:&[&str]|stems.iter().any(|s|lower.contains(s));
-    if has(&["профил","аккаунт","account","profile"]){ i18n::bi("Checking profile","Проверка профиля") }
+    if has(&["github", "гитхаб"]) { i18n::bi("Checking GitHub…", "Проверяю GitHub…") }
+    else if has(&["wikipedia", "википед"]) { i18n::bi("Looking on Wikipedia…", "Ищу на Wikipedia…") }
+    else if has(&["профил","аккаунт","account","profile"]){ i18n::bi("Checking profile","Проверка профиля") }
     else if has(&["форм","заполн","введ","fill","form"]){ i18n::bi("Filling form","Работа с формой") }
     else if has(&["най","поиск","ищ","search","find"]){ i18n::bi("Finding on screen","Поиск на экране") }
     else if has(&["откр","окно","window","open"]){ i18n::bi("Window navigation","Навигация по окнам") }
@@ -104,6 +110,11 @@ pub fn topic(task:&str)->&'static str {
 }
 pub fn analyzing(owner:isize, topic:&str, started:Instant){
     post(owner,topic.to_owned(),None,Kind::Topic(started));
+}
+pub(crate) fn hedging(terra: bool) {
+    let label=if terra {i18n::bi("Checking with Terra…","Уточняю через Terra…")}
+        else {i18n::bi("Switching models…","Переключаюсь…")};
+    analyzing(crate::scene::window(),label,Instant::now());
 }
 fn last_input() -> Option<u32> {
     let mut info = LASTINPUTINFO {
@@ -113,7 +124,11 @@ fn last_input() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
 }
 pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
-    let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = if crate::drive::private_text(text) {
+        i18n::bi("Private answer hidden","Личный ответ скрыт").to_owned()
+    } else {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
     post(owner, label.chars().take(320).collect(), mark, Kind::Answer);
 }
 pub fn finish(owner: isize, start: Instant) {
@@ -168,18 +183,62 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         crate::diagnostic::record("overlay", "THREAD_START");
     }
 }
-pub fn point((x, y): (i32, i32)) -> Mark {
-    Mark::Ring(x, y)
+// Screen control names may contain user data. Use a closed set of verbs instead.
+pub fn target(owner: isize, _name: &str, bounds: BoxPx, focus: bool) {
+    show(owner, i18n::hint(if focus { Key::Focus } else { Key::Click }), Some(Mark::Rect(bounds)));
 }
-pub fn target(owner: isize, name: &str, bounds: BoxPx, focus: bool) {
-    let verb = i18n::hint(if focus { Key::Focus } else { Key::Click });
-    let name: String = name.chars().filter(|c| !c.is_control()).take(22).collect();
-    let label = if name.is_empty() {
-        format!("{verb}…")
-    } else {
-        format!("{verb} «{name}»…")
-    };
-    show(owner, label, Some(Mark::Rect(bounds)));
+
+struct Indicator {
+    owner: isize,
+    anchor: RECT,
+    mark: Mark,
+    label: String,
+    at: Instant,
+    last: Option<(i32,i32,u32)>,
+    duration_ms: u128,
+}
+impl Indicator {
+    fn new(status: &Status) -> Option<Self> {
+        let mark = status.target?;
+        let answer = status.kind == Kind::Answer;
+        let label = if answer {
+            let here = i18n::bi("Right here", "Вот сюда");
+            let text = &status.label;
+            // No identifiers, links, addresses or private values in a target caption.
+            if !text.is_empty() && text != i18n::hint(Key::Here)
+                && text.chars().all(|c| c.is_alphabetic() || " .,!?…«»–-".contains(c))
+                && !crate::drive::private_text(text)
+            {
+                let short=text.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                format!("{here} · {}",short.chars().take(21).collect::<String>())
+            } else {here.to_owned()}
+        } else {status.label.clone()};
+        Some(Self {
+            owner: status.owner, anchor: status.anchor?, mark, label, at:status.at, last:None,
+            duration_ms: if answer {5000} else {1550},
+        })
+    }
+
+    fn update(&mut self, popup:&mut Popup) -> Option<()> {
+        let age=self.at.elapsed().as_millis();
+        if age>=self.duration_ms || self.owner!=crate::scene::window() {return None;}
+        let r=owner_rect(self.owner)?;
+        let dx=r.left-self.anchor.left;
+        let dy=r.top-self.anchor.top;
+        let ms=age.min(render::REVEAL_MS as u128) as u32;
+        if self.last!=Some((dx,dy,ms)) {
+            let moved=match self.mark {
+                Mark::Rect([l,t,r,b])=>Mark::Rect([l+dx,t+dy,r+dx,b+dy]),
+                Mark::Ring(x,y)=>Mark::Ring(x+dx,y+dy),
+                Mark::Arrow(x,y)=>Mark::Arrow(x+dx,y+dy),
+            };
+            let (work,dpi)=monitor(moved.origin())?;
+            popup.replace(Some(Surface::animated(moved,dpi,&self.label,work,ms)?));
+            self.last=Some((dx,dy,ms));
+        }
+        let fade=((self.duration_ms-age) as f32 / 130.).min(1.);
+        popup.present(0,0,(fade*255.) as u8)
+    }
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -284,6 +343,7 @@ impl Popup {
             return Some(());
         }
         image.upload(self.h, pos, alpha)?;
+        PRESENTED.fetch_add(1, Ordering::Relaxed);
         if self.last.is_none() && !unsafe { IsWindowVisible(self.h).as_bool() } {
             if !excluded(self.h) {
                 self.clear();
@@ -338,6 +398,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut highlight = Popup::new(w!("WinDive.TargetOverlay"))?;
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
     let mut active: Option<Status> = None;
+    let mut indicator: Option<Indicator> = None;
     let mut since = Instant::now();
     let mut listening = false;
     let mut last_frame = None;
@@ -357,28 +418,21 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 bar.clear();
                 highlight.clear();
                 active = None;
+                indicator = None;
             }
-            Ok(Event::Show(mut s)) => {
-                if s.kind == Kind::Done
-                    && let Some(prev) = active
-                        .as_ref()
-                        .filter(|p| p.owner == s.owner && p.physical == s.physical)
-                {
-                    s.target = prev.target;
-                    s.anchor = prev.anchor;
-                }
+            Ok(Event::Show(s)) => {
                 if active.is_none() {
                     since = Instant::now();
                 }
                 listening |= s.kind == Kind::Listening;
                 last_frame = None;
-                highlight.replace(s.target.and_then(|m| {
-                    let (work,dpi)=monitor(m.origin())?;
-                    if s.kind==Kind::Answer && !matches!(m,Mark::Ring(..)) && !crate::drive::private_text(&s.label){
-                        let caption:String=s.label.split_whitespace().take(5).collect::<Vec<_>>().join(" ").chars().take(32).collect();
-                        Surface::annotated(m,dpi,&caption,work)
-                    }else{ Surface::mark(m,dpi) }
-                }));
+                // A new planner status must not interrupt a stroke in progress.
+                if s.target.is_some() {
+                    indicator = Indicator::new(&s);
+                } else if matches!(s.kind,Kind::Listening|Kind::Idle) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
+                    indicator=None;
+                }
+                if indicator.is_none() {highlight.clear();}
                 active = Some(s);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -401,6 +455,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             bar.clear();
             highlight.clear();
             active = None;
+            indicator = None;
             continue;
         }
         if age >= ttl {
@@ -409,6 +464,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             s.at = Instant::now();
             s.input = None;
             s.target = None;
+            indicator = None;
             highlight.clear();
             last_frame = None;
         }
@@ -418,14 +474,14 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             p * p * (3. - 2. * p)
         };
         let reveal = if let Kind::Topic(start)=s.kind {
-            ease(start.elapsed().as_millis().saturating_sub(1500) as f32 /165.)
+            ease(start.elapsed().as_millis() as f32 /165.)
         } else if s.kind.compact() {
             0.
         } else {
             ease((age as f32 / 165.).min(remaining / 175.))
         };
         // The listening dot is static. Animate only during actual processing.
-        let tick = if matches!(s.kind, Kind::Thinking | Kind::Topic(_)) {
+        let tick = if matches!(s.kind, Kind::Thinking | Kind::Topic(_)) && age<1500 {
             (age / 125) % 12
         } else {
             0
@@ -440,15 +496,9 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
         let alpha = (255. * ease(progress)) as u8;
         bar.present(0, 0, alpha)?;
-        if s.target.is_some() {
-            if s.owner == crate::scene::window()
-                && let (Some(old), Some(r)) = (s.anchor, owner_rect(s.owner))
-            {
-                highlight.present(r.left - old.left, r.top - old.top, alpha)?;
-            } else {
-                highlight.clear();
-                s.target = None;
-            }
+        if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
+            highlight.clear();
+            indicator = None;
         }
     }
 }

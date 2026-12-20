@@ -47,7 +47,16 @@ impl Cascade {
                     main_plan(&planner, &image, cancel, &mut |s| out.push(s))
                 }
             };
-            let (idx, result) = race(DELAY, halt, lines, (slot, run(primary)), (reserve, run(other)));
+            let terra = other.cfg.model == super::TERRA;
+            let backup = run(other);
+            let notify_and_plan = move |cancel: &AtomicBool, out: &mut Vec<String>| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(STOP.into());
+                }
+                crate::overlay::hedging(terra);
+                backup(cancel, out)
+            };
+            let (idx, result) = race(DELAY, halt, lines, (slot, run(primary)), (reserve, notify_and_plan));
             selected.store(idx, Ordering::Release);
             result
         });

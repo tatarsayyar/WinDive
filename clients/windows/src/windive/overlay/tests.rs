@@ -201,3 +201,28 @@ fn localized_capsules() {
         }
     }
 }
+
+#[test]
+fn showcase() {
+    if let Some(path) = std::env::var_os("WINDIVE_SHOWCASE") {
+        render::showcase::draw(std::path::Path::new(&path)).expect("GDI+ overlay PNG");
+    }
+}
+
+#[test]
+fn progress_grows_at_fixed_origin_without_repositioning_the_target() {
+    let _runtime=render::Runtime::start().unwrap();
+    let work=RECT{left:-800,top:0,right:0,bottom:640};
+    for mark in [Mark::Arrow(-6,8),Mark::Rect([-420,96,-140,136]),Mark::Ring(-40,628)] {
+        let mut last=None;
+        let mut count=0;
+        for ms in [0,48,104,184,244,304] {
+            let (point,frame)=Surface::animated(mark,1.5,"Here",work,ms).unwrap();
+            let next=frame.bytes().chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
+            assert!(next>count || ms==0 && next==0);
+            count=next;
+            let bounds=(point.x,point.y,frame.size.cx,frame.size.cy);
+            assert_eq!(*last.get_or_insert(bounds), bounds);
+        }
+    }
+}

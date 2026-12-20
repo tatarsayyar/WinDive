@@ -8,7 +8,7 @@ use std::{
     ptr::null,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
 };
@@ -57,6 +57,7 @@ pub(crate) struct Socket {
     drained: Mutex<mpsc::Receiver<()>>,
     frame: Arc<Mutex<LatestFrame>>,
     closed: Arc<AtomicBool>,
+    send_error: Arc<AtomicU32>,
     rx: std::sync::Mutex<mpsc::Receiver<Result<Value, String>>>,
 }
 impl Socket {
@@ -161,6 +162,8 @@ impl Socket {
         let images = Arc::clone(&frame);
         let closed = Arc::new(AtomicBool::new(false));
         let cancelled = closed.clone();
+        let send_error = Arc::new(AtomicU32::new(0));
+        let last_error = Arc::clone(&send_error);
         std::thread::spawn(move || {
             loop {
                 let overflow = {
@@ -193,6 +196,9 @@ impl Socket {
                     )
                 };
                 if code != 0 {
+                    // A concurrent PCM send can see Disconnected before the
+                    // duplex reader observes this error. Preserve the cause.
+                    last_error.store(code, Ordering::Release);
                     let _ = errors.try_send(Err(format!("Live WS Send {code}")));
                     break;
                 }
@@ -205,6 +211,7 @@ impl Socket {
             drained: Mutex::new(drained),
             frame,
             closed,
+            send_error,
             rx: std::sync::Mutex::new(rx),
         })
     }
@@ -214,10 +221,19 @@ impl Socket {
             .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?
             .recv_timeout(timeout)
     }
+    fn disconnected(&self) -> String {
+        match self.send_error.load(Ordering::Acquire) {
+            0 => "Live WS closed".into(),
+            code => format!("Live WS Send {code}"),
+        }
+    }
     pub fn send(&self, value: Value) -> Result<(), String> {
         self.tx.as_ref().ok_or("Live WS closed")?
             .try_send(Some(Outbound::from_value(&value)?))
-            .map_err(|_| "Live WS · очередь отправки недоступна.".into())
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => "Live WS · очередь отправки переполнена.".into(),
+                mpsc::TrySendError::Disconnected(_) => self.disconnected(),
+            })
     }
     pub fn image(&self, value: Value) -> Result<(), String> {
         let data = serde_json::to_vec(&value).map_err(|_| "Live JSON")?;
@@ -230,7 +246,7 @@ impl Socket {
                 Err(mpsc::TrySendError::Full(_)) => frame.overflow = true,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     frame.bytes = None;
-                    return Err("Live WS · очередь снимков недоступна.".into());
+                    return Err(self.disconnected());
                 }
             }
         }
@@ -271,14 +287,17 @@ impl Channel {
             if kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
                 let mut status = 0;
                 let mut reason = [0u8; 128];
-                unsafe {
+                let code = unsafe {
                     WinHttpWebSocketQueryCloseStatus(
                         self.socket.0,
                         &mut status,
                         Some(reason.as_mut_ptr().cast()),
                         reason.len() as u32,
                         &mut n,
-                    );
+                    )
+                };
+                if code != 0 {
+                    return Err(format!("Live WS Receive {code}"));
                 }
                 let reason = String::from_utf8_lossy(&reason).to_lowercase();
                 let limit =
