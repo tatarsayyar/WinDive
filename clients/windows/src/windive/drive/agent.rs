@@ -359,6 +359,42 @@ fn delta_only_skips_unchanged_controls_once_in_the_same_window() {
     assert_eq!(full.len(),25);
 }
 
+fn canvas_relaunch(steps:&[Value])->bool {
+    steps.iter().any(|s|matches!(s["action"].as_str(),Some("open"|"open_url"|"open_path"|"switch"))
+        || new_view_key(s).is_some())
+}
+#[test]
+fn an_active_canvas_cannot_be_replaced_by_a_second_editor(){
+    for a in [action("open","Paint"),action("switch","Paint"),action("press","ctrl+n"),action("open_url","https://example.org")]{
+        assert!(canvas_relaunch(&[a]));
+    }
+    assert!(!canvas_relaunch(&[action("done","ok")]));
+}
+// Reduced browser observation is never sufficient for clicks, field IDs,
+// free text or arbitrary shortcuts. Every other plan needs a normal UIA pass.
+fn location_batch(steps:&[Value])->bool {
+    let [focus,text,enter]=steps else{return false;};
+    focus["action"]=="press" && focus["value"]=="ctrl+l"
+        && text["action"]=="type" && text["value"].as_str().is_some_and(|v|
+            v.starts_with("https://") && !v.contains('@') && !v.chars().any(char::is_whitespace)
+            && !private_text(v) && !session::blocked(v))
+        && enter["action"]=="press" && enter["value"]=="enter"
+        && steps.iter().all(|a|a.get("id").is_none() && a.get("highlight").is_none() && !brain::forbidden_input(a))
+}
+#[test]
+fn location_only_cannot_authorize_another_action(){
+    let mut plan=[action("press","ctrl+l"),action("type","https://example.org"),action("press","enter")];
+    assert!(location_batch(&plan));
+    assert!(!location_batch(&plan[1..]));
+    plan[2]=action("press","space");
+    assert!(!location_batch(&plan));
+    plan[2]=action("press","enter");
+    for value in ["literal", "javascript:void(0)", "https://user@example.org"]{
+        plan[1]=action("type",value);
+        assert!(!location_batch(&plan));
+    }
+}
+
 fn typing_field(
     confirmed: Option<LiveControl>,
     read: impl FnOnce() -> ResultOf<Option<LiveControl>>,
@@ -1555,14 +1591,27 @@ impl Drive {
             });
             let limit=if cascade.detailed(){1440}else{1024};
             let original=crate::lab::baseline();
+            let location_only=is_browser && turns==1 && require_navigation && !guide_only
+                && !transfer && !original && browsing::current_tab(task);
+            let observe=|nav:&mut navigator::Navigator| {
+                if location_only {
+                    Targets{window,bounds:scene.image_bounds,nodes:Vec::new()}
+                } else {
+                    Targets::read(nav,&scene,&view,&guard,opening,task)
+                }
+            };
             let (ax,scaled,uia_ms,scale_ms)=match prepared {
+                Some((_,scaled)) if is_browser=>{
+                    let t=Instant::now();
+                    (observe(&mut self.nav),scaled,t.elapsed().as_millis(),0)
+                }
                 Some((ax,scaled))=>(ax,scaled,0,0),
                 None => {
                     let scale = if original || !strokes.is_empty() { None } else {
                         Some(scene.start_scale(limit, is_calc || required_drags > 0)?)
                     };
                     let t = Instant::now();
-                    let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening, task);
+                    let ax = observe(&mut self.nav);
                     let uia = t.elapsed().as_millis();
                     let (jpeg, ms) = match scale {
                         Some(job) => job.finish(|| self.active())?,
@@ -1648,7 +1697,7 @@ impl Drive {
                 }
                 context.retain(|s|s["action"]!="click");
                 feedback::note(&mut context,"drawing",
-                    "Toolbox detected. Use strokes schema for missing parts. History paper contains completed paper coordinates. Verify visually.");
+                    "Active canvas. Never reopen or switch editors. Inspect existing parts against the request. Return done if complete, else strokes only for missing parts.");
             } else if !is_browser && required_drags>0 && !canvas.witnessed(required_drags) {
                 feedback::note(&mut context,"freehand","Use a drag on the paper if the brush or pen is already active. Do not open property menus (size, color, etc.) unless requested.");
             } else if canvas.witnessed(required_drags) {
@@ -1807,6 +1856,16 @@ impl Drive {
             if folder_only && (steps.len()!=1 || steps[0]["action"]!="open_path" ||
                 !steps[0]["value"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("Downloads"))) {
                 return Err("Ожидалось открытие папки без других действий".into());
+            }
+            if tools.is_some() && required_drags>0 && !guide_only && canvas_relaunch(&steps) {
+                if self.trace {println!("canvas_relaunch_blocked");}
+                feedback::note(&mut notes,"duplicate_blocked","The editor and canvas are already open. Stay here. Inspect existing strokes; repair missing parts only, or finish.");
+                cascade.rejected(slot);
+                continue 'observe;
+            }
+            if location_only && !location_batch(&steps) {
+                if self.trace {println!("location_full_observation");}
+                continue 'observe;
             }
             // One read-only recheck after strokes, an edit or a transfer.
             // Do not authorize a new action or convert an error to success.
@@ -2068,6 +2127,16 @@ impl Drive {
                                 && guard.valid() && view.contains(n.center()) && feedback::focused(&n,&n,task) {
                                 return Ok(Some(n));
                             }
+                            // Loading the whole document during Ctrl+L can occupy
+                            // Chromium's provider and delay the edit beyond its lease.
+                            // On a URL-only turn wait for the focused edit itself.
+                            if location_only {
+                                if !guard.valid() || start.elapsed()>=Duration::from_millis(1100) {
+                                    return Err(STALE.into());
+                                }
+                                self.wait(25)?;
+                                continue;
+                            }
                             let read=self.nav.observer().read(360);
                             if !guard.valid() {return Err(STALE.into());}
                             match read {
@@ -2103,6 +2172,11 @@ impl Drive {
                 } else {
                     None
                 };
+                if location_only && a["action"]=="type" && !field.as_ref().is_some_and(|n|
+                    address_field(n,task,a["value"].as_str().unwrap_or(""),&exe_of(window),ax.bounds[1] as i32)) {
+                    feedback::note(&mut notes,"pending_focus","Address field not confirmed. No text sent.");
+                    continue 'observe;
+                }
                 if is_browser && navigation.navigated && history_key.is_some() &&
                     a["action"]=="press" && matches!(a["value"].as_str(),Some("alt+left"|"alt+right")) {
                     feedback::note(&mut notes,"duplicate_blocked","History transition already confirmed. Read this page. Do not go back or forward again.");

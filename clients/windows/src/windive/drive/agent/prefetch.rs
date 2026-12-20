@@ -36,7 +36,14 @@ impl Job {
         let view = self.screen.bind(scene.window).ok()?;
         self.guard.view = Some(view);
         let scale = scene.start_scale(1024, false).ok()?;
-        let targets = Targets::read(nav, &scene, &view, &self.guard, false, "");
+        // A Chromium subtree request cannot be cancelled after a watcher
+        // timeout. It can starve the address bar for the next several seconds.
+        // A browser task will choose its observation scope once speech ends.
+        let targets = if browser(scene.window) {
+            Targets {window:scene.window,bounds:scene.image_bounds,nodes:Vec::new()}
+        } else {
+            Targets::read(nav, &scene, &view, &self.guard, false, "")
+        };
         let (scaled, _) = scale.finish(|| self.fresh().then_some(()).ok_or_else(|| STALE.into())).ok()?;
         #[cfg(test)]
         println!("scaled_elapsed_ms={}", self.at.elapsed().as_millis());
