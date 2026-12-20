@@ -51,7 +51,12 @@ fn selection_is_not_tab_creation_or_document_switch() {
 pub(super) fn history_key(task:&str)->Option<&'static str> {
     let s=task.to_lowercase().replace('ё',"е");
     if !["истори","вкладк","браузер","страниц","history","tab","page"].iter().any(|w|s.contains(w))
-        || ["не возвращ","не переход","не нажим","don't","do not"].iter().any(|w|s.contains(w)){return None;}
+        || ["не возвращ","не переход","don't","do not"].iter().any(|w|s.contains(w)){return None;}
+    // A separate instruction to stop clicking after navigation is not
+    // a veto on the transition. Preserve negations in the command itself.
+    if s.contains("не нажим") && !s.split_once(". после ").is_some_and(|(first,last)|
+        !first.contains("не нажим") && last.contains("не нажим") &&
+        !last.contains("назад") && !last.contains("вперед")) {return None;}
     let back=s.contains("назад")||s.contains("go back");
     let forward=s.contains("вперед")||s.contains("go forward");
     match (back,forward){(true,false)=>Some("alt+left"),(false,true)=>Some("alt+right"),_=>None}
@@ -62,6 +67,8 @@ fn history_is_not_address_navigation(){
     assert_eq!(history_key("В этой вкладке вернись назад по истории."),Some("alt+left"));
     assert_eq!(history_key("Перейди вперёд по истории"),Some("alt+right"));
     assert_eq!(history_key("Не переходи назад по истории"),None);
+    assert_eq!(history_key("Пройди вперёд по истории. После загрузки ничего не нажимай."),Some("alt+right"));
+    assert_eq!(history_key("Не нажимай вперёд в браузере."),None);
     assert_eq!(history_key("Что случилось год назад?"),None);
 }
 

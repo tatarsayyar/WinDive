@@ -1501,6 +1501,8 @@ impl Drive {
                 context.retain(|s|s["action"]!="click");
                 feedback::note(&mut context,"drawing",
                     "Toolbox detected. Use strokes schema for missing parts. History paper contains completed paper coordinates. Verify visually.");
+            } else if !is_browser && required_drags>0 && !canvas.witnessed(required_drags) {
+                feedback::note(&mut context,"drawing","Use a drag on the paper if the brush or pen is already active. Do not open property menus (size, color, etc.) unless requested.");
             } else if canvas.witnessed(required_drags) {
                 feedback::note(&mut context, "verify", "Pixels changed in the requested drag regions. Inspect the current image. If all shapes are visible, answer or done. Do not repeat existing strokes. Report only what you see.");
             } else if is_browser && navigation.submitted.is_some() {
@@ -1521,6 +1523,9 @@ impl Drive {
                 feedback::note(&mut context,"calculator","Use press only, one per digit. Operator keys: multiply/add/divide/subtract. End with enter. Max SIX steps per batch. For longer expressions send only first operand and operator now, remaining digits and enter next turn. Never repeat entered digits. After enter read display, not keys.");
             }
             let tabs=is_browser && (request.contains("вкладк") || request.split_whitespace().any(|w|matches!(w,"tab"|"tabs")));
+            if !is_browser && (request.contains("раздел") || request.contains("section")) {
+                feedback::note(&mut context,"section","A section listed in a menu is not open. Follow the requested path. Read the active heading or breadcrumb after the final transition. Do not change any settings in a read-only task.");
+            }
             let title_mismatch = is_browser && named_tab.is_some_and(|name|
                 !String::from_utf16_lossy(&browsing::caption(window)).to_lowercase().contains(name));
             if title_mismatch {
@@ -1837,7 +1842,8 @@ impl Drive {
                 let mut previous = confirmed.take();
                 // Chromium can replace a focused control and transiently detach
                 // the tree on SetFocus. Never send text to a replacement window.
-                if is_browser && a["action"]=="type" && previous.is_some() {
+                if is_browser && a["action"]=="type" && (previous.is_some()
+                    || history.last().is_some_and(|s| s["action"]=="press" && s["value"]=="ctrl+l")) {
                     self.wait(35)?;
                     self.active()?;
                     if !guard.valid() {return Err(STALE.into());}
@@ -1886,6 +1892,8 @@ impl Drive {
                         Err(e) if transient_uia(&e) => {
                             if is_browser {
                                 if self.trace { println!("omnibox_focus_timeout"); }
+                                if !guard.valid() {return Err(STALE.into());}
+                                cascade.rejected(slot);
                                 feedback::note(&mut history, "unavailable", "Edit focus was not confirmed. No text typed. If searching a public site, use its search URL in the address bar via ctrl+l, type, enter instead of retrying the same field. Never include sensitive text.");
                             }
                             if transient<6 {transient+=1; retries=retries.saturating_sub(1);}
@@ -1921,6 +1929,23 @@ impl Drive {
                             "Команда открытия уже выполнена. Повтор остановлен.").into());
                     }
                     continue 'observe;
+                }
+                // A fallback can repeat Ctrl+L after the first planner already
+                // focused the address bar. Skip only this non-editing step and
+                // still require the normal focused-field and URL checks.
+                if is_browser && a["action"]=="press" && a["value"]=="ctrl+l"
+                    && history.iter().rev().find(|v| v["action"]!="unavailable")
+                        .is_some_and(|prev|prev["action"]=="press" && prev["value"]=="ctrl+l")
+                    && steps.peek().is_some_and(|next| next["action"]=="type" &&
+                        next["value"].as_str().is_some_and(|s|s.starts_with("https://")||s.starts_with("http://")))
+                    && let Some(n)=crate::duplex::focused_edit(window)
+                    && let Some(next)=steps.peek()
+                    && feedback::focused(&n,&n,task) && guard.valid() && view.contains(n.center())
+                    && matches!(n.name.trim().to_lowercase().as_str(), "address and search bar"|"адресная строка"|"адресная строка и строка поиска")
+                    && address_field(&n,task,next["value"].as_str().unwrap_or(""),&exe_of(window),ax.bounds[1] as i32) {
+                    confirmed=Some(n);
+                    if self.trace {println!("omnibox_already_focused");}
+                    continue;
                 }
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 // An explicitly requested second/third tab is not a replay.
