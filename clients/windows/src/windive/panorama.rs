@@ -24,7 +24,16 @@ fn with_jpeg<T>(f: impl FnOnce(&Jpeg) -> Result<T, String>) -> Result<T, String>
     })
 }
 fn model_jpeg(image: &Bgra, limit: u32) -> Result<Vec<u8>, String> {
-    with_jpeg(|jpeg| jpeg.encode_quality(image, if limit <= 1024 {0.60} else {0.72}))
+    encode_planner(image, limit, false)
+}
+fn encode_planner(image: &Bgra, limit: u32, fine: bool) -> Result<Vec<u8>, String> {
+    // Explicit, isolated A/B runs can compare encoding quality at the same resolution.
+    let quality = crate::lab::MEASURE.get().and_then(|_| std::env::var("WINDIVE_MEASURE_JPEG").ok());
+    let high = limit > 1024 || match quality.as_deref() {
+        Some("60") => false, Some("72") => true,
+        _ => fine || image.width.max(image.height) < 640,
+    };
+    with_jpeg(|jpeg| jpeg.encode_quality(image, if high {0.72} else {0.60}))
 }
 use serde_json::Value;
 use windows::Win32::{
@@ -412,14 +421,17 @@ impl Scene {
         Ok(self.small.get_or_init(||downscale_ref(mask,w)))
     }
     pub(crate) fn scale(&self,frame:&Frame,limit:u32)->Result<Vec<u8>,String> {
+        self.planner_scale(frame, limit, false)
+    }
+    pub(crate) fn planner_scale(&self,frame:&Frame,limit:u32,fine:bool)->Result<Vec<u8>,String> {
         if self.masked.is_none() { return scaled(frame,limit); }
         let img=self.reduced(limit)?;
         let side=img.width.max(img.height);
         if side>limit {
             let w=(img.width*limit/side).max(1);
-            model_jpeg(&downscale_ref(img,w),limit)
+            encode_planner(&downscale_ref(img,w),limit,fine)
         } else {
-            model_jpeg(img,limit)
+            encode_planner(img,limit,fine)
         }
     }
     pub fn current(&self) -> bool {

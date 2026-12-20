@@ -138,6 +138,9 @@ fn packaged_self_test() {
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+// Only the explicitly requested hybrid measurement may use stored backup profiles.
+pub(super) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync::OnceLock::new();
+
 pub(crate) fn baseline() -> bool {
     MEASURE.get().is_some() && std::env::var_os("WINDIVE_MEASURE_ORIGINAL").is_some_and(|v| v == "1")
 }
@@ -487,7 +490,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
             run_task(cfg, task)?
         }
-        (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile" | "--measure-go-stdin"), [_, _, task]) => {
+        (Some("--google-stdin"), [task]) | (Some("--measure-stdin" | "--measure-profile" | "--measure-go-stdin" | "--measure-hybrid-stdin"), [_, _, task]) => {
             let stored = args[0] == "--measure-profile";
             // For attended diagnostics only. Never accept credentials in argv or write a profile.
             use std::io::{IsTerminal, Read};
@@ -498,7 +501,19 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             let (model, endpoint) = if args.len() == 4 {
                 let model = args[1].to_str().ok_or("Модель")?;
                 let level = args[2].to_str().ok_or("Режим")?;
-                let endpoint = if args[0] == "--measure-go-stdin" {
+                let hybrid = args[0] == "--measure-hybrid-stdin";
+                let endpoint = if hybrid || args[0] == "--measure-go-stdin" {
+                    if hybrid {
+                        if model != "deepseek-v4.1-flash-fast" || level != "none" {
+                            return Err("Hybrid requires Go Fast none".into());
+                        }
+                        let openai = settings::for_endpoint(settings::OPENAI);
+                        let relay = settings::for_endpoint(settings::ROUTER);
+                        if openai.key.is_empty() || relay.key.is_empty() {
+                            return Err("Missing hybrid backup profile".into());
+                        }
+                        HYBRID.set((openai, relay)).map_err(|_| "Повтор замера")?;
+                    }
                     if settings::go_effort(model) != Some(level) {
                         return Err("Unknown Go model or effort".into());
                     }

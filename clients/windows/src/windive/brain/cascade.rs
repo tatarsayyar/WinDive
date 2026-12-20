@@ -1,4 +1,5 @@
-//! Fail over only between explicitly configured Google, OpenAI and RouterAI credentials.
+//! Share observations only with configured provider profiles, each using its own key.
+mod hedge;
 use super::{
     BAD_REPLY, INVALID_ACTION, Routes, Slot,
     settings::{self, Provider, Settings, routes::REST},
@@ -99,6 +100,30 @@ pub(crate) struct Planner {
     pub native: bool,
     pub level: String,
 }
+impl Planner {
+    fn fast(&self) -> bool {
+        let m = self.cfg.model.as_str();
+        self.cfg.provider == Provider::Api && (m == settings::DEFAULT_MODEL
+            || m == settings::GO_MODELS[0] || m == settings::GO_MODELS[1])
+    }
+}
+
+fn spatial(task: &str) -> bool {
+    let lower = task.to_lowercase();
+    let mut surface = false;
+    let mut navigation = false;
+    for word in lower.split(|c:char| !c.is_alphanumeric()) {
+        if ["нарис", "рису", "начерт", "изобраз", "обвед", "дорис", "перерис", "квадрат",
+            "прямоугольник", "эллипс", "рисован", "перетащи"].iter().any(|prefix| word.starts_with(prefix))
+            || matches!(word, "draw"|"drawing"|"sketch"|"circle"|"круг"|"круга"|"square"|"rectangle"|"ellipse"|"drag") {
+            return true;
+        }
+        navigation |= matches!(word,"open"|"go"|"navigate"|"visit"|"find"|"search"|"перейди"|"перейти"|"открой"|"открыть"|"найди"|"покажи");
+        surface |= matches!(word,"paint"|"jspaint"|"canvas"|"холст"|"холсте");
+    }
+    surface && !navigation && !lower.contains("://") && !lower.contains('→')
+        && !lower.starts_with("из ") && !lower.starts_with("from ")
+}
 pub(crate) struct Cascade {
     plans: Vec<Planner>,
     decision: Option<Slot>,
@@ -126,6 +151,12 @@ impl Cascade {
                 native: cfg.endpoint == settings::GOOGLE,
                 level: level.clone(),
             });
+            // A single-provider measurement must never consult saved reserves.
+            if let Some((openai, relay)) = crate::lab::HYBRID.get()
+                && origin(&cfg.endpoint) == settings::GO && cfg.model == settings::GO_MODELS[0]
+            {
+                c.reserves(cfg, relay, openai, false);
+            }
             return Ok(c);
         }
         if cfg.provider==Provider::Codex {
@@ -142,8 +173,8 @@ impl Cascade {
         let profile = Routes::load(cfg)?;
         let direct = origin(&cfg.endpoint) == REST;
         let relay = origin(&cfg.endpoint) == settings::ROUTER;
-        // The explicit selection is always slot zero. Do not silently replace
-        // the user's model with one inferred from an auxiliary credential.
+        // Keep the explicit selection until a task requests automatic routing.
+        // Task routing changes this local queue only, not the saved profile.
         c.plans.push(Planner {
             cfg: cfg.clone(),
             native: profile.native,
@@ -192,7 +223,7 @@ impl Cascade {
     fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
         let go = self.plans.first().is_some_and(|p| origin(&p.cfg.endpoint) == settings::GO);
         let mut add = |cfg: &Settings, model: &str, native: bool| {
-            if cfg.key.is_empty()
+            if cfg.provider != Provider::Api || cfg.key.is_empty()
                 || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else { settings::ROUTER }
                 || self
                     .plans
@@ -258,6 +289,47 @@ impl Cascade {
     pub fn detailed(&self) -> bool {
         self.escalate
     }
+
+    pub fn route(&mut self, task: &str) {
+        if !self.plans[0].fast() { return; }
+        if spatial(task) {
+            if let Some(index) = self.plans.iter().position(|p| p.cfg.model == TERRA
+                && available(&p.cfg.endpoint, TERRA)) {
+                // Keep the original as a last resort if no other slot remains.
+                if index+1 == self.plans.len() {
+                    self.plans.push(self.plans[0].clone());
+                }
+                self.active = index;
+            }
+        } else if crate::lab::MEASURE.get().is_none()
+            && origin(&self.plans[0].cfg.endpoint) == settings::ROUTER
+            && self.plans[0].cfg.model == settings::DEFAULT_MODEL
+        {
+            let cfg = settings::for_endpoint(settings::GO);
+            if cfg.provider == Provider::Api && !cfg.key.is_empty() && super::is_go(&cfg.endpoint) {
+                let go = Planner {
+                    cfg: Settings { model: settings::GO_MODELS[0].into(), ..cfg },
+                    native: false, level: "none".into(),
+                };
+                // Go → Terra → Router for auto mode, leaving the actual profile alone.
+                self.plans.insert(0, go);
+                if self.plans.get(2).is_some_and(|p| p.cfg.model==TERRA) { self.plans.swap(1,2); }
+            }
+        }
+    }
+    pub fn hedge(&self, slot: usize) -> Option<(usize,Planner)> {
+        if !self.plans[slot].fast() { return None; }
+        self.plans.iter().enumerate().skip(slot+1)
+            .find(|(i,p)| matches!(p.cfg.model.as_str(), TERRA | settings::DEFAULT_MODEL)
+                && !self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
+            .map(|(i,p)| (i,p.clone()))
+    }
+    pub fn unchanged(&mut self) {
+        if let Some(&(i,_)) = self.committed.last()
+            && i == self.active && self.plans[i].fast() {
+            self.rejected(i);
+        }
+    }
     pub fn pick(&self) -> Option<(usize, Planner)> {
         self.plans
             .iter()
@@ -285,7 +357,7 @@ impl Cascade {
     // Count invalid advice, not captures or intervening UI retries. Never switch
     // back to a rejected planner after a successful reserve action.
     pub fn rejected(&mut self,i:usize)->bool {
-        if self.rejected.replace(i)!=Some(i){return false;}
+        if !self.plans[i].fast() && self.rejected.replace(i)!=Some(i){return false;}
         self.rejected=None;
         self.escalate=true;
         self.attempted.push(i);
@@ -315,7 +387,43 @@ impl Cascade {
 }
 
 #[test]
-fn terra_is_direct_and_sticky_after_two_rejections(){
+fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
+    let mut cfg = settings::for_endpoint("https://sample.invalid");
+    cfg.key = "fixture".into();
+    cfg.model = settings::GO_MODELS[0].into();
+    let mut c = Cascade::new(&cfg).unwrap();
+    for model in [TERRA, settings::DEFAULT_MODEL] {
+        c.plans.push(Planner {
+            cfg: Settings { model: model.into(), ..cfg.clone() },
+            level: "none".into(), native: false,
+        });
+    }
+    for task in ["Открой GitHub из JS Paint", "Go to the latest release from JS Paint",
+        "из JS Paint на GitHub", "JS Paint → GitHub", "Find a page about Slovakia"] {
+        c.route(task);
+        assert_eq!(c.pick().unwrap().0,0);
+    }
+    for task in ["нарисуй квадрат", "draw a circle", "Paint", "эскиз на холсте", "canvas"] {
+        c.active = 0;
+        c.route(task);
+        assert_eq!(c.pick().unwrap().0,1);
+        assert!(c.hedge(1).is_none());
+    }
+    c.active = 0;
+    assert_eq!(c.hedge(0).unwrap().0,1);
+    c.commit(0,[1;32]);
+    c.unchanged();
+    assert_eq!(c.pick().unwrap().0,1);
+    c.commit(1,[2;32]);
+    c.unchanged();
+    assert_eq!(c.pick().unwrap().0,1);
+    c.plans.remove(1);
+    c.active = 0;
+    assert_eq!(c.hedge(0).unwrap().1.cfg.model,settings::DEFAULT_MODEL);
+}
+
+#[test]
+fn terra_is_direct_and_sticky_after_one_deepseek_rejection(){
     let mut relay=settings::for_endpoint("https://example.invalid");
     relay.endpoint=settings::ROUTER.into();
     relay.key="local".into();
@@ -329,9 +437,9 @@ fn terra_is_direct_and_sticky_after_two_rejections(){
     assert_eq!(c.plans[1].level,"none");
     assert_eq!(c.plans[2].cfg.model,"google/gemini-helium");
     for (i,p) in c.plans.iter_mut().enumerate(){p.cfg.endpoint=format!("https://test-{i}.invalid");}
-    assert!(!c.rejected(0));assert_eq!(c.pick().unwrap().0,0);
+    assert_eq!(c.pick().unwrap().0,0);
     c.commit(0,[1;32]);
-    assert!(!c.rejected(0));assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
+    assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
     c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,1);
 }
 

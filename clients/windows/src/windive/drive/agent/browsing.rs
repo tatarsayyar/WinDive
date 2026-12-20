@@ -1,0 +1,187 @@
+//! One task's navigation evidence. Never store a URL or a window caption in diagnostics.
+use super::*;
+
+pub(super) fn requested(task: &str) -> bool {
+    let lower = task.to_lowercase();
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|s| !s.is_empty()) {
+        if matches!(word, "открой" | "откройте" | "перейди" | "перейдите" | "откройся" | "зайди" | "open" | "navigate" | "visit")
+            && !matches!(previous, "не" | "как" | "not" | "don't" | "don’t" | "never" | "already" | "is")
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+pub(super) fn viewport_task(task: &str) -> bool {
+    let lower = task.to_lowercase();
+    ["ctrl+home", "ctrl+end", "в начало", "в самое начало", "в конец", "к началу", "to the top", "to the bottom"]
+        .iter().any(|marker| lower.contains(marker))
+}
+
+pub(super) fn current_tab(task: &str) -> bool {
+    let lower = task.to_lowercase();
+    let words: Vec<_> = lower.split(|c:char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // Permit an intervening adjective ("current blank tab") and honour
+    // explicit negative instructions even without the word "current".
+    words.iter().enumerate().any(|(i, w)| {
+        let rest = &words[i+1..];
+        match *w {
+            "текущей" | "этой" | "той" => rest.iter().take(2).any(|v| *v == "вкладке"),
+            "current" | "same" | "this" => rest.iter().take(2).any(|v| *v == "tab"),
+            "не" if matches!(rest.first(), Some(&"открывай" | &"открывайте" | &"открывать")) =>
+                rest.iter().take(5).any(|v| v.starts_with("вклад")),
+            "no" | "without" | "not" => rest.iter().take(5).any(|v| matches!(*v,"tabs" | "tab"))
+                && rest.iter().take(4).any(|v| matches!(*v,"other" | "new" | "another" | "extra")),
+            _ => false,
+        }
+    })
+}
+
+pub(super) fn point_drag(a: &Value) -> bool {
+    a["action"] == "drag" && a.get("from_id").is_none() && a.get("to_id").is_none()
+        && ["x","y","x2","y2"].iter().all(|k| a[*k].as_u64().is_some_and(|n| n <= 1000))
+}
+
+pub(super) fn final_reply(a: &Value) -> bool {
+    matches!(a["action"].as_str(), Some("answer" | "say" | "done"))
+}
+
+pub(super) fn enter(a: &Value) -> bool {
+    a["action"] == "press"
+        && a["value"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return"))
+}
+
+pub(super) fn transition(a: &Value) -> bool {
+    matches!(a["action"].as_str(), Some("open" | "open_url" | "open_path" | "switch" | "click" | "double_click"))
+        || a["action"] == "ax" && a["op"] == "activate" && a["value"].as_str().is_none_or(str::is_empty)
+        || enter(a)
+}
+
+pub(super) fn jump_key(a: &Value) -> Option<&'static str> {
+    if a["action"] != "press" { return None; }
+    match a["value"].as_str()?.to_ascii_lowercase().replace("control", "ctrl").replace(' ', "").as_str() {
+        "ctrl+home" => Some("ctrl+home"),
+        "ctrl+end" => Some("ctrl+end"),
+        _ => None,
+    }
+}
+
+pub(super) fn repeated_jump(history: &[Value], steps: &[Value]) -> bool {
+    let Some(key) = steps.first().and_then(jump_key) else { return false; };
+    history.iter().rev().find(|a| !matches!(a["action"].as_str(),
+        Some("duplicate_blocked" | "invalid_plan" | "wait" | "move"))).and_then(jump_key) == Some(key)
+}
+
+// The address bar, spinner and suggestions can all change while the old
+// canvas is still visible. Wait for a *different*, settled document title.
+// Same-title destinations are allowed to time out to visual inspection.
+pub(super) fn caption(window: isize) -> Vec<u16> {
+    let mut title = vec![0; 512];
+    // SAFETY: a bounded caller-owned UTF-16 buffer, used for comparison only.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(probe::hwnd(window), &mut title) };
+    title.truncate(n.max(0) as usize);
+    title
+}
+
+pub(super) struct Landing {
+    initial: Vec<u16>,
+    candidate: Vec<u16>,
+    since: u64,
+}
+impl Landing {
+    pub(super) fn new(initial: Vec<u16>) -> Self {
+        Self { initial, candidate: Vec::new(), since: 0 }
+    }
+
+    fn ready(&mut self, now: Vec<u16>, ms: u64) -> bool {
+        if self.candidate != now {
+            self.candidate = now;
+            self.since = ms;
+        }
+        !self.candidate.is_empty() && self.candidate != self.initial && ms.saturating_sub(self.since) >= 240
+    }
+
+    pub(super) fn wait(mut self, drive: &mut Drive, window: isize) -> ResultOf<bool> {
+        let start = Instant::now();
+        let mut ready = false;
+        while start.elapsed() < Duration::from_millis(3800) {
+            drive.active()?;
+            if scene::window() != window { break; }
+            if self.ready(caption(window), start.elapsed().as_millis() as u64) {
+                ready = true;
+                break;
+            }
+            drive.wait(25)?;
+        }
+        if drive.trace {
+            println!("navigation_wait_ms={} title_changed={ready}", start.elapsed().as_millis());
+        }
+        Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn empty_tab_constraint_survives_adjectives_and_negation() {
+        for q in ["В текущей пустой вкладке открой статью", "Не открывай другие вкладки.",
+            "in the current blank tab", "without opening a new tab", "в той же вкладке"] {
+            assert!(current_tab(q));
+        }
+        assert!(!current_tab("Открой статью в новой вкладке"));
+        assert!(!current_tab("Open a new tab"));
+    }
+
+    #[test]
+    fn answer_requires_executed_navigation() {
+        for q in ["Найди и открой статью", "OPEN a page", "Перейди по адресу"] {
+            assert!(requested(q));
+        }
+        for q in ["не открой окно", "how is open spelled", "OpenAI", "Don't open a tab"] {
+            assert!(!requested(q));
+        }
+        let mut n = Navigation::default();
+        for a in [action("press", "ctrl+l"), action("type", "https://example.org"), json!({"action":"ax","op":"focus"})] {
+            n.committed(&a).unwrap();
+            assert!(!n.navigated);
+        }
+        for k in ["answer","done","say"] { assert!(final_reply(&action(k, "answer"))); }
+        n.committed(&action("press", "enter")).unwrap();
+        assert!(n.navigated);
+        assert!(transition(&json!({"action":"ax","op":"activate"})));
+        assert!(transition(&action("click","")));
+        assert!(transition(&action("open_url","https://example.org")));
+    }
+
+    #[test]
+    fn canvas_navigation_ignores_initial_omnibox_change_and_redirect() {
+        let title = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let mut landing = Landing::new(title("Paint"));
+        assert!(!landing.ready(title("Paint"), 55));
+        assert!(!landing.ready(title("Paint"), 610));
+        assert!(!landing.ready(title("Loading"), 680));
+        assert!(!landing.ready(title("Release"), 880));
+        assert!(!landing.ready(title("Release"), 930));
+        assert!(landing.ready(title("Release"), 1140));
+    }
+
+    #[test]
+    fn tool_click_cannot_carry_stale_control_ids() {
+        assert!(point_drag(&json!({"action":"drag","x":10,"y":20,"x2":55,"y2":35})));
+        assert!(!point_drag(&json!({"action":"drag","from_id":"@4","to_id":"@7"})));
+        assert!(!point_drag(&json!({"action":"drag","x":10,"y":20,"x2":55,"y2":1100})));
+    }
+
+    #[test]
+    fn only_an_immediate_absolute_jump_is_duplicate() {
+        let mut h = press("Control + Home");
+        assert!(repeated_jump(&h, &press("ctrl+home")));
+        assert!(!repeated_jump(&h, &press("ctrl+end")));
+        h.push(action("scroll","3"));
+        assert!(!repeated_jump(&h, &press("ctrl+home")));
+    }
+}

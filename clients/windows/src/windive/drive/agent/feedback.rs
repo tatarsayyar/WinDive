@@ -100,13 +100,42 @@ impl Replay {
     }
 }
 
+// Count visible strokes only on explicit drawing requests. A question about
+// a canvas, tool, or existing drawing must never encourage an input action.
+pub(super) fn requested_strokes(task: &str) -> usize {
+    let s = task.to_lowercase();
+    let mut previous = "";
+    let mut draw = false;
+    let mut drags = 0;
+    for word in s.split(|c:char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|w| !w.is_empty()) {
+        if matches!(word, "как" | "почему" | "how" | "why" | "можно" | "explain" | "объясни") && !draw {
+            return 0;
+        }
+        if !matches!(previous, "не" | "not" | "never" | "don't" | "don’t") {
+            draw |= matches!(word, "нарисуй" | "нарисуйте" | "начерти" | "изобрази" | "draw" | "sketch");
+            drags += usize::from(word == "drag");
+        }
+        previous = word;
+    }
+    if draw { drags.max(1) } else { 0 }
+}
+
 #[derive(Default)]
 pub(super) struct Canvas {
+    strokes: usize,
     blank: bool,
     warned: bool,
 }
 impl Canvas {
+    pub fn witnessed(&self, required: usize) -> bool {
+        required > 0 && !self.blank && self.strokes >= required
+    }
+    pub fn missing(&self, required: usize) -> bool {
+        !self.blank && self.strokes < required
+    }
+
     pub fn drag(&mut self, changed: bool) {
+        self.strokes += usize::from(changed);
         self.blank = !changed;
         if changed {
             self.warned = false;
@@ -169,7 +198,7 @@ impl Before {
         canvas: &mut Canvas,
         trace: bool,
         index: usize,
-    ) -> ResultOf<()> {
+    ) -> ResultOf<bool> {
         let delta = if self.owner != scene.window {
             self.area.is_none()
         } else {
@@ -197,7 +226,7 @@ impl Before {
             let prefix = a["effect"].as_str().unwrap_or_default();
             a["effect"] = json!(format!("{prefix} {effect}").trim());
         }
-        Ok(())
+        Ok(delta)
     }
 }
 
@@ -249,6 +278,24 @@ mod tests {
             assert_eq!(a["value"], "[private]");
             assert!(a.get("effect").is_none());
         }
+    }
+    #[test]
+    fn clicking_tools_is_not_drawing() {
+        for q in ["Как нарисовать круг?", "How do I draw circles?", "не нарисуй", "Where is the drag tool?"] {
+            assert_eq!(requested_strokes(q), 0);
+        }
+        let n = requested_strokes("Нарисуй две фигуры: click, drag, click, drag");
+        assert_eq!(n, 2);
+        let mut c = Canvas::default();
+        assert!(c.missing(requested_strokes("Draw a rectangle")));
+        c.drag(true);
+        assert!(c.missing(n));
+        c.drag(true);
+        assert!(!c.missing(n));
+        assert!(c.witnessed(n));
+        assert!(!c.witnessed(0));
+        c.drag(false);
+        assert!(!c.witnessed(n));
     }
     #[test]
     fn blank_drag_requires_proof() {
