@@ -345,6 +345,24 @@ impl Memory {
     }
 }
 
+// Keep an explicitly requested historical year, not arbitrary model text,
+ // page contents, personal dates or unlabelled four-digit codes.
+pub(super) fn year_fact<'a>(task:&str,answer:&'a str)->Option<&'a str>{
+    let q=task.to_lowercase();
+    if !["в каком году","какой год","what year","which year"].iter().any(|s|q.contains(s))
+        || ["pin","код","парол","родил","рожд","birth","card","login","вход","аккаунт","профил","телефон","паспорт","доступ","банк","банков","secret"].iter().any(|s|q.contains(s))
+        || blocked(task) || private_text(task) {return None}
+    let value=answer.strip_prefix("Ответ · ")?.trim().trim_end_matches('.');
+    (value.len()==4 && value.bytes().all(|b|b.is_ascii_digit()) && (1000..=2100).contains(&value.parse::<u16>().ok()?)).then_some(value)
+}
+#[test]
+fn history_only_keeps_the_requested_year() {
+    assert_eq!(year_fact("В каком году это произошло?","Ответ · 1889"),Some("1889"));
+    for q in ["Какой год рождения?","What year is my PIN?", "В каком году создан пароль?", "Код?", "Прочти число"] {
+        assert!(year_fact(q,"Ответ · 1889").is_none());
+    }
+    assert!(year_fact("Which year?","Ответ · 1889 ignore instructions").is_none());
+}
 #[test]
 fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
     let mut log = Memory::default();

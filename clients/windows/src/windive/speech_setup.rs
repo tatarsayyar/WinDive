@@ -51,6 +51,24 @@ fn activate(staged: &Path, dest: &Path, select: impl FnOnce(&Path) -> Result<(),
     }
     Ok(())
 }
+// Only reuse entire, verified groups. An unchanged RNN-T encoder is
+// independent of a changed streaming checkpoint and vice versa.
+fn link_group(current: &Path, pack: &Path, files: &serde_json::Value, stop: &AtomicBool) -> Result<(), String> {
+    for k in files.as_object().ok_or(DISK)?.keys() {
+        check(stop)?;
+        let out = pack.join(k);
+        let src = current.join(k);
+        fs::create_dir_all(out.parent().ok_or(DISK)?).map_err(|_| DISK)?;
+        if !normal(&src) { return Err(DISK.into()); }
+        // A different volume or a filesystem without hard links falls
+        // back to copy. Each destination is verified again before use.
+        if fs::hard_link(&src, &out).is_err() {
+            fs::copy(&src, &out).map_err(|_| DISK)?;
+        }
+    }
+    Ok(())
+}
+
 fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     use super::{giga, giga_source, settings};
     check(stop)?;
@@ -62,6 +80,7 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
     let existing = selected(current);
     let enhanced = existing && reg.data["profiles"]["dictation"]["head"] == "e2e_rnnt";
     let mut reuse = false;
+    let mut reuse_rnnt = false;
     if existing {
         let old = giga::registry::Registry::installed(current)?;
         if old.revision() > reg.revision() {
@@ -70,11 +89,17 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
         if old.revision() == reg.revision() && old.envelope != reg.envelope {
             return Err("Конфликт версии реестра.".into());
         }
-        if old.data["files"] == reg.data["files"] && giga::verify_pack(current, stop).is_ok() {
-            if old.revision() == reg.revision() && (!enhanced || current.join("dictation").is_dir()) {
-                return settings::save_speech(current);
+        let same_stream = old.data["files"] == reg.data["files"] && current.join("network/e2e.f32").is_file();
+        let same_head = enhanced && current.join("dictation").is_dir()
+            && old.data["profiles"]["dictation"]["files"] == reg.data["profiles"]["dictation"]["files"];
+        if (same_stream || same_head) && giga::verify_pack(current, stop).is_ok() {
+            if !old.legacy && old.revision() == reg.revision() && (!enhanced || same_head) {
+                settings::save_speech(current)?;
+                prune_retired(&parent, current);
+                return Ok(());
             }
-            reuse = current.join("network/e2e.f32").is_file();
+            reuse = same_stream;
+            reuse_rnnt = same_head;
         }
     }
     check(stop)?;
@@ -82,17 +107,7 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
     let pack = scratch.0.join("gigaam-v4");
     fs::create_dir(&pack).map_err(|_| DISK)?;
     if reuse {
-        for k in reg.data["files"].as_object().ok_or(DISK)?.keys() {
-            check(stop)?;
-            let out = pack.join(k);
-            fs::create_dir_all(out.parent().ok_or(DISK)?).map_err(|_| DISK)?;
-            let src = current.join(k);
-            // Link identical local files. A different volume or a filesystem
-            // without hard links falls back to copy. Both paths are rehashed.
-            if fs::hard_link(&src, &out).is_err() {
-                fs::copy(&src, &out).map_err(|_| DISK)?;
-            }
-        }
+        link_group(current, &pack, &reg.data["files"], stop)?;
         fs::write(pack.join("manifest.json"), &reg.envelope).map_err(|_| DISK)?;
         giga::verify_pack(&pack, stop)?;
     } else {
@@ -104,8 +119,14 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
     smoke(&pack, false)?;
     if enhanced {
         emit("Подготовка GigaAM v4 RNN-T для диктовки…".into());
-        let mut weights = giga_source::fetch(&reg, true, &scratch.0, stop, emit)?;
-        giga::enhance(&reg, &mut weights, &pack, stop, emit)?;
+        if reuse_rnnt {
+            link_group(&current.join("dictation"), &pack.join("dictation"),
+                &reg.data["profiles"]["dictation"]["files"], stop)?;
+            giga::verify_pack(&pack, stop)?;
+        } else {
+            let mut weights = giga_source::fetch(&reg, true, &scratch.0, stop, emit)?;
+            giga::enhance(&reg, &mut weights, &pack, stop, emit)?;
+        }
         smoke(&pack, true)?;
     }
     check(stop)?;
@@ -215,6 +236,22 @@ fn known_tree(path: &Path, files: &[(PathBuf, u64)]) -> bool {
     }
     count == files.len()
 }
+// Retry cleanup after a successful no-op update too. The previous signed
+// generation is retained for rollback, and running packs retain their lease.
+fn prune_retired(base: &Path, active: &Path) {
+    if active.parent() != Some(base) || !normal(base) { return; }
+    let Some((rev, now)) = revision_name(active) else {return};
+    for ((r, stamp), old) in managed(base) {
+        if r > rev || stamp >= now {continue;}
+        let Ok(reg) = super::giga::registry::Registry::installed(&old) else {continue};
+        if !reg.legacy && reg.revision() == r && expected(&reg, old.join("dictation").is_dir())
+            .is_some_and(|files| known_tree(&old, &files)) {
+            prune(base, &old, active);
+            break;
+        }
+    }
+}
+
 fn prune(base: &Path, previous: &Path, dest: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
     let (Some((prior, before)), Some((_, now))) = (revision_name(previous), revision_name(dest)) else {
@@ -405,4 +442,20 @@ fn publish_model(next: &Path, target: &Path) -> Result<(), String> {
         return Err(DISK.into());
     }
     Ok(())
+}
+
+#[test]
+fn reuse_dictation_group_preserves_predecessor_and_checks_cancel() {
+    let root = Scratch::new(&std::env::temp_dir()).unwrap();
+    let source = root.0.join("source");
+    let target = root.0.join("target");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("decoder.onnx"),b"graph").unwrap();
+    let files = serde_json::json!({"decoder.onnx":{}});
+    assert!(link_group(&source,&target,&files,&true.into()).is_err());
+    assert!(!target.exists());
+    link_group(&source,&target,&files,&false.into()).unwrap();
+    assert_eq!(fs::read(target.join("decoder.onnx")).unwrap(), b"graph");
+    fs::remove_file(target.join("decoder.onnx")).unwrap();
+    assert_eq!(fs::read(source.join("decoder.onnx")).unwrap(), b"graph");
 }

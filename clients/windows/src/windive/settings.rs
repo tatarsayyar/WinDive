@@ -57,7 +57,7 @@ pub fn digest(data: &[u8]) -> Result<[u8; 32], String> {
 pub fn sha256(data: &[u8]) -> Result<String, String> {
     Ok(HEXLOWER.encode(&digest(data)?))
 }
-fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     if data.is_empty() || data.len() > 65536 {
         return Err("Повреждён профиль WinDive".into());
     }
@@ -566,4 +566,18 @@ fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         "Не удалось сохранить настройки Windows".into()
     })
+}
+
+// Keep the selected UI route independent of the user's encrypted provider profiles.
+// If the selection cannot be read, stay local rather than silently enable cloud work.
+pub(crate) fn ui_route() -> u8 {
+    let Ok(root) = local() else { return 4 };
+    match fs::read(root.join(r"WinDive/ui-route")) {
+        Ok(v) if v.len()==1 && v[0]<=4 => v[0],
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => 0,
+        _=>4,
+    }
+}
+pub(crate) fn save_ui_route(v:u8)->Result<(),String>{
+    write_bytes(&local()?.join(r"WinDive/ui-route"),vec![v])
 }

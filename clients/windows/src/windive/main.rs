@@ -45,7 +45,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.0.27";
+const VERSION: &str = "1.1.0";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -603,6 +603,7 @@ pub fn work(
     } else {
         let start = Instant::now();
         emit(i18n::bi("Running command…", "Выполняю команду…").into());
+        engine.local_only = local_only;
         engine.execute_task(&cfg, &task, &mut emit)?;
         if engine.verified_note {
             emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));

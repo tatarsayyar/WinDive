@@ -1,6 +1,7 @@
 {
   "schema": 1,
-  "revision": 1,
+  "revision": 2,
+  "compatible": ["e666df366354b8fd711aa87e5b8c710d66067838f639d5664659c669da00989e"],
   "legacy": [
     "2a83cac62023f02f84ce835aa9cdfae9b092f11da2150b02ec3126bd219359de",
     "2c2b70bef8e4c3e4580fe580316104dae0798aad19e6a7a3ec6315785fa9af89"
@@ -62,6 +63,7 @@
     }
   },
   "source": {
+    "e2e_ranges": [[471924736, 448512], [472373376, 584]],
     "path": "/GigaAM/v4_ctc.ckpt",
     "size": 472398109,
     "sha256": "ba841f31bfbaaadb0bf6501549e6875d5881b77285ba68e1479b381e74d32ba3"

@@ -149,17 +149,21 @@ impl Edge {
         let root = base.join("gigaedge-tts");
         let pack = root.join("model/models");
         let mut locks = Vec::new();
+        // Pin every signed file, including external ONNX .data and the
+        // vocabulary, until the last path-based graph load has returned.
+        let mut parents = Vec::new();
         for (file, (size, hash)) in assets()? {
-            locks.push(
-                verified_file(&root.join(&file), &hash, size)
-                    .map_err(|_| format!("Проверьте файлы GigaEdge TTS · {file}"))?,
-            );
+            let path = root.join(&file);
+            let lock = verified_file(&path, &hash, size)
+                .map_err(|_| format!("Проверьте файлы GigaEdge TTS · {file}"))?;
+            parents.extend(stamp::pin_parents(&path, &lock).ok_or(BAD)?);
+            locks.push(lock);
         }
         let path = runtime(&base);
         let idx: Value = serde_json::from_slice(include_bytes!("manifest.json")).map_err(|_| BAD)?;
         let _lock = verified_file(&path, idx[RUNTIME].as_str().ok_or(BAD)?, 100_000_000)
             .map_err(|_| "Проверьте установку GigaEdge TTS и ONNX Runtime.")?;
-        let a = Api::load(&path)?;
+        let a = Api::load(&path, &_lock)?;
         let mut p = null_mut();
         ort!(a, 3, (i32, *const i8, *mut P), 3, c"WinDive".as_ptr(), &mut p);
         let env = Obj(p, a.clone(), 92);

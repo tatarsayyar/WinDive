@@ -150,6 +150,23 @@ fn focus_api() -> Option<IUIAutomation> {
     })
 }
 
+// A fresh UIA focus query avoids searching a possibly stale browser tree.
+// Never query a password label or read an element's value.
+pub(crate) fn focused_label(window:isize) -> Option<String> {
+    let h=probe::hwnd(window);
+    // SAFETY: local COM objects, properties queried only while the owner is foreground.
+    unsafe {
+        if GetForegroundWindow()!=h {return None}
+        let element=focus_api()?.GetFocusedElement().ok()?;
+        if element.CurrentProcessId().ok()? as u32!=probe::pid_of(h)
+            || !element.CurrentIsEnabled().ok()?.as_bool() || element.CurrentIsPassword().ok()?.as_bool() {return None}
+        let name=element.CurrentName().ok()?.to_string();
+        if name.trim().is_empty() || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || GetForegroundWindow()!=h {return None;}
+        Some(name)
+    }
+}
+
 /// Query only the current edit. Large web documents can outlive a complete tree request.
 pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::LiveControl> {
     let pid=probe::pid_of(probe::hwnd(window));
@@ -170,6 +187,15 @@ pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::Li
             rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
         })
     }
+}
+
+// QA only. Compare the proposed literal inside UIA, never retrieve field contents.
+pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
+    let Some(edit) = focused_edit(window) else {return false};
+    let name = edit.name.to_lowercase();
+    (name.contains("address and search bar") || name.contains("адресная строка")
+        || name.contains("адресная и поисковая строка"))
+        && Field::bind(pid, true).is_some_and(|f| f.current(pid) && f.equals(value) && f.current(pid))
 }
 
 enum Field {

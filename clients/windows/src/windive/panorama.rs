@@ -2,6 +2,7 @@
 //! Only the initial frame is submitted. Later pixels never leave this thread.
 mod local;
 mod marks;
+mod snapshot;
 pub use local::{Selection, View};
 
 use freefall_client_core::{
@@ -14,6 +15,7 @@ thread_local! {
     static JPEG: std::cell::RefCell<Option<Jpeg>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) fn clear_jpeg() {
+    snapshot::clear();
     JPEG.with(|cache| { cache.borrow_mut().take(); });
 }
 fn with_jpeg<T>(f: impl FnOnce(&Jpeg) -> Result<T, String>) -> Result<T, String> {
@@ -147,10 +149,7 @@ pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
 }
 
 fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
-    use freefall_windows::{
-        frame::{Bgra, downscale},
-        win::jpeg::Jpeg,
-    };
+    use freefall_windows::frame::downscale;
     let side = frame.width.max(frame.height);
     if side <= limit {
         return Ok(frame.jpeg.clone());
@@ -164,7 +163,7 @@ fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
     if small.width.max(small.height) > limit {
         return Err(CHANGED.into());
     }
-    Jpeg::new()?.encode(&small)
+    with_jpeg(|jpeg| jpeg.encode(&small))
 }
 
 // Compare only the destination against the frame used for planning. Other
@@ -176,7 +175,7 @@ fn changed_raw(a: &[u8], img: &Bgra, x: usize, y: usize) -> bool {
     changed_tile(a, &img.data, 4, img.width as usize, x, y)
 }
 fn changed_tile(a: &[u8], b: &[u8], stride: usize, width: usize, x: usize, y: usize) -> bool {
-    let height = a.len() / (width * 3);
+    let height = a.len() / (width * stride);
     let radius = TILE / 2;
     let (l, r) = (x.saturating_sub(radius), (x + radius).min(width));
     let (t, bottom) = (y.saturating_sub(radius), (y + radius).min(height));
@@ -184,8 +183,8 @@ fn changed_tile(a: &[u8], b: &[u8], stride: usize, width: usize, x: usize, y: us
     let mut count = 0;
     for row in t..bottom {
         for col in l..r {
-            let off = (row * width + col) * 3;
-            if (0..3).any(|i| a[off + i].abs_diff(b[(row * width + col) * stride + i]) > 40) {
+            let off = (row * width + col) * stride;
+            if (0..3).any(|i| a[off + i].abs_diff(b[off + i]) > 40) {
                 count += 1;
                 if count >= threshold {
                     return true;
@@ -231,14 +230,6 @@ fn reference_decode_is_shared_across_readers(){
     assert_eq!(count.into_inner(),1);
 }
 
-fn bgr(img: &Bgra) -> Vec<u8> {
-    let mut out = vec![0u8; img.data.len()/4*3];
-    for (to, from) in out.chunks_exact_mut(3).zip(img.data.chunks_exact(4)) {
-        to.copy_from_slice(&from[..3]);
-    }
-    out
-}
-
 // Only a wait hint. It cannot authorize a click or replace check_point.
 #[derive(Clone, Copy)]
 pub(crate) struct Signal {
@@ -279,7 +270,7 @@ impl Signal {
 #[test]
 fn raw_probe_ignores_other_windows_and_checks_pointer_tiles() {
     let mut img=Bgra::black(400,300);
-    let before=bgr(&img);
+    let before=img.data.clone();
     let a=Signal::new(1,[0.,0.,400.,300.],[0,0,200,200],&img);
     img.data[4*400*240..].fill(255);
     assert_eq!(a.hash,Signal::sample(&img,a.rect));
@@ -299,6 +290,7 @@ pub struct Scene {
     owner: Anchor,
     reference: Frame,
     initial_pixels: Decoded,
+    raw: Option<std::sync::Arc<snapshot::Reference>>,
     // Keep the masked image separate. Unmasked reference pixels are never sent.
     masked: Option<Bgra>,
     small: std::sync::OnceLock<Bgra>,
@@ -338,11 +330,12 @@ impl Scene {
         }
         let mut signal = None;
         let initial_pixels = Decoded::new();
+        let mut raw_frame = None;
         let frame = if raw {
-            let image = cap.monitor_pixels(display)?;
+            let image = cap.monitor_snapshot(display)?;
             if image.width as u64 * image.height as u64 > 22_000_000 { return Err(NO_SCREEN.into()); }
             signal = Some(Signal::new(display, bounds, owner.rect, image));
-            let _ = initial_pixels.set(Ok(bgr(image)));
+            raw_frame = Some(image.clone());
             Frame { width:image.width, height:image.height, owner:None, jpeg:Vec::new() }
         } else {
             grab(cap, display, bounds)?
@@ -360,7 +353,7 @@ impl Scene {
             region:[0,0,frame.width as usize,frame.height as usize],
             reference: frame.clone(),
             initial_pixels, signal, small: Default::default(),
-            masked: None,
+            masked: None, raw: None,
         };
         scene.check(cap)?;
         // Preserve monitor coordinates while keeping unrelated windows out of the image.
@@ -391,6 +384,12 @@ impl Scene {
                 frame.width=(right-left) as u32;
                 frame.height=(bottom-top) as u32;
             }
+            if let Some(pixels) = raw_frame {
+                scene.raw = Some(std::sync::Arc::new(snapshot::Reference {
+                    pixels, clip: [left, top, right, bottom], small: Default::default(),
+                }));
+                return Ok((scene, frame));
+            }
             let [dx,dy,stride,_]=scene.region;
             let src = scene.pixels()?;
             let mut dst = Bgra::black(frame.width, frame.height);
@@ -405,7 +404,7 @@ impl Scene {
                     pixel[..3].copy_from_slice(bgr);
                 }
             }
-            if !raw { frame.jpeg = with_jpeg(|j|j.encode(&dst))?; }
+            frame.jpeg = with_jpeg(|j|j.encode(&dst))?;
             scene.masked=Some(dst);
         }
         Ok((scene, frame))
@@ -413,7 +412,30 @@ impl Scene {
     fn pixels(&self) -> Result<&[u8],String> {
         cached_pixels(&self.initial_pixels,||decode(&self.reference))
     }
+    // Sample only the active client region; geometry never leaves this process.
+    pub(crate) fn lightness(&self) -> Option<impl Fn(i32,i32)->u8 + '_> {
+        let (p,n)=self.channels().ok()?;
+        let [l,t,w,h]=self.bounds;
+        let [x,y,r,b]=self.owner.rect;
+        let stride=self.reference.width as usize;
+        let height=self.reference.height as usize;
+        Some(move |u,v| {
+            if u<x || v<y || u>=r || v>=b || f64::from(u)<l || f64::from(v)<t {return 0;}
+            let i=((f64::from(u)-l)*stride as f64/w) as usize;
+            let j=((f64::from(v)-t)*height as f64/h) as usize;
+            if i>=stride || j>=height {return 0;}
+            let at=(j*stride+i)*n;
+            ((p[at] as u16+2*p[at+1] as u16+p[at+2] as u16)/4) as u8
+        })
+    }
+    fn channels(&self) -> Result<(&[u8], usize), String> {
+        if let Some(raw) = &self.raw { return Ok((&raw.pixels.data, 4)); }
+        Ok((self.pixels()?, 3))
+    }
     fn reduced(&self, limit:u32)->Result<&Bgra,String> {
+        if let Some(raw) = &self.raw {
+            return Ok(raw.reduced(self.region, limit));
+        }
         let mask=self.masked.as_ref().ok_or(CHANGED)?;
         let side=mask.width.max(mask.height);
         if side<=limit {return Ok(mask);}
@@ -424,7 +446,7 @@ impl Scene {
         self.planner_scale(frame, limit, false)
     }
     pub(crate) fn planner_scale(&self,frame:&Frame,limit:u32,fine:bool)->Result<Vec<u8>,String> {
-        if self.masked.is_none() { return scaled(frame,limit); }
+        if self.raw.is_none() && self.masked.is_none() { return scaled(frame,limit); }
         let img=self.reduced(limit)?;
         let side=img.width.max(img.height);
         if side>limit {
@@ -452,7 +474,7 @@ impl Scene {
     // Restrict comparisons to the owner and, for drawing, the stroke bounds.
     // Stagger samples so a one-pixel horizontal or vertical line isn't skipped.
     pub(crate) fn grayscale(&mut self, area: Option<[i32;4]>) -> Result<Vec<u8>,String> {
-        let raw=self.pixels()?;
+        let (raw, bytes) = self.channels()?;
         let [l,t,r,b]=self.owner.rect;
         let [x,y,u,v]=area.unwrap_or(self.owner.rect);
         let [ox,oy,w,h]=self.bounds;
@@ -464,11 +486,12 @@ impl Scene {
         let right=col(u.min(r));
         let top=row(y.max(t));
         let bottom=row(v.min(b));
-        let step=if area.is_some(){2}else{8};
+        // A one-pixel diagonal can fall entirely between alternating samples.
+        let step=if area.is_some(){1}else{8};
         let mut out=Vec::new();
         for j in top..bottom {
             for i in (left+(j-top)%step..right).step_by(step) {
-                let pos=3*(j*stride+i);
+                let pos=bytes*(j*stride+i);
                 let p=raw.get(pos..pos+3).ok_or(CHANGED)?;
                 out.push(((p[0] as u16+2*p[1] as u16+p[2] as u16)/4) as u8);
             }
@@ -476,13 +499,13 @@ impl Scene {
         Ok(out)
     }
     pub(crate) fn layout_hash(&mut self) -> Result<u128, String> {
-        let raw = self.pixels()?;
+        let (raw, bytes) = self.channels()?;
         let stride = self.reference.width as usize;
         let [x,y,w,h] = self.region;
         let mut rows = [[0i32;17];8];
         for dy in (0..h).step_by((h/128).max(1)) {
             for dx in (0..w).step_by((w/272).max(1)) {
-                let pos = 3*((y+dy)*stride+x+dx);
+                let pos = bytes*((y+dy)*stride+x+dx);
                 let p = raw.get(pos..pos+3).ok_or(CHANGED)?;
                 rows[dy*8/h][dx*17/w] += i32::from(p[0])+i32::from(p[1])+i32::from(p[2]);
             }
@@ -500,7 +523,7 @@ impl Scene {
             let now = cap.monitor_pixels(self.display)?;
             if now.width != self.reference.width || now.height != self.reference.height
                 || x >= now.width as usize || y >= now.height as usize { return Err(MOVED.into()); }
-            if changed_raw(self.pixels()?, now, x, y) { return Err(CHANGED.into()); }
+            if changed_raw(&self.raw.as_ref().ok_or(CHANGED)?.pixels.data, now, x, y) { return Err(CHANGED.into()); }
             return self.check(cap);
         }
         let now = grab(cap, self.display, self.bounds)?;

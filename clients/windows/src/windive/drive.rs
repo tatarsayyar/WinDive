@@ -530,6 +530,25 @@ fn web_address(raw: &str) -> Option<String> {
     Some(format!("{scheme}://{rest}"))
 }
 
+fn compound_input(text:&str)->bool {
+    let t=text.trim();
+    // Explicitly quoted literals and dictation are data even when the text
+    // contains imperative verbs. Do not split arbitrary prose at punctuation.
+    if t.starts_with(['«','"']) && t.ends_with(['»','"']) {return false;}
+    let lower=t.to_lowercase();
+    [" и сохрани", " затем ", " потом ", ". сохрани", ". затем", ". переключись", " и нажми ", " и прочитай ", " и переключись "]
+        .iter().any(|p|lower.contains(p))
+        || ["в блокноте ", "в этом блокноте ", "две строки:", "в поле ", "в адресной строке "]
+        .iter().any(|p|lower.starts_with(p))
+}
+#[test]
+fn composed_requests_are_not_blind_dictation() {
+    assert!(local("Напечатай в этом Блокноте две строки: лето и зима. Сохрани файл.").is_none());
+    assert!(local("Напечатай тест и сохрани файл").is_none());
+    assert_eq!(local("Напечатай «Прочитай и сохрани»").unwrap()[0]["value"],"Прочитай и сохрани");
+    assert_eq!(local("Напечатай текст открой и сохрани").unwrap()[0]["value"],"открой и сохрани");
+}
+
 pub fn local(task: &str) -> Option<Vec<Value>> {
     let raw = task.trim();
     let lower = raw.to_lowercase();
@@ -631,6 +650,8 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "замени на ",
     ] {
         if lower.starts_with(prefix) {
+            if !prefix.ends_with("текст ") && !prefix.ends_with("слово ")
+                && compound_input(raw.get(prefix.len()..)?) {return None}
             let text = raw.get(prefix.len()..)?.trim().trim_matches(['«', '»', '"']);
             if !text.is_empty() {
                 return Some(vec![action("type", text)]);
@@ -840,7 +861,6 @@ impl Drop for Drive {
 }
 impl Drive {
     pub fn new(stop: Arc<AtomicBool>) -> Result<Self, String> {
-        crate::brain::new_go_session();
         Ok(Self {
             stop,
             generation: Arc::new(AtomicU64::new(0)),
@@ -865,6 +885,11 @@ impl Drive {
             trace: false,
             physical: 0,
         })
+    }
+    // The explicit bound-window diagnostic reads actual controller state.
+    pub(crate) fn release_for_lab(&mut self) -> Result<usize, String> {
+        self.input.release_all()?;
+        Ok(self.input.held().len())
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
         let mut interrupted = false;
@@ -1002,6 +1027,29 @@ impl Drive {
         }
         Ok(true)
     }
+    // A previous step may have moved focus. Never reuse a batch's starting
+    // target to authorize Enter or Space on a different control.
+    fn check_activation(&mut self,a:&Value,task:&str)->Result<(),String> {
+        if a["action"]!="press" || !a["value"].as_str().is_some_and(brain::activation_key) {return Ok(())}
+        self.check(true)?;
+        let owner=super::scene::window();
+        let denied=if let Some(n)=crate::duplex::focused_edit(owner) {
+            session::denied(&n.name,task) || private_text(&n.name)
+        } else if let Some(label)=crate::duplex::focused_label(owner) {
+            session::denied(&label,task) || private_text(&label)
+        } else {
+            let frame=self.nav.observer().read(650)?;
+            let mut focused=frame.nodes.iter().filter(|n|n.focus);
+            !frame.valid() || frame.window!=owner ||
+                focused.next().is_none_or(|n|!n.enabled || session::denied(&n.name,task) || private_text(&n.name))
+                || focused.next().is_some()
+        };
+        self.check(true)?;
+        if denied || owner!=super::scene::window() {
+            return Err("Проверьте активную кнопку. Подтверждение отменено.".into());
+        }
+        Ok(())
+    }
     fn execute(&mut self, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch"))
             && !a["value"].as_str().is_some_and(|name| freefall_windows::win::input::system_apps().contains_key(name))
@@ -1098,7 +1146,9 @@ impl Drive {
         }
         let result = self.execute_inner(cfg, task, emit);
         if (!self.sent_text || self.planned) && password::request(task).is_none() {
-            let summary = if result.is_err() {"not completed"} else if self.planned {"AI task completed"}
+            let summary = if result.is_err() {"not completed"} else if self.planned {
+                session::year_fact(task,self.result.as_deref().unwrap_or_default()).unwrap_or("AI task completed")
+            }
                 else if let Some(window::Action::Show) = window::command(task) {"WinDive shown"}
                 else if own_command(task) {"WinDive minimized"}
                 else if let Some(action) = local(task).and_then(|list|list.into_iter().next()) {
@@ -1262,16 +1312,10 @@ impl Drive {
             return Err("Для этой команды подключите ИИ в настройках.".into());
         }
         if let Some(steps) = steps {
-            if steps.iter().any(|a| a["action"] == "press" && matches!(a["value"].as_str(),Some("enter"|"space"))) {
-                let frame = self.nav.observer().read(180)?;
-                if !frame.valid() || frame.window != super::scene::window()
-                    || frame.nodes.iter().any(|n| n.focus && session::denied(&n.name, task)) {
-                    return Err("Проверьте активную кнопку. Подтверждение отменено.".into());
-                }
-            }
             // An unresolved app name is safe to replan. Never replay a failed input.
             let mut unresolved = false;
             for a in &steps {
+                self.check_activation(a,task)?;
                 match self.execute(a, [0.; 4]) {
                     Err(e)
                         if !self.local_only

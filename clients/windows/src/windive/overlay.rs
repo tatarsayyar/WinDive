@@ -22,18 +22,21 @@ use windows::{
 };
 
 mod render;
+#[cfg(test)]
+pub(crate) use render::showcase::ui_sheet;
 use render::Surface;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
     Rect(BoxPx),
     Ring(i32, i32),
     Arrow(i32, i32),
+    Drag((i32,i32),(i32,i32)),
 }
 impl Mark {
     fn origin(self) -> POINT {
         let (x, y) = match self {
             Self::Rect([l, t, r, b]) => ((l + r) / 2, (t + b) / 2),
-            Self::Ring(x, y) | Self::Arrow(x, y) => (x, y),
+            Self::Ring(x, y) | Self::Arrow(x, y) | Self::Drag((x,y),_) => (x, y),
         };
         POINT { x, y }
     }
@@ -67,6 +70,11 @@ struct Status {
 enum Event {
     Show(Status),
     Clear,
+}
+static STEP: AtomicU64 = AtomicU64::new(0);
+// Only a number crosses the action/render boundary. No screen content or task text.
+pub(crate) fn step(current:usize,total:usize) {
+    STEP.store(if total>2 {current as u64} else {0}, Ordering::Relaxed);
 }
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn presented() -> u64 {
@@ -196,6 +204,7 @@ struct Indicator {
     at: Instant,
     last: Option<(i32,i32,u32)>,
     duration_ms: u128,
+    flight: Option<POINT>,
 }
 impl Indicator {
     fn new(status: &Status) -> Option<Self> {
@@ -215,25 +224,37 @@ impl Indicator {
         } else {status.label.clone()};
         Some(Self {
             owner: status.owner, anchor: status.anchor?, mark, label, at:status.at, last:None,
+            flight: None,
             duration_ms: if answer {5000} else {1550},
         })
     }
 
+    fn pointer(&self) -> POINT {
+        let p=match self.mark {Mark::Drag(_,(x,y))=>POINT{x,y}, _=>self.mark.origin()};
+        match self.last {Some((dx,dy,_))=>POINT{x:p.x+dx,y:p.y+dy},None=>p}
+    }
     fn update(&mut self, popup:&mut Popup) -> Option<()> {
         let age=self.at.elapsed().as_millis();
         if age>=self.duration_ms || self.owner!=crate::scene::window() {return None;}
         let r=owner_rect(self.owner)?;
         let dx=r.left-self.anchor.left;
         let dy=r.top-self.anchor.top;
-        let ms=age.min(render::REVEAL_MS as u128) as u32;
+        let travel=if self.flight.is_some(){render::FLIGHT_MS}else{0};
+        let ms=age.min((render::REVEAL_MS+travel) as u128) as u32;
         if self.last!=Some((dx,dy,ms)) {
             let moved=match self.mark {
                 Mark::Rect([l,t,r,b])=>Mark::Rect([l+dx,t+dy,r+dx,b+dy]),
                 Mark::Ring(x,y)=>Mark::Ring(x+dx,y+dy),
                 Mark::Arrow(x,y)=>Mark::Arrow(x+dx,y+dy),
+                Mark::Drag((x,y),(u,v))=>Mark::Drag((x+dx,y+dy),(u+dx,v+dy)),
             };
             let (work,dpi)=monitor(moved.origin())?;
-            popup.replace(Some(Surface::animated(moved,dpi,&self.label,work,ms)?));
+            let image=if let Some(from)=self.flight && ms<travel {
+                Surface::flight(from,moved.origin(),dpi,ms)?
+            } else {
+                Surface::animated(moved,dpi,&self.label,work,ms-travel)?
+            };
+            popup.replace(Some(image));
             self.last=Some((dx,dy,ms));
         }
         let fade=((self.duration_ms-age) as f32 / 130.).min(1.);
@@ -372,10 +393,14 @@ fn monitor(pt: POINT) -> Option<(RECT, f32)> {
         Some((info.rcWork, x.clamp(96, 384) as f32 / 96.))
     }
 }
-fn capsule(s: &Status, reveal: f32, pulse: f32) -> Option<(POINT, Surface)> {
+#[cfg(test)]
+fn capsule(s:&Status,reveal:f32,pulse:f32)->Option<(POINT,Surface)>{
+    with_progress(s,reveal,pulse,"",0.)
+}
+fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32)->Option<(POINT,Surface)> {
     // Desktop (0,0) is always on the primary display, even with negative virtual coordinates.
     let (work, dpi) = monitor(POINT::default())?;
-    let image = Surface::bubble(
+    let image = Surface::progress_bubble(
         &s.label,
         s.kind,
         i18n::hints(),
@@ -383,6 +408,7 @@ fn capsule(s: &Status, reveal: f32, pulse: f32) -> Option<(POINT, Surface)> {
         work.right - work.left,
         reveal,
         pulse,
+        line, fade,
     )?;
     let pos = POINT {
         x: work.left + (work.right - work.left - image.size.cx) / 2,
@@ -402,6 +428,10 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut since = Instant::now();
     let mut listening = false;
     let mut last_frame = None;
+    let mut progress=String::new();
+    let mut progress_step=0;
+    let mut progress_at=Instant::now();
+    let mut topic=String::new();
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -415,12 +445,15 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         match rx.recv_timeout(Duration::from_millis(if active.is_some() { 16 } else { 80 })) {
             Ok(Event::Clear) => {
                 listening = false;
+                topic.clear();
+                progress.clear();
+                progress_step=0;
                 bar.clear();
                 highlight.clear();
                 active = None;
                 indicator = None;
             }
-            Ok(Event::Show(s)) => {
+            Ok(Event::Show(mut s)) => {
                 if active.is_none() {
                     since = Instant::now();
                 }
@@ -428,11 +461,32 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 last_frame = None;
                 // A new planner status must not interrupt a stroke in progress.
                 if s.target.is_some() {
+                    let from=indicator.as_ref().filter(|old|old.owner==s.owner && old.at.elapsed().as_millis()<old.duration_ms)
+                        .map(Indicator::pointer);
                     indicator = Indicator::new(&s);
+                    if let Some(next)=indicator.as_mut() {
+                        let target=next.mark.origin();
+                        next.flight=from.filter(|p|p.x.abs_diff(target.x).max(p.y.abs_diff(target.y))>18);
+                    }
                 } else if matches!(s.kind,Kind::Listening|Kind::Idle) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
                     indicator=None;
                 }
                 if indicator.is_none() {highlight.clear();}
+                let current=STEP.load(Ordering::Relaxed);
+                if matches!(s.kind, Kind::Topic(_)) {topic=s.label.clone();}
+                if current>0 && matches!(s.kind,Kind::Topic(_)|Kind::Status) {
+                    let detail=if s.kind==Kind::Status {s.label.as_str()} else {i18n::bi("Checking screen","Проверяю экран")};
+                    progress=format!("{} {current} · {detail}",i18n::bi("Step","Шаг"));
+                    if progress_step==0 {progress_at=Instant::now();}
+                    progress_step=current;
+                    if s.kind==Kind::Status && !topic.is_empty() {
+                        s.kind=Kind::Topic(since);
+                        s.label.clone_from(&topic);
+                    }
+                } else if progress_step!=0 {
+                    progress_step=0;
+                    progress_at=Instant::now();
+                }
                 active = Some(s);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -486,10 +540,17 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         } else {
             0
         };
-        let frame = ((reveal * 255.).round() as u8, tick);
+        if progress_step!=0 && STEP.load(Ordering::Relaxed)==0 {
+            progress_step=0;
+            progress_at=Instant::now();
+        }
+        let t=ease(progress_at.elapsed().as_millis() as f32/155.);
+        let line_alpha=if progress.is_empty() {0.} else if progress_step==0 {1.-t} else {t};
+        if line_alpha<=0. && progress_step==0 {progress.clear();}
+        let frame = ((reveal * 255.).round() as u8, tick,(line_alpha*255.) as u8);
         if last_frame != Some(frame) {
             let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
-            bar.replace(capsule(s, reveal, pulse));
+            bar.replace(with_progress(s,reveal,pulse,&progress,line_alpha));
             last_frame = Some(frame);
         }
         let fade = if listening { 1. } else { remaining / 175. };

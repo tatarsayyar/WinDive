@@ -57,6 +57,34 @@ fn release_gallery() {
             command(h, TAB);
             command(h, PLAN);
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
+            if lang==Lang::Ru && let Some(out)=std::env::var_os("WINDIVE_UI_SHOWCASE"){
+                let mut panels=Vec::new();
+                for dpi in [96,120,144,192] {
+                    DPI.set(dpi);
+                    let old=THEME.replace(Theme::new(palette()));
+                    for &(id,_,area) in CONTROLS{
+                        let [x,y,w,height]=control_bounds(id,area);
+                        let ctrl=child(h,id);
+                        SendMessageW(ctrl,WM_SETFONT,Some(WPARAM(THEME.with_borrow(|t|t.fonts[1].0 as usize))),None);
+                        MoveWindow(ctrl,px(x),px(y),px(w),px(height),false).unwrap();
+                    }
+                    drop(old);
+                    mark::reload(h);
+                    for light in [false,true] {
+                        apply_theme(h,light);
+                        page(h,false);
+                        status(h,bi("Ready", "Готов к работе"),false);
+                        let home=pixels(h);
+                        command(h,HOME_MODE);
+                        assert!(modes::open());
+                        let settings=pixels(h);
+                        if dpi==120 {panels.extend([home,settings]);}
+                        command(h,TAB);
+                    }
+                }
+                assert_eq!(panels.len(),4);
+                crate::overlay::ui_sheet(Path::new(&out),&panels,(WIDTH*120+48)/96,(HEIGHT*120+48)/96).unwrap();
+            }
             DestroyWindow(h).unwrap();
         }
         UnregisterClassW(class, Some(instance.into())).unwrap();
@@ -64,6 +92,9 @@ fn release_gallery() {
 }
 
 fn frame(hwnd: HWND, output: &Path) {
+    fs::write(output,pixels(hwnd)).unwrap();
+}
+fn pixels(hwnd:HWND)->Vec<u8> {
     let (width, height) = (px(WIDTH), px(HEIGHT));
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -106,10 +137,10 @@ fn frame(hwnd: HWND, output: &Path) {
         }
         assert!(GdiFlush().as_bool());
         let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
-        let write = fs::write(output, pixels);
+        let out=pixels.to_vec();
         SelectObject(dc, old);
         assert!(DeleteObject(bitmap.into()).as_bool());
         assert!(DeleteDC(dc).as_bool());
-        write.unwrap();
+        out
     }
 }

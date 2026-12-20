@@ -1,6 +1,49 @@
 //! One task's navigation evidence. Never store a URL or a window caption in diagnostics.
 use super::*;
 
+pub(super) fn one_relative_move(s:&str)->bool {
+    ["предыдущую вкладку","следующую вкладку","previous tab","next tab"].iter().any(|x|s.contains(x)) &&
+        !["дважды","два раза","ещё","еще","затем","twice","again","then"].iter().any(|x|s.contains(x))
+}
+
+pub(super) fn tab_selection(step:&Value)->bool {
+    if step["action"]!="press" {return false;}
+    let key=step["value"].as_str().unwrap_or_default().to_ascii_lowercase()
+        .replace("control","ctrl").replace(' ',"");
+    matches!(key.as_str(),"ctrl+tab"|"ctrl+shift+tab") ||
+        matches!(key.as_bytes(), [b'c',b't',b'r',b'l',b'+',b'1'..=b'9'])
+}
+
+#[test]
+fn selection_is_not_tab_creation_or_document_switch() {
+    assert!(one_relative_move("переключись на предыдущую вкладку"));
+    assert!(!one_relative_move("next tab twice"));
+    assert!(!one_relative_move("переключись на вкладку с заголовком"));
+    for key in ["Ctrl + Shift + Tab","ctrl+1","control+9","ctrl+tab"] {
+        assert!(tab_selection(&json!({"action":"press","value":key})));
+    }
+    for key in ["ctrl+t","alt+tab","ctrl+10","ctrl+0","ctrl+w"] {
+        assert!(!tab_selection(&json!({"action":"press","value":key})));
+    }
+}
+
+pub(super) fn history_key(task:&str)->Option<&'static str> {
+    let s=task.to_lowercase().replace('ё',"е");
+    if !["истори","вкладк","браузер","страниц","history","tab","page"].iter().any(|w|s.contains(w))
+        || ["не возвращ","не переход","не нажим","don't","do not"].iter().any(|w|s.contains(w)){return None;}
+    let back=s.contains("назад")||s.contains("go back");
+    let forward=s.contains("вперед")||s.contains("go forward");
+    match (back,forward){(true,false)=>Some("alt+left"),(false,true)=>Some("alt+right"),_=>None}
+}
+
+#[test]
+fn history_is_not_address_navigation(){
+    assert_eq!(history_key("В этой вкладке вернись назад по истории."),Some("alt+left"));
+    assert_eq!(history_key("Перейди вперёд по истории"),Some("alt+right"));
+    assert_eq!(history_key("Не переходи назад по истории"),None);
+    assert_eq!(history_key("Что случилось год назад?"),None);
+}
+
 pub(super) fn requested(task: &str) -> bool {
     let lower = task.to_lowercase();
     let mut previous = "";

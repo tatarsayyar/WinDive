@@ -39,8 +39,12 @@ scroll ±1..30(+up),optional id or x,y; wait 0..5000ms; switch running app; open
 Alone: {"action":"answer","value":"84"}; say factual reply; done short result; error explain.
 Guidance: no input. {"action":"highlight","x":50,"y":80,"shape":"arrow"} or add "highlight":{"id":"@3"} to reply. Use integer x,y (0..1000) if no visible @id matches. Shapes: rect(x2,y2 if no id),ring,arrow."#;
 
-fn rules(lang: Option<crate::i18n::Lang>) -> String {
-    format!("{RULES} Reply in {}.", lang.map_or("the user's language", |l| l.english()))
+fn rules(lang: Option<crate::i18n::Lang>) -> &'static str {
+    use std::sync::OnceLock;
+    const SLOTS: usize = crate::i18n::ALL.len() + 1;
+    static PREFIXES: [OnceLock<String>; SLOTS] = [const { OnceLock::new() }; SLOTS];
+    PREFIXES[lang.map_or(0, |l| l as usize + 1)]
+        .get_or_init(|| format!("{RULES} Reply in {}.", lang.map_or("the user's language", |l| l.english())))
 }
 
 #[derive(Debug, PartialEq)]
@@ -534,22 +538,65 @@ fn passive(a: &Value) -> bool {
 }
 const VETO: &str = "Для опасного действия требуется ваше подтверждение вручную.";
 
+// Match the key aliases and whitespace accepted by drive::events. A modifier
+// or an extra key must not hide an activation from the focused-control guard.
+struct PressPolicy {
+    forbidden: bool,
+    activates: bool,
+}
+fn press_policy(value: &str) -> PressPolicy {
+    let (mut ctrl, mut win, mut r) = (false, false, false);
+    let (mut delete, mut enter, mut space) = (false, false, false);
+    for key in value.to_ascii_lowercase().split('+') {
+        match key.trim() {
+            "delete" | "del" | "forwarddelete" => delete = true,
+            "ctrl" | "control" => ctrl = true,
+            "win" | "windows" => win = true,
+            "r" => r = true,
+            "enter" | "return" | "numpad_enter" | "numpadenter" => enter = true,
+            "space" | "spacebar" => space = true,
+            _ => {}
+        }
+    }
+    PressPolicy {
+        forbidden: delete || (ctrl && enter) || (win && r),
+        activates: enter || space,
+    }
+}
+pub(crate) fn activation_key(v: &str) -> bool {
+    press_policy(v).activates
+}
+
 // A missing advisory vote is not a veto. Local target, key, shell and
 // sensitive-control checks still run in Targets::check before dispatch.
 pub(crate) fn forbidden_input(step: &Value) -> bool {
     let value = step["value"].as_str().unwrap_or("");
     match step["action"].as_str() {
-        Some("press") => {
-            let v = value.to_ascii_lowercase();
-            v.split('+').any(|k| matches!(k, "delete" | "del" | "forwarddelete"))
-                || matches!(v.as_str(), "ctrl+enter" | "win+r")
-        }
+        Some("press") => press_policy(value).forbidden,
         Some("open") => matches!(
             value.trim().to_ascii_lowercase().trim_end_matches(".exe"),
             "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit" | "wt" | "terminal"
         ),
         _ => false,
     }
+}
+
+#[test]
+fn key_policy_matches_raw_and_normalized_shortcuts() {
+    let press = |v: &str| json!({"action":"press","value":v});
+    for v in ["Delete", "shift + DEL", "Control + Shift + ForwardDelete",
+        "Control + Enter", "CTRL+RETURN", "Ctrl+shift+Enter", "windows + r", "WIN+R"] {
+        assert!(forbidden_input(&press(v)), "{v}");
+        assert!(forbidden_input(&normalize_object(&press(v)).unwrap()), "{v}");
+    }
+    for v in ["Enter", "RETURN", "SpAcE", "shift + Space", "alt+Enter", "control+return"] {
+        assert!(activation_key(v), "{v}");
+        assert!(activation_key(normalize_object(&press(v)).unwrap()["value"].as_str().unwrap()), "{v}");
+    }
+    for v in ["Ctrl+S", "ctrl + W", "Control+A", "win+e", "backspace", "tab", "2"] {
+        assert!(!activation_key(v) && !forbidden_input(&press(v)), "{v}");
+    }
+    assert!(!forbidden_input(&json!({"action":"type","value":"delete"})));
 }
 
 fn without_decision(steps: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -669,7 +716,12 @@ fn main_plan(
     report: &mut impl FnMut(String),
 ) -> Result<Vec<Value>, String> {
     let cfg = &planner.cfg;
-    let instructions = rules(cfg.lang);
+    let paper = view.history.iter().any(|item| item["action"]=="drawing");
+    let extended;
+    let instructions = if paper {
+        extended = format!("{} Classic Paint toolbox detected. For drawing only, replace click/drag schema with ONE JSON object {{\"strokes\":[[tool,x,y,x2,y2],...]}}. Plan all missing parts together, max 6 strokes. tool is a string: rectangle, square, circle, ellipse or line. Coordinates are integers on a centered square sheet 0..1000, NOT screen. Use bounding boxes or line endpoints. Join edges by matching endpoints exactly. Do not duplicate existing work. Verify after strokes, then done.",rules(cfg.lang));
+        extended.as_str()
+    } else {rules(cfg.lang)};
     let ui = if crate::lab::baseline() {
         json!(view.ui)
     } else {
@@ -706,7 +758,7 @@ fn main_plan(
     } else {
         (
             cfg.model.as_str(),
-            query(cfg, planner.native, &planner.level, &instructions, &prompt, &view.jpeg, stop),
+            query(cfg, planner.native, &planner.level, instructions, &prompt, &view.jpeg, stop),
         )
     };
     report(format!("{name} {} ms", started.elapsed().as_millis()));
@@ -718,7 +770,30 @@ fn main_plan(
         report(format!("strict_json={}", serde_json::from_str::<Value>(&reply).is_ok_and(|v|v.is_object())));
         report(format!("plan_shape={}", plan_shape(&reply)));
     }
+    if paper && let Some(doc) = reply_object(&reply) && doc.get("strokes").is_some() {
+        return strokes(&doc);
+    }
     normalize_plan(&reply).inspect_err(|_| report(format!("invalid_plan:{}", invalid_reason(&reply))))
+}
+
+fn strokes(doc:&Value)->Result<Vec<Value>,String> {
+    let list=doc["strokes"].as_array().filter(|s| (1..=6).contains(&s.len())).ok_or(BAD_REPLY)?;
+    if doc.as_object().is_none_or(|o|o.len()!=1) {return Err(BAD_REPLY.into());}
+    list.iter().map(|s|{
+        let t=s.as_array().filter(|v|v.len()==5).ok_or(BAD_REPLY)?;
+        if !matches!(t[0].as_str(),Some("rectangle"|"circle"|"ellipse"|"square"|"line"))
+            || t[1..].iter().any(|a|a.as_u64().is_none_or(|n|n>1000)) {return Err(BAD_REPLY.into());}
+        Ok(json!({"action":"drag","value":t[0],"x":t[1],"y":t[2],"x2":t[3],"y2":t[4]}))
+    }).collect()
+}
+
+#[test]
+fn paper_batch_rejects_mixed_or_unbounded_input() {
+    assert!(strokes(&json!({"strokes":[["line",0,1,4,3]]})).is_ok());
+    for doc in [json!({"strokes":[]}),json!({"strokes":[["click",1,2,3,4]]}),
+        json!({"strokes":[["ellipse",1,2,3,1001]]}),json!({"strokes":[["line",0,1,4,3]],"action":"press"})] {
+        assert!(strokes(&doc).is_err());
+    }
 }
 
 // Only fixed categories may cross the provider boundary. Never echo field names,
@@ -1133,6 +1208,7 @@ fn compact_contract_and_passive_highlight() {
     for lang in std::iter::once(None).chain(crate::i18n::ALL.map(Some)) {
         let instruction = rules(lang);
         assert!(instruction.starts_with(RULES) && instruction.len() <= 1800);
+        assert!(std::ptr::eq(instruction, rules(lang)));
         if let Some(l) = lang { assert!(instruction.contains(l.english())); }
     }
     for name in [
@@ -1269,6 +1345,35 @@ struct IdleSession {
 // SAFETY: WinHTTP handles have no thread affinity, and a lease is exclusive.
 unsafe impl Send for IdleSession {}
 static IDLE: Mutex<Vec<IdleSession>> = Mutex::new(Vec::new());
+
+// The settings panel reads completed REST turns, never a speculative TLS
+// probe. Keep only a bounded list of hosts, ports and durations in memory.
+type Timing = (String, u16, bool, u64);
+static LAST_HTTP: Mutex<Vec<Timing>> = Mutex::new(Vec::new());
+fn timing_matches(t: &Timing, ep: &Endpoint<'_>) -> bool {
+    t.0.eq_ignore_ascii_case(ep.host) && t.1 == ep.port && t.2 == ep.tls
+}
+pub(crate) fn last_http_ms(endpoint: &str) -> Option<u64> {
+    let ep = Endpoint::parse(endpoint).ok()?;
+    LAST_HTTP.lock().ok()?.iter().find(|t| timing_matches(t, &ep)).map(|t| t.3)
+}
+fn record_http_ms(ep: &Endpoint<'_>, elapsed: Duration) {
+    if let Ok(mut times) = LAST_HTTP.lock() {
+        times.retain(|t| !timing_matches(t, ep));
+        if times.len() >= 16 { times.remove(0); }
+        times.push((ep.host.to_owned(), ep.port, ep.tls, elapsed.as_millis() as u64));
+    }
+}
+
+#[test]
+fn timing_is_scoped_by_origin() {
+    let ep = Endpoint::parse("https://timing.invalid/v1").unwrap();
+    record_http_ms(&ep, Duration::from_millis(413));
+    assert_eq!(last_http_ms("https://TIMING.invalid:443/api"), Some(413));
+    assert_eq!(last_http_ms("https://timing.invalid:444/api"), None);
+    record_http_ms(&ep, Duration::from_millis(527));
+    assert_eq!(last_http_ms("https://timing.invalid/v1"), Some(527));
+}
 
 impl IdleSession {
     fn matches(&self, ep: &Endpoint<'_>) -> bool {
@@ -1437,10 +1542,53 @@ fn preview_only_contacts_known_tls_origins() {
     assert!(!warmable(&Endpoint::parse("https://example.org/v1").unwrap()));
 }
 
+// Resolve the active profile and its backup off the UI thread. The actual
+// warmers receive only allowlisted API endpoints, never a provider profile.
+pub(crate) fn warm_start(cfg: &settings::Settings) {
+    if cfg.provider != settings::Provider::Api || cfg.key.is_empty() { return; }
+    let cfg = cfg.clone();
+    let _ = std::thread::Builder::new().name("WinDive startup routes".into()).spawn(move || {
+        let _ = rules(cfg.lang);
+        if let Ok(mut cascade) = Cascade::new(&cfg) {
+            cascade.route("");
+            cascade.preheat();
+        }
+    });
+}
+
+// A voice pulse and a task may arrive while the tray is already warming TLS.
+// Coalesce those probes without waiting on another thread's network I/O.
+static WARMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Warming(String);
+impl Warming {
+    fn begin(host: &str) -> Option<Self> {
+        let mut active = WARMING.lock().ok()?;
+        if active.iter().any(|h| h.eq_ignore_ascii_case(host)) { return None; }
+        active.push(host.into());
+        Some(Self(host.into()))
+    }
+}
+impl Drop for Warming {
+    fn drop(&mut self) {
+        if let Ok(mut active) = WARMING.lock() {
+            active.retain(|h| h != &self.0);
+        }
+    }
+}
+
+#[test]
+fn concurrent_preheats_share_one_probe_and_failure_allows_retry() {
+    let first = Warming::begin("warm.invalid").unwrap();
+    assert!(Warming::begin("WARM.invalid").is_none());
+    drop(first);
+    assert!(Warming::begin("warm.invalid").is_some());
+}
+
 // HEAD carries no credentials, screen data, or conversation content.
 pub(crate) fn warm(endpoint: &str, stop: &AtomicBool) -> bool {
     let Ok(ep)=Endpoint::parse(endpoint) else {return false};
     if !warmable(&ep) || stop.load(Ordering::Acquire) { return false; }
+    let Some(_probe) = Warming::begin(ep.host) else { return false; };
     if IDLE.lock().is_ok_and(|v|v.iter().any(|s|s.last_used.elapsed() < Duration::from_secs(15)
         && s.matches(&ep))) { return true; }
     request_inner(&ep,"/models","",None,stop,false,true,true).is_ok()
@@ -1623,6 +1771,9 @@ fn request_inner(
             }
             // READ_COMPLETE hands the buffer back until the next read.
             out.extend_from_slice(std::slice::from_raw_parts(buf, count));
+        }
+        if status == 200 && body.is_some() && !quick && !warm {
+            record_http_ms(ep, started.elapsed());
         }
         if crate::lab::MEASURE.get().is_some() && !warm {
             println!("model_http={status}");

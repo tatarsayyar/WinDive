@@ -52,14 +52,10 @@ impl Weights {
         let mut weights = if dictate && pack.join("dictation").is_dir(){
             Self::Giga(Box::new(Giga::profile(pack,true)?))
         }else{Self::open(pack)?};
-        if !matches!(weights, Self::Vosk(_)) {
-            let mut decoder = weights.decoder(RATE)?;
-            // Prime a single GigaAM streaming step at 16 kHz.
-            for _ in 0..9 {
-                decoder.accept(&[0; 320])?;
-            }
-            decoder.finish()?;
-            decoder.reset()?;
+        if let Self::Giga(g) = &mut weights {
+            // A single full streaming step primes all sessions. Finalizing
+            // silence would add two unused, padded inference calls here.
+            g.prime()?;
         }
         Ok(weights)
     }
@@ -1000,6 +996,51 @@ pub fn replay_mode(
     accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
 ) -> Result<(), String> {
     playback(pack, paths, stop, addressed, false, accept)
+}
+
+// A single explicit WAV, restricted to an empty, focused Chrome address bar
+// in a caller-bound test process. Never synthesize Enter or read back an address.
+pub fn check_address(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
+    use crate::{drive, duplex, lab, scene};
+    use freefall_windows::win::probe;
+    const FAILED: &str = "Нужна пустая адресная строка в тестовом Chrome.";
+    let pid = lab::bound_pid().filter(|p|*p>0).ok_or(FAILED)?;
+    let window = scene::window();
+    let birth = probe::start_time(pid).ok_or(FAILED)?;
+    if !probe::image_path(pid).is_some_and(|s| s.to_ascii_lowercase().ends_with(r"\chrome.exe"))
+        || expected.trim().is_empty() || expected.len()>256 || expected.chars().any(char::is_control) {
+        return Err(FAILED.into());
+    }
+    let focused = || scene::window()==window && probe::pid_of(probe::hwnd(window))==pid
+        && probe::start_time(pid)==Some(birth);
+    let matches = |value: &str| focused() && duplex::address_matches(pid, window, value) && focused();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut engine = drive::Drive::new(stop.clone())?;
+    engine.local_only = true;
+    if !matches("") {return Err(FAILED.into());}
+    let mut confirmed = false;
+    let mut session = duplex::Session::default();
+    let start = Instant::now();
+    let outcome = replay_dictation(pack, std::slice::from_ref(clip), &stop, |_, text, end, origin| {
+        let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {return Err(FAILED.into());};
+        if confirmed || line!=expected || !origin.as_ref().is_some_and(Origin::valid) || !matches("") {
+            return Err(FAILED.into());
+        }
+        engine.origin = origin;
+        session.dictate(&mut engine, &line, end, start)?;
+        let tick = Instant::now();
+        while focused() && tick.elapsed()<Duration::from_millis(450) {
+            if matches(expected) {confirmed=true; break;}
+            thread::sleep(Duration::from_millis(15));
+        }
+        println!("dictation_verified={confirmed} elapsed_ms={}", end.elapsed().as_millis());
+        if !confirmed {return Err(FAILED.into());}
+        Ok(())
+    });
+    session.cancel();
+    outcome?;
+    if !confirmed {return Err(FAILED.into());}
+    Ok(())
 }
 
 pub fn replay_dictation(

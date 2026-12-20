@@ -1,11 +1,11 @@
 //! Calculator sanity checks. Reject a duplicated or malformed key sequence;
 //! never solve the problem, synthesize input or substitute a local answer.
-use super::{Targets, Value, display_node};
+use super::{Targets, Value, display_node, private_text};
 
 const KEYS: &str = "The keys do not match the requested expression. Continue from the already entered keys. Use one press per digit, one operator and enter. Do not repeat digits.";
 const RESULT: &str =
     "Answer from the actual calculator result display after equals. Do not read the focused key or invent a result.";
-const PRESS: &str = "No input from that plan was sent. Use only press actions, one per digit, operator and enter in one steps array. Do not click buttons or use ax.";
+const PRESS: &str = "No input from that plan was sent. Use only press actions, one per digit, operator and enter. Split at the operator if over six steps. Do not click buttons or use ax.";
 const RESET: &str = "Previous button input already changed the display. Clear once (press escape) before re-entering the expression with press steps.";
 
 // Only check the unambiguous form of a single binary integer expression.
@@ -98,6 +98,18 @@ fn display(ax: &Targets) -> Option<String> {
     result
 }
 
+// Carry only a short numeric display from a completed calculation. Never
+// forward arbitrary window text or an unverified operand to the next app.
+pub(super) fn carry(task: &str, history: &[Value], ax: &Targets) -> Option<String> {
+    if !history.last().is_some_and(|s| s["action"]=="press" &&
+        matches!(s["value"].as_str(),Some("="|"enter"|"return"))) { return None; }
+    let value = display(ax)?;
+    if value.len()>8 || private_text(&value) { return None; }
+    expression(task)?;
+    let reply=serde_json::json!({"action":"answer","value":value});
+    mismatch(task,history,&[reply],ax).is_none().then_some(value)
+}
+
 pub(super) fn mismatch(task: &str, history: &[Value], steps: &[Value], ax: &Targets) -> Option<&'static str> {
     let expected = expression(task)?;
     let mut entered = String::new();
@@ -146,7 +158,7 @@ pub(super) fn mismatch(task: &str, history: &[Value], steps: &[Value], ax: &Targ
                 continue;
             }
             Some("answer" | "say" | "done") if planned => {
-                if keyboard && (entered != expected || mixed) || !entered.is_empty() && entered != expected {
+                if (!buttons || !entered.is_empty()) && entered != expected || keyboard && mixed {
                     return Some(RESULT);
                 }
                 if let Some(d) = display(ax)
@@ -168,6 +180,27 @@ pub(super) fn mismatch(task: &str, history: &[Value], steps: &[Value], ax: &Targ
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn transfer_only_a_confirmed_display_after_equals() {
+        let ax=Targets{window:1,bounds:[0.;4],nodes:vec![super::super::LiveControl{
+            id:"CalculatorResults".into(),name:"Display is 36".into(),..Default::default()}]};
+        let history=["1","2","multiply","3","enter"].map(|v| json!({"action":"press","value":v}));
+        assert_eq!(carry("Calculate 12 × 3",&history,&ax).as_deref(),Some("36"));
+        assert!(carry("Calculate 12 × 4",&history,&ax).is_none());
+        assert!(carry("Calculate 12 × 3",&[],&ax).is_none());
+    }
+    #[test]
+    fn split_long_expression_must_be_completed_before_answer() {
+        let ax=Targets{window:1,bounds:[0.;4],nodes:vec![]};
+        let step=|k:&str|json!({"action":"press","value":k});
+        let mut history=vec![step("2"),step("8"),step("7"),step("add")];
+        let answer=json!({"action":"answer","value":"746"});
+        let q="Calculate 287 + 459";
+        assert!(mismatch(q,&[],std::slice::from_ref(&answer),&ax).is_some());
+        assert!(mismatch(q,&history,std::slice::from_ref(&answer),&ax).is_some());
+        history.extend([step("4"),step("5"),step("9"),step("enter")]);
+        assert!(mismatch(q,&history,&[answer],&ax).is_none());
+    }
     #[test]
     fn calculator_rejects_duplicate_button_input_before_press() {
         let t = Targets {

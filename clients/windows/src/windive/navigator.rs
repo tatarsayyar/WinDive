@@ -595,13 +595,14 @@ impl Navigator {
         }
         // Never act on new coordinates of an element selected earlier by number.
         crate::overlay::target(g.window, &selected.name, selected.rect, focus);
-        let handled = match self.observer().act(selected.clone(), focus, g.clone()) {
+        let watcher = self.observer();
+        let handled = match watcher.act(selected.clone(), focus, g.clone()) {
             Err(err) if err == "Проверьте состояние после задержки" => {
                 if !g.valid() || !before.valid() {
                     return Err(CHANGED.into());
                 }
                 // Queue observation behind the ambiguous invocation. Never replay it.
-                if let Ok(mut after) = self.observer().read(135)
+                if let Ok(mut after) = watcher.read(135)
                     && g.valid()
                 {
                     view.filter(&mut after.nodes);
@@ -626,7 +627,7 @@ impl Navigator {
             if remain == 0 {
                 break;
             }
-            let Ok(mut after) = self.observer().read(remain) else {
+            let Ok(mut after) = watcher.read(remain) else {
                 break;
             };
             if !g.valid() {

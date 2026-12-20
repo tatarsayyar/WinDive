@@ -135,6 +135,8 @@ fn packaged_self_test() {
 
 // A/B diagnostics pin one planner for this process only. No profile writes,
 // credentials in arguments, or automatic failover masking an unsuccessful run.
+mod soak;
+mod interrupt;
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -165,9 +167,18 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         let target=if handles.contains(&front) {front} else if let [h]=handles.as_slice(){*h}
             else {return Err("Нет однозначного окна проверки".into())};
         if probe::pid_of(target)!=pid {return Err("Окно проверки сменилось".into())}
-        if front!=target {input::activate_window(target);}
+        if front!=target {
+            let start=Instant::now();
+            let physical=freefall_windows::win::monitor::user_input_count();
+            input::activate_window(target);
+            while unsafe{GetForegroundWindow()}!=target && start.elapsed().as_millis()<450 {
+                if physical!=freefall_windows::win::monitor::user_input_count() {return Err("Старт отменён".into());}
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
         if unsafe{GetForegroundWindow()}!=target {return Err("Окно проверки неактивно".into())}
         if task=="::activate" {return Ok(())}
+        if task=="::interrupt-check" {return interrupt::check(&mut engine);}
         if task=="::snapshot" {
             use freefall_windows::win::capture::WinCapture;
             use std::io::Write;
@@ -182,6 +193,11 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             return Ok(());
         }
     } else if matches!(task,"::activate"|"::snapshot") {return Err("Требуется тестовый PID".into());}
+    // Use the same startup preheat as the tray while waiting for an explicitly
+    // bound hybrid task. No screen, task or credentials go into the probe.
+    if HYBRID.get().is_some() && !baseline() && bound_pid().is_some() {
+        crate::brain::warm_start(&cfg);
+    }
     // An attended run may wait for its designated starting window. Never capture another one while waiting.
     if let Ok(allowed) = std::env::var("WINDIVE_START_WINDOW")
         && !allowed.is_empty()
@@ -269,11 +285,14 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
     } else if MEASURE.get().is_some() && task.starts_with("::turns ") {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
-        if turns.is_empty() || turns.len()>8 {return Err("Invalid turn count".into())}
+        if turns.is_empty() || turns.len()>32 {return Err("Invalid turn count".into())}
+        let soak = turns.len() >= 20;
+        if soak {soak::sample(0);}
         for (i,turn) in turns.iter().enumerate(){
             let outcome=engine.execute_task(&cfg,turn,&mut |s|println!("{s}"));
             if let Err(e)=outcome {println!("total_ms={}",start.elapsed().as_millis());return Err(e)}
             println!("turn={} ms={}",i+1,start.elapsed().as_millis());
+            if soak {soak::sample(i+1);}
         }
         Ok(())
     } else {
@@ -472,6 +491,11 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         }
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,
+        (Some("--check-address"), [pack, clip, expected]) => {
+            let selected;
+            let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
+            super::voice::check_address(folder, clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
+        }
         (Some("--check-dictation"), [pack, clip, expected]) => {
             let selected;
             let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};

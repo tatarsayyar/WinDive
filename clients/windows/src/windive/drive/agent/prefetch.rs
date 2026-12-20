@@ -35,14 +35,9 @@ impl Job {
         }
         let view = self.screen.bind(scene.window).ok()?;
         self.guard.view = Some(view);
-        let (targets,scaled)=thread::scope(|scope| {
-            let worker=scope.spawn(|| {
-                let _apt=crate::Apartment::new().ok()?;
-                scene.scale(&frame,1024).ok()
-            });
-            let targets=Targets::read(nav,&scene,&view,&self.guard,false,"");
-            Some((targets,worker.join().ok()??))
-        })?;
+        let scale = scene.start_scale(1024, false).ok()?;
+        let targets = Targets::read(nav, &scene, &view, &self.guard, false, "");
+        let (scaled, _) = scale.finish(|| self.fresh().then_some(()).ok_or_else(|| STALE.into())).ok()?;
         #[cfg(test)]
         println!("scaled_elapsed_ms={}", self.at.elapsed().as_millis());
         if !scene.current() || !self.fresh() {

@@ -8,6 +8,17 @@ fn description(id: i32) -> String {
         return catalog::row(id).unwrap_or_default();
     }
     let lang = i18n::hints();
+    if let Some((en,ru))=match id {
+        HOME_MODE|PREF_MODE=>Some(("Choose a mode and check provider response times.","Выберите режим и проверьте задержку подключённых сервисов.")),
+        FAST=>Some(("Go Fast, Terra and RouterAI use your saved keys. Tasks may reach more than one service.","Go Fast, Terra и RouterAI используют ваши ключи. Задачу могут получить несколько сервисов.")),
+        ACCURATE=>Some(("Use GPT-6.1 Terra via OpenAI for planning.","Планирует GPT-6.1 Terra напрямую через OpenAI.")),
+        RU_FAST=>Some(("Use DeepSeek Flash via RouterAI for planning.","Планирует DeepSeek Flash через RouterAI.")),
+        LOCAL=>Some(("Local commands and dictation. No screen or speech upload.","Локальные команды и диктовка без передачи экрана или речи.")),
+        CUSTOM=>Some(("Use the provider saved in Settings.","Использовать провайдера, сохранённого в настройках.")),
+        CONFIGURE=>Some(("Manage API keys and voice models.","Настроить ключи API и голосовые модели.")),
+        _=>None,
+    } { return (if lang==Lang::Ru {ru}else{en}).into(); }
+
     if lang != Lang::Ru {
         let key = match id {
             SETUP_BTN if SETUP.get() => Key::Back,

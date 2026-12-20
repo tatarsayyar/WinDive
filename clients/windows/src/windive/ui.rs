@@ -2,6 +2,11 @@
 //! status strings and cancellation flags, never handles or borrowed UI state.
 mod catalog;
 mod mark;
+mod modes;
+use modes::{HOME_MODE,PREF_MODE,CUSTOM,FAST,ACCURATE,RU_FAST,LOCAL,CONFIGURE};
+pub(crate) fn hybrid_route()->bool { modes::active(FAST) }
+pub(crate) fn manual_route()->bool { modes::manual() }
+pub(crate) fn offline_selected()->bool { modes::offline() }
 mod routes;
 mod setup;
 mod tips;
@@ -89,6 +94,14 @@ const ODS_FOCUS: u32 = 16;
 
 type Area = [i32; 4];
 const CONTROLS: &[(i32, &str, Area)] = &[
+    (HOME_MODE,"Modes",[305,435,248,32]),
+    (PREF_MODE,"Modes",[415,432,151,27]),
+    (FAST,"Fast hybrid",[32,111,193,36]),
+    (ACCURATE,"Best accuracy",[32,153,193,36]),
+    (RU_FAST,"Fast RU",[32,195,193,36]),
+    (LOCAL,"Offline",[32,237,193,36]),
+    (CUSTOM,"My provider",[32,469,193,37]),
+    (CONFIGURE,"Connections",[237,469,329,37]),
     (LANGUAGE, "Language", [32, 432, 182, 27]),
     (SETUP_BTN, "Установка и значок", [238, 19, 170, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
@@ -264,6 +277,7 @@ fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
 fn visible(id: i32, settings: bool) -> bool {
+    if modes::open() {return matches!(id,TAB|THEME_BTN|CUSTOM|FAST|ACCURATE|RU_FAST|LOCAL|CONFIGURE);}
     if catalog::open() {
         return matches!(id, THEME_BTN | TAB | SEARCH | NEXT | PREVIOUS)
             || ((FIRST..=LAST).contains(&id) && catalog::row(id).is_some());
@@ -281,13 +295,13 @@ fn visible(id: i32, settings: bool) -> bool {
             ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES => PROVIDER.get() == Provider::Api,
             _ => matches!(
                 id,
-                LANGUAGE | API | PLAN | OPEN_CODE | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE
+                PREF_MODE | LANGUAGE | API | PLAN | OPEN_CODE | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE
             ),
         };
     }
     matches!(
         id,
-        HOME_DOWNLOAD | VOICE | LIVE | DICTATE | TASK | RUN | CONVERSE
+        HOME_MODE | HOME_DOWNLOAD | VOICE | LIVE | DICTATE | TASK | RUN | CONVERSE
     )
 }
 fn is_edit(id: i32) -> bool {
@@ -435,7 +449,7 @@ fn paint_button(item: &DrawItem) {
         (p.stop_bg, p.on_red, p.red)
     } else if is_stop {
         (p.stop_bg, p.on_red, p.red)
-    } else if is_active_tab {
+    } else if is_active_tab || modes::active(id) {
         (p.active_tint, p.ink, p.red)
     } else if matches!(id, LIVE | SAVE | LOGIN)
         || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga()
@@ -464,7 +478,7 @@ fn paint_button(item: &DrawItem) {
         dc,
         area,
         &text(item.hwnd),
-        if row || id == LANGUAGE {
+        if matches!(id,HOME_MODE|PREF_MODE|FAST|ACCURATE|RU_FAST|LOCAL) { 0 } else if row || id == LANGUAGE {
             1
         } else if id == SETUP_BTN {
             0
@@ -601,7 +615,9 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 rounded(dc, rect([x + 1, y + 1, w - 2, h - 2]), 6, p.input);
             }
         }
-        if catalog::open() {
+        if modes::open() {
+            modes::draw(dc,p);
+        } else if catalog::open() {
             line(
                 [32, 78, 534, 36],
                 bi("Search by model ID or provider", "Поиск по ID модели или названию провайдера"),
@@ -736,7 +752,9 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             line([32, 311, 534, 26], help, 0, p.ink);
             line([32, 341, 534, 28], bi("Text command", "Текстовая команда (что нужно сделать)"), 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
-            let detail = if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
+            let detail = if modes::offline() {
+                bi("Offline. Switch modes to start Live WS.", "Офлайн. Для живого разговора выберите облачный режим.")
+            } else if !OFFLINE.get() && (PROVIDER.get() != Provider::Api || CLOUD.get()) {
                 bi("AI receives your screen and UI labels. Live WS also sends microphone audio.", "ИИ получает экран и названия элементов. Живой разговор также передаёт голос.")
             } else {
                 bi("Set up Live WS in Connections. It sends microphone audio and screen images.", "Настройте разговор в «Три контура». Во время разговора сервис получает микрофон и экран.")
@@ -825,11 +843,13 @@ fn status(hwnd: HWND, message: &str, error: bool) {
 }
 
 fn page(hwnd: HWND, prefs: bool) {
+    modes::close();
     SETUP.set(false);
     render_page(hwnd, prefs);
 }
 fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
+    modes::labels(hwnd);
     if !prefs {
         setup::labels(hwnd);
     }
@@ -841,14 +861,14 @@ fn render_page(hwnd: HWND, prefs: bool) {
             i18n::tr(i18n::ui(), Key::Setup)
         },
     );
-    set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
+    set(child(hwnd, TAB), if prefs || modes::open() { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
     unsafe {
         for &(id, _, _) in CONTROLS {
             let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
         }
         let _ = SetFocus(Some(child(
             hwnd,
-            if catalog::open() {
+            if modes::open() { FAST } else if catalog::open() {
                 SEARCH
             } else if SETUP.get() {
                 if setup::installed() { DOWNLOAD } else { INSTALL }
@@ -928,7 +948,7 @@ fn settings(hwnd: HWND) -> Settings {
 
 fn fill(hwnd: HWND, cfg: &Settings) {
     PROVIDER.set(cfg.provider);
-    CLOUD.set(crate::drive::ai_configured(cfg));
+    CLOUD.set(!modes::offline() && modes::config(cfg).is_ok_and(|c|crate::drive::ai_configured(&c)));
     for (id, value) in [
         (ENDPOINT, &cfg.endpoint),
         (KEY, &cfg.key),
@@ -1062,6 +1082,10 @@ fn choose(hwnd: HWND) {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
+            };
+            let name=if url.is_empty(){name.clone()} else {
+                let saved=super::settings::for_endpoint(url);
+                format!("{name}   ·   {}",modes::service(url,!saved.key.is_empty()))
             };
             let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide(&name.replace('&', "&&")).as_ptr()));
         }
@@ -1368,6 +1392,14 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         return;
     }
     let mut cfg = settings(hwnd);
+    let use_route=next.controls_desktop() && !matches!(task.as_str(),"::conversation"|"::dictate");
+    if use_route {
+        cfg=match modes::config(&cfg) {
+            Ok(v)=>v,
+            Err(e)=>{status(hwnd,&e,true);return;}
+        };
+    }
+    let local_only=local_only || use_route && (modes::offline() || next==Mode::Live && !crate::drive::ai_configured(&cfg));
     if local_only {
         cfg.provider = Provider::Api;
         cfg.key.clear();
@@ -1623,6 +1655,10 @@ fn command(hwnd: HWND, id: i32) {
         return catalog::action(hwnd, id);
     }
     match id {
+        HOME_MODE|PREF_MODE=>modes::show(hwnd),
+        CUSTOM|FAST|ACCURATE|RU_FAST|LOCAL=>modes::select(hwnd,id),
+        CONFIGURE=>{page(hwnd,true);status(hwnd,bi("Select a provider and save a key.","Выберите провайдера и сохраните ключ."),false);}
+        TAB if modes::open()=>{modes::close();render_page(hwnd,PREFS.get());status(hwnd,i18n::tr(i18n::ui(),Key::Ready),false);}
         SETUP_BTN => {
             if SETUP.get() {
                 setup::home(hwnd)
@@ -1677,6 +1713,11 @@ fn command(hwnd: HWND, id: i32) {
             }
         }
         CONVERSE => {
+            if modes::offline() {
+                modes::show(hwnd);
+                status(hwnd,bi("Live WS requires a cloud mode.","Для живого разговора нужен облачный режим."),true);
+                return;
+            }
             let cfg = settings(hwnd);
             if let Err(e) = crate::settings::routes::Routes::load(&cfg)
                 .and_then(|r| r.live.resolved(&cfg))
@@ -1690,8 +1731,7 @@ fn command(hwnd: HWND, id: i32) {
         }
         LOGIN => start(hwnd, Mode::Login, "::login".into()),
         LIVE => {
-            let offline = !crate::drive::ai_configured(&settings(hwnd));
-            start_session(hwnd, Mode::Live, String::new(), offline);
+            start_session(hwnd, Mode::Live, String::new(), false);
         }
         DICTATE => start_session(hwnd, Mode::Live, "::dictate".into(), true),
         RUN => {
@@ -1879,6 +1919,7 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
 
 fn caption_for(id: i32, original: &'static str) -> &'static str {
     match id {
+        HOME_MODE|PREF_MODE|CUSTOM|FAST|ACCURATE|RU_FAST|LOCAL|CONFIGURE=>modes::caption(id),
         LANGUAGE => bi("Language    ▾", "Язык    ▾"),
         SETUP_BTN => i18n::tr(i18n::ui(), Key::Setup),
         TAB => i18n::tr(i18n::ui(), Key::Settings),
@@ -2011,6 +2052,8 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         )?;
         let cfg = load();
         i18n::select(cfg.ui_lang, cfg.lang);
+        modes::restore();
+        if !offline_selected() && let Ok(route)=modes::config(&cfg) {crate::brain::warm_start(&route);}
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
         tips::attach(hwnd);
@@ -2167,7 +2210,7 @@ mod response_tests {
 
     #[test]
     fn page_controls_do_not_overlap_at_windows_scalings() {
-        for dpi in [96, 120, 144] {
+        for dpi in [96, 120, 144, 192] {
             DPI.set(dpi);
             for (prefs, setup, provider) in [
                 (false, false, Provider::Api), (false, true, Provider::Api),

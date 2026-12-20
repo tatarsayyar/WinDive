@@ -2,6 +2,7 @@
 //! pack. Uses only the native ONNX runtime and model files, no Python or NumPy.
 //! Model and streaming layout by Giga (MIT), see GigaAM-LICENSE in the pack.
 mod materialize;
+mod stamp;
 
 use data_encoding::HEXLOWER;
 use serde_json::Value;
@@ -191,12 +192,13 @@ pub(super) fn assemble(
     // The verified v4 checkpoint stores the two fp32 arrays in separate ZIP entries.
     use std::io::{Read, Seek, SeekFrom};
     let mut head = vec![0; 449096];
-    input
-        .seek(SeekFrom::Start(471924736))
-        .and_then(|_| input.read_exact(&mut head[..448512]))
-        .and_then(|_| input.seek(SeekFrom::Start(472373376)))
-        .and_then(|_| input.read_exact(&mut head[448512..]))
-        .map_err(|_| INVALID)?;
+    let mut cursor = 0;
+    for (offset, length) in registry.e2e_ranges()? {
+        input.seek(SeekFrom::Start(offset))
+            .and_then(|_| input.read_exact(&mut head[cursor..cursor+length]))
+            .map_err(|_| INVALID)?;
+        cursor += length;
+    }
     if super::sha256(&head)? != registry.file("network/e2e.f32")?.0 {
         return Err(INVALID.into());
     }
@@ -246,7 +248,8 @@ macro_rules! ort {
 }
 pub(crate) mod edge;
 impl Api {
-    fn load(path: &Path) -> R<Rc<Self>> {
+    fn load(path: &Path, verified: &std::fs::File) -> R<Rc<Self>> {
+        let _parents = stamp::pin_parents(path, verified).ok_or(INVALID)?;
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: verified absolute DLL path, dependencies restricted to System32.
         unsafe {
@@ -374,7 +377,7 @@ impl Session {
             .share_mode(1)
             .open(path)
             .map_err(|_| INVALID)?;
-        if !(1..=1_000_000_000).contains(&size) || file.metadata().map_err(|_| INVALID)?.len() != size {
+        if !(1..=registry::GRAPH_LIMIT).contains(&size) || file.metadata().map_err(|_| INVALID)?.len() != size {
             return Err(INVALID.into());
         }
         struct View(P);
@@ -396,8 +399,23 @@ impl Session {
             if !ptr.is_null() {
                 let view = View(ptr);
                 let bytes = unsafe { std::slice::from_raw_parts(view.0.cast::<u8>(), size as usize) };
-                if !crate::sha256(bytes)?.eq_ignore_ascii_case(hash) {
-                    return Err(INVALID.into());
+                let started = std::time::Instant::now();
+                let receipt = stamp::Receipt::new(&file, hash);
+                let hit = receipt.as_ref().is_some_and(stamp::Receipt::matches);
+                if !hit {
+                    if !crate::sha256(bytes)?.eq_ignore_ascii_case(hash) {
+                        return Err(INVALID.into());
+                    }
+                }
+                let trace = std::env::args_os().nth(1).is_some_and(|s| s=="--test-dictation-wav" || s=="--test-asr");
+                if trace {println!("encoder_verified_ms={} verified_stamp={hit}",started.elapsed().as_millis());}
+                let inference = std::time::Instant::now();
+                // The receipt is issued only after a successful session
+                // from the signed, self-contained bytes (no external data).
+                if hit && let Some(_parents) = stamp::pin_parents(path, &file) {
+                    let loaded = Self::from_path(env, options, path)?;
+                    if trace {println!("encoder_init_ms={} native_path=true",inference.elapsed().as_millis());}
+                    return Ok(loaded);
                 }
                 let mut p = null_mut();
                 let a = &env.1;
@@ -413,10 +431,14 @@ impl Session {
                     options.0,
                     &mut p
                 );
-                return Self::describe(a, p);
+                let loaded = Self::describe(a, p)?;
+                if !hit && let Some(r) = receipt { r.publish(); }
+                if trace {println!("encoder_init_ms={} native_path=false",inference.elapsed().as_millis());}
+                return Ok(loaded);
             }
         }
-        let _guard = verified_file(path, hash, size)?;
+        let guard = verified_file(path, hash, size)?;
+        let _parents = stamp::pin_parents(path, &guard).ok_or(INVALID)?;
         Self::from_path(env, options, path)
     }
     fn from_path(env: &Obj, options: &Obj, path: &Path) -> R<Self> {
@@ -621,17 +643,26 @@ fn ort_config(rnnt: bool) -> (i32, i32) {
             .and_then(|t| t.parse().ok())
             .filter(|t| (1..=4).contains(t))
             .unwrap_or(threads);
-        let opt = if std::env::var("WINDIVE_ORT_OPT").as_deref() == Ok("2") {
-            2
-        } else {
-            99
-        };
+        let opt = std::env::var("WINDIVE_ORT_OPT").ok().and_then(|s|s.parse().ok())
+            .filter(|n|matches!(n, 0 | 1 | 2 | 99)).unwrap_or(99);
         return (threads, opt);
     }
     (threads, 99)
 }
 
+// The encoder treats a short final block as EOF. While VAD is still
+// deciding, retain the pre-flush tensors by ownership (no tensor copies).
+struct Checkpoint {
+    front: Vec<Obj>,
+    cache: Vec<Obj>,
+    prediction: Option<Vec<Obj>>,
+    text_len: usize,
+    last: Option<usize>,
+    pcm_len: usize,
+}
+
 pub struct Giga {
+    speculative: Option<Checkpoint>,
     pub dictation: bool,
     chunk: usize,
     e2e: Vec<f32>,
@@ -686,7 +717,7 @@ impl Giga {
         };
         let dll = "runtime/onnxruntime/capi/onnxruntime.dll";
         let lock = lock_file(dll, 100_000_000)?;
-        let a = Api::load(&pack.join(dll))?;
+        let a = Api::load(&pack.join(dll), &lock)?;
         drop(lock);
         let mut p = null_mut();
         ort!(a, 3, (i32, *const i8, *mut P), 3, c"WinDive".as_ptr(), &mut p);
@@ -711,7 +742,8 @@ impl Giga {
                 let (hash, size) = registry.file(name)?;
                 return Session::from_encoder(&env, &opts, &full, hash, size);
             }
-            let _lock = lock_file(name, 1_000_000_000)?;
+            let lock = lock_file(name, registry::GRAPH_LIMIT)?;
+            let _parents = stamp::pin_parents(&full, &lock).ok_or(INVALID)?;
             Session::from_path(&env, &opts, &full)
         };
         let window = npy(&load(&format!("{prefix}/window.npy"), 4096)?.1, 320)?;
@@ -720,7 +752,7 @@ impl Giga {
         let cfg: Value =
             serde_json::from_slice(&load(&format!("{prefix}/streaming.json"), 65536)?.1).map_err(|_| INVALID)?;
         let e2e_file = pack.join("network/e2e.f32");
-        if cfg["future_context_ms"].as_u64() != Some(registry.context() as u64) {
+        if cfg["future_context_ms"].as_u64() != Some(registry.profile_context(rnnt) as u64) {
             return Err(INVALID.into());
         }
         let e2e = if !rnnt
@@ -741,6 +773,7 @@ impl Giga {
         let vocab = serde_json::from_slice(&load(&format!("{prefix}/raw.json"), 65536)?.1).map_err(|_| INVALID)?;
         Ok(Self {
             _manifest: manifest,
+            speculative: None,
             dictation,
             prediction: Vec::new(),
             joint: if rnnt {
@@ -749,7 +782,7 @@ impl Giga {
                 None
             },
             e2e,
-            chunk: registry.context() / 10,
+            chunk: registry.profile_context(rnnt) / 10,
             frontend: session(&front)?,
             encoder: session(&encoder)?,
             head: session(&raw)?,
@@ -765,7 +798,13 @@ impl Giga {
             cache: vec![],
         })
     }
+    pub(crate) fn prime(&mut self) -> R<()> {
+        self.accept(&vec![0; (self.chunk+1) * 160])?;
+        self.reset();
+        Ok(())
+    }
     pub fn reset(&mut self) {
+        self.speculative = None;
         self.prediction.clear();
         self.front.clear();
         self.cache.clear();
@@ -777,6 +816,14 @@ impl Giga {
         &self.text
     }
     pub fn accept(&mut self, audio: &[i16]) -> R<()> {
+        if let Some(state) = self.speculative.take() {
+            self.front = state.front;
+            self.cache = state.cache;
+            if let Some(prediction) = state.prediction {self.prediction = prediction;}
+            self.text.truncate(state.text_len);
+            self.last = state.last;
+            self.pcm.truncate(state.pcm_len);
+        }
         self.pcm.extend_from_slice(audio);
         while self.pcm.len() >= (self.chunk + 1) * 160 {
             self.step(self.chunk)?;
@@ -800,15 +847,18 @@ impl Giga {
     // Run the tail while VAD is still deciding whether this is a pause.
     // Keep the decoder and RNN-T predictor state for a continuing utterance.
     pub(crate) fn drain_quiet(&mut self) -> R<()> {
-        if self.pcm.is_empty() { return Ok(()); }
+        if self.pcm.is_empty() || self.speculative.is_some() { return Ok(()); }
         let frames = self.pcm.len().div_ceil(160);
         if frames > self.chunk { return Err(INVALID.into()); }
+        self.speculative = Some(Checkpoint {
+            front: Vec::new(), cache: Vec::new(), prediction: None,
+            text_len: self.text.len(), last: self.last, pcm_len: self.pcm.len(),
+        });
         self.pcm.resize((frames + 1) * 160, 0);
-        self.step(frames)?;
-        self.pcm.clear();
-        Ok(())
+        self.step(frames)
     }
     pub(crate) fn finish_after_quiet(&mut self, quiet_ms: u32) -> R<String> {
+        if self.speculative.take().is_some() { self.pcm.clear(); }
         let result = (|| {
             // Empty PCM can also mean an exact chunk boundary with live state.
             let mut frames = tail_frames(self.pcm.len(), quiet_ms, !self.cache.is_empty());
@@ -875,6 +925,10 @@ impl Giga {
         front.append(&mut self.cache);
         let mut enc = self.encoder.run(&front)?;
         self.cache = enc.split_off(2);
+        if let Some(state) = &mut self.speculative {
+            state.front = input.split_off(2);
+            state.cache = front.split_off(2);
+        }
         let rows = enc[1].read::<i64>()?[0] as usize;
         if let Some(joint) = &self.joint {
             let src = enc[0].read::<f32>()?;
@@ -893,6 +947,7 @@ impl Giga {
                 }
             };
             if self.prediction.is_empty() {
+                if let Some(state) = &mut self.speculative { state.prediction = Some(Vec::new()); }
                 self.prediction = predict(blank, &[])?;
             }
             for t in 0..rows {
@@ -919,7 +974,11 @@ impl Giga {
                         break;
                     }
                     self.text.push_str(&self.vocab[id]);
-                    self.prediction = predict(id, &self.prediction)?;
+                    let next = predict(id, &self.prediction)?;
+                    let prev = std::mem::replace(&mut self.prediction, next);
+                    if let Some(state) = &mut self.speculative {
+                        state.prediction.get_or_insert(prev);
+                    }
                 }
             }
             return Ok(());

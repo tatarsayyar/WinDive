@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
@@ -176,7 +177,7 @@ struct Stream {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
-    last: Option<Bgra>,
+    last: Option<Arc<Bgra>>,
     generation: u64,
 }
 
@@ -243,7 +244,7 @@ impl Stream {
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
-                    self.last = Some(img?);
+                    self.last = Some(Arc::new(img?));
                     self.generation = self.generation.wrapping_add(1);
                 }
             }
@@ -255,7 +256,7 @@ impl Stream {
         let rev = self.generation;
         self.last
             .as_ref()
-            .map(|img| (img, rev))
+            .map(|img| (img.as_ref(), rev))
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 }
@@ -419,6 +420,12 @@ impl WinCapture {
 
     /// Local validation only. Never transmit pixels from this unmasked surface.
     pub fn monitor_pixels(&mut self, display: u32) -> Result<&Bgra, String> {
+        self.monitor_snapshot(display).map(Arc::as_ref)
+    }
+
+    /// Pin this exact immutable generation for local verification. No COM
+    /// resources cross threads. Only the owner's masked crop may be encoded.
+    pub fn monitor_snapshot(&mut self, display: u32) -> Result<&Arc<Bgra>, String> {
         if self.target.is_some() { return Err("Private capture requires a window".into()); }
         let (_, key, _) = self.monitor_stream(display)?;
         self.streams.get(&key).and_then(|s| s.last.as_ref())
@@ -448,7 +455,7 @@ impl WinCapture {
                 owner,
             });
         }
-        Self::encode_owned(jpeg, img.clone(), owner)
+        Self::encode_owned(jpeg, frame::downscale_ref(img, frame::MAX_WIDTH), owner)
     }
 
     fn encode_owned(jpeg: &Jpeg, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {

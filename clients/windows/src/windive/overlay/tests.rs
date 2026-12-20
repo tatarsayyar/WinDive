@@ -169,8 +169,10 @@ fn two_layers_on_desktop() {
         mark.present(0, 0, 255).unwrap();
         check(&mark, POINT { x, y: y - 17 });
         let base = resources();
-        for i in 0..100 {
-            mark.replace(Some(if i%2==0 {
+        for i in 0..200 {
+            mark.replace(Some(if i%5==0 {
+                Surface::animated(Mark::Drag((x-45,y),(x+48,y+13)),dpi,"Тяну",work,304).unwrap()
+            }else if i%2==0 {
                 Surface::annotated(Mark::Arrow(x,y),dpi,"Откройте список",work).unwrap()
             }else{Surface::mark(Mark::Ring(x,y),1.).unwrap()}));
             mark.present(i % 2, 0, 255).unwrap();
@@ -223,6 +225,27 @@ fn progress_grows_at_fixed_origin_without_repositioning_the_target() {
             count=next;
             let bounds=(point.x,point.y,frame.size.cx,frame.size.cy);
             assert_eq!(*last.get_or_insert(bounds), bounds);
+        }
+    }
+}
+
+#[test]
+fn mixed_dpi_drag_progress_and_negative_origin() {
+    let _runtime=render::Runtime::start().unwrap();
+    for scale in [1.,1.25,1.5,2.] {
+        let work=RECT{left:-1500,top:-900,right:-20,bottom:-10};
+        for t in [16,72,142,304] {
+            let (pos,img)=Surface::animated(Mark::Drag((-300,-140),(-680,-357)),scale,"Рисую",work,t).unwrap();
+            assert!(pos.x>=work.left && pos.y>=work.top && pos.x+img.size.cx<=work.right && pos.y+img.size.cy<=work.bottom);
+            assert!(img.bytes().chunks_exact(4).any(|p|p[3]>80));
+        }
+        let (pos,img)=Surface::flight(POINT{x:-710,y:-260},POINT{x:-300,y:-140},scale,71).unwrap();
+        assert_eq!(pos.x+img.size.cx/2,-505);
+        assert_eq!(pos.y+img.size.cy/2,-200);
+        for opacity in [0.,0.5,1.] {
+            let bubble=Surface::progress_bubble("Проверяю",Kind::Topic(Instant::now()),Lang::Ru,scale,720,1.,0.5,"Шаг 2 · Ищу статью",opacity).unwrap();
+            assert!(bubble.size.cx<=720);
+            assert!(bubble.bytes().chunks_exact(4).all(|p|p[..3].iter().all(|&v|v<=p[3])));
         }
     }
 }

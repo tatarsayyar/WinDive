@@ -108,6 +108,30 @@ impl Planner {
     }
 }
 
+// The UI has resolved the first available leg. Only later legs of this
+// preset may be added, even when the first available one is RouterAI.
+fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Vec<Planner>, String> {
+    let order = [
+        (settings::GO, settings::GO_MODELS[0]),
+        (settings::OPENAI, TERRA),
+        (settings::ROUTER, settings::DEFAULT_MODEL),
+    ];
+    let first = order.iter().position(|&(endpoint, model)| {
+        cfg.provider == Provider::Api && cfg.endpoint == endpoint && cfg.model == model
+            && !cfg.key.trim().is_empty()
+    }).ok_or("Проверьте подключения быстрого режима.")?;
+    let mut plans = vec![Planner { cfg: cfg.clone(), native: false, level: "none".into() }];
+    for &(endpoint, model) in &order[first + 1..] {
+        let mut profile = read(endpoint);
+        if profile.provider != Provider::Api || profile.endpoint != endpoint || profile.key.trim().is_empty() {
+            continue;
+        }
+        profile.model = model.into();
+        plans.push(Planner { cfg: profile, native: false, level: "none".into() });
+    }
+    Ok(plans)
+}
+
 fn spatial(task: &str) -> bool {
     let lower = task.to_lowercase();
     let mut surface = false;
@@ -132,6 +156,7 @@ pub(crate) struct Cascade {
     committed: Vec<(usize, [u8; 32])>,
     active: usize,
     rejected:Option<usize>,
+    manual: bool,
 }
 impl Cascade {
     pub fn new(cfg: &Settings) -> Result<Self, String> {
@@ -143,6 +168,7 @@ impl Cascade {
             committed: Vec::new(),
             active: 0,
             rejected:None,
+            manual: false,
         };
         if let Some(level) = crate::lab::MEASURE.get() {
             c.decision = None;
@@ -168,6 +194,22 @@ impl Cascade {
                 native: false,
                 level: String::new(),
             });
+            return Ok(c);
+        }
+        // Explicit accuracy / Russian presets are one-planner routes. Keep
+        // the independent advisory veto selected above, including on failure.
+        if crate::ui::manual_route()
+            && matches!(origin(&cfg.endpoint), settings::OPENAI | settings::ROUTER)
+        {
+            c.manual = true;
+            c.plans.push(Planner { cfg: cfg.clone(), native: false, level: "none".into() });
+            return Ok(c);
+        }
+        if crate::ui::hybrid_route() {
+            c.plans = fast_plans(cfg, settings::for_endpoint)?;
+            // The generic RouterAI route can prepend Go. Do not re-resolve
+            // missing providers after the UI has already selected a fallback.
+            c.manual = cfg.endpoint != settings::GO;
             return Ok(c);
         }
         let profile = Routes::load(cfg)?;
@@ -260,6 +302,28 @@ impl Cascade {
         }
     }
 
+    // Start from the actual routed slot (spatial tasks may start at Terra).
+    // Never start a model request or transmit the task just to prime TLS.
+    pub(crate) fn preheat(&self) {
+        let mut hosts: Vec<&str> = Vec::with_capacity(2);
+        for p in self.plans.iter().skip(self.active) {
+            let cfg = &p.cfg;
+            if cfg.provider != Provider::Api || cfg.key.is_empty() || !available(&cfg.endpoint, &cfg.model) {
+                continue;
+            }
+            let Ok(ep) = super::Endpoint::parse(&cfg.endpoint) else { continue };
+            if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
+                continue;
+            }
+            hosts.push(ep.host);
+            let endpoint = cfg.endpoint.clone();
+            let _ = std::thread::Builder::new().name("WinDive TLS".into()).spawn(move || {
+                super::warm(&endpoint, &std::sync::atomic::AtomicBool::new(false));
+            });
+            if hosts.len() == 2 { break; }
+        }
+    }
+
     pub(crate) fn warm_targets(&self) -> Vec<String> {
         let mut hosts: Vec<&str> = Vec::new();
         let mut extra = Vec::new();
@@ -291,7 +355,7 @@ impl Cascade {
     }
 
     pub fn route(&mut self, task: &str) {
-        if !self.plans[0].fast() { return; }
+        if self.manual || !self.plans[0].fast() { return; }
         if spatial(task) {
             if let Some(index) = self.plans.iter().position(|p| p.cfg.model == TERRA
                 && available(&p.cfg.endpoint, TERRA)) {
@@ -444,6 +508,33 @@ fn terra_is_direct_and_sticky_after_one_deepseek_rejection(){
 }
 
 #[test]
+fn fast_preset_never_expands_beyond_the_selected_chain() {
+    let profile = |endpoint: &str, model: &str| Settings {
+        endpoint: endpoint.into(), model: model.into(), key: "fixture".into(),
+        provider: Provider::Api, speech: String::new(), opencode_model: String::new(),
+        light: false, lang: None, ui_lang: None,
+    };
+    let go = profile(settings::GO, settings::GO_MODELS[0]);
+    let terra = profile(settings::OPENAI, TERRA);
+    let relay = profile(settings::ROUTER, settings::DEFAULT_MODEL);
+    let all = |endpoint: &str| profile(endpoint, "custom");
+    let models = |plans: Vec<Planner>| plans.into_iter().map(|p| p.cfg.model).collect::<Vec<_>>();
+    assert_eq!(models(fast_plans(&go, all).unwrap()),
+        [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL]);
+    assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
+    assert_eq!(models(fast_plans(&relay, |_| panic!("no further profiles")).unwrap()),
+        [settings::DEFAULT_MODEL]);
+    let skip_terra = fast_plans(&go, |endpoint| {
+        let mut cfg = all(endpoint);
+        if endpoint == settings::OPENAI { cfg.key.clear(); }
+        cfg
+    }).unwrap();
+    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::DEFAULT_MODEL]);
+    assert_eq!(models(fast_plans(&terra, |_| profile(REST, LIGHT)).unwrap()), [TERRA]);
+    assert!(fast_plans(&profile(REST, LIGHT), all).is_err());
+}
+
+#[test]
 fn go_uses_only_configured_reserves_in_order() {
     let mut cfg = settings::for_endpoint("https://example.invalid");
     cfg.endpoint = "https://OpenCode.ai:443/inference/go/openai/v1/".into();
@@ -496,6 +587,7 @@ fn failover_and_cancel() {
         committed: Vec::new(),
         active: 0,
         rejected:None,
+        manual: false,
     };
     let google = Settings {
         endpoint: REST.into(),

@@ -115,6 +115,16 @@ fn forward(e: Option<UserEvent>) {
     }
 }
 
+/// Diagnostic only: inject a synthetic Escape into this process's monitor.
+/// Start at the KBDLLHOOKSTRUCT decoder, never SendInput or CallNextHookEx.
+/// This can only interrupt our own controller, not type into the desktop.
+#[doc(hidden)]
+pub fn exercise_escape() {
+    for message in [hooks::WM_KEYDOWN, hooks::WM_KEYUP] {
+        forward(hooks::keyboard(message, hooks::VK_ESCAPE, 0, now()));
+    }
+}
+
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.

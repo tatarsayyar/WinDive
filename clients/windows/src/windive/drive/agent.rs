@@ -5,6 +5,7 @@ pub(crate) mod prefetch;
 mod feedback;
 mod arithmetic;
 mod browsing;
+mod sketch;
 use super::*;
 use crate::{navigator, panorama, scene};
 use freefall_windows::win::{ax::LiveControl, probe};
@@ -241,6 +242,25 @@ fn guide_never_dispatches_model_input() {
     assert_eq!(run(r#"{"action":"answer","value":"Here"}"#).unwrap()[0]["value"], "Here");
 }
 
+// Only positive requests to transfer text require an observed edit.
+// Guidance, negative instructions and a pure switch must not cause typing.
+fn requested_write(request:&str)->bool {
+    let mut previous="";
+    for w in request.split(|c:char| !c.is_alphabetic() && c!='\'').filter(|s| !s.is_empty()) {
+        if matches!(w,"напечатай"|"впиши"|"запиши"|"введи"|"type"|"write") &&
+            !matches!(previous,"не"|"нельзя"|"not"|"never"|"don't"|"без") {return true;}
+        previous=w;
+    }
+    false
+}
+
+#[test]
+fn transfer_needs_an_actual_write_before_completion() {
+    assert!(requested_write("переключись в блокнот и запиши результат"));
+    assert!(!requested_write("переключись и не вводи, не напечатай ничего"));
+    assert!(!requested_write("switch to the window but don't type"));
+}
+
 fn typing_field(
     confirmed: Option<LiveControl>,
     read: impl FnOnce() -> ResultOf<Option<LiveControl>>,
@@ -388,7 +408,7 @@ fn viewport_jump(a: &Value) -> bool {
 }
 fn browser_shortcut(a:&Value)->bool {
     a["action"]=="press" && matches!(a["value"].as_str().unwrap_or("").to_ascii_lowercase()
-        .replace("control","ctrl").replace(' ',"").as_str(),"ctrl+t"|"ctrl+l"|"ctrl+tab"|"alt+left"|"ctrl+shift+tab")
+        .replace("control","ctrl").replace(' ',"").as_str(),"ctrl+t"|"ctrl+l"|"ctrl+tab"|"alt+left"|"alt+right"|"ctrl+shift+tab")
 }
 #[test]
 fn browser_moves_and_calculator_readout() {
@@ -613,7 +633,7 @@ impl Targets {
         // Never carry a task, UIA name, URL, path or typed data to the action caption.
         let mark=match action {
             "drag" => self.point(a,false).ok().zip(self.point(a,true).ok()).map(|((x,y),(u,v))| {
-                Mark::Rect([x.min(u)-3,y.min(v)-3,x.max(u)+3,y.max(v)+3])
+                Mark::Drag((x,y),(u,v))
             }),
             "type" => focused.or_else(||self.nodes.iter().find(|n|n.focus)).map(|n|Mark::Rect(n.rect)),
             "click" | "double_click" | "right_click" | "ax" | "move" | "scroll" => {
@@ -667,10 +687,10 @@ impl Targets {
         }
         let v = a["value"].as_str().unwrap_or("");
         if matches!(a["action"].as_str(), Some("type"|"ax"|"open_url"|"open_path")) &&
-            (session::blocked(v) || (a["action"] != "open_url" && private_text(v))) {
+            (session::blocked(v) || private_text(v)) {
             return Err(BLOCKED.into());
         }
-        if a["action"] == "press" && matches!(v,"enter"|"return"|"space")
+        if a["action"] == "press" && brain::activation_key(v)
             && self.nodes.iter().any(|n| n.focus && session::denied(&n.name, task)) {
             return Err(BLOCKED.into());
         }
@@ -704,10 +724,11 @@ impl Targets {
             }
         }
         if matches!(a["action"].as_str(), Some("click" | "double_click" | "right_click" | "ax" | "drag")) {
-            let (x, y) = self.point(a, false)?;
+            let start = self.point(a, false)?;
+            let end = if a["action"]=="drag" {self.point(a,true)?} else {start};
             for n in &self.nodes {
                 let [l, t, r, b] = n.rect;
-                if (l..r).contains(&x) && (t..b).contains(&y) && session::denied(&n.name, task) {
+                if [start,end].iter().any(|(x,y)| (l..r).contains(x) && (t..b).contains(y)) && session::denied(&n.name, task) {
                     return Err(BLOCKED.into());
                 }
             }
@@ -978,8 +999,22 @@ impl Drop for Cancel {
 impl Drive {
     fn active(&mut self) -> ResultOf<()> {
         self.check(true)?;
-        let w = unsafe { GetForegroundWindow() };
+        let mut w = unsafe { GetForegroundWindow() };
+        if w.is_invalid() {
+            // Windows may publish NULL during activation. Never capture or type
+            // in that interval. An unrelated nonzero owner still fails below.
+            for _ in 0..10 {
+                self.wait(10)?;
+                w=unsafe {GetForegroundWindow()};
+                if !w.is_invalid(){break;}
+            }
+            if w.is_invalid(){return Err(STALE.into());}
+        }
+        if self.trace && let Some(ok) = live::fixture_window(w) {
+            return if ok { Ok(()) } else { Err("Окно проверки сменилось.".into()) };
+        }
         if self.trace && crate::lab::bound_pid().is_some_and(|pid|pid==0 || probe::pid_of(w)!=pid) {
+            println!("bound_mismatch=pid");
             return Err("Окно проверки сменилось.".into());
         }
         if self.trace
@@ -987,6 +1022,7 @@ impl Drive {
             && !title.is_empty()
             && !title_matches(w, &title)
         {
+            println!("bound_mismatch=title");
             return Err("Окно проверки сменилось.".into());
         }
         if !w.is_invalid() && probe::pid_of(w) == std::process::id() {
@@ -1036,7 +1072,12 @@ impl Drive {
             self.active()?;
             let left=until.saturating_duration_since(Instant::now()).as_millis() as u64;
             if left==0 || !g.valid() {return Ok(None)}
-            if let Ok(f)=self.nav.observer().read(left.min(80))
+            if step["value"]=="field" && let Some(edit)=crate::duplex::focused_edit(g.window)
+                && g.valid() && Instant::now()<until
+                && let Some(result)=before.witness(std::slice::from_ref(&edit),true) {
+                return Ok(Some(result));
+            }
+            if let Ok(f)=self.nav.observer().read(left.min(240))
                 && f.window==g.window && f.valid() && g.valid() && Instant::now()<until {
                 self.active()?;
                 if let Some(result) = before.witness(&f.nodes, step["value"]=="field") {
@@ -1135,6 +1176,12 @@ impl Drive {
             );
             return Ok(());
         }
+        if let Err(e)=live::check_switch(a,g.window) {
+            if self.trace {println!("switch_rejected=unconfirmed_target");}
+            return Err(e);
+        }
+        self.check_activation(a,task)?;
+        if !g.valid() {return Err(STALE.into());}
         targets.indicate(a,field);
         let value = a["value"].as_str().unwrap_or_default();
         match a["action"].as_str().unwrap_or_default() {
@@ -1249,11 +1296,20 @@ impl Drive {
             Ok(())
         };
         let mut history = Vec::new();
+        let request = task.to_lowercase();
+        let switch_requested = ["переключи", "перейди в окно", "switch", "перенеси"]
+            .iter().any(|s| request.contains(s));
+        let mut switched_to=None;
+        let mut readout=None;
+        let transfer = switch_requested && requested_write(&request)
+            && ["блокнот","notepad","editor","редактор"].iter().any(|n|request.contains(n));
+        let mut written_to = None;
         let mut progress = Progress::default();
         let mut views = feedback::Views::default();
         let mut replay = feedback::Replay::default();
         let mut canvas = feedback::Canvas::default();
         let mut pending = Vec::<feedback::Before>::new();
+        let mut paint_deadline=None;
         let mut navigation = Navigation::default();
         let started = Instant::now();
         let mut retries = 0u32;
@@ -1269,10 +1325,21 @@ impl Drive {
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
         cascade.route(task);
+        cascade.preheat();
+        struct StepReset;
+        impl Drop for StepReset {
+            fn drop(&mut self) { crate::overlay::step(0,0); }
+        }
+        let _steps = StepReset;
+        let mut completed_steps = 0;
         let mut previous_slot = None;
-        let require_navigation = browsing::requested(task);
+        let history_key=browsing::history_key(task);
+        let require_navigation = history_key.is_some() || browsing::requested(task);
         let required_drags = feedback::requested_strokes(task);
         let mut verify_drawing = false;
+        let mut paper:Option<sketch::Tools>=None;
+        let mut strokes = std::collections::VecDeque::<Value>::new();
+        let mut paper_owner = None;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
         'observe: loop {
@@ -1324,6 +1391,17 @@ impl Drive {
                 Err(e) => return Err(e),
             }};
             self.active()?;
+            if let Some(deadline)=paint_deadline {
+                if Instant::now()<deadline && let Some(last)=pending.last()
+                    && last.awaiting_change(&mut scene)? {
+                    if self.trace {println!("paint_wait=pending");}
+                    retries=retries.saturating_sub(1);
+                    turns -= 1;
+                    self.wait(24)?;
+                    continue 'observe;
+                }
+                paint_deadline=None;
+            }
             signal=scene.signal;
             let hash=match signal {Some(p)=>p.hash,None=>settings::digest(&frame.jpeg)?};
             // A new title or UIA display can precede DWM publishing the pixels.
@@ -1356,19 +1434,19 @@ impl Drive {
             let original=crate::lab::baseline();
             let (ax,scaled,uia_ms,scale_ms)=match prepared {
                 Some((ax,scaled))=>(ax,scaled,0,0),
-                None=>thread::scope(|scope| -> ResultOf<_> {
-                    let scale=scope.spawn(|| -> ResultOf<_> {
-                        let t=Instant::now();
-                        let _apt=crate::Apartment::new()?;
-                        let jpeg=if original {Vec::new()} else {scene.planner_scale(&frame,limit,is_calc || required_drags > 0)?};
-                        Ok((jpeg,t.elapsed().as_millis()))
-                    });
-                    let t=Instant::now();
-                    let ax=Targets::read(&mut self.nav,&scene,&view,&guard,opening,task);
-                    let uia=t.elapsed().as_millis();
-                    let (jpeg,ms)=scale.join().map_err(|_|"Ошибка подготовки кадра")??;
-                    Ok((ax,jpeg,uia,ms))
-                })?,
+                None => {
+                    let scale = if original { None } else {
+                        Some(scene.start_scale(limit, is_calc || required_drags > 0)?)
+                    };
+                    let t = Instant::now();
+                    let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening, task);
+                    let uia = t.elapsed().as_millis();
+                    let (jpeg, ms) = match scale {
+                        Some(job) => job.finish(|| self.active())?,
+                        None => (Vec::new(), 0),
+                    };
+                    (ax, jpeg, uia, ms)
+                },
             };
             if self.trace {println!("profile capture_ms={capture_ms} uia_ms={uia_ms} scale_ms={scale_ms} pixels={limit}");}
             self.active()?;
@@ -1395,19 +1473,79 @@ impl Drive {
                 if self.trace{println!("marks={count}");}
                 copy
             }else if original{frame.jpeg}else{scaled};
+            let tools = if required_drags>0 && is_browser && !guide_only {
+                paper.filter(|p|p.current(&scene,&ax)).or_else(||sketch::Tools::detect(&scene,&ax))
+            } else {None};
+            let same_paper=paper_owner==Some((ax.window,ax.bounds)) && paper.is_some_and(|p|p.current(&scene,&ax));
+            if !same_paper || no_delta { strokes.clear(); }
+            // The pressed state and hover tooltip can temporarily hide a bevel.
+            // Stop queued input immediately, but retain observed ink for the same
+            // document. Only a verified toolbox can authorize another gesture.
+            if paper_owner.is_some_and(|o| o != (ax.window,ax.bounds))
+                || paper.is_some() && !title_matches(probe::hwnd(ax.window)," - Paint") {
+                canvas=feedback::Canvas::default();
+                paper=None;
+                for item in &mut history { if let Some(o)=item.as_object_mut(){o.remove("paper");} }
+            }
+            paper_owner=Some((ax.window,ax.bounds));
+            if tools.is_some() {paper=tools;}
             let mut context=history.clone();
-            if canvas.witnessed(required_drags) {
+            if tools.is_some() {
+                if self.trace {println!("paint_toolbar=detected");}
+                for item in &mut context {
+                    if let Some(points)=item.get("paper").cloned() {
+                        for (i,k) in ["x","y","x2","y2"].iter().enumerate(){item[*k]=points[i].clone();}
+                    }
+                }
+                context.retain(|s|s["action"]!="click");
+                feedback::note(&mut context,"drawing",
+                    "Toolbox detected. Use strokes schema for missing parts. History paper contains completed paper coordinates. Verify visually.");
+            } else if canvas.witnessed(required_drags) {
                 feedback::note(&mut context, "verify", "Pixels changed in the requested drag regions. Inspect the current image. If all shapes are visible, answer or done. Do not repeat existing strokes. Report only what you see.");
             } else if is_browser && navigation.submitted.is_some() {
                 feedback::note(&mut context,"browser","URL already submitted. Inspect the page now and answer if visible. If loading wait, never resubmit.");
             } else if is_browser && navigation.typed.is_some() {
                 feedback::note(&mut context,"browser","URL entered. Verify focus and press enter if requested. Do not retype.");
+            } else if is_browser && let Some(key)=history_key {
+                if navigation.navigated {
+                    feedback::note(&mut context,"browser","Requested history transition verified by title change. Read page and finish now.");
+                } else {
+                    feedback::note(&mut context,"browser",&format!("Browser history. Use one press with value {key} only. Inspect the new page before answering."));
+                }
             } else if is_browser && browsing::current_tab(task) && require_navigation && !navigation.navigated {
                 feedback::note(&mut context, "browser", "Stay in this tab. Never use open_url or create a tab. Use one 3-step batch: press ctrl+l, type URL or search query, press enter. Inspect the next page before answering.");
             } else if is_browser && (ax.nodes.is_empty() || task.contains("https://") || task.contains("http://")) {
                 feedback::note(&mut context,"browser","For URL navigation use ONE batch of three steps without @id: press ctrl+l, type the full requested URL, press enter. Focus is checked automatically.");
             } else if is_calc {
-                feedback::note(&mut context,"calculator","Read actual display, not keys. For arithmetic press the digits one by one in a SINGLE steps array, one press per digit, one multiply/add/divide/subtract, then enter. Never repeat entered digits. After enter answer from display.");
+                feedback::note(&mut context,"calculator","Use press only, one per digit. Operator keys: multiply/add/divide/subtract. End with enter. Max SIX steps per batch. For longer expressions send only first operand and operator now, remaining digits and enter next turn. Never repeat entered digits. After enter read display, not keys.");
+            }
+            let tabs=is_browser && (request.contains("вкладк") || request.split_whitespace().any(|w|matches!(w,"tab"|"tabs")));
+            if switch_requested && !tabs {
+                if is_calc && let Some(d)=arithmetic::carry(task,&history,&ax) {readout=Some(d);}
+                let info=if switched_to==Some(window) {
+                    "Foreground change confirmed. Continue the remaining task here. Do not switch again or press alt+tab unless returning was requested."
+                } else {
+                    "For a named open document use switch with JUST its unique title fragment from the user, not the app name or a translated title. Never guess with alt+tab."
+                };
+                feedback::note(&mut context,"window",info);
+                if let Some(d)=&readout {
+                    feedback::note(&mut context,"calculator_display",&format!("Observed result after equals: {d}. Use this value for the requested transfer."));
+                }
+            }
+            let transfer_pending=transfer && (switched_to!=Some(window) || written_to!=Some(window));
+            if transfer_pending && switched_to==Some(window) {
+                feedback::note(&mut context,"pending_edit","The window is now active. No text was entered here yet. Use type for the requested text, not answer or another switch. Verify after entry.");
+            }
+            if tabs && !browsing::current_tab(task) {
+                feedback::note(&mut context,"tabs","Create one tab per ctrl+t. Count successful ctrl+t in history. For switching use ctrl+tab, ctrl+shift+tab or ctrl+1..9. Browser find: ctrl+f, verify focus, then type. Never close tabs unless requested.");
+                if switch_requested {
+                    let moved=history.iter().any(browsing::tab_selection);
+                    feedback::note(&mut context,"tab_selection",if moved {
+                        "Already switched tabs. For one relative move, finish now even when blank tabs look identical. For a named tab read the tab strip, select its index via ctrl+1 to ctrl+8. Do not cycle or switch windows."
+                    } else {
+                        "Switching browser tabs is not switching windows. For a named tab select the visible index directly via ctrl+1 to ctrl+8. For a relative move send the requested shortcut once."
+                    });
+                }
             }
             let input = self.observation(task, context, ui, jpeg, preview);
             if self.trace {
@@ -1428,8 +1566,24 @@ impl Drive {
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
             let (tx, rx) = mpsc::sync_channel(1);
+            // Explicit, process-local fault injection exercises the real failure
+            // policy before any provider request, only in the hybrid CLI fixture.
+            if self.trace && turns == 1 && slot == 0 && crate::lab::HYBRID.get().is_some()
+                && std::env::var("WINDIVE_SIMULATE_HTTP").as_deref() == Ok("429")
+            {
+                println!("injected_http=429");
+                if cascade.failed(slot, "HTTP 429 key") {continue 'observe;}
+                return Err("HTTP 429 key".into());
+            }
+            let queued = strokes.pop_front();
+            // Carry a continuation across observations only after a successful drag.
+            let mut continuation=std::mem::take(&mut strokes);
             let hedge = cascade.hedge(slot);
             thread::spawn(move || {
+                if let Some(stroke) = queued {
+                    let _=tx.send((slot,Ok(vec![stroke]),vec!["canvas_continuation".to_string()]));
+                    return;
+                }
                 let mut log = Vec::new();
                 let (slot, plan) = brain::Cascade::plan(slot, planner, hedge, decision, input, &stop, &mut log);
                 let _ = tx.send((slot, plan, log));
@@ -1446,7 +1600,7 @@ impl Drive {
                 }
             };
             drop(cancel);
-            if self.trace { println!("planner slot={slot}"); }
+            if self.trace && !log.iter().any(|s|s=="canvas_continuation") { println!("planner slot={slot}"); }
             let reason=log.iter().find_map(|s|s.strip_prefix("invalid_plan:")).unwrap_or("invalid_json");
             for line in &log {
                 if self.trace {
@@ -1494,6 +1648,25 @@ impl Drive {
                 continue 'observe;
             }
             let mut steps=steps;
+            if tools.is_some() && steps.len()>1 && steps.iter().all(|s|s["action"]=="drag") {
+                if !continuation.is_empty() {return Err(STALE.into());}
+                continuation.extend(steps.drain(1..));
+            }
+            let paper_drag=steps.iter().any(|s|s["action"]=="drag" && matches!(s["value"].as_str(),
+                Some("line"|"rectangle"|"square"|"ellipse"|"circle")));
+            if paper_drag || tools.is_some() && steps.iter().any(|s|s["action"]=="drag") {
+                let Some(expanded)=tools.as_ref().and_then(|t|t.expand(&ax,&steps)) else {
+                    feedback::note(&mut history,"invalid_plan","Only one drag with a known tool per observation. If no toolbox is detected, use plain screen drag with no value.");
+                    cascade.rejected(slot);
+                    continue 'observe;
+                };
+                steps=expanded;
+                // Adjacent segments use the same active tool. Never hammer its
+                // button or discard the click guard to draw a connected path.
+                if history.last().is_some_and(|s|s["action"]=="drag" && s["value"]==steps[1]["value"] && s.get("paper").is_some()) {
+                    steps.remove(0);
+                }
+            }
             if is_calc {
                 for step in &mut steps {
                     if step["action"]=="press" && step["value"]=="=" {step["value"]=json!("enter");}
@@ -1517,6 +1690,12 @@ impl Drive {
                 }
             } else { steps };
             malformed = false;
+            if !guide_only && transfer_pending && steps.first().is_some_and(browsing::final_reply) {
+                feedback::note(&mut history,"missing_edit","No successful text entry in the destination. Verify the requested window, enter the requested text there first. Do not report success.");
+                if self.trace {println!("invalid_plan:missing_edit");}
+                cascade.rejected(slot);
+                continue 'observe;
+            }
             if !guide_only && canvas.missing(required_drags) && steps.iter().any(browsing::final_reply) {
                 feedback::note(&mut history, "incomplete_drawing",
                     "No verified stroke for each requested shape yet. Clicking a tool is not drawing. Inspect the canvas, draw only missing shapes using drag with integer x,y,x2,y2.");
@@ -1530,6 +1709,14 @@ impl Drive {
                 feedback::note(&mut history, "navigation_required",
                     "Navigation required before answering. Open the requested destination first. Verify it on screen.");
                 if self.trace { println!("navigation_required"); }
+                cascade.rejected(slot);
+                continue 'observe;
+            }
+            if tabs && switch_requested && history.iter().any(browsing::tab_selection)
+                && steps.iter().any(browsing::tab_selection)
+                && browsing::one_relative_move(&request) {
+                if self.trace {println!("relative_tab_repeat_blocked");}
+                feedback::note(&mut history,"duplicate_blocked","One relative tab change was already sent. Identical titles are possible. Verify, answer, or report uncertainty. Do not send another key.");
                 cascade.rejected(slot);
                 continue 'observe;
             }
@@ -1570,7 +1757,14 @@ impl Drive {
                     feedback::note(&mut history,"invalid_path",r"Use Downloads or an exact existing local path C:\Users\...\Folder. In JSON use forward slashes C:/Users/.../Folder. Do not guess a directory.");
                     continue 'observe;
                 }
-                ax.check_request(a, task)?;
+                if let Err(e)=ax.check_request(a,task) {
+                    if e=="Нет такого элемента на текущем экране" || e=="Ввод доступен только для поля" {
+                        feedback::note(&mut history,"invalid_plan","No step sent. Invalid target. Check the new @id and role. To type into an already focused edit, use type without id.");
+                        cascade.rejected(slot);
+                        continue 'observe;
+                    }
+                    return Err(e);
+                }
             }
             // An asynchronous Invoke can return before the compositor presents
             // the result. Re-observe once before permitting an intentional second
@@ -1596,6 +1790,7 @@ impl Drive {
             let mut steps = steps.into_iter().peekable();
             while let Some(mut a) = steps.next() {
                 self.active()?;
+                crate::overlay::step(completed_steps + 1,completed_steps + 1 + steps.len());
                 if a["action"] == "wait_for" {
                     let tick = Instant::now();
                     let ready = self.wait_for(&a, &ax, &guard)?;
@@ -1622,7 +1817,26 @@ impl Drive {
                     }
                 }
                 // A focus witness belongs only to the immediately following step.
-                let previous = confirmed.take();
+                if !guide_only && transfer && browsing::final_reply(&a)
+                    && (switched_to!=Some(window) || written_to!=Some(window)) {
+                    feedback::note(&mut history,"pending_transfer","Entry not yet confirmed in the requested destination.");
+                    continue 'observe;
+                }
+                let mut previous = confirmed.take();
+                if is_browser && a["action"]=="type" && let Some(expected)=previous.as_ref() {
+                    // A successful SetFocus does not imply the Chromium edit is ready.
+                    // Re-acquire the intended field before taking a write lease.
+                    match self.confirm_edit(&guard,expected,task,450) {
+                        Ok(edit)=>previous=Some(edit),
+                        Err(e) if transient_uia(&e) && transient < 4 => {
+                            self.active()?;
+                            transient+=1;
+                            feedback::note(&mut history,"pending_focus","No input sent. Verify the current field before typing. Do not select an unrelated control.");
+                            continue 'observe;
+                        }
+                        Err(e)=>return Err(e),
+                    }
+                }
                 let field = if a["action"] == "type" {
                     match typing_field(previous, || {
                         let start=Instant::now();
@@ -1663,6 +1877,15 @@ impl Drive {
                 } else {
                     None
                 };
+                if is_browser && navigation.navigated && history_key.is_some() &&
+                    a["action"]=="press" && matches!(a["value"].as_str(),Some("alt+left"|"alt+right")) {
+                    feedback::note(&mut history,"duplicate_blocked","History transition already confirmed. Read this page. Do not go back or forward again.");
+                    cascade.rejected(slot);
+                    continue 'observe;
+                }
+                if tabs && switch_requested && browsing::tab_selection(&a)
+                    && history.iter().any(browsing::tab_selection)
+                    && browsing::one_relative_move(&request) {continue 'observe;}
                 let new_view = new_view_key(&a);
                 let repeated_view=new_view.is_some_and(|k|views.repeat(k,task));
                 if repeated_view || navigation.duplicate(&a)? {
@@ -1680,7 +1903,9 @@ impl Drive {
                     continue 'observe;
                 }
                 let fingerprint = ax.signature(&a, field.as_ref())?;
-                if cascade.replay(slot, fingerprint) {
+                // An explicitly requested second/third tab is not a replay.
+                // Views::repeat already enforced the task's exact upper bound.
+                if new_view.is_none() && cascade.replay(slot, fingerprint) {
                     if cascade.rejected(slot) {replay.0=false;}
                     replay.blocked(&mut history)?;
                     if self.trace {println!("cascade_replay_blocked");}
@@ -1725,7 +1950,9 @@ impl Drive {
                     history.push(json!({"action":"unavailable","effect":"Target unavailable. Try another menu, Windows search, window or browser within task scope. Never bypass a refusal."}));
                     crate::overlay::show(window,crate::i18n::bi("Trying another route…","Ищу другой путь…"),None);
                 };
-                let landing = (is_browser && (kind == "open_url"
+                let history_move=is_browser && kind=="press" && matches!(v,"alt+left"|"alt+right");
+                let requested_history_move=history_move && history_key==Some(v);
+                let landing = (is_browser && (history_move || kind == "open_url"
                     || browsing::enter(&a) && navigation.typed.is_some()))
                     .then(|| browsing::Landing::new(browsing::caption(window)));
                 let sample=feedback::Before::sample(&mut scene,&ax,&a)?;
@@ -1783,11 +2010,23 @@ impl Drive {
                         }
                         self.apply_focused(&a,&ax,&guard,task,field.as_ref())
                     } {
+                        Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
+                            feedback::note(&mut history,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
+                            cascade.rejected(slot);
+                            continue 'observe;
+                        }
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
                             fallback=true;notice=Some(Instant::now());try_alternative(&mut history);continue 'observe;
                         }
                         result=>result?,
                     },
+                }
+                if kind=="switch" {
+                    if self.trace && crate::lab::MEASURE.get().is_some() {
+                        live::confirm_switch(window)?;
+                    }
+                    let now=crate::scene::window();
+                    if now!=0 && now!=window {switched_to=Some(now);}
                 }
                 if folder_only {
                     let target=destination(&a)?;
@@ -1803,7 +2042,9 @@ impl Drive {
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
                     if kind!="move" {replay.0=false;}
+                    completed_steps += 1;
                     cascade.commit(slot, fingerprint);
+                    if kind=="drag" {strokes=std::mem::take(&mut continuation);}
                     last_button = ax.button(&a).map(|n| (window, n.clone()));
                     if kind == "ax" && (a["op"] == "focus" || !v.is_empty()) {
                         // apply also confirms the focused field after ax+value.
@@ -1819,6 +2060,10 @@ impl Drive {
                 }
                 let jump = viewport_jump(&a) && is_browser;
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
+                if kind=="type" || kind=="ax" && !v.is_empty() {
+                    written_to=Some(window);
+                    paint_deadline=Some(Instant::now()+Duration::from_millis(240));
+                }
                 feedback::sanitize(&mut a,target,task);
                 if let Some(before)=sample {
                     a["_pending"]=json!(pending.len());
@@ -1830,7 +2075,10 @@ impl Drive {
                 history.push(a);
                 if let Some(landing) = landing {
                     let ready = landing.wait(self,window)?;
-                    if ready {refresh_if_same = Some((window,hash));}
+                    if ready {
+                        refresh_if_same = Some((window,hash));
+                        if requested_history_move {navigation.navigated=true;}
+                    }
                     if let Some(last) = history.last_mut() {
                         last["effect"] = if ready {
                             json!("New page title confirmed. Inspect the page before answering. Do not navigate again.")
@@ -1851,7 +2099,18 @@ impl Drive {
                     continue 'observe;
                 }
                 if equals && is_calc {refresh_if_same=Some((window,hash));transition=None;continue 'observe;}
-                if kind=="drag" {transition=Some(Transition::new(window,hash,95));continue 'observe;}
+                if kind=="drag" {
+                    // Tool-button repaint can precede canvas commit. Do not treat its
+                    // changed title bar as evidence that the stroke has settled.
+                    paint_deadline=Some(Instant::now()+std::time::Duration::from_millis(420));
+                    transition=Some(Transition::new(window,hash,95));
+                    continue 'observe;
+                }
+                if tabs && history.last().is_some_and(browsing::tab_selection) {
+                    // Tab UI can change while the rendered page still shows the old tab.
+                    transition=Some(Transition::new(window,hash,240));
+                    continue 'observe;
+                }
                 if new_view.is_some() {
                     transition=Some(Transition::new(window,hash,600));
                     if let Some(last) = history.last_mut() {

@@ -57,6 +57,7 @@ resource!(Family, GpFontFamily, GdipDeleteFontFamily);
 resource!(Font, GpFont, GdipDeleteFont);
 resource!(Format, GpStringFormat, GdipDeleteStringFormat);
 
+pub(super) const FLIGHT_MS:u32=142;
 const STROKE_MS: u32 = 192;
 pub(super) const REVEAL_MS: u32 = STROKE_MS + 112;
 
@@ -276,7 +277,11 @@ impl Surface {
     }
     // The body is 38 logical pixels across at rest. Padding belongs to the
     // shadow, not the visible bubble. Keep its center on the same pixel grid.
-    pub(super) fn bubble(
+    #[cfg(test)]
+    pub(super) fn bubble(text:&str,kind:Kind,lang:Lang,s:f32,max_width:i32,reveal:f32,pulse:f32)->Option<Self>{
+        Self::progress_bubble(text,kind,lang,s,max_width,reveal,pulse,"",0.)
+    }
+    pub(super) fn progress_bubble(
         text: &str,
         kind: Kind,
         lang: Lang,
@@ -284,6 +289,7 @@ impl Surface {
         max_width: i32,
         reveal: f32,
         pulse: f32,
+        line:&str,fade:f32,
     ) -> Option<Self> {
         let answer = kind == Kind::Answer;
         let compact = kind.compact();
@@ -316,7 +322,23 @@ impl Surface {
         if w < 30. * s {
             return None;
         }
-        Self::draw(width, height, |g| {
+        let progress=!line.is_empty() && fade>0.;
+        let line_w=if progress {((line.chars().count() as f32*7.3+28.).clamp(130.,350.)*s).ceil() as i32} else {0};
+        let total_w=width.max(line_w+4).min(max_width);
+        let total_h=height+if progress {(26.*s).ceil() as i32} else {0};
+        Self::draw(total_w, total_h, |g| {
+            if progress {
+                let lw=(line_w as f32).min(total_w as f32-4.);
+                let lx=(total_w as f32-lw)/2.;
+                let ly=height as f32-6.*s;
+                let small=Path::rounded(lx,ly,lw,24.*s,12.*s)?;
+                g.fill(&small,(((244.*fade) as u32)<<24)|0x17181b)?;
+                g.stroke(&small,(((90.*fade) as u32)<<24)|0xffffff,s)?;
+                g.label(lang,line,gp::RectF{X:lx+5.*s,Y:ly+1.*s,Width:lw-10.*s,Height:22.*s},12.*s,(fade*255.) as u32)?;
+            }
+            if total_w>width {
+                unsafe {check(gp::GdipTranslateWorldTransform(g.0,(total_w-width) as f32/2.,0.,gp::MatrixOrderAppend))?;}
+            }
             if topic && reveal>0. {
                 let d=38.*s;
                 let circle=Path::rounded(x,y,d,d,d/2.)?;
@@ -394,6 +416,28 @@ impl Surface {
         Self::animated(mark,s,label,work,REVEAL_MS)
     }
 
+    pub(super) fn flight(from:POINT,to:POINT,s:f32,ms:u32)->Option<(POINT,Self)>{
+        let t=(ms as f32/FLIGHT_MS as f32).min(1.);
+        let f=t*t*(3.-2.*t);
+        let position=|a:i32,b:i32| a+((b-a) as f32*f).round() as i32;
+        let x=position(from.x,to.x);
+        let y=position(from.y,to.y);
+        let r=(12.*s).ceil() as i32;
+        let alpha=1.-(2.*t-1.).abs().powi(4);
+        let image=Self::draw(2*r,2*r,|g|{
+            let dot=|size:f32,opacity:f32,color:u32|{
+                let d=size*s;
+                let offset=r as f32-d/2.;
+                g.fill(&Path::rounded(offset,offset,d,d,d/2.)?,(((alpha*opacity) as u32)<<24)|color)
+            };
+            dot(23.,34.,0x101114)?;
+            dot(15.,224.,0x101114)?;
+            dot(11.,255.,0xffffff)?;
+            dot(6.,255.,0xfa1622)
+        })?;
+        Some((POINT{x:x-r,y:y-r},image))
+    }
+
     pub fn animated(mark: Mark, s: f32, label: &str, work: RECT, ms: u32) -> Option<(POINT, Self)> {
         let pad = (10. * s).ceil() as i32;
         let edge = (32. * s).round() as i32;
@@ -401,6 +445,10 @@ impl Surface {
         let (left, top, w, h) = match mark {
             Mark::Rect([l, t, r, b]) if r > l && b > t => (l - 3, t - 3, r - l + 6, b - t + 6),
             Mark::Rect(_) => return None,
+            Mark::Drag((x,y),(u,v)) => {
+                let gap=(14.*s).ceil() as i32;
+                (x.min(u)-gap,y.min(v)-gap,(x-u).abs()+2*gap,(y-v).abs()+2*gap)
+            }
             Mark::Ring(x, y) => {
                 let r = (14. * s).round() as i32;
                 (x - r, y - r, 2 * r, 2 * r)
@@ -444,6 +492,30 @@ impl Surface {
                             check(gp::GdipAddPathLine(path.0,x,y,x+dx*13.*tip,y+dy*tip))?;
                             check(gp::GdipStartPathFigure(path.0))?;
                             check(gp::GdipAddPathLine(path.0,x,y,x+dx*tip,y+dy*13.*tip))?;
+                        }
+                    }
+                    path
+                }
+                Mark::Drag((x,y),(u,v))=>{
+                    let path=Path::new()?;
+                    let (vx,vy)=((u-x) as f32,(v-y) as f32);
+                    let len=vx.hypot(vy).max(1.);
+                    let (ux,uy)=(vx/len,vy/len);
+                    let (sx,sy)=((x-pos.x) as f32,(y-pos.y) as f32);
+                    let end=len*progress;
+                    let mut t=0.;
+                    unsafe {
+                        while t<end {
+                            let next=(t+7.*s).min(end);
+                            check(gp::GdipStartPathFigure(path.0))?;
+                            check(gp::GdipAddPathLine(path.0,sx+t*ux,sy+t*uy,sx+next*ux,sy+next*uy))?;
+                            t+=12.*s;
+                        }
+                        let (ex,ey)=(sx+end*ux,sy+end*uy);
+                        let d=(11.*s).min(end);
+                        for side in [-0.62,0.62] {
+                            check(gp::GdipStartPathFigure(path.0))?;
+                            check(gp::GdipAddPathLine(path.0,ex,ey,ex-d*(ux+side*uy),ey-d*(uy-side*ux)))?;
                         }
                     }
                     path

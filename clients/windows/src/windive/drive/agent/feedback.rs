@@ -1,40 +1,49 @@
 //! Task-local feedback. Never propagate verbatim edits, parse errors or UIA values.
 use super::*;
 use freefall_windows::uia::control::EDIT;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Views {
-    opened_views: BTreeSet<&'static str>,
-    extra: BTreeSet<&'static str>,
+    opened: BTreeMap<&'static str, u8>,
 }
 impl Views {
     pub fn repeat(&self, key: &'static str, task: &str) -> bool {
-        if !self.opened_views.contains(key) {
-            return false;
-        }
+        let Some(&count) = self.opened.get(key) else { return false };
+        if count >= 3 { return true; }
         let task = task.to_lowercase().replace('ё', "е");
-        let plural = [
-            "несколько окон",
-            "несколько вкладок",
-            "два окна",
-            "две вкладки",
-            " и еще од",
-            "затем еще од",
-            "two windows",
-            "two tabs",
-            "and another",
-            "multiple tabs",
-            "multiple windows",
-        ]
-        .iter()
-        .any(|s| task.contains(s));
-        !plural || self.extra.contains(key)
+        let words: Vec<_> = task.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+            .filter(|w| !w.is_empty()).collect();
+        let tabs = key == "ctrl+t";
+        let mut limit = 1;
+        for (i, &word) in words.iter().enumerate() {
+            let relevant = if tabs { matches!(word, "вкладки" | "вкладок" | "tabs") }
+                else { matches!(word, "окна" | "окон" | "windows") };
+            if !relevant { continue; }
+            let mut prefix = &words[..i];
+            if matches!(prefix.last().copied(), Some("новые" | "новых" | "пустые" | "пустых" | "new" | "blank")) {
+                prefix = &prefix[..prefix.len() - 1];
+            }
+            if prefix.iter().rev().take(4).any(|w| matches!(*w, "не" | "без" | "not" | "never" | "don't" | "don’t")) {
+                continue;
+            }
+            limit = match prefix.last().copied() {
+                Some("три" | "3" | "three") if tabs => 3,
+                Some("два" | "две" | "2" | "two" | "несколько" | "multiple") => 2,
+                _ => continue,
+            };
+            break;
+        }
+        let noun = if tabs { ["вкладку", "tab"] } else { ["окно", "window"] };
+        if limit == 1 && words.iter().enumerate().any(|(i, w)| noun.contains(w) &&
+            matches!(&words[i+1..], ["и" | "затем", "еще", "одну" | "одно", ..] | ["and", "another", ..])) {
+            limit = 2;
+        }
+        count >= limit
     }
     pub fn commit(&mut self, key: &'static str) {
-        if !self.opened_views.insert(key) {
-            self.extra.insert(key);
-        }
+        let count = self.opened.entry(key).or_default();
+        *count = count.saturating_add(1);
     }
 }
 
@@ -107,17 +116,26 @@ pub(super) fn requested_strokes(task: &str) -> usize {
     let mut previous = "";
     let mut draw = false;
     let mut drags = 0;
+    let (mut boxes, mut rounded, mut roof, mut walls) = (false, false, false, false);
     for word in s.split(|c:char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|w| !w.is_empty()) {
         if matches!(word, "как" | "почему" | "how" | "why" | "можно" | "explain" | "объясни") && !draw {
             return 0;
         }
-        if !matches!(previous, "не" | "not" | "never" | "don't" | "don’t") {
+        if !matches!(previous, "не" | "без" | "not" | "never" | "don't" | "don’t" | "without" | "no") {
             draw |= matches!(word, "нарисуй" | "нарисуйте" | "начерти" | "изобрази" | "draw" | "sketch");
             drags += usize::from(word == "drag");
+            boxes |= word.starts_with("квадрат") || word.starts_with("прямоугол")
+                || matches!(word, "square" | "squares" | "rectangle" | "rectangles");
+            rounded |= word.starts_with("окружност") || word.starts_with("эллипс")
+                || matches!(word, "круг" | "круга" | "круги" | "кругов" | "кругом" | "круге" | "кругу"
+                    | "кружок" | "circle" | "circles" | "ellipse" | "ellipses");
+            roof |= word.starts_with("крыш") || word == "roof";
+            walls |= word.starts_with("стен") || matches!(word, "дом" | "домик" | "дома" | "house" | "wall" | "walls");
         }
         previous = word;
     }
-    if draw { drags.max(1) } else { 0 }
+    if !draw { return 0; }
+    drags.max(usize::from(boxes)+usize::from(rounded)).max(if roof && walls {3} else {1})
 }
 
 #[derive(Default)]
@@ -164,7 +182,7 @@ pub(super) struct Before {
     gray: Vec<u8>,
 }
 fn changed(a: &[u8], b: &[u8]) -> bool {
-    a.len() != b.len() || a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 32).take(8).count() >= 8
+    a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 32).take(8).count() >= 8
 }
 impl Before {
     pub fn sample(scene: &mut panorama::Scene, ax: &Targets, step: &Value) -> ResultOf<Option<Self>> {
@@ -190,6 +208,9 @@ impl Before {
             area,
             gray: scene.grayscale(area)?,
         }))
+    }
+    pub fn awaiting_change(&self, scene:&mut panorama::Scene) -> ResultOf<bool> {
+        Ok(self.owner==scene.window && !changed(&self.gray,&scene.grayscale(self.area)?))
     }
     pub fn observe(
         self,
@@ -233,6 +254,40 @@ impl Before {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_tabs_are_bounded_and_do_not_authorize_windows() {
+        for (task, allowed) in [
+            ("Открой три новые вкладки", 3),
+            ("Создай 3 вкладки", 3),
+            ("Open three new tabs", 3),
+            ("Открой две новые вкладки", 2),
+            ("Open multiple tabs", 2),
+            ("Открой вкладку и ещё одну", 2),
+            ("Открой 23 вкладки", 1),
+            ("Не открывай три вкладки", 1),
+            ("Открой два окна", 1),
+            ("Открой новую вкладку", 1),
+        ] {
+            let mut views = Views::default();
+            for _ in 0..allowed {
+                assert!(!views.repeat("ctrl+t", task), "{task}");
+                views.commit("ctrl+t");
+            }
+            assert!(views.repeat("ctrl+t", task), "{task}");
+        }
+        let mut views = Views::default();
+        views.commit("ctrl+n");
+        assert!(views.repeat("ctrl+n", "Открой три новые вкладки"));
+    }
+    #[test]
+    fn strokes_count_shapes_not_prepositions() {
+        for task in ["Нарисуй квадрат вокруг текста", "Нарисуй квадрат без круга",
+            "Нарисуй прямоугольник в центре, вокруг пусто", "Draw a square without circles"] {
+            assert_eq!(requested_strokes(task), 1, "{task}");
+        }
+        assert_eq!(requested_strokes("Нарисуй квадрат вокруг круга"), 2);
+        assert_eq!(requested_strokes("Нарисуй домик с крышей"), 3);
+    }
     #[test]
     fn views_survive_unrelated_steps() {
         let mut views = Views::default();
@@ -300,6 +355,7 @@ mod tests {
     #[test]
     fn blank_drag_requires_proof() {
         assert!(!changed(&[255; 100], &[250; 100]));
+        assert!(!changed(&[255; 100], &[0; 99]));
         assert!(changed(&[255; 100], &[0; 100]));
         let mut c = Canvas::default();
         let mut h = vec![];
