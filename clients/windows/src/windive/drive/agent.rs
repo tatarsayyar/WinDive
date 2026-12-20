@@ -359,9 +359,29 @@ fn delta_only_skips_unchanged_controls_once_in_the_same_window() {
     assert_eq!(full.len(),25);
 }
 
+fn leaves_view(a:&Value)->bool {
+    if matches!(a["action"].as_str(),Some("open"|"open_url"|"open_path"|"switch")) {return true;}
+    if a["action"]!="press"{return false;}
+    let key=a["value"].as_str().unwrap_or("").to_ascii_lowercase().replace("control","ctrl").replace(' ',"");
+    let parts:Vec<_>=key.split('+').collect();
+    parts.contains(&"win") || parts.contains(&"alt") && parts.iter().any(|k|matches!(*k,"tab"|"f4"|"esc"))
+        || parts.contains(&"ctrl") && parts.iter().any(|k|matches!(*k,"n"|"t"|"tab"|"w"|"f4"|"pageup"|"pagedown"|"pgup"|"pgdn"|"lmouse")
+          || k.len()==1 && k.as_bytes()[0].is_ascii_digit())
+}
+
+#[test]
+fn current_view_contract_rejects_unrelated_processes_and_tab_changes(){
+    for a in [action("open","Notepad"),action("open_path","Downloads"),action("switch","Mail"),
+        action("press","Alt+Tab"),action("press","ctrl+shift+t"),action("press","ctrl+2"),action("press","control + W")]{
+        assert!(leaves_view(&a));
+    }
+    assert!(!leaves_view(&action("press","ctrl+l")));
+    assert!(!leaves_view(&action("press","ctrl+f")));
+    assert!(!leaves_view(&action("press","alt+left")));
+}
+
 fn canvas_relaunch(steps:&[Value])->bool {
-    steps.iter().any(|s|matches!(s["action"].as_str(),Some("open"|"open_url"|"open_path"|"switch"))
-        || new_view_key(s).is_some())
+    steps.iter().any(leaves_view)
 }
 #[test]
 fn an_active_canvas_cannot_be_replaced_by_a_second_editor(){
@@ -376,7 +396,7 @@ fn location_batch(steps:&[Value])->bool {
     let [focus,text,enter]=steps else{return false;};
     focus["action"]=="press" && focus["value"]=="ctrl+l"
         && text["action"]=="type" && text["value"].as_str().is_some_and(|v|
-            v.starts_with("https://") && !v.contains('@') && !v.chars().any(char::is_whitespace)
+            v.starts_with("https://") && destination(&action("open_url",v)).is_ok() && !v.contains('@')
             && !private_text(v) && !session::blocked(v))
         && enter["action"]=="press" && enter["value"]=="enter"
         && steps.iter().all(|a|a.get("id").is_none() && a.get("highlight").is_none() && !brain::forbidden_input(a))
@@ -1863,6 +1883,14 @@ impl Drive {
                 cascade.rejected(slot);
                 continue 'observe;
             }
+            // Enforce the user's scope before any step, including fallback
+            // plans. A launcher is not a way to navigate inside the current tab.
+            if is_browser && !guide_only && browsing::current_tab(task) && steps.iter().any(leaves_view) {
+                feedback::note(&mut notes,"invalid_plan","Stay in the same tab. Do not launch or switch programs. Use Ctrl+L, type the requested address, Enter. If already there, inspect the page.");
+                if self.trace {println!("invalid_plan:current_tab");}
+                cascade.rejected(slot);
+                continue 'observe;
+            }
             if location_only && !location_batch(&steps) {
                 if self.trace {println!("location_full_observation");}
                 continue 'observe;
@@ -1968,14 +1996,6 @@ impl Drive {
                 && browsing::one_relative_move(&request) {
                 if self.trace {println!("relative_tab_repeat_blocked");}
                 feedback::note(&mut notes,"duplicate_blocked","One relative tab change was already sent. Identical titles are possible. Verify, answer, or report uncertainty. Do not send another key.");
-                cascade.rejected(slot);
-                continue 'observe;
-            }
-            if is_browser && !guide_only && browsing::current_tab(task)
-                && steps.iter().any(|a| a["action"] == "open_url" || new_view_key(a).is_some())
-            {
-                feedback::note(&mut notes, "invalid_plan", "Remain in the current tab. Use one batch: press ctrl+l, type full URL, press enter.");
-                if self.trace { println!("invalid_plan:current_tab"); }
                 cascade.rejected(slot);
                 continue 'observe;
             }
