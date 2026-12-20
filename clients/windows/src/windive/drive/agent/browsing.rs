@@ -141,6 +141,78 @@ pub(super) fn current_tab(task: &str) -> bool {
     })
 }
 
+// Compile only a positively stated, unambiguous current-tab request.
+// All data comes from the user's command. No URLs from UIA, memory,
+// model replies or the page are eligible. Opaque/conditional instructions
+// go through normal planning, not local execution.
+pub(super) fn direct_navigation(task: &str) -> Option<Vec<Value>> {
+    if task.len() > 1024 || task.chars().any(char::is_control)
+        || task.matches("://").count() != 1 || !current_tab(task)
+        || !requested(task) || brain::veto_task(task) || session::blocked(task)
+    {
+        return None;
+    }
+    let (before, rest) = task.split_once("https://")?;
+    let head = before.trim().to_lowercase();
+    let mut verbs = 0;
+    for word in head.split_whitespace() {
+        if requested(word) {
+            verbs += 1;
+        } else if !matches!(word, "в"|"на"|"этой"|"текущей"|"вкладке"|"сайт"|"адрес"|"страницу"|
+            "in"|"this"|"the"|"current"|"same"|"tab"|"to"|"page"|"url"|"address") {
+            return None;
+        }
+    }
+    if verbs != 1 || !before.ends_with(char::is_whitespace) { return None; }
+    let (literal, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest,""));
+    let tail=tail.trim().to_lowercase();
+    if !tail.is_empty() {
+        let mut words=tail.split_whitespace();
+        if !matches!(words.next(),Some("и"|"and"))
+            || !matches!(words.next(),Some("прочитай"|"назови"|"сообщи"|"read"|"tell"|"report"))
+            || words.next().is_none()
+            || tail.split(|c:char|!c.is_alphanumeric()).any(|s|
+                matches!(s,"не"|"если"|"до"|"нет"|"кроме"|"без"|"перед"|"только"|
+                    "if"|"unless"|"not"|"before"|"except"|"without"|"only"|"never")) {
+            return None;
+        }
+    }
+    let host=literal.split('/').next()?;
+    let tld=host.rsplit_once('.')?.1;
+    if host.len()>253 || !(2..=63).contains(&tld.len()) || !tld.bytes().all(|b|b.is_ascii_alphabetic())
+        || matches!(tld.to_ascii_lowercase().as_str(),"localhost"|"local"|"internal"|"lan"|"home"|"arpa"|"onion")
+        || host.split('.').any(|label|label.is_empty() || label.len()>63
+            || label.starts_with('-') || label.ends_with('-')
+            || !label.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))
+        || !literal.bytes().all(|b|b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+        || literal.contains("..") || literal.ends_with('.') || literal.contains("//")
+    {
+        return None;
+    }
+    let url=format!("https://{literal}");
+    let plan=vec![action("press","ctrl+l"),action("type",&url),action("press","enter")];
+    location_batch(&plan).then_some(plan)
+}
+
+#[test]
+fn navigation_macro_requires_an_explicit_public_address_and_scope() {
+    let go=direct_navigation("В этой вкладке открой https://example.org/A-B и прочитай название страницы.").unwrap();
+    assert!(location_batch(&go));
+    assert_eq!(go[1]["value"],"https://example.org/A-B");
+    assert!(direct_navigation("Open in this tab https://www.example.org").is_some());
+    for task in [
+        "Open https://example.org", "Don't open in this tab https://example.org",
+        "If approved open in this tab https://example.org",
+        "В этой вкладке открой https://example.org только если разрешено",
+        "Open in this tab https://user@example.org", "Open in this tab https://127.0.0.1",
+        "Open in this tab https://example.org/#private", "Open in this tab https://example.org/?q=x",
+        "Open in this tab https://example.org and read https://example.com",
+        "Open in this tab https://example.org and pay", "Open in this tab https://example.org/a/../b",
+    ] {
+        assert!(direct_navigation(task).is_none());
+    }
+}
+
 pub(super) fn point_drag(a: &Value) -> bool {
     a["action"] == "drag" && a.get("from_id").is_none() && a.get("to_id").is_none()
         && ["x","y","x2","y2"].iter().all(|k| a[*k].as_u64().is_some_and(|n| n <= 1000))

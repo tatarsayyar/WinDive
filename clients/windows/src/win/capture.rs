@@ -117,7 +117,7 @@ impl D3d {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
-    fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
+    fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32, previous: Option<Bgra>) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid out pointer; the staging texture is cached, copied,
         // mapped and unmapped on this thread, and read only while mapped.
@@ -156,7 +156,7 @@ impl D3d {
             } else {
                 let len = pitch * (h as usize - 1) + row;
                 let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
-                Bgra::from_rows(w, h, pitch, bytes)
+                Bgra::repack(w, h, pitch, bytes, previous)
             };
             self.context.Unmap(staging, 0);
             img
@@ -235,7 +235,10 @@ impl Stream {
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
                     // SAFETY: the surface wraps a D3D11 texture on our device.
                     let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                    let img = d3d.read(&texture, content);
+                    // A planner or WIC job can still own the preceding generation.
+                    // Only recycle the allocation if absolutely no other owner exists.
+                    let previous = self.last.take().and_then(Arc::into_inner);
+                    let img = d3d.read(&texture, content, previous);
                     drop(frame_guard);
                     if content.Width != self.size.Width || content.Height != self.size.Height {
                         // The window or monitor changed size: new buffers for the next frames.

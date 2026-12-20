@@ -7,8 +7,6 @@ use windows::core::IUnknown;
 const UNKNOWN: &str = "Не удалось подтвердить объект документа. Проверьте выделение.";
 const CONFLICT: &str = "Документ изменился. Повторная запись остановлена.";
 fn invoke(o: &IDispatch, key: &'static str, flags: DISPATCH_FLAGS, args: &mut [VARIANT]) -> R<VARIANT> {
-    let name: Vec<_> = key.encode_utf16().chain([0]).collect();
-    let mut id = 0;
     let mut put = DISPID_PROPERTYPUT;
     let mut params = DISPPARAMS {
         rgvarg: args.as_mut_ptr(),
@@ -19,15 +17,7 @@ fn invoke(o: &IDispatch, key: &'static str, flags: DISPATCH_FLAGS, args: &mut [V
         params.rgdispidNamedArgs = &mut put;
         params.cNamedArgs = 1;
     }
-    let mut value = VARIANT::default();
-    // SAFETY: the caller owns the COM apartment. COM arguments use reversed order.
-    unsafe {
-        o.GetIDsOfNames(&GUID::zeroed(), &PCWSTR(name.as_ptr()), 1, 0x409, &mut id)
-            .map_err(|_| UNKNOWN)?;
-        o.Invoke(id, &GUID::zeroed(), 0x409, flags, &params, Some(&mut value), None, None)
-            .map_err(|_| UNKNOWN)?;
-    }
-    Ok(value)
+    retry::member(o, key, flags, &params, None).map_err(|_| UNKNOWN.into())
 }
 fn dispatch(v: &VARIANT) -> R<IDispatch> {
     IDispatch::try_from(v).map_err(|_| UNKNOWN.into())
@@ -273,9 +263,13 @@ fn verify_values(v: &VARIANT, expected: &[f64]) -> R<()> {
 }
 fn slide_text(owner: isize) -> R<(IDispatch, [u8; 32], IDispatch)> {
     // PowerPoint.Application. Never create a new server. Bind only the foreground window.
-    let mut app: Option<IUnknown> = None;
     let cls = GUID::from_u128(0x91493441_5a91_11cf_8700_00aa0060263b);
-    unsafe { GetActiveObject(&cls, None, &mut app) }.map_err(|_| UNKNOWN)?;
+    let app = retry::read(|| {
+        let mut app: Option<IUnknown> = None;
+        // SAFETY: the caller owns this COM apartment and a fresh output per attempt.
+        unsafe { GetActiveObject(&cls, None, &mut app) }?;
+        Ok(app)
+    }, || crate::scene::window() == owner).map_err(|_| UNKNOWN)?;
     let app: IDispatch = app.ok_or(UNKNOWN)?.cast().map_err(|_| UNKNOWN)?;
     let window = prop(&app, "ActiveWindow")?;
     let pres = prop(&window, "Presentation")?;

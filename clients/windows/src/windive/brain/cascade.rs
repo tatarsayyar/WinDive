@@ -28,16 +28,26 @@ static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 // services share an origin, credential or model.
 static PAUSED_DECISIONS: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 
-pub(super) fn pause_decision(endpoint: &str, model: &str) {
+fn pause_interval(error: &str, strikes: u8) -> Duration {
+    if ["HTTP 401", "HTTP 403", "HTTP 429 key"].iter().any(|code|error.contains(code)) {
+        return COOLDOWN;
+    }
+    let base=if error.contains("HTTP 429") { 6 } else { 1 };
+    Duration::from_secs(base << strikes.saturating_sub(1).min(3))
+}
+
+pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
     let mut slots = PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
+    let strikes=slots.iter().find(|s|s.endpoint==endpoint && s.model==model
+        && s.until+Duration::from_secs(20)>now).map_or(1,|s|s.strikes.saturating_add(1));
     slots.retain(|s| s.until > now && !(s.endpoint == endpoint && s.model == model));
     slots.push(Failure {
         endpoint: endpoint.into(),
         model: model.into(),
-        until: now + Duration::from_secs(6),
+        until: now + pause_interval(error,strikes),
         open: true,
-        strikes: 1,
+        strikes,
     });
 }
 
@@ -50,7 +60,10 @@ fn decision_available(endpoint: &str, model: &str) -> bool {
 #[test]
 fn decision_failure_does_not_suppress_planner() {
     let origin = "https://example.invalid/advice";
-    pause_decision(origin, "model");
+    assert_eq!(pause_interval("WinHTTP 12002",1),Duration::from_secs(1));
+    assert_eq!(pause_interval("HTTP 429 key",1),COOLDOWN);
+    assert!(pause_interval("HTTP 429 model",1)<COOLDOWN);
+    pause_decision(origin, "model","WinHTTP 12002");
     assert!(!decision_available(origin, "model"));
     assert!(available(origin, "model"));
     assert!(decision_available(origin, "another"));
@@ -399,7 +412,8 @@ impl Cascade {
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
         let guard=history.is_empty() && super::google::needs_guard(&task.to_lowercase());
-        if !guard && (spatial(task) || !super::google::shortcut(task, history, has_controls)) {
+        let readback=has_controls && super::google::title_on_landing(task,history);
+        if !guard && (spatial(task) || !readback && !super::google::shortcut(task, history, has_controls)) {
             return None;
         }
         self.decision

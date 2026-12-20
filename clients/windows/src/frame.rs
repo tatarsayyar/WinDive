@@ -33,11 +33,25 @@ impl Bgra {
 
     /// Rows of a mapped staging texture (`row_pitch` bytes apart, padded).
     pub fn from_rows(width: u32, height: u32, row_pitch: usize, src: &[u8]) -> Result<Bgra, String> {
-        let row = width as usize * 4;
-        if row_pitch < row || src.len() < row_pitch * (height as usize).saturating_sub(1) + row {
-            return Err("capture: short texture readback".into());
+        Self::repack(width, height, row_pitch, src, None)
+    }
+
+    /// Reuse only equally sized, exclusively owned pixels. Never retain
+    /// monitor padding or keep a large allocation after a DPI/size change.
+    pub(crate) fn repack(
+        width: u32, height: u32, row_pitch: usize, src: &[u8], old: Option<Bgra>,
+    ) -> Result<Bgra, String> {
+        const SHORT: &str = "capture: short texture readback";
+        let row = (width as usize).checked_mul(4).ok_or(SHORT)?;
+        let size = row.checked_mul(height as usize).ok_or(SHORT)?;
+        let end = row_pitch.checked_mul((height as usize).saturating_sub(1))
+            .and_then(|n| n.checked_add(row)).ok_or(SHORT)?;
+        if row_pitch < row || src.len() < end {
+            return Err(SHORT.into());
         }
-        let mut data = Vec::with_capacity(row * height as usize);
+        let mut data = old.filter(|img| img.data.len() == size)
+            .map(|img| img.data).unwrap_or_else(|| Vec::with_capacity(size));
+        data.clear();
         for y in 0..height as usize {
             data.extend_from_slice(&src[y * row_pitch..y * row_pitch + row]);
         }
@@ -198,6 +212,21 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
         }
     }
     (stride as u32, out)
+}
+
+#[test]
+fn recycle_only_exclusive_pixels_and_skip_padding() {
+    use std::sync::Arc;
+    let old = Arc::new(Bgra::black(1, 2));
+    let observed = old.clone();
+    let next = Bgra::repack(1, 2, 6, &[1,2,3,4,99,98,5,6,7,8], Arc::into_inner(old)).unwrap();
+    assert_eq!(*observed, Bgra::black(1, 2));
+    assert_eq!(next.data, [1,2,3,4,5,6,7,8]);
+    let ptr = next.data.as_ptr();
+    let recycled = Bgra::repack(1, 2, 4, &[9; 8], Some(next)).unwrap();
+    assert_eq!(recycled.data.as_ptr(), ptr);
+    assert_eq!(recycled.data, [9; 8]);
+    assert!(Bgra::repack(1, 2, usize::MAX, &[0; 8], None).is_err());
 }
 
 #[cfg(test)]

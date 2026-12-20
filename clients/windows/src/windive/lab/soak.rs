@@ -13,6 +13,8 @@ struct Memory {
     peak: usize,
     working_set: usize,
     remaining: [usize; 6],
+    // PROCESS_MEMORY_COUNTERS_EX::PrivateUsage, not resident working set.
+    private_usage: usize,
 }
 
 #[link(name = "kernel32")]
@@ -74,7 +76,7 @@ pub(super) fn sample(i: usize) {
     let pid = std::process::id();
     let threads = thread_count(pid);
     let sockets = tcp(2, 6, pid).zip(tcp(23, 14, pid)).map_or(-1, |(v4, v6)| (v4 + v6) as i64);
-    let (ram_kb, gdi, user) = unsafe {
+    let (ram_kb, private_kb, gdi, user) = unsafe {
         let handle = GetCurrentProcess();
         let mut m = Memory::default();
         let bytes = size_of::<Memory>() as u32;
@@ -82,9 +84,10 @@ pub(super) fn sample(i: usize) {
         let kb = if K32GetProcessMemoryInfo(handle, &mut m, bytes) != 0 {
             (m.working_set / 1024) as i64
         } else { -1 };
-        (kb, GetGuiResources(handle, GR_GDIOBJECTS), GetGuiResources(handle, GR_USEROBJECTS))
+        let private = if kb < 0 { -1 } else { (m.private_usage / 1024) as i64 };
+        (kb, private, GetGuiResources(handle, GR_GDIOBJECTS), GetGuiResources(handle, GR_USEROBJECTS))
     };
-    println!("soak turn={i} ram_kb={ram_kb} threads={threads} gdi={gdi} user={user} sockets={sockets}");
+    println!("soak turn={i} ram_kb={ram_kb} threads={threads} gdi={gdi} user={user} sockets={sockets} private_kb={private_kb}");
 }
 
 #[test]

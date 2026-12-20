@@ -45,7 +45,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.1.2";
+const VERSION: &str = "1.1.3";
 const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";

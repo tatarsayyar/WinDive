@@ -142,6 +142,7 @@ struct Navigation {
     submitted: Option<[u8; 32]>,
     destinations: std::collections::BTreeSet<[u8;32]>,
     navigated: bool,
+    awaiting_page: bool,
 }
 impl Navigation {
     fn address(step: &Value) -> ResultOf<Option<[u8; 32]>> {
@@ -157,12 +158,19 @@ impl Navigation {
         Ok(None)
     }
     fn duplicate(&self, step: &Value) -> ResultOf<bool> {
+        if self.awaiting_page && browsing::enter(step) {return Ok(true);}
         Ok(matches!(step["action"].as_str(),Some("open_url"|"type"|"ax"))
             && Self::address(step)?.is_some_and(|url| self.destinations.contains(&url)
                 || (step["action"] != "open_url" && self.typed == Some(url))))
     }
     fn committed(&mut self, step: &Value) -> ResultOf<()> {
         self.navigated |= browsing::transition(step);
+        match step["action"].as_str() {
+            Some("wait"|"move"|"wait_for") => {}
+            Some("press") if step["value"]=="ctrl+l" => {}
+            _ => self.awaiting_page = step["action"]=="open_url"
+                || browsing::enter(step) && self.typed.is_some(),
+        }
         match step["action"].as_str() {
             Some("ax" | "type") => self.typed = Self::address(step)?,
             Some("open_url") => {
@@ -197,6 +205,21 @@ fn navigation_does_not_repeat_a_submitted_url() {
     assert!(nav.duplicate(&next).unwrap());
     assert!(nav.duplicate(&target).unwrap());
     assert!(nav.duplicate(&json!({"action":"type","value":"https://EXAMPLE.org:443/A"})).unwrap());
+}
+
+#[test]
+fn page_reobservation_cannot_resubmit_enter_without_a_new_edit() {
+    let mut nav = Navigation::default();
+    let enter=action("press","enter");
+    nav.committed(&action("type","https://example.org")).unwrap();
+    assert!(!nav.duplicate(&enter).unwrap());
+    nav.committed(&enter).unwrap();
+    nav.committed(&action("wait","200")).unwrap();
+    assert!(nav.duplicate(&action("press","Return")).unwrap());
+    nav.committed(&action("press","ctrl+l")).unwrap();
+    assert!(nav.duplicate(&enter).unwrap());
+    nav.committed(&action("type","other input")).unwrap();
+    assert!(!nav.duplicate(&enter).unwrap());
 }
 
 #[test]
@@ -1653,6 +1676,10 @@ impl Drive {
             let original=crate::lab::baseline();
             let location_only=is_browser && turns==1 && require_navigation && !guide_only
                 && !transfer && !original && browsing::current_tab(task);
+            let local_navigation=if location_only && !switch_requested && !verify_only
+                && required_drags==0 && !requested_write(&request) && !crate::lab::baseline() {
+                browsing::direct_navigation(task)
+            } else {None};
             let observe=|nav:&mut navigator::Navigator| {
                 if location_only {
                     Targets{window,bounds:scene.image_bounds,nodes:Vec::new()}
@@ -1667,7 +1694,7 @@ impl Drive {
                 }
                 Some((ax,scaled))=>(ax,scaled,0,0),
                 None => {
-                    let scale = if original || !strokes.is_empty() { None } else {
+                    let scale = if original || local_navigation.is_some() || !strokes.is_empty() { None } else {
                         Some(scene.start_scale(limit, is_calc || required_drags > 0)?)
                     };
                     let t = Instant::now();
@@ -1693,7 +1720,7 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            let decision = if guide_only || required_drags > 0 || !strokes.is_empty() {
+            let decision = if local_navigation.is_some() || guide_only || required_drags > 0 || !strokes.is_empty() {
                 None
             } else {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
@@ -1724,7 +1751,7 @@ impl Drive {
             }
             paper_owner=Some((ax.window,ax.bounds));
             if tools.is_some() {paper=tools;}
-            if jpeg.is_empty() && strokes.is_empty(){continue 'observe;}
+            if jpeg.is_empty() && strokes.is_empty() && local_navigation.is_none(){continue 'observe;}
             let mut context=history.clone();
             context.extend(notes.iter().rev().take(3).rev().cloned());
             if let Some(id)=&fact{
@@ -1736,7 +1763,8 @@ impl Drive {
                     // Check geometric shapes on the final frame. Pencil paths have
                     // independent evidence from before the next stroke could obscure them.
                     let proved=a.get("_ink_proved").and_then(Value::as_bool);
-                    if a.get("_ink_proved").is_some_and(Value::is_null) || (proved!=Some(true) && !t.visible(&scene,&ax,a)){missing_parts.push(json!([a["part"],a["paper"]]));}
+                    if a.get("_ink_proved").is_some_and(Value::is_null)
+                        || ((proved!=Some(true) || a["part"]=="spot") && !t.visible(&scene,&ax,a)){missing_parts.push(json!([a["part"],a["paper"]]));}
                 }
                 if !missing_parts.is_empty(){
                     if self.trace{println!("missing_parts={}",missing_parts.len());}
@@ -1763,13 +1791,22 @@ impl Drive {
                 context.retain(|s|s["action"]!="click");
                 feedback::note(&mut context,"drawing",
                     "Active canvas. Never reopen or switch editors. Inspect existing parts against the request. Return done if complete, else strokes only for missing parts.");
+                if strokes.is_empty() && history.iter().any(|v|v.get("paper").is_some())
+                    && let Some(review)=tools.and_then(|t|t.review(&scene,&history))
+                    && let Some(h)=context.last_mut()
+                {
+                    if self.trace {println!("art_review width_pct={} height_pct={} dark_pct={} solid_pct={} loops={}",
+                        review["width_pct"],review["height_pct"],review["dark_pct_of_ink"],
+                        review["solid_dark_pct_of_ink"],review["possible_hollow_loops_start_end"].as_array().map_or(0,Vec::len));}
+                    h["measured_review"]=review;
+                }
                 if pencil && let Some(h)=context.last_mut() {
                     h["pencil"]=json!(true);
                     h["layer"]=json!(ink_layers);
                     h["effect"]=json!(match ink_layers {
                         0=>"Compose the silhouette and principal features now. Return paths only.",
-                        1=>"Inspect the rendered contours. Add your last detail pass, without tracing finished lines.",
-                        _=>"Visual review ONLY. Do not draw again. Report whether the requested artwork is recognizable from the current image."
+                        1=>"Check scale, joins and dark areas. Fill small focal accents with spot. Keep intentional negative space. Add precise shadows and hatching inside the existing outline.",
+                        _=>"Read-only visual review. Confirm the actual result and mention gaps, thin contrast or unfilled requested details. No input."
                     });
                     if self.trace {println!("pencil_adapter=ready");}
                 }
@@ -1877,7 +1914,11 @@ impl Drive {
             // Carry a continuation across observations only after a successful drag.
             let mut continuation=strokes.iter().skip(1).cloned().collect::<std::collections::VecDeque<_>>();
             let hedge = cascade.hedge(slot);
-            thread::spawn(move || {
+            if let Some(batch)=local_navigation {
+                // Rejoin normal target validation, input arbitration and evidence.
+                // A local plan never counts as a cloud call or a completed task.
+                let _=tx.send((slot,Ok(batch),vec!["local_navigation".to_string()]));
+            } else { thread::spawn(move || {
                 if let Some(stroke) = queued {
                     let _=tx.send((slot,Ok(vec![stroke]),vec!["canvas_continuation".to_string()]));
                     return;
@@ -1885,7 +1926,7 @@ impl Drive {
                 let mut log = Vec::new();
                 let (slot, plan) = brain::Cascade::plan(slot, planner, hedge, decision, input, &stop, &mut log);
                 let _ = tx.send((slot, plan, log));
-            });
+            }); }
             let (slot, result, log) = loop {
                 self.active()?;
                 if !scene.current() {
@@ -1898,7 +1939,7 @@ impl Drive {
                 }
             };
             drop(cancel);
-            if self.trace && !log.iter().any(|s|s=="canvas_continuation") { println!("planner slot={slot}"); }
+            if self.trace && !log.iter().any(|s|s=="canvas_continuation" || s=="local_navigation") { println!("planner slot={slot}"); }
             let reason=log.iter().find_map(|s|s.strip_prefix("invalid_plan:")).unwrap_or("invalid_json");
             for line in &log {
                 if self.trace {
@@ -2484,6 +2525,9 @@ impl Drive {
                 }
                 retries = 0;
                 transient = 0;
+                if self.trace && is_browser && browsing::enter(&a) && navigation.typed.is_some() {
+                    println!("url_submit=enter");
+                }
                 navigation.committed(&a)?;
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}

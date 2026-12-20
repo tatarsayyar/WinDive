@@ -16,19 +16,28 @@ jobs:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check capacity for both Cargo profiles
+        shell: pwsh
+        run: ./clients/windows/packaging/preflight.ps1 -Mode CI
       - name: Check published screenshots against the current Windows UI
-        # Development builds can precede the published UI. Keep the release check strict.
-        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
         shell: pwsh
         run: ./clients/windows/packaging/gallery.ps1 -Check
-      - name: Check shared Freefall behavior
-        run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-client-core -p freefall-windows --lib
-      - name: Test the Windows app
-        run: cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows --bin WinDive
+      - name: Test the entire locked workspace
+        working-directory: clients
+        run: cargo test --locked
+      - name: Verify paste and cancellation on a private window station
+        env:
+          WD_ISOLATED_PASTE: "1"
+        working-directory: clients
+        run: cargo test --locked -p freefall-windows --bin WinDive -- clipboard::private_station_paste --exact --ignored --test-threads=1
       - name: Build one EXE and run isolated checks without desktop access
         shell: pwsh
         run: |

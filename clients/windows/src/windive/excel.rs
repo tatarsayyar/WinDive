@@ -1,6 +1,7 @@
 //! Named navigation and independent read-back in the foreground desktop Excel.
 //! Additional allowlisted object operations live in objects; no macro or formula dispatch.
 pub(crate) mod objects;
+mod retry;
 use freefall_windows::win::{monitor::user_input_count, probe};
 use windows::Win32::{
     Foundation::{HWND, LPARAM},
@@ -14,23 +15,14 @@ use windows::core::{BSTR, GUID, Interface, PCWSTR};
 type R<T> = Result<T, String>;
 const CHANGED: &str = "Книга, лист или фокус изменились";
 fn call(o: &IDispatch, key: &str, flags: DISPATCH_FLAGS, arg: Option<&str>) -> R<VARIANT> {
-    let wide: Vec<_> = key.encode_utf16().chain([0]).collect();
-    let mut id = 0;
     let mut param = DISPPARAMS::default();
     let mut v = arg.map(VARIANT::from);
     if let Some(v) = v.as_mut() {
         param.cArgs = 1;
         param.rgvarg = v;
     }
-    let mut result = VARIANT::default();
-    // SAFETY: single IDispatch client on the owning COM thread. Name, argument and result
-    // stay alive until Invoke returns. Only hard-coded members can be reached.
-    unsafe {
-        o.GetIDsOfNames(&GUID::zeroed(), &PCWSTR(wide.as_ptr()), 1, 0x409, &mut id)
-            .and_then(|_| o.Invoke(id, &GUID::zeroed(), 0x409, flags, &param, Some(&mut result), None, None))
-            .map_err(|e| format!("Excel {key}: {:08x}", e.code().0))?;
-    }
-    Ok(result)
+    retry::member(o, key, flags, &param, None)
+        .map_err(|e| format!("Excel {key}: {:08x}", e.code().0))
 }
 fn prop(o: &IDispatch, name: &str) -> R<IDispatch> {
     IDispatch::try_from(&call(o, name, DISPATCH_PROPERTYGET, None)?).map_err(|_| format!("Excel · {name} недоступен"))
@@ -90,9 +82,12 @@ impl Book {
             if grid.is_invalid() || probe::pid_of(grid) != pid {
                 return Err("Лист Excel не найден".into());
             }
-            let mut ptr = std::ptr::null_mut();
-            AccessibleObjectFromWindow(grid, OBJID_NATIVEOM.0 as u32, &IDispatch::IID, &mut ptr)
-                .map_err(|e| format!("Excel занят · {:08x}", e.code().0))?;
+            let ptr = retry::read(|| {
+                let mut ptr = std::ptr::null_mut();
+                AccessibleObjectFromWindow(grid, OBJID_NATIVEOM.0 as u32, &IDispatch::IID, &mut ptr)?;
+                Ok(ptr)
+            }, || probe::pid_of(top) == pid && probe::pid_of(grid) == pid)
+            .map_err(|e| format!("Excel занят · {:08x}", e.code().0))?;
             if ptr.is_null() {
                 return Err("Книга недоступна".into());
             }
@@ -242,7 +237,8 @@ pub fn navigate(target: &Target, valid: impl Fn() -> bool) -> R<String> {
             {
                 return Err(CHANGED.into());
             }
-            call(&sheet, "Activate", DISPATCH_METHOD, None)?;
+            retry::member(&sheet, "Activate", DISPATCH_METHOD, &DISPPARAMS::default(), Some(&|| book.same() && safe()))
+                .map_err(|e| format!("Excel Activate: {:08x}", e.code().0))?;
             if !book.same() || string(&prop(&book.window, "ActiveSheet")?, "Name")? != found {
                 return Err("Не удалось подтвердить выбор листа".into());
             }

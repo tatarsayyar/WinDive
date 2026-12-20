@@ -49,8 +49,8 @@ impl Cascade {
                 }
             };
             let terra = other.spatial();
-            let backup_lane=crate::brain::meter::lane(&other.cfg.model,false);
-            let primary_lane=crate::brain::meter::lane(&primary.cfg.model,false);
+            let backup_lane=crate::brain::meter::lane(&other.cfg.endpoint,&other.cfg.model,false);
+            let primary_lane=crate::brain::meter::lane(&primary.cfg.endpoint,&primary.cfg.model,false);
             let launched=Arc::new(AtomicBool::new(false));
             let active=launched.clone();
             let backup = run(other);
@@ -63,7 +63,7 @@ impl Cascade {
                 backup(cancel, out)
             };
             let (idx, result) = race(crate::brain::meter::delay(primary_lane), halt, lines, (slot, run(primary)), (reserve, notify_and_plan));
-            if launched.load(Ordering::Acquire) {
+            if result.is_ok() && launched.load(Ordering::Acquire) {
                 crate::brain::meter::lost(if idx==reserve {primary_lane} else {backup_lane});
             }
             selected.store(idx, Ordering::Release);
@@ -82,12 +82,14 @@ fn launch(
     ),
     tx: mpsc::Sender<Reply>,
     stop: Arc<AtomicBool>,
+    won: Arc<AtomicBool>,
 ) -> bool {
     thread::Builder::new()
         .spawn(move || {
             if stop.load(Ordering::Acquire) {
                 return;
             }
+            crate::brain::meter::register_race(won);
             let mut log = Vec::new();
             let result = plan(&stop, &mut log);
             let _ = tx.send((idx, result, log));
@@ -114,7 +116,8 @@ fn race(
     }
     let (tx, rx) = mpsc::channel();
     let cancel = Cancel(Arc::new(AtomicBool::new(false)));
-    if !launch(primary, tx.clone(), cancel.0.clone()) {
+    let won = Arc::new(AtomicBool::new(false));
+    if !launch(primary, tx.clone(), cancel.0.clone(), won.clone()) {
         return (slot, Err("Не удалось запустить запрос к модели.".into()));
     }
     let mut pending = Some((reserve, tx));
@@ -133,6 +136,7 @@ fn race(
             Ok((idx, result, lines)) => {
                 log.extend(lines);
                 if result.is_ok() || !racing {
+                    if racing && result.is_ok() { won.store(true, Ordering::Release); }
                     return (idx, result);
                 }
                 // An error from the faster lane must not discard a valid slower
@@ -151,7 +155,7 @@ fn race(
                     && let Some((backup, tx)) = pending.take()
                 {
                     let id = backup.0;
-                    racing = launch(backup, tx, cancel.0.clone());
+                    racing = launch(backup, tx, cancel.0.clone(), won.clone());
                     if racing {
                         log.push(format!("hedge slot={id}"));
                     }

@@ -586,3 +586,18 @@ impl Stream {
         Ok(())
     }
 }
+
+#[test]
+fn playback_rejects_accidental_wake_and_own_speech_until_tail_expires() {
+    let zero = Instant::now();
+    let finished = zero + Duration::from_secs(1);
+    let status = Interval { contains_wake: false, start: zero, end: Some(finished) };
+    assert!(status.includes(zero + Duration::from_millis(100), TAIL));
+    assert!(status.includes(finished + Duration::from_millis(150), TAIL));
+    assert!(!status.includes(finished + TAIL + Duration::from_millis(1), TAIL));
+    begin("Компьютер, проверка.");
+    let middle = Instant::now();
+    end();
+    assert!(reject_echo(middle, true));
+    assert!(reject_echo(middle, false));
+}

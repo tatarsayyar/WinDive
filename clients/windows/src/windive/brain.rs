@@ -341,11 +341,11 @@ fn query(
     } else {
         "/chat/completions"
     };
-    let mut count=meter::Meter::start(meter::lane(model,false),stop);
+    let mut count=meter::Meter::start(meter::lane(endpoint,model,false),stop);
     let budget=if instruction.starts_with(RULES) && instruction.contains("Pencil adapter active.") {
         HttpBudget::Artwork
     } else {HttpBudget::Standard};
-    let reply = request_inner(&ep, path, key, Some(&bytes), stop, false, budget, false)?;
+    let reply = request_inner(&ep, path, key, Some(&bytes), stop, false, budget, false).inspect_err(|e|count.failed(e))?;
     extract_meter(&reply, ep.responses(model),Some(&mut count))
 }
 
@@ -408,12 +408,33 @@ pub struct Observation {
 }
 impl Observation {
     pub(crate) fn prompt(&self, ui: &Value) -> String {
-        // Sorted maps put volatile UIA first and spoil shared prefixes.
-        format!(r#"{{"task":{},"session_memory":{},"history":{},"UIA":{}}}"#,
-            json!(self.task), json!(self.session_memory), json!(self.history), ui)
+        // Adjacent readbacks often share the same memory. Keep it before
+        // the changing task, and keep observations and the image at the tail.
+        // Display serializes borrowed values directly instead of cloning
+        // the entire session and all history rows through json! each turn.
+        format!(r#"{{"session_memory":{},"task":{},"history":{},"UIA":{}}}"#,
+            serde_json::to_string(&self.session_memory).expect("JSON values"),
+            json!(self.task),
+            serde_json::to_string(&self.history).expect("JSON values"), ui)
+    }
+
+    fn reading(&self) -> bool {
+        if self.history.iter().any(|v|matches!(v["action"].as_str(),
+            Some("invalid_plan"|"unavailable"|"pending_focus"|"pending_edit"|"inactive_tab"|"inspect"))) {
+            return false;
+        }
+        let task=self.task.trim();
+        // A fresh screenshot and all names/IDs remain available. Bounds are
+        // redundant for readback and expensive on documents with 96 rows.
+        task.ends_with('?') || task.contains("? ") ||
+            self.history.iter().any(|h|h["action"]=="browser"
+                && h["effect"].as_str().is_some_and(|s|s.starts_with("URL already submitted.")))
     }
 }
 pub fn compact(ui: &[Value]) -> String {
+    pack(ui,false)
+}
+fn pack(ui:&[Value],reading:bool)->String {
     use std::fmt::Write;
     let mut lines = String::new();
     for n in ui {
@@ -422,9 +443,29 @@ pub fn compact(ui: &[Value]) -> String {
             "button" => "btn",
             other => other,
         };
+        if reading {
+            let _ = writeln!(lines, "{id} {role} {}", n["name"]);
+            continue;
+        }
         let _ = writeln!(lines, "{id} {role} {} {}", n["name"], n["bounds"]);
     }
     lines
+}
+
+#[test]
+fn readback_keeps_names_and_ids_and_uses_a_stable_prefix() {
+    let ui=vec![json!({"role":"button","id":"@19","name":"A\\\"B","bounds":[21,50,145,80]})];
+    let mut v=Observation {task:"What year?".into(),history:vec![],session_memory:vec![json!({"result":"ready"})],
+        ui,jpeg:vec![],preview:None};
+    let small=pack(&v.ui,v.reading());
+    assert!(small.contains("@19") && small.contains("B") && small.len()<compact(&v.ui).len());
+    let first=v.prompt(&json!(small));
+    v.task="What date?".into();
+    let next=v.prompt(&json!(small));
+    assert_eq!(first.split("\"task\":").next(),next.split("\"task\":").next());
+    assert_eq!(serde_json::from_str::<Value>(&next).unwrap()["UIA"],small);
+    v.history.push(json!({"action":"invalid_plan"}));
+    assert!(!v.reading());
 }
 
 pub fn router(cfg: &settings::Settings) -> Option<Slot> {
@@ -450,6 +491,12 @@ pub fn plan_steps(
     })
 }
 
+pub(crate) fn veto_task(task: &str) -> bool {
+    let lower = task.trim().to_lowercase();
+    lower.is_empty() || task.len() > 256 * 1024
+        || google::risky(lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']))
+}
+
 // A delayed reserve may race the planner, never the safety decision.
 // Both lanes share one immutable observation and one advisory request.
 fn checked_plan(
@@ -462,18 +509,19 @@ fn checked_plan(
     if view.task.trim().is_empty() || view.task.len() > 256 * 1024 {
         return Err("Проверьте текст задания.".into());
     }
-    let lower = view.task.trim().to_lowercase();
-    if google::risky(lower.trim_start_matches("компьютер").trim_start_matches([',', ' '])) {
+    if veto_task(&view.task) {
         return Err(VETO.into());
     }
-    let Some(slot) = decision.filter(|_| view.preview.is_some()) else {
+    let readback=google::title_on_landing(&view.task,&view.history);
+    let Some(slot) = decision.filter(|s| view.preview.is_some()
+        && (!readback || (s.protocol.starts_with("google-decisions") && google::document_title(&view).is_some()))) else {
         let mut log = Vec::new();
         let result = plan(Arc::new(view), stop, &mut log);
         log.into_iter().for_each(report);
         return result;
     };
     // Only a closed choice can replace a paid planner call.
-    if google::shortcut(&view.task, &view.history, !view.ui.is_empty()) {
+    if readback || google::shortcut(&view.task, &view.history, !view.ui.is_empty()) {
         let start=Instant::now();
         let check=google::decide(&slot, &view, view.preview.as_deref().unwrap_or_default(), stop);
         let ms=start.elapsed().as_millis();
@@ -488,7 +536,7 @@ fn checked_plan(
                     return without_decision(vec![a]);
                 }
             }
-            Err(_) => cascade::pause_decision(&slot.url, &slot.model),
+            Err(ref e) => cascade::pause_decision(&slot.url, &slot.model, e),
             _ => (),
         }
         report(format!("Decision {ms} ms gate=miss added_latency_ms={ms}"));
@@ -518,7 +566,9 @@ fn checked_plan(
                     _ => "unavailable",
                 };
                 crate::diagnostic::record("decision2", code);
-                cascade::pause_decision(&slot.url, &slot.model);
+                if error != "deadline" {
+                    cascade::pause_decision(&slot.url, &slot.model, error);
+                }
             }
             format!("Decision {} ms", start.elapsed().as_millis())
         },
@@ -790,25 +840,27 @@ fn main_plan_inner(
     let ink = view.history.iter().any(|item| item["action"]=="drawing" && item["pencil"]==true);
     let layer=view.history.iter().find(|h|h["action"]=="drawing").and_then(|h|h["layer"].as_u64()).unwrap_or(0);
     let instructions = if ink && layer>=2 {
-        extended=format!(r#"{} Read-only art review. Review the visible work against the request. No gestures or revisions allowed. Return ONLY {{"action":"done","value":"short factual visual result"}} if recognizable, else {{"action":"error","value":"specific missing or incorrect features"}}."#,rules(cfg.lang));
+        extended=format!(r#"{} Read-only art review. Inspect the pixels, especially relative proportions, visible dark accents, empty pupils, gaps, silhouette and requested colors. No gestures. Return only {{"action":"done","value":"short accurate visual result, including remaining flaws"}} if recognizable, else {{"action":"error","value":"specific missing or incorrect features"}}. Never call a hollow outline filled."#,rules(cfg.lang));
         extended.as_str()
     } else if ink {
-        extended = format!(r#"{} Pencil adapter active. You are the sketch artist. Design the actual subject from scratch. For drawing return exactly {{"paths":[["curve","black",x,y,x,y,...],["edge","gray",x,y,x,y,...]]}}. Each row is ONE continuous pencil gesture, 2 to 28 point pairs. Integer coordinates on landscape PAPER x=0..1000 y=0..600, NOT screen. Stay 35 units inside. curve interpolates fluidly THROUGH points, edge is angular. Ink black gray blue cyan purple red orange green. Compose a convincing large hand sketch, not an icon. Establish perspective, silhouette and gesture first. Add expressive contour variations, overlaps, recessed forms, details, selective hatching and contact shadows. Work in two layers. Use 12-18 strokes per reply, at most 20. Every path is a flat array with one tool, one color, then an even count of integers. Do not include repeated points for dots; use tiny loops instead. Never draw text. No tool commands. Fill most of the paper. Center portraits with breathing room. Use flowing, long confident strokes with carefully placed knots. Avoid geometric symbols, tangencies, stray lines and awkward joins. Use a single coherent view and align connected edges exactly. On blank paper lay in a large unmistakable silhouette and main structural details, no hatching yet. The second layer is your last pass. On the next image inspect the actual silhouette. Add missing details, accents and shadows to that SAME outline using prior knots as anchors. Avoid crossing contours or drawing over finished parts. When complete return a done action."#,rules(cfg.lang));
+        extended = format!(r#"{} You are a sketch artist. Only output JSON in this form: {{"paths":[["curve","black",160,320,170,280,220,260],["edge","gray",320,290,312,298],["spot","black",440,310,6]]}}. Syntax examples only. Compose the requested subject from scratch. Each row is ONE gesture. curve (smooth) or edge (angular) with 2-20 flat integer x,y pairs. spot is exactly five fields: tool,color,centerX,centerY,radius (2-12). It fills a small disk. Use spot for dark pupils and tiny solid details instead of hollow loops. Ink black gray blue cyan purple red orange green. Landscape PAPER x=0..1000 y=0..600, not screen coordinates. Keep a 35 unit margin. Fill most of it. Large expressive hand sketch, confident asymmetrical curves, varied line weight via adjacent strokes, careful proportions and joins. Group by ink. No text or tool commands. Two layers, 12-18 gestures per reply, maximum 20. Close every row and the JSON. No other keys."#,rules(cfg.lang));
         if layer==1 {
-            extended.push_str(" This is layer TWO. Inspect the visible image and prior knots. Finish the requested details, visible contrast, shadows and hatching within this pass. No other keys beside paths. Never redraw the silhouette.");
+            extended.push_str(" FINAL detail pass. Inspect the image and measured review. Preserve the silhouette. Use prior knots as anchors. Fix open joins, add solid dark focal accents, shade larger dark shapes with dense zigzag hatching clipped inside contours. Balance negative space and contrast. Do not trace existing lines.");
+        } else {
+            extended.push_str(" First pass: complete silhouette, perspective, principal forms and proportions. Reserve interior details, shadows and final accents for the next pass.");
         }
         if view.history.iter().any(|v|v["action"]=="invalid_plan"){
             extended.push_str(r#" The last batch had invalid path syntax. Send fewer, shorter gestures. For each row count pairs, no nested arrays, no prose, no nulls. Close every row before starting another."#);
         }
         extended.as_str()
     } else if paper {
-        extended = format!(r#"{} Canvas adapter active. For drawing return ONE JSON object {{"strokes":[[tool,x,y,x2,y2,color,part],...]}}. First design the complete detailed composition grouped by layer, up to 36 strokes, no clicks. Tools: rectangle, square, circle, ellipse, line. Integer bounding boxes or line endpoints on a centered square 0..1000, NOT screen. Colors: black gray red orange yellow green cyan blue purple. part: short ASCII noun (no spaces, <=16 chars). Outlines only. Use distinct colors, symmetry, matching endpoints, connected contours, margins >=40. After execution inspect the image against each requested feature. Repair ONLY missing parts with new strokes. Return done only when visually complete."#,rules(cfg.lang));
+        extended = format!(r#"{} Canvas adapter active. For drawing return ONE JSON object {{"strokes":[[tool,x,y,x2,y2,color,part],...]}}. First design the complete detailed composition grouped by layer, up to 36 strokes, no clicks. Tools: rectangle, square, circle, ellipse, line. Integer bounding boxes or line endpoints on a centered square 0..1000, NOT screen. Colors: black gray red orange yellow green cyan blue purple. part: short ASCII noun (no spaces, <=16 chars). Use distinct colors, symmetry, matching endpoints, connected contours, margins >=40. After execution inspect silhouette, proportions, contrast and closed contours. For requested filled accents hatch inside them with adjacent lines. Repair ONLY missing details with new strokes. Return done only when visually complete."#,rules(cfg.lang));
         extended.as_str()
     } else {rules(cfg.lang)};
     let ui = if crate::lab::baseline() {
         json!(view.ui)
     } else {
-        Value::String(compact(&view.ui))
+        Value::String(if !paper && view.reading() {pack(&view.ui,true)} else {compact(&view.ui)})
     };
     let prompt = view.prompt(&ui);
     if crate::lab::MEASURE.get().is_some() {
@@ -846,7 +898,7 @@ fn main_plan_inner(
         report(format!("plan_shape={}", plan_shape(&reply)));
     }
     if ink && let Some(doc) = reply_object(&reply) && doc.get("paths").is_some() {
-        return pencil_paths(&doc);
+        return pencil_paths(&doc).inspect_err(|_| report("invalid_plan:bad_paths".into()));
     }
     if paper && !ink && let Some(doc) = reply_object(&reply) && doc.get("strokes").is_some() {
         return strokes(&doc);
@@ -859,20 +911,47 @@ fn pencil_paths(doc: &Value) -> Result<Vec<Value>, String> {
     if doc.as_object().is_none_or(|o| o.len() != 1) {return Err(BAD_REPLY.into());}
     let rows = doc["paths"].as_array().filter(|r| (1..=21).contains(&r.len())).ok_or(BAD_REPLY)?;
     rows.iter().map(|row| {
-        let p = row.as_array().filter(|p| (6..=58).contains(&p.len()) && p.len()%2 == 0).ok_or(BAD_REPLY)?;
-        if !matches!(p[0].as_str(),Some("curve"|"edge"))
-            || !matches!(p[1].as_str(),Some("black"|"gray"|"blue"|"cyan"|"purple"|"red"|"orange"|"green"))
-            || p[2..].chunks_exact(2).any(|q| q[0].as_u64().is_none_or(|x|x>1000) || q[1].as_u64().is_none_or(|y|y>600))
-            || p[4..].chunks_exact(2).all(|q|q==&p[2..4]) {
+        let p = row.as_array().filter(|p| (4..=58).contains(&p.len())).ok_or(BAD_REPLY)?;
+        if !matches!(p[1].as_str(),Some("black"|"gray"|"blue"|"cyan"|"purple"|"red"|"orange"|"green")) {
             return Err(BAD_REPLY.into());
         }
-        Ok(json!({"action":"drag","value":"pencil","ink":p[1],"curve":p[0]=="curve","knots":&p[2..],
-            "part":"contour","x":p[2],"y":p[3],"x2":p[p.len()-2],"y2":p[p.len()-1]}))
+        if p[0]=="spot" && p.len()==5 {
+            let r=p[4].as_u64().filter(|v| (2..=12).contains(v)).ok_or(BAD_REPLY)?;
+            let x=p[2].as_u64().filter(|&v| (r..=1000-r).contains(&v)).ok_or(BAD_REPLY)?;
+            let y=p[3].as_u64().filter(|&v| (r..=600-r).contains(&v)).ok_or(BAD_REPLY)?;
+            return Ok(json!({"action":"drag","value":"pencil","ink":p[1],"curve":false,
+                "knots":[x-r,y,x+r,y],"part":"spot","x":x-r,"y":y,"x2":x+r,"y2":y}));
+        }
+        // Accept a strict list of point pairs as well as flat pairs. Never
+        // flatten arbitrary arrays, mix shapes or repair an odd coordinate.
+        let flat;
+        let coords = if p[2].is_array() {
+            if p.len()>30 || !p[2..].iter().all(|q|q.as_array().is_some_and(|v|v.len()==2)) {
+                return Err(BAD_REPLY.into());
+            }
+            flat=p[2..].iter().flat_map(|q|[q[0].clone(),q[1].clone()]).collect::<Vec<_>>();
+            flat.as_slice()
+        } else { &p[2..] };
+        if !matches!(p[0].as_str(),Some("curve"|"edge"))
+            || coords.len()<4 || coords.len()%2!=0
+            || coords.chunks_exact(2).any(|q| q[0].as_u64().is_none_or(|x|x>1000) || q[1].as_u64().is_none_or(|y|y>600))
+            || coords[2..].chunks_exact(2).all(|q|q==&coords[..2]) {
+            return Err(BAD_REPLY.into());
+        }
+        Ok(json!({"action":"drag","value":"pencil","ink":p[1],"curve":p[0]=="curve","knots":coords,
+            "part":"contour","x":coords[0],"y":coords[1],"x2":coords[coords.len()-2],"y2":coords[coords.len()-1]}))
     }).collect()
 }
 
 #[test]
 fn pencil_plan_is_atomic_and_bounded() {
+    let paths=pencil_paths(&json!({"paths":[["spot","black",170,120,8],["curve","red",[10,20],[12,24]]]})).unwrap();
+    assert_eq!(paths[0]["knots"],json!([162,120,178,120]));
+    assert_eq!(paths[1]["knots"],json!([10,20,12,24]));
+    for bad in [json!(["spot","red",9,420,10]),json!(["spot","black",200,200,13]),
+        json!(["spot","black",200,200,5,6]),json!(["curve","red",[20,30],[31,36,0]])] {
+        assert!(pencil_paths(&json!({"paths":[bad]})).is_err());
+    }
     let line=json!(["curve","blue",12,22,30,4,12,22]);
     assert!(pencil_paths(&json!({"paths":[line]})).is_ok());
     for bad in [json!(["edge","blue",2,3,1001,44]),json!(["curve","blue",2,4,44,601]),
@@ -1751,9 +1830,13 @@ fn request_inner(
     warm:bool,
 ) -> Result<Vec<u8>, String> {
     let quick=budget==HttpBudget::Quick;
-    let timeout=Duration::from_secs(match budget {
-        HttpBudget::Quick=>4, HttpBudget::Standard=>15, HttpBudget::Artwork=>32,
-    });
+    let timeout=match budget {
+        // Only the optional classifier runs in front of the planner.
+        HttpBudget::Quick if !warm && body.is_some() => Duration::from_millis(1400),
+        HttpBudget::Quick=>Duration::from_secs(4),
+        HttpBudget::Standard=>Duration::from_secs(15),
+        HttpBudget::Artwork=>Duration::from_secs(32),
+    };
     let started = Instant::now();
     let retryable = std::cell::Cell::new(false);
     let run = |fresh| -> Result<Vec<u8>, String> {

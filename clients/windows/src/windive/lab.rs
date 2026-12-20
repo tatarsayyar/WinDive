@@ -280,7 +280,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
     } else if MEASURE.get().is_some() && task.starts_with("::turns ") {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
-        if turns.is_empty() || turns.len()>60 {return Err("Invalid turn count".into())}
+        if turns.is_empty() || turns.len()>200 {return Err("Invalid turn count".into())}
         let soak = turns.len() >= 20;
         if soak {soak::sample(0);}
         // An independent verifier can inspect a document between turns and
@@ -434,7 +434,8 @@ pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> 
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     match (args[0].to_str(), &args[1..]) {
-        (Some("--edge-audit"), []) => edge_audit()?,
+        (Some("--edge-audit"), []) => edge_audit(false)?,
+        (Some("--edge-command-audit"), []) => edge_audit(true)?,
         (Some("--edge-replay" | "--edge-speakers"), [pack, paths @ ..]) if !paths.is_empty() => {
             edge_replay(Path::new(pack), paths, args[0] == "--edge-speakers")?;
         }
@@ -1262,18 +1263,28 @@ fn edge_replay(pack: &Path, paths: &[OsString], audible: bool) -> Result<(), Str
         Ok(())
     })
 }
-fn edge_audit() -> Result<(), String> {
+fn edge_audit(commands: bool) -> Result<(), String> {
     let began = Instant::now();
     let v = super::giga::edge::Edge::new()?;
     println!("edge_load_ms={}", began.elapsed().as_millis());
-    for phrase in [
+    // Fixed synthetic inputs to exercise the wake-word path separately from
+    // the existing unaddressed status/echo corpus. Never accept arbitrary text.
+    let phrases = if commands { [
+        "Компьютер, включи голосовые ответы.",
+        "Компьютер, покажи номера.",
+        "Компьютер, проверь результат.",
+        "Компьютер, убери подсказки.",
+        "Компьютер, выключи голосовые ответы.",
+        "Открой блокнот и напиши слово стоп.",
+    ] } else { [
         super::giga::edge::ENABLE,
         "Видно номеров — 12. Скажите «Нажми номер два»",
         "Экран 2",
         "Ввод подтверждён",
         "Подсказки скрыты",
         "Команда отправлена",
-    ] {
+    ] };
+    for phrase in phrases {
         let start = Instant::now();
         let mut first = None;
         let mut bytes = Vec::new();

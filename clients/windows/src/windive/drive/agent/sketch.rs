@@ -51,6 +51,80 @@ fn interpolate(knots:&[Point], smooth:bool) -> Option<Vec<Point>> {
     (path.len()>=2).then_some(path)
 }
 
+// Fill an accent by one continuous pen gesture. The disk is bounded by
+// the two endpoints chosen by the planner, never a flood-fill of the canvas.
+fn stipple(left: Point, right: Point) -> Option<Vec<Point>> {
+    let diameter = right.0.checked_sub(left.0)?;
+    if !(4..=96).contains(&diameter) || left.1 != right.1 {
+        return None;
+    }
+    let radius = diameter / 2;
+    let center = left.0 + radius;
+    let mut points = Vec::new();
+    for y in -radius..=radius {
+        let half = f64::from(radius * radius - y * y).sqrt() as i32;
+        let x = if (y + radius) % 2 == 0 { half } else { -half };
+        points.push((center - x, left.1 + y));
+        let hops = (2 * half + 7) / 8;
+        for i in 1..=hops {
+            points.push((center - x + 2 * x * i / hops, left.1 + y));
+        }
+    }
+    (points.len() <= 1200).then_some(points)
+}
+
+#[derive(Default)]
+struct Coverage {
+    width: i32,
+    height: i32,
+    ink: usize,
+    dark: usize,
+    dense: usize,
+}
+
+// Measure the real paper, excluding the ribbon and selection handles.
+// A thin black outline has high contrast but little solid ink. Report both.
+fn coverage(origin: Point, width: i32, height: i32, l: &impl Fn(i32, i32) -> u8) -> Coverage {
+    let (x,y)=origin;
+    let step=(width.max(height)/540).max(1) as usize;
+    let mut stats=Coverage::default();
+    let (mut left,mut top,mut right,mut bottom)=(x+width,y+height,x,y);
+    for v in (y+4..y+height-4).step_by(step) {
+        for u in (x+4..x+width-4).step_by(step) {
+            let light=l(u,v);
+            if light>=220 { continue; }
+            left=left.min(u);
+            right=right.max(u);
+            top=top.min(v);
+            bottom=bottom.max(v);
+            stats.ink+=1;
+            if light<100 {
+                stats.dark+=1;
+                if [(1,0),(-1,0),(0,1),(0,-1)].iter().all(|&(dx,dy)|l(u+dx,v+dy)<150) {
+                    stats.dense+=1;
+                }
+            }
+        }
+    }
+    if stats.ink!=0 {
+        stats.width=100*(right-left+1)/width;
+        stats.height=100*(bottom-top+1)/height;
+    }
+    stats
+}
+
+fn filled(center: Point, radius: i32, l: &impl Fn(i32,i32)->u8) -> bool {
+    let inner=(radius/2).max(1);
+    let (mut hit,mut total)=(0,0);
+    for dx in -inner..=inner {
+        for dy in -inner..=inner {
+            total+=1;
+            if l(center.0+dx, center.1+dy)<200 {hit+=1;}
+        }
+    }
+    hit*4>=total*3
+}
+
 impl Tools {
     pub fn trajectory(&self,a:&Value)->Option<Vec<Point>>{
         let knots=a["knots"].as_array()?;
@@ -64,8 +138,38 @@ impl Tools {
             self.contains(q).then_some(q)
         };
         let screen=knots.chunks_exact(2).map(point).collect::<Option<Vec<_>>>()?;
+        if a["part"]=="spot" {
+            if screen.len()!=2 { return None; }
+            let path=stipple(screen[0],screen[1])?;
+            if !path.iter().all(|&(x,y)| self.contains((x,y))
+                && (self.origin.0..self.origin.0+self.width).contains(&x)
+                && (self.origin.1..self.origin.1+self.height).contains(&y)) { return None; }
+            return Some(path);
+        }
         interpolate(&screen,a["curve"].as_bool()?)
     }
+    pub fn review(&self, scene:&panorama::Scene, history:&[Value]) -> Option<Value> {
+        let l=scene.lightness()?;
+        let c=coverage(self.origin,self.width,self.height,&l);
+        let pct=|n:usize| 100*n/c.ink.max(1);
+        let mut hollow=Vec::new();
+        for a in history.iter().filter(|a|a["value"]=="pencil" && a.get("paper").is_some()) {
+            let Some(path)=self.trajectory(a) else {continue};
+            let (x,y)=path[0];
+            let (u,v)=*path.last()?;
+            if x.abs_diff(u)>3 || y.abs_diff(v)>3 || path.len()<6 {continue;}
+            let [left,top,right,bottom]=path.iter().fold([x,y,x,y],|[l,t,r,b],&(i,j)|
+                [l.min(i),t.min(j),r.max(i),b.max(j)]);
+            let radius=(right-left).min(bottom-top)/2;
+            if (3..=30).contains(&radius) && !filled(((left+right)/2,(top+bottom)/2),radius,&l) {
+                hollow.push(a["paper"].clone());
+                if hollow.len()==5 {break;}
+            }
+        }
+        Some(json!({"width_pct":c.width,"height_pct":c.height,"dark_pct_of_ink":pct(c.dark),
+            "solid_dark_pct_of_ink":pct(c.dense),"possible_hollow_loops_start_end":hollow}))
+    }
+
     pub fn pencil_available(&self,scene:&panorama::Scene)->bool{
         let Some(r)=self.ribbon else{return false};
         let Some(l)=scene.lightness() else{return false};
@@ -87,6 +191,11 @@ impl Tools {
         let Some(l) = scene.lightness() else { return false };
         if a["value"]=="pencil" {
             let Some(p)=self.trajectory(a) else{return false};
+            if a["part"]=="spot" {
+                let (x,top)=p[0];
+                let bottom=p.last().unwrap().1;
+                return filled((x,(top+bottom)/2),(bottom-top)/2,&l);
+            }
             let hits=p.iter().filter(|&&(x,y)|(x-2..=x+2).any(|u|(y-2..=y+2).any(|v|l(u,v)<213))).count();
             if hits*4 < 3*p.len() && crate::lab::MEASURE.get().is_some(){
                 println!("pencil_incomplete={hits}/{}",p.len());
@@ -479,6 +588,30 @@ mod tests {
         assert!(knots.iter().all(|q|p.contains(q)));
         assert!(p.iter().all(|&(x,y)|(10..=89).contains(&x)&&(3..=70).contains(&y)));
         assert!(interpolate(&[(10,10),(10,10)],true).is_none());
+    }
+
+    #[test]
+    fn solid_accent_stays_inside_radius_and_respects_the_path_budget() {
+        for r in [2, 5, 12, 24, 48] {
+            let path=stipple((100-r,50),(100+r,50)).unwrap();
+            assert!(path.len() <= 1200);
+            assert!((50-r..=50+r).all(|y|path.iter().any(|p|p.1==y)));
+            assert!(path.iter().all(|&(x,y)|(x-100).pow(2)+(y-50).pow(2)<=r*r));
+        }
+        assert!(stipple((1,1),(7,2)).is_none());
+        assert!(stipple((1,1),(100,1)).is_none());
+    }
+
+    #[test]
+    fn visual_review_distinguishes_dark_contour_from_solid_accent() {
+        let outline=|x:i32,y:i32| if (x-50).abs().max((y-50).abs())==8 {0}else{255};
+        let solid=|x:i32,y:i32| if (x-50).abs().max((y-50).abs())<=8 {0}else{255};
+        let a=coverage((0,0),100,100,&outline);
+        let b=coverage((0,0),100,100,&solid);
+        assert_eq!((a.width,a.height,a.dense),(17,17,0));
+        assert!(a.dark>0 && b.dense>0);
+        assert!(!filled((50,50),8,&outline));
+        assert!(filled((50,50),8,&solid));
     }
 
     fn targets() -> Targets {

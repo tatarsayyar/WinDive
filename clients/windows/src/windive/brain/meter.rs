@@ -17,37 +17,89 @@ struct Counts {
     unknown: u64,
     canceled: u64,
     losers: u64,
+    missing: [u64; 6],
     latency: u64,
 }
-const N: usize = 11;
-static COUNTS: Mutex<[Counts; N]> = Mutex::new(
-    [Counts {
-        sent: 0,
-        responses: 0,
-        input: 0,
-        cached: 0,
-        output: 0,
-        reasoning: 0,
-        unknown: 0,
-        canceled: 0,
-        losers: 0,
-        latency: 0,
-    }; N],
-);
-pub(super) fn lane(model: &str, decision: bool) -> usize {
+// These are accounting lanes, NOT the task-dependent planner slot order.
+// Only literal, public identifiers can leave this module. An arbitrary custom
+// endpoint/model may contain user information and is never interpolated.
+const LABELS: [(&str,&str); 14] = [
+    ("google", settings::DECISION),
+    ("opencode_go", settings::GO_MODELS[0]), ("opencode_go", settings::GO_MODELS[1]),
+    ("opencode_go", settings::GO_MODELS[2]), ("opencode_go", settings::GO_MODELS[3]),
+    ("opencode_go", settings::GO_MODELS[4]), ("opencode_go", settings::GO_MODELS[5]),
+    ("openai", "gpt-6.1-terra"), ("routerai", settings::DEFAULT_MODEL),
+    ("google","other"), ("custom","other"), ("openai","gpt-6-luna"),
+    ("custom","decision"), ("google","other_decision"),
+];
+static COUNTS: Mutex<[Counts; LABELS.len()]> = Mutex::new([Counts {
+    sent:0, responses:0, input:0, cached:0, output:0, reasoning:0,
+    unknown:0, canceled:0, losers:0, latency:0, missing:[0;6]
+}; LABELS.len()]);
+pub(super) fn lane(endpoint:&str, model: &str, decision: bool) -> usize {
+    let Ok(ep)=super::Endpoint::parse(endpoint) else {return 10};
+    let google=ep.tls && ep.port==443 && ep.host.eq_ignore_ascii_case("generativelanguage.googleapis.com");
     if decision {
-        return 0;
+        return if !google {12} else if model==settings::DECISION {0} else {13};
     }
-    if let Some(i) = settings::GO_MODELS.iter().position(|s| *s == model) {
-        return i + 1;
+    if google {return 9;}
+    if ep.go() {
+        return settings::GO_MODELS.iter().position(|m|*m==model).map_or(10,|i| i+1);
     }
-    match model {
-        "gpt-6.1-terra" => 7,
-        settings::DEFAULT_MODEL => 8,
-        m if m.starts_with("gemini-") => 9,
-        _ => 10,
-    }
+    if super::is_router(endpoint) && model==settings::DEFAULT_MODEL {return 8;}
+    if ep.responses(model) {
+        match model {"gpt-6.1-terra"=>7, "gpt-6-luna"=>11, _=>10}
+    } else {10}
 }
+
+#[test]
+fn usage_lanes_distinguish_hosts_even_with_identical_names() {
+    assert_eq!(lane(settings::GOOGLE, settings::DECISION, true),0);
+    assert_eq!(lane(settings::GO, settings::GO_MODELS[2],false),3);
+    assert_eq!(lane(settings::GO,"gpt-6-luna",false),5);
+    assert_eq!(lane(settings::OPENAI,"gpt-6-luna",false),11);
+    assert_eq!(lane("https://example.invalid","gpt-6-luna",false),10);
+    assert_eq!(lane(settings::ROUTER,settings::DEFAULT_MODEL,false),8);
+    assert_eq!(lane(settings::ROUTER,settings::DEFAULT_MODEL,true),12);
+}
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+enum Loss { Hedge, Canceled, Timeout, Transport, Http, Malformed }
+
+impl Counts {
+    fn pending(&self) -> u64 { self.sent - self.responses - self.missing.iter().sum::<u64>() }
+}
+
+// Each planning worker has exactly one race. Its private flag is only
+// published on a valid winner, never for an external stop or two failed plans.
+thread_local! {
+    static RACE: std::cell::OnceCell<std::sync::Arc<AtomicBool>> = const { std::cell::OnceCell::new() };
+}
+pub(super) fn register_race(won:std::sync::Arc<AtomicBool>) {
+    RACE.with(|c| { let _=c.set(won); });
+}
+
+fn loss(error:&str, hedge:bool) -> Loss {
+    if error == "Запрос отменён." {
+        return if hedge {Loss::Hedge} else {Loss::Canceled};
+    }
+    if error.starts_with("Истекло время") || error.contains("12002") || error.contains("HTTP 408") {
+        Loss::Timeout
+    } else if error.contains("HTTP ") && !error.contains("WinHTTP") {
+        Loss::Http
+    } else {Loss::Transport}
+}
+#[test]
+fn loss_is_not_inferred_from_the_final_loser_count() {
+    assert_eq!(loss("Запрос отменён.",true),Loss::Hedge);
+    assert_eq!(loss("Запрос отменён.",false),Loss::Canceled);
+    assert_eq!(loss("WinHTTP 12002",true),Loss::Timeout);
+    assert_eq!(loss("WinHTTP 12030",true),Loss::Transport);
+    assert_eq!(loss("HTTP 429 key",false),Loss::Http);
+    let c=Counts {sent:7,responses:4,missing:[1,0,0,1,0,0],..Default::default()};
+    assert_eq!(c.pending(),1);
+}
+
 pub(super) fn lost(i: usize) {
     COUNTS.lock().unwrap_or_else(|e| e.into_inner())[i].losers += 1;
 }
@@ -65,6 +117,7 @@ pub(super) struct Meter<'a> {
     stop: &'a AtomicBool,
     start: Instant,
     recorded: bool,
+    error: Option<Loss>,
 }
 fn usage(doc: &Value) -> [Option<u64>; 4] {
     let raw = doc
@@ -129,12 +182,18 @@ impl<'a> Meter<'a> {
             stop,
             start: Instant::now(),
             recorded: false,
+            error: None,
         }
+    }
+    pub fn failed(&mut self, error:&str) {
+        let hedged = self.stop.load(Ordering::Acquire)
+            && RACE.with(|c| c.get().is_some_and(|won|won.load(Ordering::Acquire)));
+        self.error=Some(loss(error,hedged));
     }
     pub fn record(&mut self, doc: &Value) {
         let [tokens, cached, output, reasoning] = usage(doc);
         let ms = self.start.elapsed().as_millis() as u64;
-        if self.index == 0 && crate::lab::MEASURE.get().is_some() {
+        if matches!(self.index,0|12|13) && crate::lab::MEASURE.get().is_some() {
             let field = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
             println!(
                 "decision_ms={ms} input_tokens={} cached_tokens={} output_tokens={} reasoning_tokens={}",
@@ -160,12 +219,20 @@ impl<'a> Meter<'a> {
 }
 impl Drop for Meter<'_> {
     fn drop(&mut self) {
-        if !self.recorded && self.stop.load(Ordering::Acquire) {
-            COUNTS.lock().unwrap_or_else(|e| e.into_inner())[self.index].canceled += 1;
-        }
+        if self.recorded {return;}
+        let reason=self.error.unwrap_or(Loss::Malformed);
+        let mut stats=COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let v=&mut stats[self.index];
+        v.missing[reason as usize]+=1;
+        if matches!(reason,Loss::Hedge|Loss::Canceled){v.canceled+=1;}
     }
 }
 pub(crate) fn report() {
+    // CLI teardown only. A canceled worker checks its flag every 10 ms.
+    let until=Instant::now()+Duration::from_millis(80);
+    while Instant::now()<until && COUNTS.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|v| v.pending()>0) {
+        std::thread::sleep(Duration::from_millis(4));
+    }
     for (i, v) in COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate() {
         if v.sent > 0 || v.losers > 0 {
             println!(
@@ -183,6 +250,9 @@ pub(crate) fn report() {
                 v.unknown,
                 v.sent - v.responses
             );
+            let (provider,model)=LABELS[i];
+            let [hedge_cancel,canceled_other,timeout,transport,http,malformed]=v.missing;
+            println!("usage_loss slot={i} provider={provider} model={model} hedge_cancel={hedge_cancel} canceled_other={canceled_other} timeout={timeout} transport={transport} http={http} malformed={malformed} pending={}",v.pending());
         }
     }
 }

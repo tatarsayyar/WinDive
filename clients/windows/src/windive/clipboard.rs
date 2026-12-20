@@ -182,6 +182,8 @@ fn private_station_paste() {
     unsafe extern "system" {
         fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, attr: Handle) -> Handle;
         fn GetProcessWindowStation() -> Handle;
+        fn GetClipboardSequenceNumber() -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn SetProcessWindowStation(station: Handle) -> i32;
         fn CreateDesktopW(name: *const u16, dev: Handle, mode: Handle, flags: u32, access: u32, a: Handle) -> Handle;
         fn SetThreadDesktop(desk: Handle) -> i32;
@@ -221,7 +223,17 @@ fn private_station_paste() {
         let mut p = Pending::default();
         p.append("Проверка").unwrap();
         p.append("двух фраз.").unwrap();
-        write_to(edit, &p.0).unwrap();
+        p.publish().unwrap();
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+        assert_ne!(exclude, 0);
+        assert_ne!(IsClipboardFormatAvailable(exclude), 0);
+        // Neither cancellation nor an empty publish may replace foreign data.
+        let sequence = GetClipboardSequenceNumber();
+        let mut session = crate::duplex::Session::default();
+        session.clipboard.append("Открой блокнот и напиши стоп.").unwrap();
+        session.cancel();
+        session.clipboard.publish().unwrap();
+        assert_eq!(GetClipboardSequenceNumber(), sequence);
         SendMessageW(edit, WM_PASTE, None, None);
         let mut text = [0u16; 64];
         let n = GetWindowTextW(edit, &mut text);
