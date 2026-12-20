@@ -1512,6 +1512,8 @@ impl Drive {
         let history_readback=history_key.is_some() && browsing::history_readback(task);
         let require_navigation = history_key.is_some() || browsing::requested(task);
         let required_drags = feedback::requested_strokes(task);
+        let freehand = required_drags > 0 && ["наброс","эскиз","карандаш","от руки","скетч","штрих","freehand","sketch","pencil"]
+            .iter().any(|s|request.contains(s));
         let mut verify_only = false;
         let mut paper:Option<sketch::Tools>=None;
         let mut strokes = std::collections::VecDeque::<Value>::new();
@@ -1710,6 +1712,7 @@ impl Drive {
             }
             if tools.is_some() {
                 if self.trace {println!("paint_toolbar=detected");}
+                let pencil=freehand && tools.is_some_and(|t|t.pencil_available(&scene));
                 for item in &mut context {
                     if let Some(points)=item.get("paper").cloned() {
                         for (i,k) in ["x","y","x2","y2"].iter().enumerate(){item[*k]=points[i].clone();}
@@ -1718,6 +1721,10 @@ impl Drive {
                 context.retain(|s|s["action"]!="click");
                 feedback::note(&mut context,"drawing",
                     "Active canvas. Never reopen or switch editors. Inspect existing parts against the request. Return done if complete, else strokes only for missing parts.");
+                if pencil && let Some(h)=context.last_mut() {
+                    h["pencil"]=json!(true);
+                    if self.trace {println!("pencil_adapter=ready");}
+                }
             } else if !is_browser && required_drags>0 && !canvas.witnessed(required_drags) {
                 feedback::note(&mut context,"freehand","Use a drag on the paper if the brush or pen is already active. Do not open property menus (size, color, etc.) unless requested.");
             } else if canvas.witnessed(required_drags) {
@@ -1922,7 +1929,7 @@ impl Drive {
                 continuation.extend(steps.drain(1..));
             }
             let paper_drag=steps.iter().any(|s|s["action"]=="drag" && matches!(s["value"].as_str(),
-                Some("line"|"rectangle"|"square"|"ellipse"|"circle")));
+                Some("line"|"rectangle"|"square"|"ellipse"|"circle"|"pencil")));
             if paper_drag || tools.is_some() && steps.iter().any(|s|s["action"]=="drag") {
                 let Some(expanded)=tools.as_ref().and_then(|t|t.expand(&ax,&steps)) else {
                     feedback::note(&mut notes,"invalid_plan","Only one drag with a known tool per observation. If no toolbox is detected, use plain screen drag with no value.");
@@ -1930,9 +1937,16 @@ impl Drive {
                     continue 'observe;
                 };
                 steps=expanded;
+                if steps.last().is_some_and(|a|a["value"]=="pencil"){
+                    if !freehand || !tools.is_some_and(|t|t.pencil_available(&scene)){return Err(STALE.into());}
+                    if let Some(last)=history.last().filter(|a|a["value"]=="pencil" && a.get("paper").is_some()) {
+                        steps.remove(0);
+                        if last["ink"]==steps.last().ok_or(STALE)?["ink"] {steps.remove(0);}
+                    }
+                }
                 // Adjacent segments use the same active tool. Never hammer its
                 // button or discard the click guard to draw a connected path.
-                if steps.len()==2 && history.last().is_some_and(|s|s["action"]=="drag" && s["value"]==steps[1]["value"] && s.get("paper").is_some()) {
+                if steps.len()==2 && steps[1]["value"]!="pencil" && history.last().is_some_and(|s|s["action"]=="drag" && s["value"]==steps[1]["value"] && s.get("paper").is_some()) {
                     steps.remove(0);
                 }
             }
@@ -2299,7 +2313,11 @@ impl Drive {
                 let landing = (is_browser && (history_move || kind == "open_url"
                     || browsing::enter(&a) && navigation.typed.is_some()))
                     .then(|| browsing::Landing::new(browsing::caption(window)));
-                let sample=if paper_drag && kind=="click" {None}else{feedback::Before::sample(&mut scene,&ax,&a)?};
+                let path=if paper_drag && kind=="drag" && a["value"]=="pencil" {
+                    Some(tools.and_then(|t|t.trajectory(&a)).ok_or(STALE)?)
+                } else {None};
+                let sample=if let Some(p)=&path {feedback::Before::sample_ink(&mut scene,p)?}
+                    else if paper_drag && kind=="click" {None}else{feedback::Before::sample(&mut scene,&ax,&a)?};
                 match kind.as_str() {
                     "error" if !fallback && !guide_only && !sensitive(v) && !private_text(v) &&
                       ["not found","cannot find","not visible","не найден","не наш","не вижу","найти"].iter().any(|m|v.to_lowercase().contains(m))=>{
@@ -2365,7 +2383,13 @@ impl Drive {
                             }
                         }
                         if edit {self.verified_note=false;}
-                        self.apply_focused(&a,&ax,&guard,task,field.as_ref())
+                        if let Some(p)=&path {
+                            self.active()?;
+                            self.check_activation(&a,task)?;
+                            if !guard.valid() || !scene.current(){return Err(STALE.into());}
+                            if self.trace {println!("pencil_points={}",p.len());}
+                            navigator::pencil(&mut self.input,&guard,p)
+                        } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())}
                     } {
                         Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
                             feedback::note(&mut notes,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
@@ -2405,7 +2429,7 @@ impl Drive {
                     if kind=="drag" {
                         strokes=std::mem::take(&mut continuation);
                         // Finish a native floating shape before a second gesture can move it.
-                        if paper_drag && let Some(t)=tools && t.native_palette() {
+                        if paper_drag && path.is_none() && let Some(t)=tools && t.native_palette() {
                             self.wait(35)?;
                             if !guard.valid() || !scene.current() {return Err(STALE.into());}
                             let settle=t.settle(&ax,&a).ok_or(STALE)?;

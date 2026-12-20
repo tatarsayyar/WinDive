@@ -122,6 +122,31 @@ pub(super) fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: 
         observer.verify(if end { destination } else { source }, g)
     })
 }
+// Preserve one physical down/up pair for an entire pen gesture, including closed loops.
+// Stop on foreground change, input takeover or loss of ownership anywhere along the curve.
+pub(super) fn pencil(input: &mut WinInput, g: &Guard, points: &[(i32,i32)]) -> R<()> {
+    if !(2..=1200).contains(&points.len()) || !points.iter().all(|&p| owns(g,p)) {
+        return Err(CHANGED.into());
+    }
+    let button=Button::Left;
+    let draw=(|| -> R<()> {
+        for (i,&(x,y)) in points.iter().enumerate() {
+            if !owns(g,(x,y)) {return Err(CHANGED.into());}
+            send(input,&[E::MouseMove{x:x as f64,y:y as f64}])?;
+            if i==0 {
+                if !owns(g,(x,y)) {return Err(CHANGED.into());}
+                send(input,&[E::MouseDown{button}])?;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        send(input,&[E::MouseUp{button}])
+    })();
+    let release=input.release_all();
+    draw?;
+    release?;
+    Ok(())
+}
+
 pub(super) fn drag_points(
     input: &mut WinInput,
     g: &Guard,

@@ -336,10 +336,9 @@ fn live(
                     lab::signal("ready");
                     health(format_args!("ready"));
                     overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
-                    badge.after(Instant::now(), 200, win::monitor::user_input_count());
-                    if dictate && trial.is_none() {
-                        badge.after(Instant::now(), 2300, win::monitor::user_input_count());
-                    }
+                    // Leave the readiness instruction in the top bubble until its
+                    // normal expiry. An actual command replaces it immediately.
+                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if dictate {
@@ -354,6 +353,10 @@ fn live(
                 }
                 Ok(Event::Paused) => {
                     overlay::hide();
+                    if trial.is_none() {
+                        overlay::answer(scene::window(), i18n::bi("Microphone paused. Waiting for audio.",
+                            "Пауза. Жду восстановления микрофона."), None);
+                    }
                     engine.nav.cancel();
                     duplex.suspend();
                     paused = true;
@@ -612,7 +615,13 @@ fn live(
                         pending = None;
                         errors += 1;
                         health(format_args!("incomplete"));
-                        emit("Фраза не закончена. Повторите команду целиком.".into());
+                        let prompt=i18n::bi("Incomplete command. Say the whole command again.",
+                            "Фраза не закончена. Повторите команду целиком.");
+                        if trial.is_none() {
+                            overlay::answer(scene::window(), prompt, None);
+                            badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                        }
+                        emit(prompt.into());
                     }
                 }
             }

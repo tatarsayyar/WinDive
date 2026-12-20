@@ -19,7 +19,62 @@ struct Ribbon {
     palette: Point,
     pitch: i32,
 }
+impl Ribbon {
+    fn pencil(self)->Point {
+        (self.palette.0-(22.37*self.pitch as f64).round() as i32,
+         self.palette.1+(0.34*self.pitch as f64).round() as i32)
+    }
+}
+// Limited Hermite interpolation. The curve passes through each artist's knot,
+// and cannot overshoot the bounding box of its current segment.
+fn interpolate(knots:&[Point], smooth:bool) -> Option<Vec<Point>> {
+    let mut path=vec![*knots.first()?];
+    let axis=|a:i32,b:i32,c:i32,d:i32,t:f64| {
+        let mut f=f64::from(b)+t*f64::from(c-b);
+        if smooth {
+            let u=1.-t;
+            f=f64::from(b)*u*u*(1.+2.*t)+f64::from(c)*t*t*(1.+2.*u)
+                +0.5*t*u*(u*f64::from(c-a)-t*f64::from(d-b));
+        }
+        (f.round() as i32).clamp(b.min(c),b.max(c))
+    };
+    for (i,p) in knots.windows(2).enumerate() {
+        let (a,b,c,d)=(knots[i.saturating_sub(1)],p[0],p[1],knots[(i+2).min(knots.len()-1)]);
+        let n=b.0.abs_diff(c.0).max(b.1.abs_diff(c.1)).div_ceil(7).clamp(2,220);
+        for j in 1..=n {
+            let t=f64::from(j)/f64::from(n);
+            let next=(axis(a.0,b.0,c.0,d.0,t),axis(a.1,b.1,c.1,d.1,t));
+            if path.last()!=Some(&next){path.push(next);}
+            if path.len()>1200 {return None;}
+        }
+    }
+    (path.len()>=2).then_some(path)
+}
+
 impl Tools {
+    pub fn trajectory(&self,a:&Value)->Option<Vec<Point>>{
+        let knots=a["knots"].as_array()?;
+        if knots.len()%2!=0 || !(4..=56).contains(&knots.len()) || self.ribbon.is_none(){return None;}
+        let unit=(f64::from(self.width-20)/1000.).min(f64::from(self.height-20)/600.);
+        let point=|v:&[Value]|{
+            let x=v[0].as_u64().filter(|n|*n<=1000)?;
+            let y=v[1].as_u64().filter(|n|*n<=600)?;
+            let q=(self.origin.0+self.width/2+((x as f64-500.)*unit).round() as i32,
+                   self.origin.1+self.height/2+((y as f64-300.)*unit).round() as i32);
+            self.contains(q).then_some(q)
+        };
+        let screen=knots.chunks_exact(2).map(point).collect::<Option<Vec<_>>>()?;
+        interpolate(&screen,a["curve"].as_bool()?)
+    }
+    pub fn pencil_available(&self,scene:&panorama::Scene)->bool{
+        let Some(r)=self.ribbon else{return false};
+        let Some(l)=scene.lightness() else{return false};
+        let (x,y)=r.pencil();
+        let d=(r.pitch/3).max(4);
+        // Require the diagonal graphite glyph on the known Paint ribbon.
+        self.contains((x,y)) && (-d..=d).filter(|i|(-3..=3).any(|j|l(x+i,y-i+j)<175)).count() as i32>=d
+    }
+
     // In a ribbon editor the last shape floats until a DIFFERENT tool is
     // selected. Re-selecting the same tool can move that shape on the next drag.
     pub fn settle(&self, ax: &Targets, stroke: &Value) -> Option<Value> {
@@ -30,6 +85,10 @@ impl Tools {
     }
     pub fn visible(&self, scene: &panorama::Scene, ax: &Targets, a: &Value) -> bool {
         let Some(l) = scene.lightness() else { return false };
+        if a["value"]=="pencil" {
+            let Some(p)=self.trajectory(a) else{return false};
+            return p.iter().filter(|&&(x,y)|(x-2..=x+2).any(|u|(y-2..=y+2).any(|v|l(u,v)<213))).count()*4>=3*p.len();
+        }
         let (Ok((x, y)), Ok((u, v))) = (ax.point(a, false), ax.point(a, true)) else {
             return false;
         };
@@ -330,6 +389,7 @@ impl Tools {
             return None;
         }
         let row = match a["value"].as_str()? {
+            "pencil" if self.ribbon.is_some() => 4,
             "line" => 5,
             "rectangle" | "square" => 6,
             "ellipse" | "circle" => 7,
@@ -351,14 +411,14 @@ impl Tools {
             u = x + (u - x).signum() * d;
             v = y + (v - y).signum() * d;
         }
-        if (u - x).abs().max((v - y).abs()) < 3 {
+        if row!=4 && (u - x).abs().max((v - y).abs()) < 3 {
             return None;
         }
         let dx = self.origin.0 + (self.width - side) / 2;
         let dy = self.origin.1 + (self.height - side) / 2;
-        let button = self
-            .ribbon
-            .map_or_else(|| self.button(row), |r| r.shapes[(row - 5) as usize]);
+        let button = if row==4 {self.ribbon?.pencil()} else {
+            self.ribbon.map_or_else(||self.button(row),|r|r.shapes[(row-5) as usize])
+        };
         if ![button, (dx + x, dy + y), (dx + u, dy + v)]
             .into_iter()
             .all(|p| self.contains(p))
@@ -366,8 +426,12 @@ impl Tools {
             return None;
         }
         let [i, j] = ax.coords(button);
-        let [x1, y1] = ax.coords((dx + x, dy + y));
-        let [x2, y2] = ax.coords((dx + u, dy + v));
+        let (start,end)=if row==4{
+            let path=self.trajectory(a)?;
+            (*path.first()?,*path.last()?)
+        } else {((dx+x,dy+y),(dx+u,dy+v))};
+        let [x1,y1]=ax.coords(start);
+        let [x2,y2]=ax.coords(end);
         let mut out = vec![json!({"action":"click","x":i,"y":j,"value":""})];
         if let Some(r) = self.ribbon {
             let color = match a["ink"].as_str().unwrap_or("black") {
@@ -390,6 +454,11 @@ impl Tools {
         }
         out.push(json!({"action":"drag","value":a["value"],"x":x1,"y":y1,"x2":x2,"y2":y2,
                 "part":a["part"],"ink":a["ink"],"paper":[a["x"],a["y"],a["x2"],a["y2"]]}));
+        if row==4 {
+            let drag=out.last_mut()?;
+            drag["knots"]=a["knots"].clone();
+            drag["curve"]=a["curve"].clone();
+        }
         Some(out)
     }
 }
@@ -397,6 +466,16 @@ impl Tools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_keeps_knots_and_never_overshoots() {
+        let knots=[(10,10),(40,70),(89,3),(10,10)];
+        let p=interpolate(&knots,true).unwrap();
+        assert_eq!(p.first(),p.last());
+        assert!(knots.iter().all(|q|p.contains(q)));
+        assert!(p.iter().all(|&(x,y)|(10..=89).contains(&x)&&(3..=70).contains(&y)));
+        assert!(interpolate(&[(10,10),(10,10)],true).is_none());
+    }
 
     fn targets() -> Targets {
         Targets {

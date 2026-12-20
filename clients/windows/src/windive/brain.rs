@@ -176,9 +176,10 @@ fn encode_image(bytes: &[u8]) -> String {
 
 fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, prompt: &str, jpeg: &[u8]) -> Value {
     let data = encode_image(jpeg);
+    let ink = instruction.starts_with(RULES) && instruction.contains("Pencil adapter active.");
     if ep.responses(model) {
         let mut req = json!({
-            "model":model, "store":false,"max_output_tokens":2048,
+            "model":model, "store":false,"max_output_tokens":if ink {4096} else {2048},
             "instructions":instruction,
             "input":[{"role":"user","content":[
                 {"type":"input_text","text":prompt},
@@ -205,7 +206,7 @@ fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, promp
         req
     } else {
         let mut req = json!({
-            "model":model,"max_tokens":1024,
+            "model":model,"max_tokens":if ink {4096} else {1024},
             "messages":[{"role":"system","content":instruction},{"role":"user","content":[
                 {"type":"text","text":prompt},
                 {"type":"image_url","image_url":{"url":data}}
@@ -324,7 +325,10 @@ fn query(
         "/chat/completions"
     };
     let mut count=meter::Meter::start(meter::lane(model,false),stop);
-    let reply = request(&ep, path, key, Some(&bytes), stop, false, false)?;
+    let budget=if instruction.starts_with(RULES) && instruction.contains("Pencil adapter active.") {
+        HttpBudget::Artwork
+    } else {HttpBudget::Standard};
+    let reply = request_inner(&ep, path, key, Some(&bytes), stop, false, budget, false)?;
     extract_meter(&reply, ep.responses(model),Some(&mut count))
 }
 
@@ -722,7 +726,11 @@ fn main_plan(
     let cfg = &planner.cfg;
     let paper = view.history.iter().any(|item| item["action"]=="drawing");
     let extended;
-    let instructions = if paper {
+    let ink = view.history.iter().any(|item| item["action"]=="drawing" && item["pencil"]==true);
+    let instructions = if ink {
+        extended = format!(r#"{} Pencil adapter active. You are the sketch artist. Design the actual subject from scratch. For drawing return exactly {{"paths":[["curve","black",x,y,x,y,...],["edge","gray",x,y,x,y,...]]}}. Each row is ONE continuous pencil gesture, 2 to 28 point pairs. Integer coordinates on landscape PAPER x=0..1000 y=0..600, NOT screen. Stay 35 units inside. curve interpolates fluidly THROUGH points, edge is angular. Ink black gray blue cyan purple red orange green. Compose a convincing large hand sketch, not an icon. Establish perspective, silhouette and gesture first. Add expressive contour variations, overlaps, recessed forms, details, selective hatching and contact shadows. Work in layers, 10-18 strokes per reply. Never draw text. No tool commands. Fill most of the paper, using its full width. Use a single coherent view and align connected edges exactly. On blank paper lay in a large unmistakable silhouette and main structural details, no hatching yet. On the next image inspect the actual silhouette. Add missing details, accents and shadows to that SAME outline using prior knots as anchors. Avoid crossing contours or drawing over finished parts. When complete return a done action."#,rules(cfg.lang));
+        extended.as_str()
+    } else if paper {
         extended = format!(r#"{} Canvas adapter active. For drawing return ONE JSON object {{"strokes":[[tool,x,y,x2,y2,color,part],...]}}. First design the complete detailed composition grouped by layer, up to 36 strokes, no clicks. Tools: rectangle, square, circle, ellipse, line. Integer bounding boxes or line endpoints on a centered square 0..1000, NOT screen. Colors: black gray red orange yellow green cyan blue purple. part: short ASCII noun (no spaces, <=16 chars). Outlines only. Use distinct colors, symmetry, matching endpoints, connected contours, margins >=40. After execution inspect the image against each requested feature. Repair ONLY missing parts with new strokes. Return done only when visually complete."#,rules(cfg.lang));
         extended.as_str()
     } else {rules(cfg.lang)};
@@ -766,10 +774,41 @@ fn main_plan(
         report(format!("strict_json={}", serde_json::from_str::<Value>(&reply).is_ok_and(|v|v.is_object())));
         report(format!("plan_shape={}", plan_shape(&reply)));
     }
-    if paper && let Some(doc) = reply_object(&reply) && doc.get("strokes").is_some() {
+    if ink && let Some(doc) = reply_object(&reply) && doc.get("paths").is_some() {
+        return pencil_paths(&doc);
+    }
+    if paper && !ink && let Some(doc) = reply_object(&reply) && doc.get("strokes").is_some() {
         return strokes(&doc);
     }
     normalize_plan(&reply).inspect_err(|_| report(format!("invalid_plan:{}", invalid_reason(&reply))))
+}
+
+// A drawing plan is data only. Do not promote arbitrary JSON fields to input actions.
+fn pencil_paths(doc: &Value) -> Result<Vec<Value>, String> {
+    if doc.as_object().is_none_or(|o| o.len() != 1) {return Err(BAD_REPLY.into());}
+    let rows = doc["paths"].as_array().filter(|r| (1..=40).contains(&r.len())).ok_or(BAD_REPLY)?;
+    rows.iter().map(|row| {
+        let p = row.as_array().filter(|p| (6..=58).contains(&p.len()) && p.len()%2 == 0).ok_or(BAD_REPLY)?;
+        if !matches!(p[0].as_str(),Some("curve"|"edge"))
+            || !matches!(p[1].as_str(),Some("black"|"gray"|"blue"|"cyan"|"purple"|"red"|"orange"|"green"))
+            || p[2..].chunks_exact(2).any(|q| q[0].as_u64().is_none_or(|x|x>1000) || q[1].as_u64().is_none_or(|y|y>600))
+            || p[4..].chunks_exact(2).all(|q|q==&p[2..4]) {
+            return Err(BAD_REPLY.into());
+        }
+        Ok(json!({"action":"drag","value":"pencil","ink":p[1],"curve":p[0]=="curve","knots":&p[2..],
+            "part":"contour","x":p[2],"y":p[3],"x2":p[p.len()-2],"y2":p[p.len()-1]}))
+    }).collect()
+}
+
+#[test]
+fn pencil_plan_is_atomic_and_bounded() {
+    let line=json!(["curve","blue",12,22,30,4,12,22]);
+    assert!(pencil_paths(&json!({"paths":[line]})).is_ok());
+    for bad in [json!(["edge","blue",2,3,1001,44]),json!(["curve","blue",2,4,44,601]),
+        json!(["click","red",2,2,6,5]),json!(["edge","black",0,0,0,0])] {
+        assert!(pencil_paths(&json!({"paths":[line,bad]})).is_err());
+    }
+    assert!(pencil_paths(&json!({"paths":[line],"action":"press"})).is_err());
 }
 
 fn strokes(doc:&Value)->Result<Vec<Value>,String> {
@@ -1606,7 +1645,7 @@ pub(crate) fn warm(endpoint: &str, stop: &AtomicBool) -> bool {
     let Some(_probe) = Warming::begin(ep.host) else { return false; };
     if IDLE.lock().is_ok_and(|v|v.iter().any(|s|s.last_used.elapsed() < Duration::from_secs(15)
         && s.matches(&ep))) { return true; }
-    request_inner(&ep,"/models","",None,stop,false,true,true).is_ok()
+    request_inner(&ep,"/models","",None,stop,false,HttpBudget::Quick,true).is_ok()
 }
 
 fn quota_scope(go: bool, body: &[u8]) -> &'static str {
@@ -1625,9 +1664,11 @@ fn quota_scope(go: bool, body: &[u8]) -> &'static str {
 }
 
 fn request(ep:&Endpoint<'_>, path:&str,key:&str,body:Option<&[u8]>,stop:&AtomicBool,google_auth:bool,quick:bool)->Result<Vec<u8>,String>{
-    request_inner(ep,path,key,body,stop,google_auth,quick,false)
+    request_inner(ep,path,key,body,stop,google_auth,if quick {HttpBudget::Quick} else {HttpBudget::Standard},false)
 }
 
+#[derive(Clone,Copy,PartialEq)]
+enum HttpBudget { Quick, Standard, Artwork }
 fn request_inner(
     ep: &Endpoint<'_>,
     path: &str,
@@ -1635,9 +1676,13 @@ fn request_inner(
     body: Option<&[u8]>,
     stop: &AtomicBool,
     google_auth: bool,
-    quick: bool,
+    budget: HttpBudget,
     warm:bool,
 ) -> Result<Vec<u8>, String> {
+    let quick=budget==HttpBudget::Quick;
+    let timeout=Duration::from_secs(match budget {
+        HttpBudget::Quick=>4, HttpBudget::Standard=>15, HttpBudget::Artwork=>32,
+    });
     let started = Instant::now();
     let retryable = std::cell::Cell::new(false);
     let run = |fresh| -> Result<Vec<u8>, String> {
@@ -1680,6 +1725,8 @@ fn request_inner(
         ))?;
         if quick {
             check(WinHttpSetTimeouts(request.0, 1800, 2000, 2500, 3200))?;
+        } else if budget==HttpBudget::Artwork {
+            check(WinHttpSetTimeouts(request.0,3000,4000,5000,30000))?;
         }
         // WINHTTP_OPTION_DISABLE_FEATURE: cookies | redirects | Windows auth.
         let disable = 1u32 | 2 | 4;
@@ -1722,7 +1769,7 @@ fn request_inner(
             drop(Box::from_raw(ptr));
             return Err(e);
         }
-        let deadline = started + Duration::from_secs(if quick { 4 } else { 15 });
+        let deadline = started + timeout;
         let wait = |expected| -> Result<u32, String> {
             loop {
                 if stop.load(Ordering::Acquire) {
@@ -1851,7 +1898,7 @@ fn request_inner(
     let result = run(false);
     if retryable.get() && result.as_ref().is_err_and(|e| is_reset(e))
         && !stop.load(Ordering::Acquire)
-        && started.elapsed() < Duration::from_secs(if quick { 4 } else { 15 }) {
+        && started.elapsed() < timeout {
         if crate::lab::MEASURE.get().is_some() { println!("transport_retry=1"); }
         return run(true);
     }

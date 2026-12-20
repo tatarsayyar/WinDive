@@ -1293,7 +1293,14 @@ fn receive(hwnd: HWND) {
     } else if ready {
         crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         tray::ready(hwnd);
-        if DICTATING.get() {crate::overlay::show(crate::scene::window(), &hotkey::hint(), None);}
+        // Render after hiding the settings window, when the new owner is known.
+        // Use the multiline surface. The short status pill cuts off the stop gesture.
+        let prompt = if DICTATING.get() {
+            hotkey::hint()
+        } else {
+            bi("Speak now. Say “Stop” to finish.", "Скажите команду. Для завершения скажите «Стоп».").to_owned()
+        };
+        crate::overlay::answer(crate::scene::window(), &prompt, None);
     }
 }
 

@@ -213,16 +213,16 @@ fn save_error() -> &'static str {
 pub(super) fn hint() -> String {
     match ACTIVE.get() {
         Choice::Off => bi(
-            "Click Dictate, then click in a text field.",
-            "Нажмите «Диктовать текст» и выберите поле для ввода.",
+            "Dictate now. Click the red stop button to finish.",
+            "Говорите. Для завершения нажмите красную кнопку стоп.",
         )
         .into(),
         key => format!(
             "{}  ·  {}",
             key.label(),
             bi(
-                "Press again to finish. No field? Paste with Ctrl+V.",
-                "Ещё раз — завершить. Без поля вставьте через Ctrl+V."
+                "Dictate now. Press again to stop. No field? Paste with Ctrl+V.",
+                "Говорите. Нажмите снова для остановки. Без поля вставьте через Ctrl+V."
             )
         ),
     }

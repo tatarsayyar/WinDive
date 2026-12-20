@@ -60,7 +60,7 @@ pub(super) fn generate(
     let mut body = json!({
         "systemInstruction":{"parts":[{"text":instruction}]},
         "contents":[{"role":"user","parts":[{"text":prompt},{"inlineData":{"mimeType":"image/jpeg","data":BASE64.encode(jpeg)}}]}],
-        "generationConfig":{"maxOutputTokens":1024,"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
+        "generationConfig":{"maxOutputTokens":if instruction.contains("Pencil adapter active.") {4096} else {1024},"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
     });
     if instruction.starts_with(super::RULES) {
         body["generationConfig"]["responseMimeType"] = json!("application/json");

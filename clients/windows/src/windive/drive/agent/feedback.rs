@@ -185,6 +185,12 @@ fn changed(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 32).take(8).count() >= 8
 }
 impl Before {
+    pub fn sample_ink(scene:&mut panorama::Scene,path:&[Point])->ResultOf<Option<Self>>{
+        let &(x,y)=path.first().ok_or(STALE)?;
+        let bounds=path.iter().fold([x,y,x,y],|[l,t,r,b],&(u,v)|[l.min(u),t.min(v),r.max(u),b.max(v)]);
+        let area=Some([bounds[0]-3,bounds[1]-3,bounds[2]+4,bounds[3]+4]);
+        Ok(Some(Self{owner:scene.window,area,gray:scene.grayscale(area)?}))
+    }
     pub fn sample(scene: &mut panorama::Scene, ax: &Targets, step: &Value) -> ResultOf<Option<Self>> {
         let area = match step["action"].as_str() {
             Some("drag") => {
