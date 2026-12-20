@@ -665,6 +665,26 @@ fn classic_partial_send_only_releases_dangling_key() {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.drive_with(events,target,send)
+    }
+
+    /// Use the same tagged, guarded input path as regular movement, but ask
+    /// Windows to deliver each WM_MOUSEMOVE separately during a pen stroke.
+    pub fn pencil_move(&mut self, x: i32, y: i32) -> Result<(), String> {
+        let motion = PlannedEvent::MouseMove {x: x as f64, y: y as f64};
+        self.drive_with(&[motion], None, |records| {
+            let mut precise = records.to_vec();
+            for r in &mut precise {
+                if let Record::Mouse { flags, .. } = r {
+                    *flags |= windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE.0;
+                }
+            }
+            send(&precise)
+        }).map(|_| ())
+    }
+
+    fn drive_with(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>,
+        mut dispatch: impl FnMut(&[Record]) -> usize) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -716,7 +736,7 @@ impl WinInput {
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut dispatch,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));

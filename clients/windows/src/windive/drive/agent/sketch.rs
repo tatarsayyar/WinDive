@@ -87,7 +87,11 @@ impl Tools {
         let Some(l) = scene.lightness() else { return false };
         if a["value"]=="pencil" {
             let Some(p)=self.trajectory(a) else{return false};
-            return p.iter().filter(|&&(x,y)|(x-2..=x+2).any(|u|(y-2..=y+2).any(|v|l(u,v)<213))).count()*4>=3*p.len();
+            let hits=p.iter().filter(|&&(x,y)|(x-2..=x+2).any(|u|(y-2..=y+2).any(|v|l(u,v)<213))).count();
+            if hits*4 < 3*p.len() && crate::lab::MEASURE.get().is_some(){
+                println!("pencil_incomplete={hits}/{}",p.len());
+            }
+            return hits*4>=3*p.len();
         }
         let (Ok((x, y)), Ok((u, v))) = (ax.point(a, false), ax.point(a, true)) else {
             return false;

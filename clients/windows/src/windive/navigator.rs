@@ -132,13 +132,16 @@ pub(super) fn pencil(input: &mut WinInput, g: &Guard, points: &[(i32,i32)]) -> R
     let draw=(|| -> R<()> {
         for (i,&(x,y)) in points.iter().enumerate() {
             if !owns(g,(x,y)) {return Err(CHANGED.into());}
-            send(input,&[E::MouseMove{x:x as f64,y:y as f64}])?;
+            input.pencil_move(x,y)?;
             if i==0 {
                 if !owns(g,(x,y)) {return Err(CHANGED.into());}
                 send(input,&[E::MouseDown{button}])?;
             }
-            std::thread::sleep(Duration::from_millis(3));
+            // Give Paint a rendering opportunity before lifting at the end of a curve.
+            let delay=if i==0 || i+1==points.len() {12} else {5};
+            std::thread::sleep(Duration::from_millis(delay));
         }
+        if !g.valid() {return Err(CHANGED.into());}
         send(input,&[E::MouseUp{button}])
     })();
     let release=input.release_all();
