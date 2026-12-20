@@ -155,11 +155,7 @@ pub const GO_MODELS: [&str; 6] = [
     "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1",
 ];
 pub fn go_effort(model: &str) -> Option<&'static str> {
-    registry::effort(GO, model).or_else(|| match model {
-        "muse-ember-1.1" => Some("minimal"),
-        _ if GO_MODELS.contains(&model) => Some("none"),
-        _ => None,
-    })
+    registry::effort(GO, model)
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";

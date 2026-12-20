@@ -1,16 +1,134 @@
 {
   "schema": "WinDive-Routes-v1",
-  "revision": 1,
-  "min_app_version": "1.1.2",
+  "revision": 2,
+  "min_app_version": "2.0.0",
   "not_after": 1893456000,
   "roles": {
-    "planner.fast": {"endpoint":"https://opencode.ai/inference/go/openai/v1","model_id":"deepseek-v4.1-flash-fast","protocol":"chat","effort":"none","vision":true,"json_mode":true},
-    "planner.fast_fallback": {"endpoint":"https://routerai.ru/api/v1","model_id":"deepseek/deepseek-v4.1-flash-1214","protocol":"chat","effort":"none","vision":true,"json_mode":true},
-    "planner.escalate": {"endpoint":"https://opencode.ai/inference/go/openai/v1","model_id":"glm-5.3-flash","protocol":"chat","effort":"none","vision":true,"json_mode":true},
-    "planner.spatial": {"endpoint":"https://api.openai.com/v1","model_id":"gpt-6.1-terra","protocol":"responses","effort":"none","vision":true,"json_mode":true},
-    "decision.default": {"endpoint":"https://generativelanguage.googleapis.com","model_id":"gemini-decision-2","protocol":"google-decisions","effort":"none","vision":true,"json_mode":false},
-    "live.google": {"endpoint":"https://generativelanguage.googleapis.com","model_id":"gemini-4-live","protocol":"google-live","effort":"none","vision":true,"json_mode":false},
-    "live.openai": {"endpoint":"https://api.openai.com/v1","model_id":"gpt-realtime","protocol":"openai-realtime","effort":"none","vision":true,"json_mode":false}
+    "planner.fast": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "deepseek-v4.1-flash-fast",
+      "protocol": "chat",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.fast_fallback": {
+      "endpoint": "https://routerai.ru/api/v1",
+      "model_id": "deepseek/deepseek-v4.1-flash-1214",
+      "protocol": "chat",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.escalate": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "glm-5.3-flash",
+      "protocol": "chat",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.spatial": {
+      "endpoint": "https://api.openai.com/v1",
+      "model_id": "gpt-6.1-terra",
+      "protocol": "responses",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "decision.default": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-decision-2",
+      "protocol": "google-decisions",
+      "effort": "none",
+      "vision": true,
+      "json_mode": false
+    },
+    "live.google": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-4-live",
+      "protocol": "google-live",
+      "effort": "none",
+      "vision": true,
+      "json_mode": false
+    },
+    "live.openai": {
+      "endpoint": "https://api.openai.com/v1",
+      "model_id": "gpt-realtime",
+      "protocol": "openai-realtime",
+      "effort": "none",
+      "vision": true,
+      "json_mode": false
+    },
+    "planner.escalate_alt": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "kimi-k3.1-pro",
+      "protocol": "chat",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.standard": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "deepseek-v4.1-flash",
+      "protocol": "chat",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.luna": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "gpt-6-luna",
+      "protocol": "responses",
+      "effort": "none",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.ember": {
+      "endpoint": "https://opencode.ai/inference/go/openai/v1",
+      "model_id": "muse-ember-1.1",
+      "protocol": "responses",
+      "effort": "minimal",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.google": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-3.5-flash-lite",
+      "protocol": "google-native",
+      "effort": "low",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.helium": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-helium",
+      "protocol": "google-native",
+      "effort": "low",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.strong": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-4-hydrogen",
+      "protocol": "google-native",
+      "effort": "low",
+      "vision": true,
+      "json_mode": true
+    },
+    "planner.google_alt": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-3.8-flash",
+      "protocol": "google-native",
+      "effort": "low",
+      "vision": true,
+      "json_mode": true
+    }
   },
-  "deprecated": ["qwen/qwen3-vl-8b-instruct","google/gemini-3.1-flash-lite","google/gemini-2.5-flash-lite","gigachat-2-pro"]
+  "deprecated": [
+    "qwen/qwen3-vl-8b-instruct",
+    "google/gemini-3.1-flash-lite",
+    "google/gemini-2.5-flash-lite",
+    "gigachat-2-pro"
+  ]
 }

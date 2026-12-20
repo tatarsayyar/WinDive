@@ -581,3 +581,26 @@ impl Scene {
         Ok(())
     }
 }
+
+/// A 1:1 view on the exact captured grid. Never include pixels outside the owner.
+impl Scene {
+    pub(crate) fn detail(&self, [l,t,r,b]:[i32;4])->Result<Vec<u8>,String>{
+        if !(0<=l && l<r && r<=1000 && 0<=t && t<b && b<=1000){return Err(CHANGED.into())}
+        let raw=self.raw.as_ref().ok_or(CHANGED)?;
+        let [ox,oy,w,h]=self.region;
+        let (x,y)=(ox+w*l as usize/1000,oy+h*t as usize/1000);
+        let (x2,y2)=(ox+w*r as usize/1000,oy+h*b as usize/1000);
+        let [left,top,right,bottom]=raw.clip;
+        if x>=x2 || y>=y2 || x2-x>1536 || y2-y>1536{return Err(CHANGED.into())}
+        let mut dst=Bgra::black((x2-x) as u32,(y2-y) as u32);
+        let (start,end)=(left.max(x),right.min(x2));
+        if start>=end{return Err(CHANGED.into())}
+        for row in y.max(top)..y2.min(bottom) {
+            let src=(row*raw.pixels.width as usize+start)*4;
+            let at=((row-y)*(x2-x)+start-x)*4;
+            let n=(end-start)*4;
+            dst.data[at..at+n].copy_from_slice(raw.pixels.data.get(src..src+n).ok_or(CHANGED)?);
+        }
+        with_jpeg(|jpeg|jpeg.encode_quality(&dst,0.90))
+    }
+}

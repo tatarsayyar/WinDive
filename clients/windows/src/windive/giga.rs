@@ -522,7 +522,7 @@ fn npy(bytes: &[u8], size: usize) -> R<Vec<f32>> {
 }
 // Fast 320-point real FFT (5 x 64 Cooley-Tukey decomposition) computing the
 // exact same 161-bin power spectrum as the reference DFT, ~12x fewer FLOPs.
-struct Fft320 {
+pub(crate) struct Fft320 {
     window: [f32; 320],
     tw64: [(f32, f32); 32],
     tw320: [[(f32, f32); 64]; 5],
@@ -530,7 +530,7 @@ struct Fft320 {
 }
 
 impl Fft320 {
-    fn new(win: &[f32]) -> R<Self> {
+    pub(crate) fn new(win: &[f32]) -> R<Self> {
         let window: [f32; 320] = win.try_into().map_err(|_| INVALID)?;
         let mut tw64 = [(0.0f32, 0.0f32); 32];
         for (k, slot) in tw64.iter_mut().enumerate() {
@@ -590,7 +590,7 @@ impl Fft320 {
         }
     }
 
-    fn power(&self, audio: &[i16], out: &mut [f32; 161]) {
+    pub(crate) fn power(&self, audio: &[i16], out: &mut [f32; 161]) {
         let mut sub = [[(0.0f32, 0.0f32); 64]; 5];
         for n1 in 0..5 {
             let row = &mut sub[n1];

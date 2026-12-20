@@ -279,6 +279,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     } else if let Some(request) = task.strip_prefix("::live ") {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
     } else if MEASURE.get().is_some() && task.starts_with("::turns ") {
+        let run=|engine:&mut crate::drive::Drive| -> Result<(),String> {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
         if turns.is_empty() || turns.len()>200 {return Err("Invalid turn count".into())}
         let soak = turns.len() >= 20;
@@ -303,6 +304,12 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             if soak {soak::sample(i+1);}
         }
         Ok(())
+        };
+        let completed=run(&mut engine);
+        let held=engine.release_for_lab()?;
+        println!("held={held}");
+        if held!=0 {return Err("input_held".into());}
+        completed
     } else {
         engine.execute_task(&cfg, task, &mut |s| println!("{s}"))
     };
@@ -433,6 +440,8 @@ pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> 
 
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
+    if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}
+    if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}
     match (args[0].to_str(), &args[1..]) {
         (Some("--edge-audit"), []) => edge_audit(false)?,
         (Some("--edge-command-audit"), []) => edge_audit(true)?,

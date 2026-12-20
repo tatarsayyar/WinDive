@@ -217,7 +217,7 @@ fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<freefall_wi
             properties.AddProperty(id).ok()?;
         }
         let e=api.GetFocusedElementBuildCache(&properties).ok()?;
-        if e.CachedProcessId().ok()? as u32!=pid || !matches!(e.CachedControlType().ok()?, UIA_EditControlTypeId | UIA_DocumentControlTypeId)
+        if e.CachedProcessId().ok()? as u32!=pid || ![UIA_EditControlTypeId,UIA_DocumentControlTypeId].contains(&e.CachedControlType().ok()?)
             || !e.CachedHasKeyboardFocus().ok()?.as_bool() || !e.CachedIsEnabled().ok()?.as_bool()
             || e.CachedIsOffscreen().ok()?.as_bool() || e.CachedIsPassword().ok()?.as_bool(){return None;}
         let r=e.CachedBoundingRectangle().ok()?;

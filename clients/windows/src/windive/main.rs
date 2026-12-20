@@ -17,6 +17,8 @@ mod hints;
 mod i18n;
 mod install;
 mod lab;
+mod media;
+mod discovery;
 mod livecheck;
 mod navigator;
 mod overlay;
@@ -45,7 +47,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.1.3";
+const VERSION: &str = "2.0.0";
 const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -693,6 +695,19 @@ pub fn work(
     }
     if stop.load(SeqCst) {
         return Err(i18n::bi("Session canceled.", "Сеанс отменён.").into());
+    }
+    if task.trim()=="/listen-system" {emit(media::listen(&stop)?);return Ok(())}
+    if let Some((op,path))=task.trim().split_once(' ')
+        && matches!(op,"/index"|"/trim"|"/transcribe"|"/media-ai"|"/edl"|"/extract") {
+        let action=match op{
+            "/edl"=>"--media-edl","/extract"=>"--media-extract","/index"=>"--media-index","/trim"=>"--media-trim","/transcribe"=>"--media-transcribe",
+            _ if local_only => return Err("Для облачного монтажа нужен сетевой режим.".into()),
+            _=>"--media-ai"
+        };
+        emit(i18n::bi("Analyzing media…","Анализирую медиа…").into());
+        let src=std::path::Path::new(path.trim().trim_matches('"'));
+        emit(media::index(src,action,None,&stop)?);
+        return Ok(())
     }
     let mut engine = drive::Drive::new(stop.clone())?;
     if task == "::conversation" {

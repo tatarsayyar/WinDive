@@ -6,6 +6,7 @@ mod feedback;
 mod arithmetic;
 mod browsing;
 mod sketch;
+mod qa;
 use super::*;
 use crate::{navigator, panorama, scene};
 use freefall_windows::win::{ax::LiveControl, probe};
@@ -1573,6 +1574,14 @@ impl Drive {
         let mut address_owner = None;
         let mut waited_after_submit = false;
         let mut read_rejections=0u8;
+        let mut viewport=qa::Viewport::default();
+        let mut card: Option<(isize,crate::discovery::Card)>=None;
+        let mut sampled_action:Option<(isize,Value)>=None;
+        let mut ink_check=None::<qa::Stroke>;
+        let mut rolled_back=false;
+        let mut need_repair=false;
+        let mut toggle=None::<qa::Toggle>;
+        let mut toggle_poll=0;
         let mut base=UiBase::default();
         let started = Instant::now();
         let mut retries = 0u32;
@@ -1743,11 +1752,85 @@ impl Drive {
             if !scene.current() {
                 continue;
             }
+            // No intervening action, no crossing owners. Check the gesture before
+            // crediting it to Canvas or letting a queued gesture cover the damage.
+            if let Some(proof)=toggle.as_ref() {
+                if !proof.verified(&ax) {
+                    if toggle_poll>=2 {
+                        if self.trace {println!("qa_toggle=unconfirmed");}
+                        return Err("Изменение переключателя не подтверждено. Повторный клик отменён.".into());
+                    }
+                    toggle_poll+=1;
+                    retries=retries.saturating_sub(1);
+                    self.wait(95)?;
+                    continue 'observe;
+                }
+                if self.trace {println!("qa_toggle=verified");}
+                toggle=None;
+                toggle_poll=0;
+            }
+            if let Some(ink)=ink_check.take() {
+                if !guard.valid() || !ink.owns(&scene) {
+                    if self.trace {println!("stroke_qa=focus_lost");}
+                    return Err(STALE.into());
+                }
+                if ink.broken(&scene)? {
+                    if self.trace {println!("stroke_qa=continuous_gap");}
+                    if rolled_back || pending.len()!=1
+                        || !paper.is_some_and(|p|p.native_palette() && p.current(&scene,&ax))
+                        || !history.last().is_some_and(|a|a["action"]=="drag" && a["value"]=="pencil") {
+                        return Err("Разрыв штриха. Безопасная отмена не подтверждена.".into());
+                    }
+                    self.active()?;
+                    let cap=device.as_mut().ok_or(STALE)?;
+                    let (mut latest,_,_)=self.capture_view(cap,false,true)?;
+                    let undo=action("press","ctrl+z");
+                    if !guard.valid() || !ink.owns(&latest) || !ink.broken(&latest)?
+                        || !paper.is_some_and(|p|p.current(&latest,&ax)) {
+                        return Err(STALE.into());
+                    }
+                    validate(&mut latest,cap,&ax,&undo)?;
+                    self.check_activation(&undo,task)?;
+                    if !guard.valid() || !ink.owns(&latest) || !ink.unobstructed() {
+                        if self.trace {println!("stroke_qa=occlusion");}
+                        return Err(STALE.into());
+                    }
+                    self.execute(&undo,ax.bounds)?;
+                    let deadline=Instant::now()+Duration::from_millis(690);
+                    loop {
+                        self.wait(35)?;
+                        let (after,_,_)=self.capture_view(cap,false,true)?;
+                        if !guard.valid() || !ink.owns(&after) {return Err(STALE.into());}
+                        if ink.restored(&after)? && paper.is_some_and(|p|p.current(&after,&ax)){break;}
+                        if Instant::now()>=deadline {
+                            if self.trace {println!("stroke_qa=undo_unverified");}
+                            return Err("Отмена штриха не подтверждена. Повтор отключён.".into());
+                        }
+                    }
+                    if self.trace {println!("stroke_qa=undo_verified");}
+                    rolled_back=true;
+                    need_repair=true;
+                    ink_layers=ink_layers.saturating_sub(1);
+                    history.pop();
+                    pending.clear();
+                    strokes.clear();
+                    feedback::note(&mut notes,"stroke_undone","A broken stroke was undone and verified. Reinspect. Use shorter new paths for missing details only; preserve intact ink.");
+                    continue 'observe;
+                }
+            }
+            let sampled=pending.len()==1;
             let mut no_delta = false;
             for (index,before) in pending.drain(..).enumerate() {
                 no_delta |= !before.observe(&mut scene,&mut history,&mut canvas,self.trace,index)?;
             }
-            if no_delta { cascade.unchanged(); }
+            if let Some((owner,step))=sampled_action.take() && owner==window && sampled
+                && let Some((id,book))=card.as_mut() && *id==window {
+                book.feedback(&step,!no_delta);
+            }
+            if no_delta {
+                if self.trace && history.last().is_some_and(|a| a["action"]=="drag") {println!("stroke_qa=no_delta");}
+                cascade.unchanged();
+            } else if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
@@ -1916,12 +1999,41 @@ impl Drive {
                 && !switch_requested && !requested_write(&request) && required_drags==0
                 && (!require_navigation || navigation.submitted.is_some())
                 && browsing::visible_read(task,navigation.submitted.is_some());
+            let mut document_rows=None;
+            let observe_only=visible_read || (!is_browser && !guide_only && !transfer && !switch_requested
+                && required_drags==0 && !requested_write(&request) && browsing::visible_read(task,false));
+            if observe_only {
+                match viewport.check(self.nav.observer(),&scene,&view,task,is_browser,self.trace)? {
+                    qa::Read::Retry(delay)=>{
+                        retries=retries.saturating_sub(1);
+                        self.wait(delay)?;
+                        continue 'observe;
+                    }
+                    qa::Read::Pixels=>(),
+                    qa::Read::Text(rows)=>{
+                        ui=rows.iter().map(|s|json!({"role":"text","name":s})).collect();
+                        document_rows=Some(rows);
+                    }
+                }
+                if !guard.valid() || !scene.current(){return Err(STALE.into());}
+            }
+            let visible_read=visible_read || document_rows.is_some();
+            let read_caption=observe_only.then(||browsing::caption(window));
             if visible_read {
                 // Use a fresh, read-only contract, not the history of gestures
                 // that opened this document. Preserve the real history locally.
-                context=vec![json!({"action":"read_visible","submitted":navigation.submitted.is_some(),
+                context=vec![json!({"action":"read_visible","submitted":navigation.submitted.is_some(),"uia_only":document_rows.is_some(),
                     "recheck":read_rejections>0,"scrolled":history.iter().any(|h|h["action"]=="scroll")})];
             }
+            let discover=!is_browser && tools.is_none() && !transfer && !observe_only && local_navigation.is_none()
+                && !brain::veto_task(task);
+            if discover && card.as_ref().is_none_or(|(h,_)|*h!=window) {
+                card=crate::discovery::discover(window,&ui,Some(&planner.cfg),self.trace).map(|b|(window,b));
+            }
+            let detail=if discover && let Some((_,book))=&card {
+                feedback::note(&mut context,"playbook",&book.hint());
+                (!guide_only).then(||(planner.clone(),ui.clone()))
+            }else{None};
             let input = self.observation(task, context, ui, jpeg, preview);
             if self.trace {
                 println!(
@@ -2079,13 +2191,17 @@ impl Drive {
                 Some("line"|"rectangle"|"square"|"ellipse"|"circle"|"pencil")));
             if paper_drag || tools.is_some() && steps.iter().any(|s|s["action"]=="drag") {
                 let Some(expanded)=tools.as_ref().and_then(|t|t.expand(&ax,&steps)) else {
+                    if self.trace {println!("stroke_qa=bounds");}
                     feedback::note(&mut notes,"invalid_plan","Only one drag with a known tool per observation. If no toolbox is detected, use plain screen drag with no value.");
                     cascade.rejected(slot);
                     continue 'observe;
                 };
                 steps=expanded;
                 if steps.last().is_some_and(|a|a["value"]=="pencil"){
-                    if !freehand || !tools.is_some_and(|t|t.pencil_available(&scene)){return Err(STALE.into());}
+                    if !freehand || !tools.is_some_and(|t|t.pencil_available(&scene)){
+                        if self.trace {println!("stroke_qa=tool_unavailable");}
+                        return Err(STALE.into());
+                    }
                     if let Some(last)=history.last().filter(|a|a["value"]=="pencil" && a.get("paper").is_some()) {
                         steps.remove(0);
                         if last["ink"]==steps.last().ok_or(STALE)?["ink"] {steps.remove(0);}
@@ -2108,7 +2224,7 @@ impl Drive {
                 cascade.rejected(slot);
                 continue 'observe;
             }
-            let steps = if guide_only {
+            let mut steps = if guide_only {
                 match guide_steps(steps) {
                     Ok(steps) => steps,
                     Err(_) if !malformed => {
@@ -2120,6 +2236,57 @@ impl Drive {
                 }
             } else { steps };
             malformed = false;
+            // A crop may refine a proposed pixel, never request a new operation.
+            if steps.len()==1 && matches!(steps[0]["action"].as_str(),Some("click"|"double_click"))
+                && steps[0]["id"].is_null() && steps[0]["value"].is_null()
+                && let Some((detail_planner,nodes))=detail && let Some((_,book))=card.as_ref()
+                && let Some(bounds)=book.zoom(&steps[0],&nodes) {
+                let jpeg=scene.detail(bounds)?;
+                let zoom=self.observation(task,vec![json!({"action":"zoom","effect":"1:1 crop. Locate the intended control here. Return just one click x,y in 0..1000 relative to this crop or error. Do not change target."})],vec![],jpeg,None);
+                let cancel=Cancel(Arc::new(AtomicBool::new(false)));
+                let stop=cancel.0.clone();
+                let (tx,rx)=mpsc::sync_channel(1);
+                thread::spawn(move ||{let _=tx.send(brain::plan_steps(&detail_planner,None,zoom,&stop,&mut |_|{}));});
+                let response=loop{
+                    self.active()?;
+                    if !scene.current() || !guard.valid(){return Err(STALE.into())}
+                    match rx.recv_timeout(Duration::from_millis(10)){
+                        Ok(plan)=>break plan?,
+                        Err(mpsc::RecvTimeoutError::Timeout)=>continue,
+                        Err(_)=>return Err(STALE.into())
+                    }
+                };
+                if !crate::discovery::refine(&mut steps[0],bounds,&response) {
+                    cascade.rejected(slot);
+                    feedback::note(&mut history,"crop_unconfirmed","Target uncertain. Prefer a visible command or UIA control.");
+                    continue 'observe;
+                }
+                if self.trace{println!("crop_1to1=confirmed");}
+            }
+            if let Some(before)=read_caption.as_ref() {
+                if !guard.valid(){return Err(STALE.into());}
+                if *before!=browsing::caption(window){
+                    if self.trace {println!("qa_viewport=owner_changed");}
+                    // The document completed navigation during the request.
+                    // Discard the stale answer; never resubmit the address.
+                    if read_rejections==0 && (visible_read || !require_navigation) {
+                        read_rejections+=1;
+                        continue 'observe;
+                    }
+                    return Err(STALE.into());
+                }
+            }
+            if let Some(rows)=document_rows.as_deref() {
+                if steps.len()!=1 || steps[0]["action"]!="answer" ||
+                    !qa::confirm_text(rows,steps[0]["value"].as_str().unwrap_or(""),self.nav.observer(),&view,&guard,task) {
+                    if self.trace {println!("qa_viewport=uia_unconfirmed");}
+                    return Err(qa::BLANK.into());
+                }
+                if self.trace {println!("qa_viewport=uia_confirmed");}
+            }
+            if need_repair && steps.iter().any(browsing::final_reply) {
+                return Err("Штрих отменён, восстановление рисунка не подтверждено.".into());
+            }
             if visible_read && (steps.len()!=1 || !matches!(steps[0]["action"].as_str(),Some("answer"|"error"))
                 && !(steps[0]["action"]=="scroll" && !history.iter().any(|h|h["action"]=="scroll"))) {
                 // A planner's suggestion to wait is not evidence of a
@@ -2470,7 +2637,7 @@ impl Drive {
                 let tick = Instant::now();
                 capture(device)?;
                 if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
-                    if self.trace && paper_drag {println!("canvas_retry={kind}");}
+                    if self.trace && paper_drag {println!("canvas_retry={kind} stroke_qa=occlusion");}
                     self.wait(85)?;
                     if let Some(t)=tools.filter(|t|paper_drag && t.native_palette()){
                         // The palette and the active outline repaint after each tool change.
@@ -2516,6 +2683,7 @@ impl Drive {
                 let path=if paper_drag && kind=="drag" && a["value"]=="pencil" {
                     Some(tools.and_then(|t|t.trajectory(&a)).ok_or(STALE)?)
                 } else {None};
+                let stroke=path.as_deref().map(|p|qa::Stroke::begin(&scene,p)).transpose()?;
                 let sample=if let Some(p)=&path {feedback::Before::sample_ink(&mut scene,p)?}
                     else if paper_drag && kind=="click" {None}else{feedback::Before::sample(&mut scene,&ax,&a)?};
                 match kind.as_str() {
@@ -2576,7 +2744,9 @@ impl Drive {
                             self.check_activation(&a,task)?;
                             if !guard.valid() || !scene.current(){return Err(STALE.into());}
                             if self.trace {println!("pencil_points={}",p.len());}
-                            navigator::pencil(&mut self.input,&guard,p)
+                            navigator::pencil(&mut self.input,&guard,p).inspect_err(|e| {
+                                if self.trace {println!("stroke_qa={}",qa::input_failure(e,guard.valid()));}
+                            })
                         } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())}
                     } {
                         Err(e) if matches!(kind.as_str(),"type"|"ax")
@@ -2626,6 +2796,8 @@ impl Drive {
                     waited_after_submit=true;
                 }
                 navigation.committed(&a)?;
+                sampled_action=(!paper_drag && matches!(kind.as_str(),"ax"|"click"|"double_click"|"press"|"drag")).then(||(window,a.clone()));
+                if !paper_drag {toggle=qa::Toggle::arm(&ax,&a);}
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
                     if kind!="move" {replay.0=false;}
@@ -2691,6 +2863,10 @@ impl Drive {
                 }
                 notes.clear();
                 history.push(a);
+                if toggle.is_some() {
+                    transition=Some(Transition::new(window,hash,110));
+                    continue 'observe;
+                }
                 if let Some(landing) = landing {
                     let ready = landing.wait(self,window)?;
                     if ready {
@@ -2718,6 +2894,7 @@ impl Drive {
                 }
                 if equals && is_calc {refresh_if_same=Some((window,hash));transition=None;continue 'observe;}
                 if kind=="drag" {
+                    ink_check=stroke;
                     // Tool-button repaint can precede canvas commit. Do not treat its
                     // changed title bar as evidence that the stroke has settled.
                     paint_deadline=Some(Instant::now()+Duration::from_millis(if path.is_some(){700}else{420}));

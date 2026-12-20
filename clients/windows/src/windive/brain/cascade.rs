@@ -130,31 +130,46 @@ pub(crate) struct Planner {
     pub native: bool,
     pub level: String,
 }
+// Built-in names identify the role of a UI preset. Resolve a role exactly
+// once and only at its own origin. A selected custom model stays literal.
+const GO_ROLES:[&str;6]=[
+    "planner.fast", "planner.standard", "planner.escalate",
+    "planner.escalate_alt", "planner.luna", "planner.ember",
+];
+fn planner_id(endpoint:&str,default:&str)->String {
+    let role=match (origin(endpoint),default) {
+        (settings::GO,m)=>settings::GO_MODELS.iter().position(|&id|m==id).map(|i|GO_ROLES[i]),
+        (settings::ROUTER,settings::DEFAULT_MODEL)=>Some("planner.fast_fallback"),
+        (settings::OPENAI,TERRA)=>Some("planner.spatial"),
+        (REST,LIGHT)=>Some("planner.google"),
+        (REST,STRONG)=>Some("planner.strong"),
+        (REST,HELIUM)=>Some("planner.helium"),
+        (REST,m) if m==settings::GOOGLE_MODELS[3]=>Some("planner.google_alt"),
+        _=>None,
+    };
+    role.map_or_else(||default.to_owned(),|name|registry::id(name,default))
+}
+fn role_matches(endpoint:&str,default:&str,actual:&str)->bool {
+    default==actual || planner_id(endpoint,default)==actual
+}
 impl Planner {
     fn auto_alias(&mut self) {
         let endpoint=origin(&self.cfg.endpoint);
-        let model=self.cfg.model.as_str();
-        let role=match (endpoint,model) {
-            (settings::GO,m) if m==settings::GO_MODELS[0]=>"planner.fast",
-            (settings::GO,m) if m==settings::GO_MODELS[2]=>"planner.escalate",
-            (settings::ROUTER,settings::DEFAULT_MODEL) if self.cfg.endpoint.trim_end_matches('/')==settings::ROUTER=>"planner.fast_fallback",
-            (settings::OPENAI,TERRA)=>"planner.spatial",
-            (REST,m) if m==settings::GOOGLE_MODELS[0]=>"planner.google",
-            _=>return,
-        };
-        self.cfg.model=registry::id(role,model);
+        self.cfg.model=planner_id(endpoint,&self.cfg.model);
         if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
     }
     pub(crate) fn spatial(&self)->bool {
-        self.cfg.model==TERRA || self.cfg.model==registry::id("planner.spatial",TERRA)
+        role_matches(settings::OPENAI,TERRA,&self.cfg.model)
     }
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
-        self.cfg.provider == Provider::Api && (m == settings::DEFAULT_MODEL
-            || m == settings::GO_MODELS[0] || m == settings::GO_MODELS[1]
-            || m == registry::id("planner.fast",settings::GO_MODELS[0])
-            || m == registry::id("planner.fast_fallback",settings::DEFAULT_MODEL))
+        self.cfg.provider == Provider::Api && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,m)
+            || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m)))
     }
+}
+fn dedup(plans:&mut Vec<Planner>){
+    let mut seen=std::collections::BTreeSet::new();
+    plans.retain(|p|seen.insert((origin(&p.cfg.endpoint).to_owned(),p.cfg.model.clone())));
 }
 
 // The UI has resolved the first available leg. Only later legs of this
@@ -168,18 +183,25 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
         (settings::ROUTER, settings::DEFAULT_MODEL),
     ];
     let first = order.iter().position(|&(endpoint, model)| {
-        cfg.provider == Provider::Api && cfg.endpoint == endpoint && cfg.model == model
+        cfg.provider == Provider::Api && origin(&cfg.endpoint) == endpoint && role_matches(endpoint,model,&cfg.model)
             && !cfg.key.trim().is_empty()
     }).ok_or("Проверьте подключения быстрого режима.")?;
-    let mut plans = vec![Planner { cfg: cfg.clone(), native: false, level: "none".into() }];
+    let mut plans = Vec::new();
+    let mut primary=Planner{ cfg:cfg.clone(),native:false,level:"none".into() };
+    primary.cfg.model=order[first].1.into();
+    primary.auto_alias();
+    plans.push(primary);
     for &(endpoint, model) in &order[first + 1..] {
         let mut profile = if endpoint==settings::GO {cfg.clone()}else{read(endpoint)};
-        if profile.provider != Provider::Api || profile.endpoint != endpoint || profile.key.trim().is_empty() {
+        if profile.provider != Provider::Api || origin(&profile.endpoint) != endpoint || profile.key.trim().is_empty() {
             continue;
         }
         profile.model = model.into();
-        plans.push(Planner { cfg: profile, native: false, level: "none".into() });
+        let mut backup=Planner{cfg:profile,native:false,level:"none".into()};
+        backup.auto_alias();
+        plans.push(backup);
     }
+    dedup(&mut plans);
     Ok(plans)
 }
 
@@ -223,9 +245,10 @@ impl Cascade {
             }.into();
         }
         let mut c=Self::configured(&primary)?;
-        for (i,p) in c.plans.iter_mut().enumerate() {
-            if i>0 || auto || (crate::ui::hybrid_route() && crate::lab::MEASURE.get().is_none()) {p.auto_alias();}
+        if auto && !crate::ui::hybrid_route() {
+            c.plans[0].auto_alias();
         }
+        dedup(&mut c.plans);
         Ok(c)
     }
     fn configured(cfg: &Settings) -> Result<Self, String> {
@@ -248,7 +271,7 @@ impl Cascade {
             });
             // A single-provider measurement must never consult saved reserves.
             if let Some((openai, relay)) = crate::lab::HYBRID.get()
-                && origin(&cfg.endpoint) == settings::GO && cfg.model == settings::GO_MODELS[0]
+                && origin(&cfg.endpoint) == settings::GO && role_matches(settings::GO,settings::GO_MODELS[0],&cfg.model)
             {
                 c.reserves(cfg, relay, openai, false);
             }
@@ -270,7 +293,7 @@ impl Cascade {
             c.plans = fast_plans(cfg, settings::for_endpoint)?;
             // The generic RouterAI route can prepend Go. Do not re-resolve
             // missing providers after the UI has already selected a fallback.
-            c.manual = cfg.endpoint != settings::GO;
+            c.manual = origin(&cfg.endpoint) != settings::GO;
             return Ok(c);
         }
         let profile = Routes::load(cfg)?;
@@ -283,7 +306,7 @@ impl Cascade {
             native: profile.native,
             level: if super::is_go(&cfg.endpoint) {
                 settings::go_effort(&cfg.model).unwrap_or("low").into()
-            } else if relay && cfg.model == settings::DEFAULT_MODEL {
+            } else if relay && role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) {
                 "none".into()
             } else {
                 profile.level
@@ -293,17 +316,17 @@ impl Cascade {
             let openai = settings::for_endpoint(settings::OPENAI);
             let relay = settings::for_endpoint(settings::ROUTER);
             c.reserves(&settings::for_endpoint(settings::GOOGLE), &relay, &openai, false);
-        } else if direct && settings::GOOGLE_MODELS.contains(&cfg.model.as_str()) {
+        } else if direct && settings::GOOGLE_MODELS.iter().any(|m|role_matches(REST,m,&cfg.model)) {
             let backup = settings::for_endpoint(settings::ROUTER);
             c.reserves(cfg, &backup, &settings::for_endpoint(settings::OPENAI), true);
         } else if relay
-            && matches!(
+            && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) || matches!(
                 cfg.model.as_str(),
                 settings::DEFAULT_MODEL
                     | "google/gemini-helium"
                     | "google/gemini-3.5-flash-lite"
                     | "google/gemini-4-hydrogen"
-            )
+            ))
         {
             let mut google = settings::for_endpoint(settings::GOOGLE);
             if google.key.is_empty() {
@@ -326,50 +349,41 @@ impl Cascade {
     fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
         let go = self.plans.first().is_some_and(|p| origin(&p.cfg.endpoint) == settings::GO);
         let primary=self.plans.first().map(|p|p.cfg.clone());
-        let mut add = |cfg: &Settings, model: &str, native: bool| {
-            if cfg.provider != Provider::Api || cfg.key.is_empty()
-                || origin(&cfg.endpoint) != if native { REST } else if model==TERRA {settings::OPENAI} else if settings::GO_MODELS.contains(&model){settings::GO} else { settings::ROUTER }
-                || self
-                    .plans
-                    .iter()
-                    .any(|p| origin(&p.cfg.endpoint) == origin(&cfg.endpoint) && p.cfg.model == model)
-            {
+        let mut add = |cfg: &Settings, endpoint:&str, model:&str| {
+            // Never infer the destination of a credential from a model ID.
+            if cfg.provider != Provider::Api || cfg.key.trim().is_empty() || origin(&cfg.endpoint)!=endpoint{
                 return;
             }
-            self.plans.push(Planner {
-                cfg: Settings {
-                    model: model.into(),
-                    ..cfg.clone()
-                },
-                native,
-                level: if matches!(model,settings::DEFAULT_MODEL|TERRA) || settings::GO_MODELS.contains(&model) {
-                    "none"
-                } else {
-                    "low"
-                }
-                .into(),
-            });
+            let mut p=Planner{
+                cfg:Settings{model:model.into(),..cfg.clone()},
+                native:endpoint==REST,
+                level:if endpoint==REST || model.starts_with("google/") {"low"}else{"none"}.into(),
+            };
+            p.auto_alias();
+            if !self.plans.iter().any(|other| origin(&other.cfg.endpoint)==endpoint && other.cfg.model==p.cfg.model){
+                self.plans.push(p);
+            }
         };
         if go {
             if let Some(first)=primary {
                 for &m in &settings::GO_MODELS[2..4] {
                     if first.model!=m {
-                        add(&first, m, false);
+                        add(&first, settings::GO,m);
                     }
                 }
             }
-            add(openai, TERRA, false);
+            add(openai,settings::OPENAI,TERRA);
         }
-        add(relay, settings::DEFAULT_MODEL, false);
+        add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
         if go { return; }
-        add(openai,TERRA,false);
-        add(google, LIGHT, true);
+        add(openai,settings::OPENAI,TERRA);
+        add(google,REST,LIGHT);
         if direct {
-            add(google, STRONG, true);
-            add(google, HELIUM, true);
+            add(google,REST,STRONG);
+            add(google,REST,HELIUM);
         } else {
-            add(relay, "google/gemini-helium", false);
-            add(google, STRONG, true);
+            add(relay, settings::ROUTER,"google/gemini-helium");
+            add(google,REST,STRONG);
         }
     }
 
@@ -456,6 +470,7 @@ impl Cascade {
                 for p in &mut chain {p.auto_alias();}
                 if let Some(i)=self.plans.iter().position(Planner::spatial){chain.push(self.plans.remove(i));}
                 chain.append(&mut self.plans);
+                dedup(&mut chain);
                 self.plans=chain;
             }
         }
@@ -463,8 +478,7 @@ impl Cascade {
     pub fn hedge(&self, slot: usize) -> Option<(usize,Planner)> {
         if !self.plans[slot].fast() { return None; }
         self.plans.iter().enumerate().skip(slot+1)
-            .find(|(i,p)| (p.spatial() || p.fast() || p.cfg.model==settings::GO_MODELS[3] ||
-                p.cfg.model==registry::id("planner.escalate",settings::GO_MODELS[2]))
+            .find(|(i,p)| (p.spatial() || p.fast() || settings::GO_MODELS[2..4].iter().any(|m|role_matches(settings::GO,m,&p.cfg.model)))
                 && !self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
             .map(|(i,p)| (i,p.clone()))
     }
@@ -536,6 +550,21 @@ impl Cascade {
         self.attempted.clear();
         self.escalate = false;
     }
+}
+
+#[test]
+fn automatic_legs_deduplicate_only_within_the_same_origin(){
+    let mut cfg=settings::for_endpoint("https://example.invalid");
+    cfg.endpoint=settings::GO.into();
+    cfg.model=settings::GO_MODELS[0].into();
+    let p=Planner{cfg,native:false,level:"none".into()};
+    let mut other=p.clone();
+    other.cfg.endpoint=settings::OPENAI.into();
+    let mut plans=vec![p.clone(),p,other];
+    dedup(&mut plans);
+    assert_eq!(plans.len(),2);
+    assert_eq!(planner_id("https://example.invalid",TERRA),TERRA);
+    assert_eq!(planner_id(settings::GO,"custom"),"custom");
 }
 
 #[test]

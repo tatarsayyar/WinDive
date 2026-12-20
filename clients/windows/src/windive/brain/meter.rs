@@ -24,7 +24,7 @@ struct Counts {
 // These are accounting lanes, NOT the task-dependent planner slot order.
 // Only literal, public identifiers can leave this module. An arbitrary custom
 // endpoint/model may contain user information and is never interpolated.
-const LABELS: [(&str,&str); 14] = [
+const LABELS: [(&str,&str); 16] = [
     ("google", settings::DECISION),
     ("opencode_go", settings::GO_MODELS[0]), ("opencode_go", settings::GO_MODELS[1]),
     ("opencode_go", settings::GO_MODELS[2]), ("opencode_go", settings::GO_MODELS[3]),
@@ -32,6 +32,7 @@ const LABELS: [(&str,&str); 14] = [
     ("openai", "gpt-6.1-terra"), ("routerai", settings::DEFAULT_MODEL),
     ("google","other"), ("custom","other"), ("openai","gpt-6-luna"),
     ("custom","decision"), ("google","other_decision"),
+    ("opencode_go","researcher"),("opencode_go","media"),
 ];
 pub(super) fn label(i:usize)->&'static str { LABELS[i].1 }
 static COUNTS: Mutex<[Counts; LABELS.len()]> = Mutex::new([Counts {

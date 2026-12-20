@@ -11,7 +11,7 @@ const BASE: &[u8] = include_bytes!("models-routes.json");
 const PATH: &str = "/tatarsayyar/WinDive/releases/latest/download/models-routes.json";
 const CAP: usize = 65536;
 const REQUIRED: usize = 7;
-const ROLES: [(&str, &str, &str); 9] = [
+const ROLES: [(&str, &str, &str); 16] = [
     ("planner.fast", GO, "chat"),
     ("planner.fast_fallback", ROUTER, "chat"),
     ("planner.escalate", GO, "chat"),
@@ -22,6 +22,13 @@ const ROLES: [(&str, &str, &str); 9] = [
     // Optional in v1 so older offline bundles remain valid.
     ("planner.google", REST, "google-native"),
     ("decision.fallback", REST, "google-decisions"),
+    ("planner.escalate_alt", GO, "chat"),
+    ("planner.standard", GO, "chat"),
+    ("planner.luna", GO, "responses"),
+    ("planner.ember", GO, "responses"),
+    ("planner.helium", REST, "google-native"),
+    ("planner.strong", REST, "google-native"),
+    ("planner.google_alt", REST, "google-native"),
 ];
 fn origin(endpoint: &str) -> &str {
     let url = endpoint.trim_end_matches('/');
@@ -118,7 +125,7 @@ impl State {
         let role = ROLES[i].0;
         let time = now();
         let live = |v: &Value| v["not_after"].as_u64().is_some_and(|t| time < t);
-        if self.failures[i] < 2 && live(&self.active) {
+        if self.failures[i] < 2 && live(&self.active) && self.active["roles"][role].is_object() {
             return &self.active["roles"][role];
         }
         if live(&self.previous) && self.previous["roles"][role].is_object()
@@ -142,6 +149,11 @@ impl State {
         ROLES.iter().enumerate().filter(|(_, p)| p.1 == url).find_map(|(i, _)| {
             let entry = self.current(i);
             (entry["model_id"] == model).then_some(entry)
+        }).or_else(|| {
+            // Existing manually selected IDs retain signed capabilities.
+            let base=bundled();
+            if base["not_after"].as_u64()? <= now(){return None}
+            base["roles"].as_object()?.values().find(|a| a["endpoint"]==url && a["model_id"]==model)
         })
     }
     fn observe(&mut self, endpoint: &str, model: &str, outcome: Outcome) {
