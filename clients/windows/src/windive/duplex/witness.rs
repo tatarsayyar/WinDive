@@ -219,6 +219,7 @@ fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant
 enum Expectation {
     Native(Range),
     Automation(Place),
+    Address,
     Unsupported,
 }
 
@@ -244,6 +245,18 @@ impl TextWitness {
             return Err(BLOCKED.into());
         }
         let birth = probe::start_time(pid).ok_or(BLOCKED)?;
+        // Only a full URL in the actual browser address field can use the
+        // whole-value witness. Compare locally without fetching its contents.
+        // The same HWND, physical input generation and audio lease are required
+        // before and after binding, and again immediately before dispatch.
+        if (text.starts_with("https://") || text.starts_with("http://"))
+            && !text.chars().any(char::is_whitespace)
+            && let Some(field)=Field::browser_address(pid)
+        {
+            let w=Self{focus,lease,pid,birth,field,expected:Expectation::Address};
+            if !w.valid() || start.elapsed()>Duration::from_millis(1250){return Err(BLOCKED.into());}
+            return Ok(w);
+        }
         let field = Field::bind(pid, false).ok_or(BLOCKED)?;
         let expected = match &field {
             Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Expectation::Native),
@@ -290,6 +303,9 @@ impl TextWitness {
 
     /// Re-query only. An unavailable proof must never cause a second insertion.
     pub fn confirmed(&self, text: &str) -> bool {
+        if matches!(self.expected, Expectation::Address) {
+            return self.valid() && self.field.equals(text) && self.valid();
+        }
         if matches!(self.expected, Expectation::Unsupported) {
             return false;
         }

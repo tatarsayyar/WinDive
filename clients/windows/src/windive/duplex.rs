@@ -233,6 +233,19 @@ fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<freefall_wi
     }
 }
 
+fn is_address_label(label:&str)->bool {
+    matches!(label.trim().to_lowercase().as_str(),"address and search bar"|"адресная строка"|
+        "адресная строка и строка поиска"|"адресная и поисковая строка"|"search or enter address"|"адресная строка и поиск")
+}
+
+#[test]
+fn browser_witness_requires_an_exact_label(){
+    assert!(is_address_label("Address and search bar"));
+    assert!(is_address_label("Адресная и поисковая строка"));
+    assert!(!is_address_label("Search Wikipedia"));
+    assert!(!is_address_label("Password Address and search bar"));
+}
+
 // QA only. Compare the proposed literal inside UIA, never retrieve field contents.
 pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
     let Some(edit) = focused_edit(window) else {return false};
@@ -297,6 +310,20 @@ impl Field {
             }
             Some(el)
         }
+    }
+    fn browser_address(pid:u32)->Option<Self> {
+        // Reuse the UIA client that just verified the omnibox. A new client
+        // can rebuild the whole accessibility tree on a large Chromium page.
+        let path=probe::image_path(pid)?;
+        if !matches!(path.rsplit('\\').next()?.to_ascii_lowercase().as_str(),
+            "chrome.exe"|"msedge.exe"|"vivaldi.exe"|"brave.exe"|"opera.exe"|"firefox.exe") {return None;}
+        let api=focus_api()?;
+        let el=Self::focused(&api,pid,true)?;
+        // SAFETY: this element already passed the focused editable-field checks.
+        unsafe {
+            if el.CurrentControlType().ok()?!=UIA_EditControlTypeId || !is_address_label(&el.CurrentName().ok()?.to_string()){return None;}
+        }
+        Some(Self::Automation(api,el,true))
     }
     fn bind(pid: u32, continuous: bool) -> Option<Self> {
         if let Some(h) = native_edit(pid).ok()? {
