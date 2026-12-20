@@ -1718,7 +1718,8 @@ impl Drive {
                 for a in history.iter().filter(|v|v.get("paper").is_some()){
                     // Check geometric shapes on the final frame. Pencil paths have
                     // independent evidence from before the next stroke could obscure them.
-                    if !a.get("_ink_proved").and_then(Value::as_bool).unwrap_or_else(||t.visible(&scene,&ax,a)){missing_parts.push(json!([a["part"],a["paper"]]));}
+                    let proved=a.get("_ink_proved").and_then(Value::as_bool);
+                    if a.get("_ink_proved").is_some_and(Value::is_null) || (proved!=Some(true) && !t.visible(&scene,&ax,a)){missing_parts.push(json!([a["part"],a["paper"]]));}
                 }
                 if !missing_parts.is_empty(){
                     if self.trace{println!("missing_parts={}",missing_parts.len());}
@@ -2564,7 +2565,7 @@ impl Drive {
                 if kind=="drag" {
                     // Tool-button repaint can precede canvas commit. Do not treat its
                     // changed title bar as evidence that the stroke has settled.
-                    paint_deadline=Some(Instant::now()+std::time::Duration::from_millis(420));
+                    paint_deadline=Some(Instant::now()+Duration::from_millis(if path.is_some(){700}else{420}));
                     transition=Some(Transition::new(window,hash,95));
                     continue 'observe;
                 }

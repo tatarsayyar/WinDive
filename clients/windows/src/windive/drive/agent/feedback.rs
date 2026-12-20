@@ -242,7 +242,11 @@ impl Before {
         }))
     }
     pub fn awaiting_change(&self, scene:&mut panorama::Scene) -> ResultOf<bool> {
-        Ok(self.owner==scene.window && !changed(&self.gray,&scene.grayscale(self.area)?))
+        if self.owner != scene.window {return Ok(false);}
+        if !changed(&self.gray,&scene.grayscale(self.area)?) {return Ok(true);}
+        // WGC may deliver a partially drawn stroke: a delta in the first
+        // few pixels alone does not prove Paint has presented the mouse-up.
+        Ok(!self.ink.is_empty() && !ink_proof(&self.ink,scene.lightness().ok_or(STALE)?).2)
     }
     pub fn observe(
         self,
@@ -272,7 +276,7 @@ impl Before {
                         let miss=match gap {0=>"none",1..=3=>"scattered",_=>"continuous"};
                         println!("sent_points={} hit_ratio={hits}/{} longest_gap={gap} misses={miss} changed={delta}",self.ink.len(),self.ink.len());
                     }
-                    a["_ink_proved"]=json!(delta && proved);
+                    a["_ink_proved"]=json!(if delta {Some(proved)} else {None});
                 }
                 canvas.drag(delta);
             }

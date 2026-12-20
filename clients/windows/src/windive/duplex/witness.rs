@@ -254,8 +254,18 @@ impl TextWitness {
             && let Some(field)=Field::browser_address(pid)
         {
             let w=Self{focus,lease,pid,birth,field,expected:Expectation::Address};
-            if !w.valid() || start.elapsed()>Duration::from_millis(1250){return Err(BLOCKED.into());}
-            return Ok(w);
+            // Chromium can briefly reject CompareElements after Ctrl+A. Retry
+            // the *same bound element* before dispatch only. Never rebind or
+            // resend, even when a new field has the same name and rectangle.
+            loop {
+                let valid=w.valid();
+                if start.elapsed()>Duration::from_millis(1250)
+                    || !addressed::valid_focus(focus,addressed::focus())
+                    || dictation::insert_lease()!=Ok(lease) {return Err(BLOCKED.into());}
+                if valid {return Ok(w);}
+                if start.elapsed()>=Duration::from_millis(350){return Err(BLOCKED.into());}
+                std::thread::sleep(Duration::from_millis(18));
+            }
         }
         let field = Field::bind(pid, false).ok_or(BLOCKED)?;
         let expected = match &field {
