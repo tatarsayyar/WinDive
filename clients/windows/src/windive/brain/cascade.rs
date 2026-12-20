@@ -4,6 +4,7 @@ use super::{
     BAD_REPLY, INVALID_ACTION, Routes, Slot,
     settings::{self, Provider, Settings, routes::REST},
 };
+use settings::registry;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -20,6 +21,7 @@ struct Failure {
     model: String,
     until: Instant,
     open: bool,
+    strikes: u8,
 }
 static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 // An advisory timeout must never quarantine slot 0, even when the two
@@ -35,6 +37,7 @@ pub(super) fn pause_decision(endpoint: &str, model: &str) {
         model: model.into(),
         until: now + Duration::from_secs(6),
         open: true,
+        strikes: 1,
     });
 }
 
@@ -65,10 +68,10 @@ fn available(endpoint: &str, model: &str) -> bool {
     let endpoint = origin(endpoint);
     let now = Instant::now();
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
-    slots.retain(|s| s.until > now);
+    slots.retain(|s| s.until + COOLDOWN > now);
     !slots
         .iter()
-        .any(|s| s.open && s.endpoint == endpoint && (s.model.is_empty() || s.model == model))
+        .any(|s| s.open && s.until > now && s.endpoint == endpoint && (s.model.is_empty() || s.model == model))
 }
 
 fn network(e: &str) -> bool {
@@ -79,20 +82,34 @@ pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
     let endpoint = origin(endpoint);
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let whole = error
-        .is_some_and(|e| network(e) || e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("HTTP 429 key"));
-    let repeated = slots
-        .iter()
-        .any(|s| s.endpoint == endpoint && s.model == model && s.until > now);
-    slots.retain(|s| s.until > now && !(s.endpoint == endpoint && (s.model == model || whole)));
+    let denied = error.is_some_and(|e| ["HTTP 401","HTTP 403","HTTP 429 key"].iter().any(|code|e.contains(code)));
+    let previous = slots.iter().find(|s| s.endpoint==endpoint && s.model==model && s.until+COOLDOWN>now);
+    let strikes = previous.map_or(1, |s| s.strikes.saturating_add(1));
+    slots.retain(|s| s.until+COOLDOWN > now && !(s.endpoint == endpoint && (s.model == model || model.is_empty() || denied)));
     if let Some(e) = error {
         slots.push(Failure {
             endpoint: endpoint.into(),
-            model: if whole { String::new() } else { model.into() },
-            until: now + COOLDOWN,
-            open: whole || repeated || e.contains("HTTP 429") || e.contains("HTTP 5"),
+            model: if denied { String::new() } else { model.into() },
+            until: now + backoff(strikes,denied),
+            open: denied || strikes > 1 || network(e) || e.contains("HTTP 429") || e.contains("HTTP 5"),
+            strikes,
         });
     }
+}
+fn backoff(strikes: u8, denied:bool) -> Duration {
+    if denied || strikes >= 4 { COOLDOWN } else { Duration::from_secs(1 << strikes) }
+}
+#[test]
+fn short_backoff_is_per_model_unless_key_denied() {
+    assert_eq!(backoff(1,false), Duration::from_secs(2));
+    assert!(backoff(1,false)<backoff(2,false));
+    assert_eq!(backoff(1,true), COOLDOWN);
+    let url="https://backoff.invalid";
+    record(url,"a",Some("WinHTTP 12002"));
+    assert!(!available(url,"a") && available(url,"b"));
+    record(url,"b",Some("HTTP 429 key"));
+    assert!(!available(url,"c"));
+    record(url,"",None);
 }
 #[derive(Clone)]
 pub(crate) struct Planner {
@@ -101,10 +118,28 @@ pub(crate) struct Planner {
     pub level: String,
 }
 impl Planner {
+    fn auto_alias(&mut self) {
+        let endpoint=origin(&self.cfg.endpoint);
+        let model=self.cfg.model.as_str();
+        let role=match (endpoint,model) {
+            (settings::GO,m) if m==settings::GO_MODELS[0]=>"planner.fast",
+            (settings::GO,m) if m==settings::GO_MODELS[2]=>"planner.escalate",
+            (settings::ROUTER,settings::DEFAULT_MODEL) if self.cfg.endpoint.trim_end_matches('/')==settings::ROUTER=>"planner.fast_fallback",
+            (settings::OPENAI,TERRA)=>"planner.spatial",
+            _=>return,
+        };
+        self.cfg.model=registry::id(role,model);
+        if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
+    }
+    fn spatial(&self)->bool {
+        self.cfg.model==TERRA || self.cfg.model==registry::id("planner.spatial",TERRA)
+    }
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
         self.cfg.provider == Provider::Api && (m == settings::DEFAULT_MODEL
-            || m == settings::GO_MODELS[0] || m == settings::GO_MODELS[1])
+            || m == settings::GO_MODELS[0] || m == settings::GO_MODELS[1]
+            || m == registry::id("planner.fast",settings::GO_MODELS[0])
+            || m == registry::id("planner.fast_fallback",settings::DEFAULT_MODEL))
     }
 }
 
@@ -162,6 +197,23 @@ pub(crate) struct Cascade {
 }
 impl Cascade {
     pub fn new(cfg: &Settings) -> Result<Self, String> {
+        let mut primary=cfg.clone();
+        let auto=cfg.model.eq_ignore_ascii_case("auto");
+        if auto {
+            primary.model=match origin(&cfg.endpoint) {
+                settings::GO=>settings::GO_MODELS[0],
+                settings::OPENAI=>TERRA,
+                settings::ROUTER=>settings::DEFAULT_MODEL,
+                _=>cfg.model.as_str(),
+            }.into();
+        }
+        let mut c=Self::configured(&primary)?;
+        for (i,p) in c.plans.iter_mut().enumerate() {
+            if i>0 || auto || crate::ui::hybrid_route() {p.auto_alias();}
+        }
+        Ok(c)
+    }
+    fn configured(cfg: &Settings) -> Result<Self, String> {
         let mut c = Self {
             plans: Vec::new(),
             decision: super::router(cfg),
@@ -346,9 +398,8 @@ impl Cascade {
     }
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
-        let needs_check = history.is_empty() || history.last().is_some_and(|v| v["action"]=="type"
-            || v["effect"].as_str().is_some_and(|s|s.contains("No visible change")));
-        if !needs_check && !super::google::shortcut(task, history, has_controls) {
+        let guard=history.is_empty() && super::google::needs_guard(&task.to_lowercase());
+        if !guard && (spatial(task) || !super::google::shortcut(task, history, has_controls)) {
             return None;
         }
         self.decision
@@ -363,8 +414,8 @@ impl Cascade {
     pub fn route(&mut self, task: &str) {
         if self.manual || !self.plans[0].fast() { return; }
         if spatial(task) {
-            if let Some(index) = self.plans.iter().position(|p| p.cfg.model == TERRA
-                && available(&p.cfg.endpoint, TERRA)) {
+            if let Some(index) = self.plans.iter().position(|p| p.spatial()
+                && available(&p.cfg.endpoint, &p.cfg.model)) {
                 // Keep the original as a last resort if no other slot remains.
                 if index+1 == self.plans.len() {
                     self.plans.push(self.plans[0].clone());
@@ -373,7 +424,7 @@ impl Cascade {
             }
         } else if crate::lab::MEASURE.get().is_none()
             && origin(&self.plans[0].cfg.endpoint) == settings::ROUTER
-            && self.plans[0].cfg.model == settings::DEFAULT_MODEL
+            && self.plans[0].cfg.model == registry::id("planner.fast_fallback",settings::DEFAULT_MODEL)
         {
             let cfg = settings::for_endpoint(settings::GO);
             if cfg.provider == Provider::Api && !cfg.key.is_empty() && super::is_go(&cfg.endpoint) {
@@ -387,7 +438,8 @@ impl Cascade {
                     let mut alt=go.clone();alt.cfg.model=(*model).to_owned();
                     chain.push(alt);
                 }
-                if let Some(i)=self.plans.iter().position(|p|p.cfg.model==TERRA){chain.push(self.plans.remove(i));}
+                for p in &mut chain {p.auto_alias();}
+                if let Some(i)=self.plans.iter().position(Planner::spatial){chain.push(self.plans.remove(i));}
                 chain.append(&mut self.plans);
                 self.plans=chain;
             }
@@ -396,7 +448,8 @@ impl Cascade {
     pub fn hedge(&self, slot: usize) -> Option<(usize,Planner)> {
         if !self.plans[slot].fast() { return None; }
         self.plans.iter().enumerate().skip(slot+1)
-            .find(|(i,p)| matches!(p.cfg.model.as_str(), "glm-5.3-flash" | "kimi-k3.1-pro" | TERRA | settings::DEFAULT_MODEL)
+            .find(|(i,p)| (p.spatial() || p.fast() || p.cfg.model==settings::GO_MODELS[3] ||
+                p.cfg.model==registry::id("planner.escalate",settings::GO_MODELS[2]))
                 && !self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
             .map(|(i,p)| (i,p.clone()))
     }
@@ -457,7 +510,7 @@ impl Cascade {
     }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
-        self.active = if i>0 && self.plans[i].cfg.model==TERRA && self.plans[0].fast()
+        self.active = if i>0 && self.plans[i].spatial() && self.plans[0].fast()
             && available(&self.plans[0].cfg.endpoint,&self.plans[0].cfg.model) {0} else {i};
         self.accepted(i);
     }
@@ -468,6 +521,20 @@ impl Cascade {
         self.attempted.clear();
         self.escalate = false;
     }
+}
+
+#[test]
+fn auto_alias_keeps_manual_model_and_origin() {
+    let mut cfg=settings::for_endpoint("https://example.invalid");
+    cfg.endpoint=settings::GO.into();
+    cfg.model="manual".into();
+    let c=Cascade::new(&cfg).unwrap();
+    assert_eq!(c.plans[0].cfg.model,"manual");
+    cfg.model="Auto".into();
+    let c=Cascade::new(&cfg).unwrap();
+    assert_eq!(c.plans[0].cfg.model,settings::GO_MODELS[0]);
+    assert_eq!(c.plans[0].cfg.endpoint,settings::GO);
+    assert_eq!(cfg.model,"Auto");
 }
 
 #[test]

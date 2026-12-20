@@ -4,6 +4,7 @@ mod catalog;
 mod mark;
 mod modes;
 mod hotkey;
+pub(crate) mod coach;
 use modes::{HOME_MODE, PREF_MODE, OFFLINE_TOGGLE, GO_TAB, GOOGLE_TAB, OPENAI_TAB, ROUTER_TAB};
 pub(crate) fn hybrid_route() -> bool { modes::hybrid() }
 pub(crate) fn manual_route() -> bool { modes::manual() }

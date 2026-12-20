@@ -24,7 +24,7 @@ fn window(child: &Child) -> Option<HWND> {
         .find(|item| item.pid == child.id() && unsafe { IsWindowVisible(probe::hwnd(item.hwnd)).as_bool() })
         .map(|w| probe::hwnd(w.hwnd))
 }
-fn spawn(name: &str) -> Result<(Child, HWND), String> {
+pub(crate) fn spawn(name: &str) -> Result<(Child, HWND), String> {
     let child = Command::new(
         std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?)
             .join("System32")
@@ -40,7 +40,7 @@ fn spawn(name: &str) -> Result<(Child, HWND), String> {
     }
     Err("Нет отдельного тестового окна".into())
 }
-fn message(h: HWND, id: u32, w: usize, l: isize) -> usize {
+pub(crate) fn message(h: HWND, id: u32, w: usize, l: isize) -> usize {
     let mut value = 0;
     // These test controls belong to separate processes. A hung window must
     // not block the test or turn a timeout into evidence of successful input.
@@ -57,7 +57,7 @@ fn message(h: HWND, id: u32, w: usize, l: isize) -> usize {
     };
     if ok.0 == 0 { usize::MAX } else { value }
 }
-fn field(h: HWND) -> String {
+pub(crate) fn field(h: HWND) -> String {
     let mut buf = [0u16; 1024];
     let n = message(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
     if n == usize::MAX {
@@ -78,7 +78,7 @@ fn calc_shows(h: HWND) -> bool {
     }
     false
 }
-fn wait(mut ok: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait(mut ok: impl FnMut() -> bool) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_millis(1300) {
         if ok() {

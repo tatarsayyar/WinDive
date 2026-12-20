@@ -180,16 +180,41 @@ pub(super) struct Before {
     owner: isize,
     area: Option<[i32; 4]>,
     gray: Vec<u8>,
+    ink: Vec<Point>,
 }
 fn changed(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 32).take(8).count() >= 8
 }
+// A consecutive missing run means something different from scattered
+// antialiasing misses. Never credit pixels without a change in this ROI.
+fn ink_proof(path:&[Point], light:impl Fn(i32,i32)->u8)->(usize,usize,bool){
+    let (mut hit,mut gap,mut longest)=(0usize,0usize,0usize);
+    for &(x,y) in path {
+        if (x-2..=x+2).any(|u|(y-2..=y+2).any(|v|light(u,v)<213)){
+            hit+=1;
+            gap=0;
+        } else {
+            gap+=1;
+            longest=longest.max(gap);
+        }
+    }
+    (hit,longest,!path.is_empty() && hit*4>=path.len()*3 && longest<4)
+}
+
+#[test]
+fn ink_verification_distinguishes_a_break_from_scattered_misses(){
+    let points=(0..20).map(|x|(x*8,8)).collect::<Vec<_>>();
+    assert!(ink_proof(&points,|x,_| if (x+2)/8%5==2{255}else{0}).2);
+    assert_eq!(ink_proof(&points,|x,_| if (40..72).contains(&(x+2)){255}else{0}),(16,4,false));
+    assert!(!ink_proof(&points,|_,_|255).2);
+}
+
 impl Before {
     pub fn sample_ink(scene:&mut panorama::Scene,path:&[Point])->ResultOf<Option<Self>>{
         let &(x,y)=path.first().ok_or(STALE)?;
         let bounds=path.iter().fold([x,y,x,y],|[l,t,r,b],&(u,v)|[l.min(u),t.min(v),r.max(u),b.max(v)]);
         let area=Some([bounds[0]-3,bounds[1]-3,bounds[2]+4,bounds[3]+4]);
-        Ok(Some(Self{owner:scene.window,area,gray:scene.grayscale(area)?}))
+        Ok(Some(Self{owner:scene.window,area,gray:scene.grayscale(area)?,ink:path.to_vec()}))
     }
     pub fn sample(scene: &mut panorama::Scene, ax: &Targets, step: &Value) -> ResultOf<Option<Self>> {
         let area = match step["action"].as_str() {
@@ -213,6 +238,7 @@ impl Before {
             owner: scene.window,
             area,
             gray: scene.grayscale(area)?,
+            ink: Vec::new(),
         }))
     }
     pub fn awaiting_change(&self, scene:&mut panorama::Scene) -> ResultOf<bool> {
@@ -238,8 +264,16 @@ impl Before {
             if let Some(o) = a.as_object_mut() {
                 o.remove("_pending");
             }
-            let kind = a["action"].as_str().unwrap_or_default();
+            let kind = a["action"].as_str().unwrap_or_default().to_owned();
             if kind == "drag" {
+                if !self.ink.is_empty() {
+                    let (hits,gap,proved)=ink_proof(&self.ink,scene.lightness().ok_or(STALE)?);
+                    if trace {
+                        let miss=match gap {0=>"none",1..=3=>"scattered",_=>"continuous"};
+                        println!("sent_points={} hit_ratio={hits}/{} longest_gap={gap} misses={miss} changed={delta}",self.ink.len(),self.ink.len());
+                    }
+                    a["_ink_proved"]=json!(delta && proved);
+                }
                 canvas.drag(delta);
             }
             if trace {

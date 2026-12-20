@@ -32,6 +32,7 @@ fn worker() -> Result<mpsc::SyncSender<Job>, String> {
         while let Ok(job) = rx.recv() {
             let image = job.raw.reduced(job.region, job.limit);
             let encoded = encode_planner(image, job.limit, job.fine);
+            drop(job.raw);
             let _ = job.reply.send(encoded.map(|jpeg| (jpeg, job.start.elapsed().as_millis())));
         }
     }).map_err(|_| CHANGED)?;

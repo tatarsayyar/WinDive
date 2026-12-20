@@ -386,11 +386,14 @@ struct Stream {
 }
 
 impl Stream {
-    fn accept(&mut self, text: &str, end: Instant, now: Instant, idle: Option<Instant>) -> Option<String> {
+    fn accept(&mut self, text: &str, end: Instant, now: Instant, idle: Option<Instant>, dictated: bool) -> Option<String> {
+        // Long RNN-T phrases can be decoded after the cutoff owner exits.
+        // The editor, physical-input counter and audio lease still have to match.
+        let max_age = if dictated || super::voice::finishing(end) { 12000 } else { 1700 };
         if idle != Some(self.idle)
             || end <= self.last
             || end > now
-            || now.duration_since(end) > Duration::from_millis(if super::voice::finishing(end){12000}else{1700})
+            || now.duration_since(end) > Duration::from_millis(max_age)
         {
             return None;
         }
@@ -399,6 +402,18 @@ impl Stream {
         self.append = true;
         Some(if separate { format!(" {text}") } else { text.to_owned() })
     }
+}
+
+#[test]
+fn delayed_utterance_requires_a_continuous_dictation_lease() {
+    let idle = Instant::now();
+    let end = idle + Duration::from_secs(1);
+    let now = end + Duration::from_secs(3);
+    let mut stream = Stream { idle, last: idle, append: false };
+    assert_eq!(stream.accept("текст", end, now, Some(idle), false), None);
+    assert_eq!(stream.accept("текст", end, now, Some(end), true), None);
+    assert_eq!(stream.accept("текст", end, now, Some(idle), true).as_deref(), Some("текст"));
+    assert_eq!(stream.accept("текст", end, now, Some(idle), true), None);
 }
 
 struct Recipient {
@@ -550,7 +565,7 @@ impl Session {
         }
         let Some(literal) = recipient
             .stream
-            .accept(text, end, Instant::now(), dictation::idle_since())
+            .accept(text, end, Instant::now(), dictation::idle_since(), recipient.hotkey)
         else {
             self.suspend();
             return Err(CHANGED.into());
@@ -616,7 +631,7 @@ impl Receipt {
         let ok=match &self.field{
             Field::Native(h)=>unsafe{
                 use windows::Win32::{Foundation::{LPARAM,WPARAM},UI::WindowsAndMessaging::*};
-                let mut chars=[0u16;32];let mut len=0;
+                let mut chars=[0u16;1024];let mut len=0;
                 SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXT,WPARAM(chars.len()),LPARAM(chars.as_mut_ptr() as isize),SMTO_ABORTIFHUNG,180,Some(&mut len)).0!=0
                     && len<chars.len()-1 && self.value.encode_utf16().eq(chars[..len].iter().copied())
             },

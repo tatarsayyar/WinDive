@@ -859,7 +859,7 @@ fn stream(
             let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
                 Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
                 Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(160)) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(260)) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
@@ -882,6 +882,7 @@ fn stream(
                 continue;
             };
             super::lab::acoustic::frame(at, &pcm);
+            if crate::ui::coach::active() { crate::ui::coach::frame(&pcm); }
             if current != Some(generation) {
                 if current.is_some() {
                     gate = Gate::new(wake.load(Ordering::SeqCst));

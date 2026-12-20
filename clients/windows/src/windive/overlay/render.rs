@@ -317,7 +317,7 @@ impl Surface {
         pulse: f32,
         line:&str,fade:f32,
     ) -> Option<Self> {
-        let answer = kind == Kind::Answer;
+        let answer = matches!(kind, Kind::Answer | Kind::Coach);
         let compact = kind.compact();
         let extent: f32 = text
             .chars()

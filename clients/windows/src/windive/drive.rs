@@ -535,11 +535,15 @@ fn compound_input(text:&str)->bool {
     let t=text.trim();
     // Explicitly quoted literals and dictation are data even when the text
     // contains imperative verbs. Do not split arbitrary prose at punctuation.
-    if t.starts_with(['«','"']) && t.ends_with(['»','"']) {return false;}
+    if t.strip_prefix('«').and_then(|s|s.strip_suffix('»')).is_some_and(|s| !s.contains('»'))
+        || t.strip_prefix('"').and_then(|s|s.strip_suffix('"')).is_some_and(|s| !s.contains('"')) {return false;}
     let lower=t.to_lowercase();
     [" и сохрани", " затем ", " потом ", ". сохрани", ". затем", ". переключись", " и нажми ", " и прочитай ", " и переключись "]
         .iter().any(|p|lower.contains(p))
         || ["в ","во ","на ","из ","in ","into ","to ","две строки:"].iter().any(|p|lower.starts_with(*p))
+        || lower.split(|c:char| !c.is_alphabetic()).any(|w|matches!(w,
+            "в"|"во"|"на"|"из"|"into"|"in"|"to"|"from"|"затем"|"после"|"then"|"сохрани"|"save"
+            |"powerpoint"|"word"|"excel"|"notepad"|"браузере"|"слайде"|"таблице"|"презентации"))
         || goal::references(&lower)
 }
 #[test]
@@ -548,6 +552,12 @@ fn composed_requests_are_not_blind_dictation() {
     assert!(local("Напечатай тест и сохрани файл").is_none());
     assert_eq!(local("Напечатай «Прочитай и сохрани»").unwrap()[0]["value"],"Прочитай и сохрани");
     assert_eq!(local("Напечатай текст открой и сохрани").unwrap()[0]["value"],"открой и сохрани");
+    for t in ["Введи итог в Excel","Напиши заголовок на слайде","Запиши две строки в Word",
+        "Введи текст в браузере","Набери «тест» в окне «Черновик»","Напиши результат, затем переключись",
+        "Напиши текст пример в Word","Введи слово пример на слайде"] {
+        assert!(local(t).is_none(),"{t}");
+    }
+    assert_eq!(local("Введи «Встреча в Москве»").unwrap()[0]["value"],"Встреча в Москве");
 }
 
 pub fn local(task: &str) -> Option<Vec<Value>> {
@@ -651,8 +661,11 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "замени на ",
     ] {
         if lower.starts_with(prefix) {
-            if !prefix.ends_with("текст ") && !prefix.ends_with("слово ")
-                && compound_input(raw.get(prefix.len()..)?) {return None}
+            let suffix=raw.get(prefix.len()..)?;
+            let literal = prefix.ends_with("текст ") || prefix.ends_with("слово ");
+            let directed=||suffix.split_whitespace().any(|p| matches!(p.to_lowercase().as_str(),
+                "в"|"во"|"на"|"into"|"in"|"затем"|"потом"|"then"|"переключись"));
+            if (!literal || directed()) && compound_input(suffix) {return None}
             let text = raw.get(prefix.len()..)?.trim().trim_matches(['«', '»', '"']);
             if !text.is_empty() {
                 return Some(vec![action("type", text)]);
@@ -1262,7 +1275,7 @@ impl Drive {
         {
             return Ok(());
         }
-        if !self.local_only && !agent::guidance(task) {
+        if !agent::guidance(task) && (!self.local_only || crate::excel::foreground() || self.work.token().is_some()) {
             let _motion=freefall_windows::win::monitor::watch_motion();
             self.remote=true;
             let result=self.document_goal(task);

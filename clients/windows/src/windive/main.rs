@@ -308,7 +308,8 @@ fn live(
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
             }
-            if heard_pcm && !paused && trial.is_none() && badge.due(Instant::now(), win::monitor::user_input_count()) {
+            if heard_pcm && !paused && trial.is_none() && !ui::coach::active()
+                && badge.due(Instant::now(), win::monitor::user_input_count()) {
                 overlay::show(scene::window(), i18n::hint(i18n::Key::Listening), None);
             }
             let pulse=voice::PARTIAL.load(SeqCst);
@@ -381,6 +382,10 @@ fn live(
                         duplex::Speech::Command(command) => (command, false),
                         duplex::Speech::Literal(text) => (text, true),
                     };
+                    if ui::coach::active() && (!literal || !ui::coach::accept(&task)) {
+                        ui::coach::retry();
+                        continue;
+                    }
                     // Cancellation itself increments the physical input counter.
                     if !literal
                         && matches!(
@@ -508,6 +513,7 @@ fn live(
                         Ok(()) => {
                             missed_dictation = false;
                             if dictate && duplex.clipboard.active() {
+                                if ui::coach::active() { break Err("coach_no_field".into()); }
                                 let caption = i18n::bi("No field · stop to copy", "Нет поля · при остановке скопирую");
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
@@ -518,6 +524,7 @@ fn live(
                                     win::monitor::user_input_count());
                             }
                             if engine.sent_text {
+                                if ui::coach::active() { ui::coach::inserted(); }
                                 engine.nav.remember_edit(engine.verified_note);
                             }
                             let ms = start.elapsed().as_millis();
@@ -629,7 +636,7 @@ fn live(
         let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
         stop.store(true, SeqCst);
         overlay::hide();
-        let copied = (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
+        let copied = !ui::coach::active() && (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
             && outcome.is_ok() && duplex.clipboard.active();
         let published=if copied {duplex.clipboard.publish()}else{Ok(())};
         duplex.cancel();

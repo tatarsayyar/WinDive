@@ -40,6 +40,11 @@ struct Chord {
     others: [u64; 4],
 }
 impl Chord {
+    fn lone_win_release(&self, vk: u32, down: bool) -> bool {
+        !down && self.armed && !self.blocked && self.modifiers & 12 != 0
+            && matches!(VIRTUAL_KEY(vk as u16), VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
+    }
+
     fn event(&mut self, vk: u32, down: bool, tag: usize) -> bool {
         if tag == freefall_windows::keys::EXTRA_INFO || vk >= 256 {
             return false;
@@ -94,22 +99,29 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let mut chord = CHORD.get();
         let armed=chord.armed;
+        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let mask_release = chord.lone_win_release(event.vkCode, down);
+        if super::coach::active() && event.flags.contains(LLKHF_INJECTED) {
+            return unsafe { CallNextHookEx(None, code, wp, lp) };
+        }
         let fire = chord.event(
             event.vkCode,
-            matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
+            down,
             event.dwExtraInfo,
         );
         CHORD.set(chord);
         // Do not consume either physical modifier: every down must see
         // its up. Mask the lone Win release using an unassigned key.
-        if !armed && chord.armed && !chord.blocked {
+        if mask_release || !armed && chord.armed && !chord.blocked {
             use windows::Win32::UI::Input::KeyboardAndMouse::keybd_event;
             unsafe {
                 keybd_event(0xE8,0,Default::default(),freefall_windows::keys::EXTRA_INFO);
                 keybd_event(0xE8,0,windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,freefall_windows::keys::EXTRA_INFO);
             }
         }
-        if fire {
+        if fire && super::coach::active() {
+            super::coach::toggle();
+        } else if fire {
             let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(0), LPARAM(0)) };
         }
     }
@@ -232,6 +244,10 @@ pub(super) fn caption() -> String {
     format!("{} · {} ▾", bi("Dictation", "Диктовка"), ACTIVE.get().label())
 }
 
+pub(super) fn coach_hook() -> Result<(), &'static str> {
+    apply(HWND::default(), Choice::CtrlWin, false)
+}
+
 pub(super) fn install(hwnd: HWND) {
     if !OWNER.get().is_invalid() {
         return;
@@ -311,6 +327,19 @@ pub(super) fn choose(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_ctrl_first_masks_start_menu_and_toggles_once() {
+        let mut c = Chord::default();
+        for _ in 0..2 {
+            c.event(VK_LCONTROL.0.into(), true, 0);
+            c.event(VK_LWIN.0.into(), true, 0);
+            assert!(c.lone_win_release(VK_LCONTROL.0.into(), false));
+            assert!(!c.event(VK_LCONTROL.0.into(), false, 0));
+            assert!(c.event(VK_LWIN.0.into(), false, 0));
+            assert!(!c.lone_win_release(VK_LCONTROL.0.into(), false));
+        }
+    }
 
     #[test]
     fn one_toggle_after_both_modifiers_are_released() {

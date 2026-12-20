@@ -280,7 +280,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         engine.conversation(&cfg, Some(request), &mut |s| println!("{s}"))
     } else if MEASURE.get().is_some() && task.starts_with("::turns ") {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
-        if turns.is_empty() || turns.len()>32 {return Err("Invalid turn count".into())}
+        if turns.is_empty() || turns.len()>60 {return Err("Invalid turn count".into())}
         let soak = turns.len() >= 20;
         if soak {soak::sample(0);}
         // An independent verifier can inspect a document between turns and
@@ -449,6 +449,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 voice::check_input(&false.into()).is_ok());
         }
         (Some("--tray-status"), []) => println!("{}", super::ui::tray_status()),
+        (Some("--coach-dictation"), []) => super::ui::coach::run()?,
         (Some("--overlay-check"), []) => overlay_check()?,
         (Some("--self-test"), []) => self_test()?,
         (Some("--full-test"), clips) if clips.is_empty() || clips.len() == 3 => {

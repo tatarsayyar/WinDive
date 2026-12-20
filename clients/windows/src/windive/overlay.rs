@@ -50,6 +50,7 @@ enum Kind {
     Status,
     Done,
     Answer,
+    Coach,
 }
 impl Kind {
     fn compact(self) -> bool {
@@ -138,6 +139,11 @@ pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     post(owner, label.chars().take(320).collect(), mark, Kind::Answer);
+}
+// Static, opt-in microphone instructions. Do not hide them on modifier
+// release or pointer jitter. The coach cancels on loss of target focus.
+pub(super) fn coach(owner: isize, text: &'static str) {
+    post(owner, text.into(), None, Kind::Coach);
 }
 pub fn finish(owner: isize, start: Instant) {
     post(
@@ -554,11 +560,14 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             Kind::Done => 1500,
             Kind::Status => 2200,
             Kind::Answer => 5000,
+            Kind::Coach => 100_000,
         };
-        let interrupted = s.physical == u64::MAX
-            || s.physical != user_input_count()
+        let interrupted = (if s.kind == Kind::Coach {
+            s.owner != crate::scene::window()
+        } else {
+            s.physical == u64::MAX || s.physical != user_input_count()
             || s.input.is_some_and(|stamp| Some(stamp) != last_input())
-            || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        }) || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
         if interrupted || age >= ttl && !listening {
             bar.clear();
             highlight.clear();

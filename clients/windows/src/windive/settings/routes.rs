@@ -9,7 +9,7 @@ pub struct Slot {
     pub key: String,
     pub model: String,
 }
-pub(super) const REALTIME: &str = "wss://api.openai.com/v1/realtime";
+pub(crate) const REALTIME: &str = "wss://api.openai.com/v1/realtime";
 
 pub(crate) fn set_live_provider(google:bool)->Result<(),String>{
     write_bytes(&local()?.join(r"WinDive\live-provider"), if google {b"google".to_vec()} else {b"openai".to_vec()})
@@ -80,14 +80,24 @@ impl Routes {
         match fs::read(path) {
             Ok(v) if v == b"openai" => routes.live = Slot {
                 url:REALTIME.into(), protocol:"openai-realtime".into(),
-                key:String::new(), model:"gpt-realtime".into(),
+                key:String::new(), model:registry::id("live.openai","gpt-realtime"),
             },
             Ok(v) if v == b"google" => routes.live = Slot {
                 url:WS.into(), protocol:"google-live".into(),
-                key:String::new(), model:"gemini-4-live".into(),
+                key:String::new(), model:registry::id("live.google","gemini-4-live"),
             },
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
             _=>return Err("Не удалось прочитать выбор сервиса разговора.".into()),
+        }
+        if routes.live.model.eq_ignore_ascii_case("auto") {
+            routes.live.model=match (routes.live.protocol.as_str(),routes.live.url.as_str()){
+                ("google-live",WS)=>registry::id("live.google","gemini-4-live"),
+                ("openai-realtime",REALTIME)=>registry::id("live.openai","gpt-realtime"),
+                _=>"auto".into(),
+            };
+        }
+        if routes.router.model.eq_ignore_ascii_case("auto") && routes.router.url==REST && routes.router.protocol=="google-decisions" {
+            routes.router.model=registry::id("decision.default",DECISION);
         }
         routes.live.use_saved_key(&root,cfg);
         // A hand-configured route (including explicit "off") always wins.
@@ -97,7 +107,7 @@ impl Routes {
         {
             let profile=super::for_endpoint(GOOGLE);
             if profile.provider==Provider::Api && profile.endpoint==GOOGLE && !profile.key.is_empty(){
-                routes.router=Slot{protocol:"google-decisions".into(),url:REST.into(),key:profile.key,model:DECISION.into()};
+                routes.router=Slot{protocol:"google-decisions".into(),url:REST.into(),key:profile.key,model:registry::id("decision.default",DECISION)};
             }
         }
         Ok(routes)
@@ -112,13 +122,13 @@ impl Routes {
                     protocol: if google { "google-decisions" } else { "off" }.into(),
                     url: REST.into(),
                     key: String::new(),
-                    model: DECISION.into(),
+                    model: registry::id("decision.default",DECISION),
                 },
                 live: Slot {
                     protocol: "google-live".into(),
                     url: WS.into(),
                     key: String::new(),
-                    model: "gemini-4-live".into(),
+                    model: registry::id("live.google","gemini-4-live"),
                 },
                 native: google && GOOGLE_MODELS.contains(&cfg.model.as_str()),
                 level: if crate::brain::is_go(endpoint) {

@@ -146,19 +146,20 @@ impl Drop for Instance {
         }
     }
 }
+pub(super) fn try_claim() -> windows::core::Result<Option<Instance>> {
+    unsafe {
+        let guard = Instance(CreateMutexW(None, false, w!("Local\\WinDive.Live.Tray"))?);
+        Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(guard))
+    }
+}
 pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(12);
     unsafe {
         while Instant::now() < deadline {
-            let handle = CreateMutexW(None, false, w!("Local\\WinDive.Live.Tray"))?;
-            let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-            let guard = Instance(handle);
-            if !existing {
+            if let Some(guard) = try_claim()? {
                 return Ok(Some(guard));
             }
-            // Do not keep the old instance alive if it exits while we wait.
-            drop(guard);
             if let Ok(hwnd) = FindWindowW(class, PCWSTR::null()) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));

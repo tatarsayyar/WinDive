@@ -48,7 +48,7 @@ impl Cascade {
                     main_plan(&planner, &image, cancel, &mut |s| out.push(s))
                 }
             };
-            let terra = other.cfg.model == super::TERRA;
+            let terra = other.spatial();
             let backup_lane=crate::brain::meter::lane(&other.cfg.model,false);
             let primary_lane=crate::brain::meter::lane(&primary.cfg.model,false);
             let launched=Arc::new(AtomicBool::new(false));

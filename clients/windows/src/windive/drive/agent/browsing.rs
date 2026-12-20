@@ -286,3 +286,21 @@ mod tests {
         assert!(!repeated_jump(&h, &press("ctrl+home")));
     }
 }
+
+pub(super) fn needs_readback(task:&str)->bool{
+    task.contains('?') || ["назови","прочитай","заголовок","сообщи","какой год","сколько","read ","tell me","report ","title","what is","which "].iter().any(|cue|task.contains(cue))
+}
+
+pub(super) fn empty_reply(step:&Value)->bool{
+    matches!(step["action"].as_str(),Some("done"|"say"|"answer"))
+        && matches!(step["value"].as_str().unwrap_or_default().trim().trim_end_matches(['.','!']).to_lowercase().as_str(),
+            ""|"ok"|"done"|"готово"|"открыто"|"выполнено"|"completed"|"success")
+}
+
+#[test]
+fn a_read_request_must_return_actual_content(){
+    assert!(needs_readback("назови заголовок страницы"));
+    assert!(empty_reply(&serde_json::json!({"action":"done","value":"Готово!"})));
+    assert!(!empty_reply(&serde_json::json!({"action":"answer","value":"HTTP Semantics"})));
+    assert!(!needs_readback("открой страницу"));
+}

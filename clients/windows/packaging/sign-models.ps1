@@ -1,10 +1,14 @@
-param([string]$Folder="$PSScriptRoot\..\src\windive\giga")
+param([string]$Folder,[switch]$Routes)
+$kind=if($Routes){"settings"}else{"giga"}
+$name=if($Routes){"models-routes"}else{"models"}
+$domain=if($Routes){"WinDive-Routes-v1"}else{"WinDive-Models-v1"}
+if(!$Folder){$Folder="$PSScriptRoot\..\src\windive\$kind"}
 $ErrorActionPreference='Stop'
 $manifest="$PSScriptRoot\..\..\Cargo.toml"
 cargo build --locked --manifest-path $manifest -p freefall-windows --example sign_models
 if($LASTEXITCODE){throw 'Could not build offline signer'}
 $target=(cargo metadata --locked --manifest-path $manifest --format-version 1 --no-deps|ConvertFrom-Json).target_directory
-$payload=(Resolve-Path "$Folder\models.payload.json").Path
+$payload=(Resolve-Path "$Folder\$name.payload.json").Path
 $private=Join-Path $env:LOCALAPPDATA 'Freefall\BuildSigning'
 Add-Type -AssemblyName System.Security
 $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
@@ -35,10 +39,10 @@ try {
     $proc.WaitForExit()
     if($proc.ExitCode){throw 'Signing failed'}
     $body=[Convert]::ToBase64String([IO.File]::ReadAllBytes($payload))
-    $msg=[Text.Encoding]::ASCII.GetBytes("WinDive-Models-v1~$pub~$body")
+    $msg=[Text.Encoding]::ASCII.GetBytes("$domain~$pub~$body")
     $proof=[Convert]::ToBase64String($rsa.SignData($msg,'SHA256'))
     $envelope=[ordered]@{payload=$body;ed25519=$sig;signer=$pub;authorization=$proof}
-    [IO.File]::WriteAllText("$Folder\models.json",($envelope|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText("$Folder\$name.json",($envelope|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
 }finally{
     if($null -ne $plain){[Array]::Clear($plain,0,$plain.Length)}
     if($null -ne $seed){[Array]::Clear($seed,0,$seed.Length)}

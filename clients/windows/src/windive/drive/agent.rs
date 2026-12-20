@@ -140,19 +140,25 @@ fn new_view_key(step: &Value) -> Option<&'static str> {
 struct Navigation {
     typed: Option<[u8; 32]>,
     submitted: Option<[u8; 32]>,
+    destinations: std::collections::BTreeSet<[u8;32]>,
     navigated: bool,
 }
 impl Navigation {
     fn address(step: &Value) -> ResultOf<Option<[u8; 32]>> {
         let value = step["value"].as_str().unwrap_or("").trim();
         if value.starts_with("https://") || value.starts_with("http://") {
-            return settings::digest(value.as_bytes()).map(Some);
+            let (scheme,tail)=value.split_once("://").ok_or(STALE)?;
+            let at=tail.find(['/', '?', '#']).unwrap_or(tail.len());
+            let (host,path)=tail.split_at(at);
+            let path=if path.is_empty(){"/"}else{path};
+            let canonical=format!("{scheme}://{}{path}",host.to_ascii_lowercase().trim_end_matches(if scheme=="https"{":443"}else{":80"}));
+            return settings::digest(canonical.as_bytes()).map(Some);
         }
         Ok(None)
     }
     fn duplicate(&self, step: &Value) -> ResultOf<bool> {
-        Ok(step["action"] == "open_url" && self.submitted.is_some()
-            && self.submitted == Self::address(step)?)
+        Ok(matches!(step["action"].as_str(),Some("open_url"|"type"|"ax"))
+            && Self::address(step)?.is_some_and(|url|self.destinations.contains(&url)))
     }
     fn committed(&mut self, step: &Value) -> ResultOf<()> {
         self.navigated |= browsing::transition(step);
@@ -169,6 +175,7 @@ impl Navigation {
             Some("wait" | "move" | "wait_for") => {}
             _ => self.typed = None,
         }
+        if let Some(url)=self.submitted { self.destinations.insert(url); }
         Ok(())
     }
 }
@@ -185,7 +192,8 @@ fn navigation_does_not_repeat_a_submitted_url() {
     assert!(!nav.duplicate(&next).unwrap());
     nav.committed(&next).unwrap();
     assert!(nav.duplicate(&next).unwrap());
-    assert!(!nav.duplicate(&target).unwrap());
+    assert!(nav.duplicate(&target).unwrap());
+    assert!(nav.duplicate(&json!({"action":"type","value":"https://EXAMPLE.org:443/A"})).unwrap());
 }
 
 #[test]
@@ -1451,8 +1459,19 @@ impl Drive {
     }
 
     pub(super) fn agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> ResultOf<()> {
-        // A prepared first turn needs no D3D device before the HTTP request.
-        let mut device=None;
+        // Reuse the device only on its COM thread. Never retain a WGC stream,
+        // owner, JPEG or screen pixels between commands (including errors).
+        thread_local! {static DEVICE: std::cell::RefCell<Option<WinCapture>>=const{std::cell::RefCell::new(None)};}
+        let mut device=DEVICE.with(|d|d.take());
+        let result=self.plan_turns(cfg,task,emit,&mut device);
+        if let Some(mut cap)=device {
+            cap.end_preview();
+            if result.is_ok(){DEVICE.with(|d|d.replace(Some(cap)));}
+        }
+        result
+    }
+
+    fn plan_turns(&mut self,cfg:&Settings,task:&str,emit:&mut impl FnMut(String),device:&mut Option<WinCapture>)->ResultOf<()> {
         let capture=|slot:&mut Option<WinCapture>|->ResultOf<()>{
             if slot.is_none(){
                 let t=Instant::now();
@@ -1525,7 +1544,7 @@ impl Drive {
         'observe: loop {
             self.active()?;
             if let (Some(t),Some(probe))=(transition.take(),signal) {
-                capture(&mut device)?;
+                capture(device)?;
                 let mut changed=false;
                 while t.started.elapsed().as_millis() < u128::from(t.limit) {
                     self.active()?;
@@ -1555,7 +1574,7 @@ impl Drive {
                 prepared=Some((p.targets,p.scaled));
                 (p.scene,p.frame,p.view)
             } else {
-                capture(&mut device)?;
+                capture(device)?;
                 match self.capture_view(device.as_mut().ok_or(STALE)?,false,!crate::lab::baseline()) {
                 Ok(s) => s,
                 Err(e) if transient_uia(&e) && transient<6 => {
@@ -1589,7 +1608,7 @@ impl Drive {
             if refresh_if_same.take() == Some((scene.window, hash)) {
                 if self.trace { println!("viewport_stale_frame"); }
                 retries = retries.saturating_sub(1);
-                device = None;
+                *device = None;
                 continue 'observe;
             }
             let capture_ms=turn.elapsed().as_millis();
@@ -1657,7 +1676,7 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            let decision = if guide_only || !strokes.is_empty() {
+            let decision = if guide_only || required_drags > 0 || !strokes.is_empty() {
                 None
             } else {
                 cascade.decision(task, &history, !ax.nodes.is_empty())
@@ -1697,7 +1716,9 @@ impl Drive {
             let mut missing_parts=Vec::new();
             if strokes.is_empty() && let Some(t)=tools{
                 for a in history.iter().filter(|v|v.get("paper").is_some()){
-                    if !t.visible(&scene,&ax,a){missing_parts.push(json!([a["part"],a["paper"]]));}
+                    // Check geometric shapes on the final frame. Pencil paths have
+                    // independent evidence from before the next stroke could obscure them.
+                    if !a.get("_ink_proved").and_then(Value::as_bool).unwrap_or_else(||t.visible(&scene,&ax,a)){missing_parts.push(json!([a["part"],a["paper"]]));}
                 }
                 if !missing_parts.is_empty(){
                     if self.trace{println!("missing_parts={}",missing_parts.len());}
@@ -1716,6 +1737,7 @@ impl Drive {
                 if self.trace {println!("paint_toolbar=detected");}
                 let pencil=freehand && tools.is_some_and(|t|t.pencil_available(&scene));
                 for item in &mut context {
+                    if let Some(obj)=item.as_object_mut(){obj.remove("_ink_proved");}
                     if let Some(points)=item.get("paper").cloned() {
                         for (i,k) in ["x","y","x2","y2"].iter().enumerate(){item[*k]=points[i].clone();}
                     }
@@ -1927,7 +1949,7 @@ impl Drive {
                 verify_only = true;
                 feedback::note(&mut notes,"verify","Recheck the fresh frame once. Read-only: answer if verified, otherwise return error.");
                 if self.trace { println!("{}", if saved_edit {"edit_verify_only"} else if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
-                device = None;
+                *device = None;
                 continue 'observe;
             }
             if freehand && strokes.is_empty() && tools.is_some() {
@@ -1998,6 +2020,13 @@ impl Drive {
                 && steps.iter().any(|step| !browsing::readback_step(step)) {
                 feedback::note(&mut notes,"duplicate_blocked","History move confirmed. Read only. Report the current page title without any further input.");
                 if self.trace { println!("history_extra_input_blocked"); }
+                cascade.rejected(slot);
+                continue 'observe;
+            }
+            if is_browser && !guide_only && browsing::needs_readback(&request)
+                && steps.iter().any(browsing::empty_reply) {
+                feedback::note(&mut notes,"readback_required","Read the requested text from the current page. Return answer with the actual fact or title; never empty done. If not visible, inspect or report error.");
+                if self.trace {println!("invalid_plan:empty_readback");}
                 cascade.rejected(slot);
                 continue 'observe;
             }
@@ -2160,7 +2189,7 @@ impl Drive {
                     self.active()?;
                     if !guard.valid() {return Err(STALE.into());}
                 }
-                if is_browser && a["action"]=="type" && let Some(expected)=previous.as_ref() {
+                if a["action"]=="type" && let Some(expected)=previous.as_ref() {
                     // A successful SetFocus does not imply the Chromium edit is ready.
                     // Re-acquire the intended field before taking a write lease.
                     match self.confirm_edit(&guard,expected,task,450) {
@@ -2289,7 +2318,7 @@ impl Drive {
                 let kind = a["action"].as_str().unwrap_or_default().to_owned();
                 let v = a["value"].as_str().unwrap_or_default();
                 let tick = Instant::now();
-                capture(&mut device)?;
+                capture(device)?;
                 if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
                     if self.trace && paper_drag {println!("canvas_retry={kind}");}
                     self.wait(85)?;

@@ -62,6 +62,16 @@ pub(crate) struct Socket {
 }
 impl Socket {
     pub fn connect(slot: &Slot) -> Result<Self, String> {
+        let result = Self::handshake(slot);
+        let origin = match slot.url.as_str() {
+            crate::settings::routes::WS => crate::settings::routes::REST,
+            crate::settings::routes::REALTIME => crate::settings::OPENAI,
+            _ => return result,
+        };
+        crate::settings::registry::observe(origin, &slot.model, &result);
+        result
+    }
+    fn handshake(slot: &Slot) -> Result<Self, String> {
         let google = slot.protocol == "google-live";
         let target = slot.url.strip_prefix("wss://").ok_or("Нужен адрес WSS.")?;
         let (url, query) = target.split_once('?').unwrap_or((target, ""));

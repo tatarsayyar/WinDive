@@ -159,6 +159,16 @@ fn go_session(key: &str) -> Result<(String, bool), String> {
     *current = Some((fingerprint, id.clone()));
     Ok((id, false))
 }
+fn invalid_go_session(body:&[u8]) -> bool {
+    let lower=String::from_utf8_lossy(body).to_ascii_lowercase();
+    ["invalid_session","session_expired","invalid session","session expired","session not found","invalid x-opencode-session"]
+        .iter().any(|phrase| lower.contains(phrase))
+}
+#[test]
+fn quota_does_not_rotate_go_session() {
+    assert!(!invalid_go_session(b"session quota limit reached"));
+    assert!(invalid_go_session(br#"{"code":"session_expired"}"#));
+}
 fn expire_go_session(id: &str) {
     // A delayed 429 from an old session must not invalidate a newer session.
     let mut current = GO_SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,6 +322,13 @@ fn query(
         return google::generate(cfg, level, instruction, prompt, jpeg, stop);
     }
     let mut req = payload(&ep, model, level, instruction, prompt, jpeg);
+    if let Some(effort)=settings::registry::effort(if ep.go(){settings::GO}else{endpoint},model) {
+        if ep.go() {
+            req["reasoning_effort"]=json!(effort);
+        } else if endpoint==settings::ROUTER || (endpoint==settings::OPENAI && level==effort) {
+            req["reasoning"]=json!({"effort":effort});
+        }
+    }
     if instruction.starts_with(RULES) && !ep.responses(model) && (model.contains("gemini") || model.contains("deepseek")) {
         req["response_format"] = json!({"type":"json_object"});
     }
@@ -356,7 +373,14 @@ pub fn probe(endpoint: &str, key: &str, model: &str, jpeg: &[u8]) -> Result<Stri
     let stop = AtomicBool::new(false);
     let mut cfg = settings::for_endpoint(endpoint);
     cfg.key = key.into();
-    cfg.model = model.into();
+    cfg.model = if model.eq_ignore_ascii_case("auto"){
+        match endpoint {
+            settings::GO=>settings::registry::id("planner.fast",settings::GO_MODELS[0]),
+            settings::OPENAI=>settings::registry::id("planner.spatial",settings::FAST_OPENAI[1]),
+            settings::ROUTER=>settings::registry::id("planner.fast_fallback",settings::DEFAULT_MODEL),
+            _=>model.into(),
+        }
+    }else{model.into()};
     let routes = Routes::load(&cfg)?;
     let result = query(
         &cfg,
@@ -384,7 +408,9 @@ pub struct Observation {
 }
 impl Observation {
     pub(crate) fn prompt(&self, ui: &Value) -> String {
-        json!({"task":self.task,"session_memory":self.session_memory,"history":self.history,"UIA":ui}).to_string()
+        // Sorted maps put volatile UIA first and spoil shared prefixes.
+        format!(r#"{{"task":{},"session_memory":{},"history":{},"UIA":{}}}"#,
+            json!(self.task), json!(self.session_memory), json!(self.history), ui)
     }
 }
 pub fn compact(ui: &[Value]) -> String {
@@ -446,6 +472,31 @@ fn checked_plan(
         log.into_iter().for_each(report);
         return result;
     };
+    // Only a closed choice can replace a paid planner call.
+    if google::shortcut(&view.task, &view.history, !view.ui.is_empty()) {
+        let start=Instant::now();
+        let check=google::decide(&slot, &view, view.preview.as_deref().unwrap_or_default(), stop);
+        let ms=start.elapsed().as_millis();
+        if stop.load(Ordering::Acquire) {return Err("Запрос отменён.".into());}
+        match check {
+            Ok(d) if d.blocked => return Err(VETO.into()),
+            Ok(d) if d.stalled => return Err(BAD_REPLY.into()),
+            Ok(d) if !d.complex => {
+                if let Some(step)=d.action && let Ok(mut a)=normalize_object(&step) {
+                    if a["action"]=="ax" {a["single"]=json!(true);}
+                    report(format!("Decision {ms} ms gate=hit saved=1"));
+                    return without_decision(vec![a]);
+                }
+            }
+            Err(_) => cascade::pause_decision(&slot.url, &slot.model),
+            _ => (),
+        }
+        report(format!("Decision {ms} ms gate=miss added_latency_ms={ms}"));
+        let mut log=Vec::new();
+        let result=plan(Arc::new(view),stop,&mut log);
+        log.into_iter().for_each(report);
+        return without_decision(result?);
+    }
     // No desktop access in either worker. Own the snapshot until the last
     // cancelled WinHTTP call exits, without a scoped join on the winning path.
     let shared = std::sync::Arc::new(view);
@@ -718,6 +769,16 @@ fn decision_veto_survives_plan_first() {
 }
 
 fn main_plan(
+    planner: &cascade::Planner,
+    view: &Observation,
+    stop: &AtomicBool,
+    report: &mut impl FnMut(String),
+) -> Result<Vec<Value>, String> {
+    let result=main_plan_inner(planner,view,stop,report);
+    settings::registry::observe(&planner.cfg.endpoint,&planner.cfg.model,&result);
+    result
+}
+fn main_plan_inner(
     planner: &cascade::Planner,
     view: &Observation,
     stop: &AtomicBool,
@@ -1840,7 +1901,7 @@ fn request_inner(
             // READ_COMPLETE hands the buffer back until the next read.
             out.extend_from_slice(std::slice::from_raw_parts(buf, count));
         }
-        if status==429 && ep.go() && quota_scope(true,&out)=="key" && let Some(id)=&go_id {
+        if matches!(status,400|401|403|409|429) && ep.go() && invalid_go_session(&out) && let Some(id)=&go_id {
             expire_go_session(id);
         }
         if status == 200 && body.is_some() && !quick && !warm {

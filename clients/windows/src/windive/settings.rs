@@ -1,4 +1,5 @@
 pub mod routes;
+pub(crate) mod registry;
 #[cfg(test)]
 mod compatibility;
 use super::i18n::Lang;
@@ -157,7 +158,7 @@ pub fn go_effort(model: &str) -> Option<&'static str> {
     match model {
         "muse-ember-1.1" => Some("minimal"),
         _ if GO_MODELS.contains(&model) => Some("none"),
-        _ => None,
+        _ => registry::effort(GO,model),
     }
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
@@ -228,6 +229,7 @@ fn active(root: &Path) -> Option<Settings> {
 }
 
 pub fn profile_warning() -> Option<&'static str> {
+    registry::background();
     match local() {
         Ok(root) => profile_warning_at(&root),
         Err(_) => Some(super::i18n::bi("Windows user folder unavailable.", "Недоступна папка профиля Windows.")),
@@ -253,6 +255,10 @@ fn profile_warning_at(root: &Path) -> Option<&'static str> {
             "Cannot read AI connections. Check Settings → API key → Connections.",
             "Маршруты ИИ не читаются. Проверьте «Настройки» → «Ключ API» → «Три контура».",
         ));
+    }
+    if read(&path).is_some_and(|p|registry::deprecated(&p.model)) {
+        return Some(super::i18n::bi("An older model is selected. Choose Auto to follow updates.",
+            "Выбрана устаревшая модель. Для обновлений выберите Auto."));
     }
     None
 }
@@ -413,15 +419,6 @@ pub fn validate(s: &Settings) -> Result<(), String> {
         || s.model.contains("..")
     {
         return Err("Укажите имя модели с поддержкой изображений".into());
-    }
-    if matches!(
-        s.model.to_lowercase().as_str(),
-        "qwen/qwen3-vl-8b-instruct"
-            | "google/gemini-3.1-flash-lite"
-            | "google/gemini-2.5-flash-lite"
-            | "gigachat-2-pro"
-    ) {
-        return Err("Устаревшая модель. Выберите модель за последние четыре месяца".into());
     }
     // Model availability is decided by the configured endpoint, not a build date.
     Ok(())
