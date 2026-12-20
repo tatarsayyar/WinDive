@@ -45,6 +45,20 @@ fn blank([x, y, u, v]: Rect, l: impl Fn(i32, i32) -> u8) -> bool {
     count - flat < 24
 }
 
+// During a navigation even an accessibility document can cover the browser's
+// notification strip. Only trust the area starting below both, in physical px.
+// Real text above this boundary can still be verified via the document tree.
+fn read_region(bounds: Rect, doc: Option<Rect>, browser: bool, dpi: u32) -> Rect {
+    let [_, top, _, bottom] = bounds;
+    let mut r = doc.unwrap_or(bounds);
+    if browser || doc.is_none() {
+        let inset = if browser { 156 } else { 78 };
+        let edge = top + (inset * dpi.clamp(96, 288) as i32 / 96).min((bottom - top) / 2);
+        r[1] = r[1].max(edge);
+    }
+    r
+}
+
 fn excerpt(nodes: &[LiveControl], bounds: Rect, task: &str) -> Vec<String> {
     let Some([x, y, u, v]) = document(bounds, nodes) else {
         return vec![];
@@ -119,20 +133,10 @@ impl Viewport {
         }
         let snap = watcher.cached().filter(|f| f.window == window && f.valid());
         let bounds = view.bounds;
-        let region = snap
-            .as_ref()
-            .and_then(|f| document(bounds, &f.nodes))
-            .unwrap_or_else(|| {
-                let [x, y, u, v] = bounds;
-                // SAFETY: DPI query for the bound foreground window only.
-                let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(probe::hwnd(window)) }.clamp(96, 288);
-                [
-                    x,
-                    y + ((if browser { 128 } else { 78 }) * dpi / 96).min(((v - y) / 2) as u32) as i32,
-                    u,
-                    v,
-                ]
-            });
+        // SAFETY: read-only query on the bound foreground window.
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(probe::hwnd(window)) };
+        let doc = snap.as_ref().and_then(|f| document(bounds, &f.nodes));
+        let region = read_region(bounds, doc, browser, dpi);
         if !blank(region, scene.lightness().ok_or(STALE)?) {
             if trace && self.attempt > 0 {
                 println!("qa_viewport=painted retry={}", self.attempt);
@@ -147,6 +151,15 @@ impl Viewport {
             // overlays for a bounded occlusion probe. Never change Chrome flags.
             if self.attempt == 2 {
                 crate::overlay::hide();
+                if browser && scene.current() {
+                    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
+                    // Ask the owner to repaint asynchronously. Never refresh, navigate
+                    // or repeat an input operation, even on a stalled renderer.
+                    unsafe {
+                        let _ = RedrawWindow(Some(probe::hwnd(window)), None, None,
+                            RDW_INVALIDATE | RDW_ALLCHILDREN);
+                    }
+                }
             }
             if trace {
                 println!(
@@ -326,6 +339,18 @@ impl Toggle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_infobar_is_not_document_evidence() {
+        let bounds = [-1297, 0, 0, 1108];
+        let sample = |_: i32, y: i32| if (174..185).contains(&y) { 205 } else { 255 };
+        assert!(!blank([-1297, 160, 0, 1108], sample));
+        for doc in [None, Some(bounds), Some([-1297, 110, 0, 1108])] {
+            let region = read_region(bounds, doc, true, 120);
+            assert!(blank(region, sample));
+            assert!(!blank(region, |x,y| if (221..242).contains(&y) && x < -900 { 45 } else { sample(x,y) }));
+        }
+        assert_eq!(read_region(bounds, Some(bounds), false, 120), bounds);
+    }
     #[test]
     fn flat_document_excludes_browser_chrome_but_accepts_short_pre() {
         let area = [-1200, 150, -10, 810];
