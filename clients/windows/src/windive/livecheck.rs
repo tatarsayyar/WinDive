@@ -30,6 +30,11 @@ pub(crate) fn spawn(name: &str) -> Result<(Child, HWND), String> {
             .join("System32")
             .join(name),
     )
+    // An unexpected document must stay open without keeping the diagnostic
+    // process's stdout/stderr pipes alive after it has returned an error.
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
     .spawn()
     .map_err(|_| "launch")?;
     for _ in 0..150 {

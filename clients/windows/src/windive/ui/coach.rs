@@ -221,7 +221,17 @@ pub(crate) fn run() -> Result<(), String> {
         pid: note.id(),
         born: probe::start_time(note.id()).unwrap_or_default(),
     });
-    if !target.empty() {
+    // Cold Notepad may expose its Edit before it responds to WM_GETTEXTLENGTH.
+    // Retry a timeout only. Never wait for someone to clear a non-empty edit.
+    let mut length = usize::MAX;
+    if !wait(|| {
+        if !target.owned() { return true; }
+        length = message(edit, WM_GETTEXTLENGTH, 0, 0);
+        length != usize::MAX
+    }) || length == usize::MAX || !target.owned() {
+        return Err("coach_edit_unavailable".into());
+    }
+    if length != 0 {
         return Err("coach_not_empty".into());
     }
     freefall_windows::win::input::activate_window(hwnd);

@@ -9,7 +9,7 @@ $target = ($meta | ConvertFrom-Json).target_directory
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($target))
 $profile = if ($Mode -eq 'Release') { 'x86_64-pc-windows-msvc/release' } else { 'debug' }
 $warm = Test-Path -LiteralPath (Join-Path $target "$profile/WinDive.exe")
-$budget = if ($Mode -eq 'CI') { 3GB } elseif ($warm) { 384MB } elseif ($Mode -eq 'Release') { 672MB } else { 1152MB }
+$budget = if ($Mode -eq 'CI') { 3GB } elseif ($warm) { 384MB } elseif ($Mode -eq 'Release') { 1024MB } else { 1152MB }
 $free = $drive.AvailableFreeSpace
 if ($free -lt $budget) {
     throw ("Cargo {0} on {1} has {2} MiB available. Allow {3} MiB including temporary link files. Choose an empty local CARGO_TARGET_DIR with enough space." -f $Mode,$drive.Name,[int]($free/1MB),[int]($budget/1MB))
