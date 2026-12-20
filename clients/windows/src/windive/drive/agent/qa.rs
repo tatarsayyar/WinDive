@@ -189,7 +189,7 @@ impl Viewport {
     }
 }
 
-pub(super) fn proves(rows: &[String], reply: &str) -> bool {
+pub(in crate::drive) fn proves(rows: &[String], reply: &str) -> bool {
     let normalized = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let s = normalized(reply);
     let text = normalized(&rows.join(" "));

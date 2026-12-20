@@ -531,10 +531,8 @@ fn write_profile(path: &Path, s: &Settings) -> Result<(), String> {
     write_bytes(path, encode(s)?)
 }
 fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+    let run = crate::runtime_tmp::Run::new()?;
+    let tmp = run.path().join("settings.tmp");
     fs::create_dir_all(path.parent().unwrap()).map_err(|_| "Не удалось создать каталог настроек")?;
     let mut f = fs::File::create_new(&tmp).map_err(|_| "Не удалось создать файл настроек")?;
     let write = || -> std::io::Result<()> {

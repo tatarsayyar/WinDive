@@ -254,6 +254,7 @@ dependencies = [
  "ed25519-dalek",
  "freefall-client-core",
  "serde_json",
+ "tungstenite",
  "windows",
 ]
 

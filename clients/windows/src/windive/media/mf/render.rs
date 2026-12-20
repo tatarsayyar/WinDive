@@ -1,15 +1,5 @@
 //! Re-encode decoded frames, without seeking past cuts or overwriting files.
 use super::*;
-use std::{fs, path::PathBuf, time::SystemTime};
-
-struct Stage(PathBuf);
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("clip.mp4"));
-        let _ = fs::remove_dir(&self.0);
-    }
-}
-
 struct Cut {
     start: u64,
     end: u64,
@@ -47,7 +37,7 @@ fn encode(rt: &Runtime, src: &Source, path: &Path, cuts: &[Cut], mix: &super::su
         out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         out.SetUINT32(
             &MF_MT_AVG_BITRATE,
-            (src.width * src.height * 4).clamp(500000, 15_000_000),
+            super::super::video_bitrate(src.width, src.height),
         )?;
         let v = writer.AddStream(&out)?;
         let a = if src.audio.is_some() {
@@ -183,19 +173,10 @@ pub(in crate::media) fn render(
     let rt = Runtime::new()?;
     let source = Source::open(&rt, src).map_err(error)?;
     let (cuts, duration) = timeline(keep, source.duration).map_err(error)?;
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = dest.with_file_name(format!(".windive-{}-{stamp}", std::process::id()));
-    fs::create_dir(&dir).map_err(|_| "Не удалось создать временную папку")?;
-    let stage = Stage(dir);
-    let path = stage.0.join("clip.mp4");
-    encode(&rt, &source, &path, &cuts, mix, stop).map_err(error)?;
-    verify(&rt, &path, &source, duration, stop).map_err(error)?;
-    check(stop).map_err(error)?;
-    // Atomic create, including if another process has created dest meanwhile.
-    fs::hard_link(&path, dest).map_err(|_| "Не удалось сохранить новый MP4 без перезаписи".into())
+    // The caller owns a private run directory and publishes only after decode.
+    encode(&rt, &source, dest, &cuts, mix, stop).map_err(error)?;
+    verify(&rt, dest, &source, duration, stop).map_err(error)?;
+    check(stop).map_err(error)
 }
 #[test]
 fn timeline_checks_overlaps_and_removes_gaps() {

@@ -34,6 +34,7 @@ fn local_file(src: &Path) -> bool {
             .skip(1)
             .all(|p| !p.as_os_str().to_string_lossy().contains(':'))
 }
+use crate::runtime_tmp::{Run, check_space};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -57,6 +58,57 @@ fn write_new(p: &Path, bytes: &[u8]) -> R<()> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|_| IO)?;
     if f.metadata().map_err(|_| IO)?.len() != bytes.len() as u64 {
         return Err(IO.into());
+    }
+    Ok(())
+}
+// Decode and DSP keep PCM in RAM. Reserve space on both the scratch and
+// destination drives before decoding, then recheck with the actual EDL.
+// Allow for the timeline JSON, JPEG sheet and headers. check_space adds
+// the shared free-space safety margin independently.
+const SIDECARS: u64 = 8 * 1024 * 1024;
+fn video_bitrate(width: u32, height: u32) -> u32 {
+    width.saturating_mul(height).saturating_mul(4).clamp(500_000, 15_000_000)
+}
+fn output_budget(ms: u64, video: Option<(u32, u32)>) -> u64 {
+    let bytes_per_second = if let Some((width, height)) = video {
+        // Allow for variable H.264 rate, AAC and MP4 container overhead.
+        (u64::from(video_bitrate(width, height)) / 8 + 16_000) * 5 / 4
+    } else {
+        32_000 // PCM16, mono, 16 kHz
+    };
+    ms.div_ceil(1000).saturating_mul(bytes_per_second).saturating_add(SIDECARS)
+}
+fn room(run: &Run, dest: &Path, bytes: u64) -> R<()> {
+    check_space(run.path(), bytes)?;
+    check_space(dest.parent().ok_or(IO)?, bytes)
+}
+
+// Commit only completed outputs. MOVEFILE_REPLACE_EXISTING is deliberately
+// absent. On another volume Windows copies instead of requiring a hard link.
+// Never roll back a published file by name: another process could own it now.
+fn publish(run: &Run, files: &[(PathBuf, PathBuf)], stop: &AtomicBool) -> R<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows::{
+        Win32::Storage::FileSystem::{MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+        core::PCWSTR,
+    };
+    for (staged, dst) in files {
+        if staged.parent() != Some(run.path())
+            || !staged.symlink_metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+            || dst.try_exists().map_err(|_| IO)?
+        {
+            return Err(IO.into());
+        }
+    }
+    // Cancellation applies to the whole pre-commit stage, not part of a set.
+    check(stop)?;
+    for (staged, dst) in files {
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (from, to) = (wide(staged), wide(dst));
+        // SAFETY: nul-terminated buffers remain valid throughout the synchronous call.
+        unsafe {
+            MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)
+        }.map_err(|_| IO)?;
     }
     Ok(())
 }
@@ -348,8 +400,11 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
     if out.try_exists().map_err(|_| IO)? {
         return Err(IO.into());
     }
+    let run = Run::new()?;
+    room(&run, &out, SIDECARS)?;
     let media = mf::decode(src, stop)?;
-    if media.video && sibling(src, "_frames.jpg")?.try_exists().map_err(|_| IO)? {
+    let save_sheet = media.video && action == "--media-index";
+    if save_sheet && sibling(src, "_frames.jpg")?.try_exists().map_err(|_| IO)? {
         return Err(IO.into());
     }
     let tl = dsp::analyze(&media.pcm)?;
@@ -358,7 +413,7 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         words = transcript(&media.pcm, &tl, stop)?;
     }
     check(stop)?;
-    let sheet = if media.video {
+    let sheet = if save_sheet || (media.video && action == "--media-ai") {
         Some(mf::contact_sheet(&media.frames)?)
     } else {
         None
@@ -397,6 +452,7 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         "--media-index" | "--media-transcribe" => vec![],
         _ => return Err(BAD.into()),
     };
+    let mut files = Vec::new();
     let mut verified = Value::Null;
     if !keep.is_empty() {
         let video = media.video && action != "--media-extract";
@@ -405,13 +461,17 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
             return Err(IO.into());
         }
         check(stop)?;
-        if video {
-            mf::render(src, &dst, &keep, &mix, stop)?
-        } else {
-            write_wave(&dst, &mix, &media.pcm, &keep, stop)?
-        }
-        let copy = mf::decode(&dst, stop)?;
         let expected: u64 = keep.iter().map(|(a, b)| b - a).sum();
+        room(&run, &dst, output_budget(expected, video.then_some((media.width, media.height))))?;
+        let staged = run.path().join(if video { "clip.mp4" } else { "clip.wav" });
+        if video {
+            mf::render(src, &staged, &keep, &mix, stop)?
+        } else {
+            write_wave(&staged, &mix, &media.pcm, &keep, stop)?
+        }
+        check(stop)?;
+        let copy = mf::decode(&staged, stop)?;
+        files.push((staged, dst));
         if copy.duration_ms.abs_diff(expected) > 350
             || copy.video != video
             || !media.pcm.is_empty() && copy.pcm.is_empty()
@@ -421,14 +481,19 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         }
         verified = json!({"duration_ms":copy.duration_ms,"audio_samples":copy.pcm.len(),"frames":copy.frames.len(),"verified":true});
     }
-    if let Some(jpeg) = sheet {
-        write_new(&sibling(src, "_frames.jpg")?, &jpeg)?;
+    if save_sheet {
+        let staged = run.path().join("frames.jpg");
+        write_new(&staged, sheet.as_deref().ok_or(IO)?)?;
+        files.push((staged, sibling(src, "_frames.jpg")?));
     }
     let result = json!({"schema":1,"duration_ms":dur,"width":media.width,"height":media.height,"fps":media.fps,
    "audio_tracks":media.audio_tracks,"bpm_estimate":tl.bpm,"peak":tl.peak,"silence_ms":tl.silence,
    "events":tl.events,"scenes_ms":media.scenes_ms,"transcript":words,"keep_ms":keep,"markers_ms":mix.markers,"audio_envelopes":mix.envelopes,"output":verified,
    "frame_ms":media.frames.iter().map(|f|f.ms).collect::<Vec<_>>()});
-    write_new(&out, &serde_json::to_vec(&result).map_err(|_| BAD)?)?;
+    let staged = run.path().join("index.json");
+    write_new(&staged, &serde_json::to_vec(&result).map_err(|_| BAD)?)?;
+    files.push((staged, out));
+    publish(&run, &files, stop)?;
     Ok(format!(
         "Готово · {} с · {} кадров · {} пауз · {} фраз · {} склеек",
         dur / 1000,
@@ -517,4 +582,31 @@ fn mix_uses_original_timestamps_and_rejects_commands() {
         [512, 256, 0, 512]
     );
     assert!(Mix::from_edl(&json!({"edits":[{"op":"marker","start_ms":30,"exec":"command"}]}), 600).is_err());
+}
+
+#[test]
+fn media_space_budget_accounts_for_audio_video_and_sidecars() {
+    assert_eq!(output_budget(1001, None), SIDECARS + 64_000);
+    assert!(output_budget(300_000, Some((1280, 534))) > SIDECARS + 100_000_000);
+    assert_eq!(output_budget(u64::MAX, Some((8192, 8192))), u64::MAX);
+}
+#[test]
+fn media_cancel_collision_and_success_leave_no_scratch() {
+    let output = Run::new().unwrap();
+    let final_path = output.path().join("result.wav");
+    let scratch;
+    {
+        let run = Run::new().unwrap();
+        scratch = run.path().to_owned();
+        let staged = scratch.join("clip.wav");
+        let files = [(staged.clone(), final_path.clone())];
+        write_new(&staged, b"complete").unwrap();
+        assert!(publish(&run, &files, &AtomicBool::new(true)).is_err());
+        assert!(!final_path.exists());
+        publish(&run, &files, &AtomicBool::new(false)).unwrap();
+        write_new(&staged, b"collision").unwrap();
+        assert!(publish(&run, &files, &AtomicBool::new(false)).is_err());
+    }
+    assert!(!scratch.exists());
+    assert_eq!(std::fs::read(final_path).unwrap(), b"complete");
 }

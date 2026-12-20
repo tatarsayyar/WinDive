@@ -901,6 +901,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         }
         false
     };
+    let _form;
     let pid = if let Some(number) = request.strip_prefix("form-") {
         let pid = number.parse::<u32>().map_err(|_| "PID")?;
         if !activate_form(pid) {
@@ -918,12 +919,8 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         .map(Path::new)
         .find(|p| p.is_file())
         .ok_or("Не найден Chrome или Edge")?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "Clock")?
-            .as_millis();
-        let dir = std::env::temp_dir().join(format!("WinDive-Form-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let run = crate::runtime_tmp::Run::new()?;
+        let dir = run.path();
         let page = dir.join("exercise.html");
         let audit_html;
         let html: &[u8] = if audit {
@@ -955,7 +952,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         if halves {
             browser_cmd.arg("--start-maximized");
         }
-        let mut child = browser_cmd
+        let child = browser_cmd
             .arg(format!("--user-data-dir={}", dir.join("profile").display()))
             .args([
                 "--no-first-run",
@@ -972,6 +969,8 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
             .stdin(std::process::Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
+        _form = crate::drive::OwnedBrowser::new(child,run)?;
+        let child = &_form;
         let begin = Instant::now();
         loop {
             let h = probe::hwnd(scene::window());
@@ -986,7 +985,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
                 }
                 break child.id();
             }
-            if begin.elapsed().as_secs() > 18 || child.try_wait().ok().flatten().is_some() {
+            if begin.elapsed().as_secs() > 18 || child.exited() {
                 return Err("Тестовое окно не готово. Перейдите в форму WinDive Lab".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(120));

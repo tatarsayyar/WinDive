@@ -1,4 +1,6 @@
 pub(crate) mod agent;
+mod cdp;
+pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
 mod password;
@@ -1161,6 +1163,23 @@ impl Drive {
         self.caption = None;
         self.annotation = None;
         self.planned = false;
+        if let Some(request) = task.trim().strip_prefix("/cdp ") {
+            self.physical = freefall_windows::win::monitor::user_input_count();
+            self.check(false)?;
+            self.result = None;
+            self.sent_text = false;
+            self.verified_note = false;
+            if self.local_only || sensitive(request) || private_text(request)
+                || (!cfg.key.is_empty() && request.contains(&cfg.key)) {
+                return Err("Проверьте адрес, сетевой режим и отсутствие личных данных.".into());
+            }
+            emit(crate::i18n::bi("Opening isolated browser…","Открываю изолированный браузер…").into());
+            let stop = self.stop.clone();
+            let reply = cdp::run(request, cfg, &stop, || self.check(true))?;
+            self.result = Some(reply.clone());
+            emit(format!("Ответ · {reply}"));
+            return Ok(());
+        }
         if session::reset(task) {
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();

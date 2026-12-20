@@ -18,6 +18,7 @@ mod i18n;
 mod install;
 mod lab;
 mod media;
+mod runtime_tmp;
 mod discovery;
 mod livecheck;
 mod navigator;
@@ -746,6 +747,7 @@ pub fn work(
     }
 }
 fn main() {
+    runtime_tmp::sweep();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
         let result = if args.len() == 1 && args[0] == "--copy-program" {

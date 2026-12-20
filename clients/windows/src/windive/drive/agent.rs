@@ -6,7 +6,7 @@ mod feedback;
 mod arithmetic;
 mod browsing;
 mod sketch;
-mod qa;
+pub(super) mod qa;
 use super::*;
 use crate::{navigator, panorama, scene};
 use freefall_windows::win::{ax::LiveControl, probe};

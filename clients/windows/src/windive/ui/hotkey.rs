@@ -148,7 +148,8 @@ fn save_choice(choice: Choice) -> io::Result<()> {
     use io::Write;
     let path = profile()?;
     fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let run = crate::runtime_tmp::Run::new().map_err(io::Error::other)?;
+    let tmp = run.path().join("hotkey.tmp");
     let mut file = fs::File::create_new(&tmp)?;
     let written = file.write_all(&[choice as u8]).and_then(|_| file.sync_all());
     drop(file);

@@ -1,5 +1,6 @@
 //! GigaAM v4 installation into the current user's local profile. No user
 //! files are overwritten. The worker never opens the microphone.
+use crate::runtime_tmp::Run;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -16,26 +17,21 @@ fn check(stop: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(parent: &Path) -> Result<Self, String> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| DISK)?
-            .as_nanos();
-        let path = parent.join(format!(".giga-{}-{stamp}", std::process::id()));
-        fs::create_dir(&path).map_err(|_| DISK)?;
-        Ok(Self(path))
+// Run has already validated the profile directory. Create exactly one
+// child and reject a junction or symlink in place of the model store.
+fn model_dir(local: &Path) -> Result<PathBuf, String> {
+    let root = local.join("WinDive");
+    if !normal(&root) { return Err(DISK.into()); }
+    let parent = root.join("Models");
+    match fs::create_dir(&parent) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(DISK.into()),
+        _ => {}
     }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Only a directory we created exclusively, never the installed package.
-        let _ = fs::remove_dir_all(&self.0);
-    }
+    if !normal(&parent) || !parent.is_dir() { return Err(DISK.into()); }
+    Ok(parent)
 }
 
-// Never replace any file in the running pack. A sibling directory becomes
+// Never replace any file in the running pack. The staged directory becomes
 // active only after both heads have actually decoded a block and the DPAPI
 // selector has atomically replaced the old one.
 fn smoke(pack: &Path, dictation: bool) -> Result<(), String> {
@@ -72,8 +68,8 @@ fn link_group(current: &Path, pack: &Path, files: &serde_json::Value, stop: &Ato
 fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     use super::{giga, giga_source, settings};
     check(stop)?;
-    let parent = local.join("WinDive/Models");
-    fs::create_dir_all(&parent).map_err(|_| DISK)?;
+    let scratch = Run::new()?;
+    let parent = model_dir(local)?;
     emit("Проверяю подписи реестра GigaAM…".into());
     let reg = giga::registry::Registry::for_install(stop)?;
     check(stop)?;
@@ -95,7 +91,6 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
         if (same_stream || same_head) && giga::verify_pack(current, stop).is_ok() {
             if !old.legacy && old.revision() == reg.revision() && (!enhanced || same_head) {
                 settings::save_speech(current)?;
-                prune_retired(&parent, current);
                 return Ok(());
             }
             reuse = same_stream;
@@ -103,16 +98,15 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
         }
     }
     check(stop)?;
-    let scratch = Scratch::new(&parent)?;
-    let pack = scratch.0.join("gigaam-v4");
+    let pack = scratch.path().join("gigaam-v4");
     fs::create_dir(&pack).map_err(|_| DISK)?;
     if reuse {
         link_group(current, &pack, &reg.data["files"], stop)?;
         fs::write(pack.join("manifest.json"), &reg.envelope).map_err(|_| DISK)?;
         giga::verify_pack(&pack, stop)?;
     } else {
-        let mut weights = giga_source::fetch(&reg, false, &scratch.0, stop, emit)?;
-        fs::rename(scratch.0.join("runtime"), pack.join("runtime")).map_err(|_| DISK)?;
+        let mut weights = giga_source::fetch(&reg, false, scratch.path(), stop, emit)?;
+        fs::rename(scratch.path().join("runtime"), pack.join("runtime")).map_err(|_| DISK)?;
         giga::assemble(&reg, &mut weights, &pack, stop, emit)?;
     }
     check(stop)?;
@@ -124,7 +118,7 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
                 &reg.data["profiles"]["dictation"]["files"], stop)?;
             giga::verify_pack(&pack, stop)?;
         } else {
-            let mut weights = giga_source::fetch(&reg, true, &scratch.0, stop, emit)?;
+            let mut weights = giga_source::fetch(&reg, true, scratch.path(), stop, emit)?;
             giga::enhance(&reg, &mut weights, &pack, stop, emit)?;
         }
         smoke(&pack, true)?;
@@ -139,7 +133,6 @@ fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl F
         check(stop)?;
         settings::save_speech(path)
     })?;
-    prune(&parent, current, &dest);
     Ok(())
 }
 
@@ -265,116 +258,16 @@ pub(crate) fn default_pack(base: &Path) -> PathBuf {
     base.join("gigaam-v4")
 }
 
-// Never recursively remove an arbitrary directory selected by name. Require
-// signed membership, exact known contents, no reparse points, and a retired
-// generation older than the retained rollback. Unknown files opt out.
-fn known_tree(path: &Path, files: &[(PathBuf, u64)]) -> bool {
-    let mut dirs = vec![PathBuf::new()];
-    let mut count = 0;
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(path.join(&dir)) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else { return false };
-            let name = dir.join(entry.file_name());
-            let Ok(meta) = entry.metadata() else { return false };
-            if !normal(&entry.path()) {
-                return false;
-            }
-            if meta.is_dir() {
-                if !files.iter().any(|(k, _)| k.starts_with(&name) && *k != name) {
-                    return false;
-                }
-                dirs.push(name);
-            } else if files.iter().any(|(k, size)| k == &name && meta.len() == *size) {
-                count += 1;
-            } else {
-                return false;
-            }
-        }
-    }
-    count == files.len()
-}
-// Retry cleanup after a successful no-op update too. The previous signed
-// generation is retained for rollback, and running packs retain their lease.
-fn prune_retired(base: &Path, active: &Path) {
-    if active.parent() != Some(base) || !normal(base) { return; }
-    let Some((rev, now)) = revision_name(active) else {return};
-    for ((r, stamp), old) in managed(base) {
-        if r > rev || stamp >= now {continue;}
-        let Ok(reg) = super::giga::registry::Registry::installed(&old) else {continue};
-        if !reg.legacy && reg.revision() == r && expected(&reg, old.join("dictation").is_dir())
-            .is_some_and(|files| known_tree(&old, &files)) {
-            prune(base, &old, active);
-            break;
-        }
-    }
-}
-
-fn prune(base: &Path, previous: &Path, dest: &Path) {
-    use std::os::windows::fs::OpenOptionsExt;
-    let (Some((prior, before)), Some((_, now))) = (revision_name(previous), revision_name(dest)) else {
-        return;
-    };
-    if previous.parent() != Some(base) || !normal(base) || before >= now {
-        return;
-    }
-    for ((rev, stamp), path) in managed(base) {
-        if stamp >= before || rev > prior {
-            continue;
-        }
-        let Ok(reg) = super::giga::registry::Registry::installed(&path) else {
-            continue;
-        };
-        if reg.legacy || rev != reg.revision() {
-            continue;
-        }
-        let Some(files) = expected(&reg, path.join("dictation").is_dir()) else {
-            continue;
-        };
-        if !known_tree(&path, &files) {
-            continue;
-        }
-        // Active model instances keep a manifest read lease. An exclusive
-        // probe fails while any are running. Never touch a busy directory.
-        let Ok(lock) = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(path.join("manifest.json"))
-        else {
-            continue;
-        };
-        // Remove only the known entries. Never recursively delete an old
-        // directory. The lock prevents a new session from loading partway.
-        let mut dirs = std::collections::BTreeSet::new();
-        for (name, _) in &files {
-            if name == Path::new("manifest.json") {
-                continue;
-            }
-            for dir in name.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
-                dirs.insert(dir);
-            }
-            if name.ancestors().skip(1).all(|dir| normal(&path.join(dir))) {
-                let _ = fs::remove_file(path.join(name));
-            }
-        }
-        for dir in dirs.into_iter().rev() {
-            let _ = fs::remove_dir(path.join(dir));
-        }
-        drop(lock);
-        let _ = fs::remove_file(path.join("manifest.json"));
-        let _ = fs::remove_dir(&path);
-    }
-}
+// Installed generations, including rollback copies, are persistent data.
+// Runtime cleanup is confined to the staging Run even on cancellation.
 #[test]
 fn revision_search_prefers_complete_signed_installation() {
-    let root = Scratch::new(&std::env::temp_dir()).unwrap();
-    let chosen = root.0.join("gigaam-v4-r1-9");
-    let partial = root.0.join("gigaam-v4-r1-10");
+    let root = Run::new().unwrap();
+    let chosen = root.path().join("gigaam-v4-r1-9");
+    let partial = root.path().join("gigaam-v4-r1-10");
     assert!(revision_name(Path::new("gigaam-v4-r1-9.extra")).is_none());
     assert_eq!(revision_name(&chosen), Some((1, 9)));
-    assert_eq!(default_pack(&root.0), root.0.join("gigaam-v4"));
+    assert_eq!(default_pack(root.path()), root.path().join("gigaam-v4"));
     for folder in [&chosen, &partial] {
         fs::create_dir_all(folder.join("network")).unwrap();
         fs::create_dir_all(folder.join("runtime/onnxruntime/capi")).unwrap();
@@ -386,23 +279,31 @@ fn revision_search_prefers_complete_signed_installation() {
             fs::write(folder.join(name), b"test").unwrap();
         }
     }
-    assert_eq!(managed(&root.0)[0].1, partial);
-    assert_eq!(default_pack(&root.0), root.0.join("gigaam-v4"));
-    let files = [
-        ("manifest.json".into(), 4),
-        ("network/streaming.json".into(), 4),
-        ("runtime/onnxruntime/capi/onnxruntime.dll".into(), 4),
-    ];
-    assert!(known_tree(&chosen, &files));
-    fs::write(chosen.join("unrelated"), b"keep").unwrap();
-    assert!(!known_tree(&chosen, &files));
+    assert_eq!(managed(root.path())[0].1, partial);
+    assert_eq!(default_pack(root.path()), root.path().join("gigaam-v4"));
+}
+#[test]
+fn cancellation_drops_staging_only() {
+    let installed = Run::new().unwrap();
+    let model = installed.path().join("manifest.json");
+    fs::write(&model, b"installed").unwrap();
+    let staged;
+    {
+        let scratch = Run::new().unwrap();
+        staged = scratch.path().join("gigaam-v4");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("manifest.json"), b"partial").unwrap();
+        assert_eq!(check(&true.into()).unwrap_err(), CANCELLED);
+    }
+    assert!(!staged.exists());
+    assert_eq!(fs::read(model).unwrap(), b"installed");
 }
 #[test]
 fn failed_activation_restores_previous_pack() {
-    let root = Scratch::new(&std::env::temp_dir()).unwrap();
-    let old = root.0.join("old");
-    let next = root.0.join("next");
-    let dest = root.0.join("release");
+    let root = Run::new().unwrap();
+    let old = root.path().join("old");
+    let next = root.path().join("next");
+    let dest = root.path().join("release");
     fs::write(&old, b"active").unwrap();
     fs::write(&next, b"broken").unwrap();
     assert!(
@@ -434,15 +335,14 @@ pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), Str
         giga::{edge, verified_file},
         giga_source,
     };
-    let models = std::env::var_os("LOCALAPPDATA")
+    let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or(DISK)?
-        .join("WinDive/Models");
-    fs::create_dir_all(&models).map_err(|_| DISK)?;
+        .ok_or(DISK)?;
+    let scratch = Run::new()?;
+    let models = model_dir(&local)?;
     let target = models.join("gigaedge-tts");
-    let scratch = Scratch::new(&models)?;
-    let next = scratch.0.join("gigaedge-tts");
+    let next = scratch.path().join("gigaedge-tts");
     fs::create_dir(&next).map_err(|_| DISK)?;
     let list = edge::assets()?;
     let count = list.len();
@@ -465,8 +365,8 @@ pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), Str
     }
     let dll = "runtime/onnxruntime/capi/onnxruntime.dll";
     if !default_pack(&models).join(dll).is_file() && (changed || !target.join(dll).is_file()) {
-        giga_source::runtime(&scratch.0, stop, emit)?;
-        fs::rename(scratch.0.join("runtime"), next.join("runtime")).map_err(|_| DISK)?;
+        giga_source::runtime(scratch.path(), stop, emit)?;
+        fs::rename(scratch.path().join("runtime"), next.join("runtime")).map_err(|_| DISK)?;
         changed = true;
     }
     check(stop)?;
@@ -506,9 +406,9 @@ fn publish_model(next: &Path, target: &Path) -> Result<(), String> {
 
 #[test]
 fn reuse_dictation_group_preserves_predecessor_and_checks_cancel() {
-    let root = Scratch::new(&std::env::temp_dir()).unwrap();
-    let source = root.0.join("source");
-    let target = root.0.join("target");
+    let root = Run::new().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("decoder.onnx"),b"graph").unwrap();
     let files = serde_json::json!({"decoder.onnx":{}});

@@ -65,7 +65,8 @@ impl Receipt {
         let Ok(bytes) = settings::dpapi(self.data.as_bytes(),true) else {return};
         let Some(base) = self.path.parent() else {return};
         if fs::create_dir_all(base).is_err() {return;}
-        let tmp = self.path.with_extension(format!("{}.tmp",std::process::id()));
+        let Ok(run) = crate::runtime_tmp::Run::new() else {return};
+        let tmp = run.path().join("verified.tmp");
         let Ok(mut f) = File::create_new(&tmp) else {return};
         let ok = f.write_all(&bytes).is_ok();
         drop(f);

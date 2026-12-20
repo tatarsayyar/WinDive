@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -348,14 +348,10 @@ fn load(e: &mut Entry) -> Option<()> {
     e.restore(&v).then_some(())
 }
 fn store(e: &Entry) -> Option<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = location(&e.id)?;
     let bytes = settings::dpapi(&serde_json::to_vec(&e.encode()).ok()?, true).ok()?;
-    let tmp = path.with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let run = crate::runtime_tmp::Run::new().ok()?;
+    let tmp = run.path().join("playbook.tmp");
     let mut file = fs::File::create_new(&tmp).ok()?;
     let result = file.write_all(&bytes);
     drop(file);

@@ -198,6 +198,7 @@ pub fn authenticate(json: &[u8]) -> Result<(String, String), String> {
     Ok((ver.into(), hash.to_lowercase()))
 }
 mod cache;
+#[cfg(test)]
 mod prune;
 mod replace;
 use self::replace::replace;
@@ -245,12 +246,12 @@ pub fn toggle_auto() -> Result<bool, String> {
         if pending.as_ref().is_some_and(|p| p.automatic) {
             pending.take();
         }
-        drop(pending);
-        if let Ok(hash) = current_hash() {
-            cache::clear(&dir, &hash);
-        }
         Ok(false)
     } else {
+        // Only the explicit user toggle can remove our empty opt-out flag.
+        if !cache::plain(&flag).is_some_and(|m| m.len() == 0 && m.is_file()) {
+            return Err(err.into());
+        }
         fs::remove_file(flag).map_err(|_| err)?;
         *NEXT.lock().map_err(|_| err)? = None;
         background();
@@ -276,7 +277,7 @@ fn later(delay: Duration) {
     }
 }
 fn remaining(marker: &Path, current: &str) -> Option<Duration> {
-    let meta = fs::metadata(marker).ok()?;
+    let meta = cache::plain(marker).filter(|m| m.is_file())?;
     if meta.len() != current.len() as u64 || fs::read(marker).ok()? != current.as_bytes() {
         return None;
     }
@@ -305,13 +306,6 @@ pub fn background() {
     }
     let _ = std::thread::Builder::new().name("release-check".into()).spawn(|| {
         let Some(dir) = profile() else { return };
-        static CLEAN: std::sync::Once = std::sync::Once::new();
-        CLEAN.call_once(|| {
-            prune::cache(&dir, super::VERSION);
-            if let Ok(exe) = std::env::current_exe() {
-                prune::images(&exe, super::VERSION);
-            }
-        });
         if !auto_enabled() {
             return;
         }
@@ -344,14 +338,8 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, curr
     let result = download(stop, emit, automatic, current);
     if result.is_ok() && auto_enabled() {
         let durable = PENDING.lock().is_ok_and(|p| p.as_ref().is_none_or(|v| v.cached));
-        if let Some(dir) = profile() {
-            let marker = dir.join("updates.checked");
-            if durable {
-                let _ = fs::create_dir_all(&dir);
-                let _ = fs::write(marker, current.as_bytes());
-            } else {
-                let _ = fs::remove_file(marker);
-            }
+        if durable && let Some(dir) = profile() {
+            let _ = cache::mark_checked(&dir, current);
         }
         later(INTERVAL);
     } else if result.is_err() {
@@ -405,16 +393,13 @@ fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, c
         automatic,
         cached: false,
     };
+    // The final cancellation check runs before the atomic commit. Never
+    // unlink an existing signed cache entry to clean up an aborted write.
     if let Some(dir) = profile().filter(|_| auto_enabled() || super::install::machine_here()) {
-        next.cached = cache::save(&dir, &feed, &next).is_ok();
+        next.cached = cache::save(&dir, &feed, &next, cancelled).is_ok();
     }
     let mut pending = PENDING.lock().map_err(|_| INVALID)?;
-    if cancelled() {
-        if next.cached
-            && let Some(dir) = profile()
-        {
-            cache::clear(&dir, &next.original);
-        }
+    if (!next.cached && cancelled()) || (automatic && !auto_enabled()) {
         return Err("Отменено".into());
     }
     *pending = Some(next);
@@ -426,10 +411,7 @@ fn install(path: &Path, p: Prepared) -> Result<(), String> {
     if image_hash(path)? != p.original {
         return Err("WinDive.exe уже изменён. Обновление пропущено.".into());
     }
-    replace(path, &p.bytes, &p.hash)?;
-    // The elevated updater may be the only process allowed to rotate old images.
-    prune::images(path, &p.version);
-    Ok(())
+    replace(path, &p.bytes, &p.hash)
 }
 pub fn apply_machine() -> Result<(), String> {
     if !super::install::machine_here() {
@@ -453,7 +435,6 @@ pub fn on_exit(requested: bool) -> Result<bool, String> {
     if p.automatic && !auto_enabled() {
         return Ok(false);
     }
-    let original = p.original.clone();
     if super::install::machine_here() {
         // Background checks may stage a signed image, never prompt on ordinary exit.
         if !requested {
@@ -466,9 +447,7 @@ pub fn on_exit(requested: bool) -> Result<bool, String> {
     } else {
         install(&std::env::current_exe().map_err(|_| NETWORK)?, p)?;
     }
-    if let Some(dir) = profile() {
-        cache::clear(&dir, &original);
-        let _ = fs::remove_file(dir.join("updates.checked"));
-    }
+    // The next build has a different version and image digest, so the old
+    // marker and cache entry are naturally ignored. Rollback data is retained.
     Ok(true)
 }

@@ -62,6 +62,9 @@ pub(super) fn generate(
         "contents":[{"role":"user","parts":[{"text":prompt},{"inlineData":{"mimeType":"image/jpeg","data":BASE64.encode(jpeg)}}]}],
         "generationConfig":{"maxOutputTokens":if instruction.contains("Pencil adapter active.") {4096} else {1024},"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
     });
+    if jpeg.is_empty(){
+        body["contents"][0]["parts"]=json!([{"text":prompt}]);
+    }
     if instruction.starts_with(super::RULES) && crate::settings::registry::json_mode(&cfg.endpoint, model)!=Some(false) {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
     }
