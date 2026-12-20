@@ -185,16 +185,8 @@ impl Cascade {
             }
             return Ok(c);
         }
-        if cfg.provider==Provider::Codex {
+        if cfg.provider!=Provider::Api {
             return Err(crate::i18n::bi("For step-by-step control select a direct API in Settings.","Для пошагового управления выберите прямой API в настройках.").into());
-        }
-        if cfg.provider != Provider::Api {
-            c.plans.push(Planner {
-                cfg: cfg.clone(),
-                native: false,
-                level: String::new(),
-            });
-            return Ok(c);
         }
         // Explicit accuracy / Russian presets are one-planner routes. Keep
         // the independent advisory veto selected above, including on failure.

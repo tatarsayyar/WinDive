@@ -359,24 +359,31 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, curr
     }
     result
 }
+fn ready_message(version: &str) -> String {
+    if super::i18n::ui() == super::i18n::Lang::Ru {
+        format!("WinDive {version} готов. Выберите «Обновить и перезапустить».")
+    } else {
+        format!("WinDive {version} is ready. Choose Update and restart.")
+    }
+}
+
 fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, current: &str) -> Result<bool, String> {
-    emit("Проверяю подписанный выпуск…".into());
+    use super::i18n::bi;
+    emit(bi("Checking for WinDive updates…", "Проверяю обновления WinDive…").into());
     let feed = get(FEED, MAX_FEED, stop)?.ok_or(NETWORK)?;
     let (v, hash) = authenticate(&feed)?;
     if let Some(old) = pending_version() {
         if !newer(&v, &old)? {
-            emit(format!(
-                "Версия {old} готова. В трее выберите «Обновить и перезапустить»."
-            ));
+            emit(ready_message(&old));
             return Ok(true);
         }
     }
     if !newer(&v, current)? {
-        emit("Установлена актуальная версия".into());
+        emit(format!("WinDive {current} {}", bi("is up to date.", "обновлён до последней версии.")));
         return Ok(false);
     }
     let original = current_hash()?;
-    emit(format!("Загружаю WinDive {v}…"));
+    emit(format!("{} WinDive {v}…", bi("Downloading", "Загружаю")));
     let bytes = get(
         &format!("/tatarsayyar/WinDive/releases/download/v{v}/WinDive.exe"),
         MAX_IMAGE,
@@ -412,9 +419,7 @@ fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, c
     }
     *pending = Some(next);
     drop(pending);
-    emit(format!(
-        "Версия {v} готова. В трее выберите «Обновить и перезапустить»."
-    ));
+    emit(ready_message(&v));
     Ok(true)
 }
 fn install(path: &Path, p: Prepared) -> Result<(), String> {

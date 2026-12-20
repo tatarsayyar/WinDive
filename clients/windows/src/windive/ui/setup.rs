@@ -1,6 +1,10 @@
 //! First run, local installation and Windows notification-area preferences.
 use super::*;
+use crate::speech_setup::ModelState;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+type VoiceProbe = mpsc::Receiver<Result<Vec<i16>, String>>;
 
 thread_local! {
     static INSTALLED: bool = super::super::install::installed_here();
@@ -9,6 +13,12 @@ thread_local! {
     static SPEECH_READY: Cell<bool> = const { Cell::new(false) };
     static GIGA_SELECTED: Cell<bool> = const { Cell::new(false) };
     static KNOWN_GIGA: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static ASR_STATE: Cell<ModelState> = const { Cell::new(ModelState::Missing) };
+    static TTS_STATE: Cell<ModelState> = const { Cell::new(ModelState::Missing) };
+    static VOICE_JOB: RefCell<Option<VoiceProbe>> = const { RefCell::new(None) };
+    static ONLINE_REV: Cell<Option<u64>> = const { Cell::new(None) };
+    static REGISTRY_JOB: RefCell<Option<mpsc::Receiver<Option<u64>>>> = const { RefCell::new(None) };
+    static NEXT_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 pub(super) fn speech_ready() -> bool {
     SPEECH_READY.get()
@@ -47,7 +57,7 @@ fn find_giga() -> Option<PathBuf> {
 
 pub(super) fn speech_label() -> &'static str {
     match () {
-        _ if MODE.get() == Mode::Download => bi("Installing GigaAM v4", "Установка GigaAM v4"),
+        _ if MODE.get() == Mode::Download && !VOICE_DOWNLOAD.get() => bi("Installing GigaAM v4", "Установка GigaAM v4"),
         _ if GIGA_SELECTED.get() => bi("GigaAM v4 selected", "Выбран GigaAM v4"),
         _ if speech_ready() => bi("Vosk selected", "Выбран Vosk"),
         _ if !needs_giga() => bi("GigaAM v4 found", "GigaAM v4 найден"),
@@ -55,37 +65,172 @@ pub(super) fn speech_label() -> &'static str {
     }
 }
 
+fn model_state(id: i32) -> ModelState {
+    if id == VOICE { TTS_STATE.get() } else { ASR_STATE.get() }
+}
+fn downloading(id: i32) -> bool {
+    MODE.get() == Mode::Download && (id == VOICE) == VOICE_DOWNLOAD.get()
+}
+pub(super) fn model_status(id: i32) -> &'static str {
+    use ModelState::*;
+    if downloading(id) {
+        return bi("Installing…", "Идёт установка…");
+    }
+    match model_state(id) {
+        Missing if id == VOICE => bi("Not installed · optional", "Не установлено · по желанию"),
+        Missing => bi("Not installed · Russian offline", "Не установлено · русский офлайн"),
+        Choose => bi("Already on this PC", "Уже есть на компьютере"),
+        Installed if id == VOICE => bi("Checking voice…", "Проверяю озвучку…"),
+        Installed if REGISTRY_JOB.with_borrow(Option::is_some) =>
+            bi("Checking for updates…", "Проверяю обновления…"),
+        Installed if NEXT_CHECK.get().is_some() =>
+            bi("Installed · update check failed", "Установлено · проверка не удалась"),
+        Installed => bi("Installed · click to check", "Установлено · нажмите для проверки"),
+        Current => bi("Installed · up to date", "Установлено · обновлений нет"),
+        Update => bi("Update available", "Доступно обновление"),
+        Optional => bi("Ready · optional enhanced dictation", "Готово · можно улучшить диктовку"),
+        Repair => bi("Files missing or outdated", "Файлы неполные или устарели"),
+        Invalid => bi("Invalid model · choose a folder", "Пакет не проверен · смените папку"),
+    }
+}
+fn caption(id: i32) -> &'static str {
+    use ModelState::*;
+    if downloading(id) {
+        return i18n::tr(i18n::ui(), Key::Cancel);
+    }
+    match model_state(id) {
+        Missing if id == VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
+        Missing => bi("Download · 486 MB", "Скачать · 486 МБ"),
+        Choose => bi("Use GigaAM", "Выбрать GigaAM"),
+        Installed if id != VOICE && NEXT_CHECK.get().is_some() =>
+            bi("Check for updates", "Проверить версию"),
+        Installed => bi("Installed", "Установлено"),
+        Current => bi("Up to date", "Актуально"),
+        Update => bi("Update", "Обновить"),
+        Optional => bi("Improve dictation", "Улучшить диктовку"),
+        Repair => bi("Repair", "Восстановить"),
+        Invalid => bi("Choose folder", "Выбрать папку"),
+    }
+}
+#[test]
+fn model_controls_only_offer_updates_when_available() {
+    let asr = ASR_STATE.replace(ModelState::Current);
+    let tts = TTS_STATE.replace(ModelState::Current);
+    for id in [DOWNLOAD, HOME_DOWNLOAD, VOICE] {
+        assert_eq!(caption(id), bi("Up to date", "Актуально"));
+    }
+    ASR_STATE.set(ModelState::Optional);
+    assert_eq!(caption(HOME_DOWNLOAD), bi("Improve dictation", "Улучшить диктовку"));
+    ASR_STATE.set(ModelState::Update);
+    assert_eq!(caption(DOWNLOAD), bi("Update", "Обновить"));
+    assert_eq!(caption(VOICE), bi("Up to date", "Актуально"));
+    ASR_STATE.set(asr);
+    TTS_STATE.set(tts);
+}
+fn refresh_asr() {
+    ASR_STATE.set(match giga_path() {
+        None => ModelState::Missing,
+        Some(_) if !GIGA_SELECTED.get() => ModelState::Choose,
+        Some(path) => crate::speech_setup::pack_state(&path, ONLINE_REV.get()),
+    });
+}
+fn refresh_voice() {
+    // GigaEdge ships pinned to the app version. Use the existing warm-up
+    // worker to verify its files AND synthesize speech before marking ready.
+    if !crate::giga::edge::present() {
+        VOICE_JOB.replace(None);
+        let partial = std::env::var_os("LOCALAPPDATA").is_some_and(|p| {
+            PathBuf::from(p).join(r"WinDive\Models\gigaedge-tts\model").exists()
+        });
+        TTS_STATE.set(if partial { ModelState::Repair } else { ModelState::Missing });
+    } else if matches!(TTS_STATE.get(), ModelState::Missing | ModelState::Repair) {
+        if let Ok(rx) = crate::feedback::warm() {
+            VOICE_JOB.replace(Some(rx));
+            TTS_STATE.set(ModelState::Installed);
+        } else {
+            TTS_STATE.set(ModelState::Repair);
+        }
+    }
+}
+
+// Read only the signed registry in the background. Neither model installer
+// is invoked by the timer. Offline or unsigned replies never imply "current".
+fn check_registry() {
+    if REGISTRY_JOB.with_borrow(Option::is_some) { return; }
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new().spawn(move || {
+        let rev = crate::giga::registry::Registry::online(&AtomicBool::new(false))
+            .ok().flatten().map(|reg| reg.revision());
+        let _ = tx.send(rev);
+    }).is_ok() {
+        REGISTRY_JOB.replace(Some(rx));
+    }
+}
+pub(super) fn model_tick(hwnd: HWND) {
+    let voice = VOICE_JOB.with_borrow(|r| r.as_ref().map(mpsc::Receiver::try_recv));
+    if let Some(Ok(_) | Err(mpsc::TryRecvError::Disconnected)) = voice {
+        VOICE_JOB.replace(None);
+        TTS_STATE.set(if matches!(voice, Some(Ok(Ok(_)))) {
+            ModelState::Current
+        } else {
+            ModelState::Repair
+        });
+        buttons(hwnd);
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    }
+    if REGISTRY_JOB.with_borrow(Option::is_some) {
+        let result = REGISTRY_JOB.with_borrow(|r| r.as_ref().map(mpsc::Receiver::try_recv));
+        let rev = match result {
+            Some(Ok(rev)) => rev,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => None,
+            _ => return,
+        };
+        REGISTRY_JOB.replace(None);
+        ONLINE_REV.set(rev);
+        let seconds = if rev.is_some() { 6 * 3600 } else { 900 };
+        NEXT_CHECK.set(Some(Instant::now() + Duration::from_secs(seconds)));
+        refresh_asr();
+    } else if GIGA_SELECTED.get() && !cfg!(test)
+        && NEXT_CHECK.get().is_none_or(|at| Instant::now() >= at)
+        && crate::update::auto_enabled()
+    {
+        check_registry();
+    } else {
+        return;
+    }
+    buttons(hwnd);
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+pub(super) fn model_action(hwnd: HWND, id: i32) {
+    use ModelState::*;
+    match model_state(id) {
+        Choose => {
+            if let Some(path) = giga_path() {
+                if let Err(error) = crate::settings::save_speech(&path) {
+                    return status(hwnd, &error, true);
+                }
+                set(child(hwnd, SPEECH), &path.to_string_lossy());
+                crate::voice::warm(&path);
+                labels(hwnd);
+                status(hwnd, bi("GigaAM selected.", "Выбрана модель GigaAM."), false);
+            }
+        }
+        Installed if id != VOICE => {
+            check_registry();
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+        Installed | Current => status(hwnd, model_status(id), false),
+        Invalid => pick(hwnd),
+        Missing | Update | Optional | Repair => start(
+            hwnd, Mode::Download, if id == VOICE { "::voice".into() } else { String::new() },
+        ),
+    }
+}
 pub(super) fn buttons(hwnd: HWND) {
     let mode = MODE.get();
-    let pending = mode == Mode::Download;
-    let asr = if pending && !VOICE_DOWNLOAD.get() {
-        i18n::tr(i18n::ui(), Key::Cancel)
-    } else if GIGA_SELECTED.get() {
-        bi("Update / RNN-T", "Обновить / RNN-T")
-    } else if !needs_giga() {
-        bi("Use GigaAM", "Выбрать GigaAM")
-    } else {
-        bi("Download · 486 MB", "Скачать · 486 МБ")
-    };
-    set(child(hwnd, HOME_DOWNLOAD), asr);
-    set(
-        child(hwnd, DOWNLOAD),
-        if pending || !GIGA_SELECTED.get() {
-            asr
-        } else {
-            bi("Update / RNN-T", "Обновить / RNN-T")
-        },
-    );
-    set(
-        child(hwnd, VOICE),
-        if pending && VOICE_DOWNLOAD.get() {
-            i18n::tr(i18n::ui(), Key::Cancel)
-        } else if super::super::giga::edge::present() {
-            bi("Downloaded · verify", "Скачано · проверить")
-        } else {
-            bi("Download · 201 MB", "Скачать · 201 МБ")
-        },
-    );
+    for id in [HOME_DOWNLOAD, DOWNLOAD, VOICE] {
+        set(child(hwnd, id), caption(id));
+    }
     for id in [LIVE, DICTATE] {
         unsafe {
             let _ = EnableWindow(child(hwnd, id), enabled(id, mode));
@@ -132,6 +277,8 @@ pub(super) fn labels(hwnd: HWND) {
     GIGA_SELECTED.set(selected);
     SPEECH_READY.set(selected || is_pack(speech));
     KNOWN_GIGA.replace(if selected { Some(speech.to_owned()) } else { find_giga() });
+    refresh_asr();
+    refresh_voice();
     set(
         child(hwnd, INSTALL),
         if super::super::install::machine_here() {
@@ -302,7 +449,7 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         if needs_giga() {
             bi("GigaAM v4 by Sber and ONNX Runtime require 2 GB.", "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ.")
         } else {
-            bi("Verify the model or choose a speech folder.", "Можно проверить модель или выбрать другую папку речи.")
+            model_status(DOWNLOAD)
         },
         0,
         p.muted,

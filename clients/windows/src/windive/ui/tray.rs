@@ -1,5 +1,6 @@
 //! One shell icon per interactive session. All callbacks run on the UI thread.
 use super::*;
+use windows::core::GUID;
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT},
     System::Threading::CreateMutexW,
@@ -12,12 +13,15 @@ pub(crate) const RESTORE: u32 = WM_APP + 52;
 const RETRY: usize = 3;
 const MENU_TIMER: usize = 4;
 const ICON_ID: u32 = 1;
+// Explorer binds a GUID to its executable path. An unsigned portable download
+// must never claim the identity of either stable installation.
+const MACHINE_ICON: GUID = GUID::from_u128(0x45510a47_11fb_44a5_8ff4_77f7fd2a58ad);
+const USER_ICON: GUID = GUID::from_u128(0x17406f07_b644_49cd_b7cb_679395885cec);
 const CHECK_MS: u32 = 30_000;
 thread_local! {
     static CREATED: Cell<u32> = const { Cell::new(0) };
     static ICON: Cell<HICON> = Cell::new(HICON::default());
-    // Explorer remembers each EXE path even after NIM_DELETE. Do not register
-    // a portable download or a test binary unless explicitly requested.
+    static IDENTITY: Cell<Option<GUID>> = const { Cell::new(None) };
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static PRESENT: Cell<bool> = const { Cell::new(false) };
     static WAITING: Cell<bool> = const { Cell::new(false) };
@@ -26,12 +30,20 @@ thread_local! {
     static PENDING_MENU: Cell<bool> = const { Cell::new(false) };
 }
 
-fn icon_rect(hwnd: HWND) -> windows::core::Result<RECT> {
+fn identity(machine: bool, installed: bool) -> Option<GUID> {
+    if machine {
+        Some(MACHINE_ICON)
+    } else {
+        installed.then_some(USER_ICON)
+    }
+}
+
+fn icon_rect(hwnd: HWND, guid: Option<GUID>) -> windows::core::Result<RECT> {
     let id = shell::NOTIFYICONIDENTIFIER {
         cbSize: size_of::<shell::NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,
         uID: ICON_ID,
-        ..Default::default()
+        guidItem: guid.unwrap_or_default(),
     };
     unsafe { shell::Shell_NotifyIconGetRect(&id) }
 }
@@ -95,8 +107,10 @@ pub(crate) fn tray_status() -> serde_json::Value {
     let machine = super::super::install::machine_target()
         .ok()
         .and_then(|p| p.canonicalize().ok());
-    let installed = exe.map(|a| Some(&a) == target.as_ref() || Some(&a) == machine.as_ref());
-    let result = icon_rect(hwnd);
+    let guid = exe.as_ref().and_then(|a| identity(Some(a) == machine.as_ref(), Some(a) == target.as_ref()));
+    let installed = exe.map(|_| guid.is_some());
+    // Older releases registered by HWND + ID even from an installed path.
+    let result = icon_rect(hwnd, guid).or_else(|e| if guid.is_some() { icon_rect(hwnd, None) } else { Err(e) });
     let rect = result
         .as_ref()
         .ok()
@@ -207,7 +221,6 @@ fn tip(mode: Mode, backup: bool) -> String {
     match mode {
         Mode::Idle => bi("WinDive · Ready", "WinDive · Готов к работе"),
         Mode::Live | Mode::Task => "WinDive",
-        Mode::Login => bi("WinDive · Signing in", "WinDive · Вход"),
         Mode::Probe => bi("WinDive · Testing", "WinDive · Проверка"),
         Mode::Update => bi("WinDive · Updating", "WinDive · Обновление"),
         Mode::Download => bi("WinDive · Downloading model", "WinDive · Загрузка модели"),
@@ -222,17 +235,21 @@ fn notify(hwnd: HWND, action: shell::NOTIFY_ICON_MESSAGE) -> bool {
         cbSize: size_of::<shell::NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: ICON_ID,
-        hIcon: ICON.get(),
-        uFlags: shell::NIF_ICON | shell::NIF_MESSAGE | shell::NIF_TIP | shell::NIF_SHOWTIP,
-        uCallbackMessage: EVENT,
+        guidItem: IDENTITY.get().unwrap_or_default(),
+        uFlags: if IDENTITY.get().is_some() { shell::NIF_GUID } else { Default::default() },
         Anonymous: shell::NOTIFYICONDATAW_0 {
             uVersion: shell::NOTIFYICON_VERSION_4,
         },
         ..Default::default()
     };
-    let label = tip(MODE.get(), BACKUP.get());
-    for (to, from) in data.szTip.iter_mut().take(127).zip(label.encode_utf16()) {
-        *to = from;
+    if action == shell::NIM_ADD || action == shell::NIM_MODIFY {
+        data.hIcon = ICON.get();
+        data.uCallbackMessage = EVENT;
+        data.uFlags = data.uFlags | shell::NIF_ICON | shell::NIF_MESSAGE | shell::NIF_TIP | shell::NIF_SHOWTIP;
+        let label = tip(MODE.get(), BACKUP.get());
+        for (to, from) in data.szTip.iter_mut().take(127).zip(label.encode_utf16()) {
+            *to = from;
+        }
     }
     unsafe { shell::Shell_NotifyIconW(action, &data).as_bool() }
 }
@@ -250,11 +267,29 @@ pub(super) fn prepare(hwnd: HWND, icon: HICON) {
     if ICON.get().is_invalid() {
         set_icon(icon);
     }
-    enable(hwnd);
+    let exe = std::env::current_exe().ok();
+    let name = exe.as_ref().and_then(|p| p.file_name()?.to_str()).unwrap_or_default();
+    let disabled = cfg!(test) || std::env::var_os("WINDIVE_NO_TRAY").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if auto_tray(name, disabled) {
+        enable(hwnd);
+    }
+}
+fn auto_tray(name: &str, disabled: bool) -> bool {
+    if disabled {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    name == "windive.exe"
+        || name.strip_prefix("windive (")
+            .and_then(|s| s.strip_suffix(").exe"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 pub(super) fn enable(hwnd: HWND) -> bool {
-    ENABLED.set(true);
-    CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    if !ENABLED.replace(true) {
+        use super::super::install;
+        IDENTITY.set(identity(install::machine_here(), install::installed_here()));
+        CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    }
     sync(hwnd)
 }
 
@@ -262,11 +297,13 @@ pub(super) fn sync(hwnd: HWND) -> bool {
     if !enabled() || ICON.get().is_invalid() {
         return false;
     }
-    if PRESENT.get() && notify(hwnd, shell::NIM_MODIFY) {
+    // TaskbarCreated also fires on DPI changes with the old icon intact.
+    // Reattach that icon before considering a new registration.
+    let modified = notify(hwnd, shell::NIM_MODIFY);
+    if PRESENT.get() && modified {
         return true;
     }
-    // Explorer can restart or broadcast TaskbarCreated on a DPI change.
-    let ok = notify(hwnd, shell::NIM_ADD) || notify(hwnd, shell::NIM_MODIFY);
+    let ok = modified || notify(hwnd, shell::NIM_ADD);
     PRESENT.set(ok);
     unsafe {
         if ok {
@@ -293,9 +330,11 @@ pub(super) fn remove(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), MENU_TIMER);
     }
     PENDING_MENU.set(false);
-    ICON.set(HICON::default());
     PRESENT.set(false);
     notify(hwnd, shell::NIM_DELETE);
+    IDENTITY.set(None);
+    ICON.set(HICON::default());
+    V4.set(false);
 }
 pub(super) fn show(hwnd: HWND) {
     WAITING.set(false);
@@ -341,7 +380,8 @@ pub(super) fn ready(hwnd: HWND) {
 }
 
 const DICTATE_ITEM: i32 = 6;
-const _: () = assert!(RESTART_ITEM > DICTATE_ITEM as usize);
+const CHECK_ITEM: i32 = 7;
+const _: () = assert!(RESTART_ITEM > CHECK_ITEM as usize);
 
 fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
     let choice = unsafe {
@@ -355,7 +395,11 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             Mode::Idle => {
                 let _ = AppendMenuW(menu, MF_STRING, 2, if i18n::ui() == Lang::Ru { w!("Управлять голосом") } else { w!("Voice control") });
                 let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Диктовать текст") } else { w!("Dictate text") });
-                append_restart(menu);
+                if super::super::update::pending_version().is_some() {
+                    append_restart(menu);
+                } else {
+                    let _ = AppendMenuW(menu, MF_STRING, CHECK_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Проверить обновления") } else { w!("Check for updates") });
+                }
             }
             Mode::Live => {
                 let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить голосовой сеанс") } else { w!("Stop voice session") });
@@ -423,6 +467,11 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
         }
         4 => stop(hwnd),
         5 => quit(hwnd),
+        CHECK_ITEM if MODE.get() == Mode::Idle => {
+            show(hwnd);
+            ACTION.set("update");
+            start(hwnd, Mode::Update, "::update".into());
+        }
         id if id == RESTART_ITEM as i32 => restart_update(hwnd),
         _ => {}
     }
@@ -458,10 +507,10 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         RESTORE => {
             show(hwnd);
             sync(hwnd);
-            if wp.0 == 1 && !enabled() && MODE.get() == Mode::Idle {
+            if wp.0 == 1 && !super::super::install::installed_here() && MODE.get() == Mode::Idle {
                 status(
                     hwnd,
-                    bi("A portable copy is running. Close it and open WinDive from Start.", "Открыта переносная копия. Закройте её и запустите WinDive из «Пуска»."),
+                    bi("A portable copy is running. Choose Quit WinDive, then launch from Start.", "Открыта переносная копия. Выберите «Выйти из WinDive», затем запустите программу из «Пуска»."),
                     false,
                 );
             }
@@ -470,6 +519,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             keep_in_view(hwnd);
             return false;
         }
+        WM_CLOSE if !enabled() => quit(hwnd),
         WM_CLOSE if sync(hwnd) => hide(hwnd),
         WM_CLOSE => {
             WAITING.set(false);
@@ -482,7 +532,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         WM_TIMER if wp.0 == RETRY && enabled() => {
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY
             // distinguishes that case from a genuinely missing registration.
-            if !available() || !icon_rect(hwnd).is_ok_and(|r| r.right > r.left && r.bottom > r.top) {
+            if !available() || !icon_rect(hwnd, IDENTITY.get()).is_ok_and(|r| r.right > r.left && r.bottom > r.top) {
                 sync(hwnd);
             }
         }
@@ -511,4 +561,37 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_downloads_register_but_diagnostic_builds_do_not() {
+        for name in ["WinDive.exe", "WINDIVE.EXE", "WinDive (2).exe"] {
+            assert!(auto_tray(name, false));
+            assert!(!auto_tray(name, true));
+        }
+        for name in ["WinDive-test.exe", "WinDive (preview).exe", "windive-a42c4c9.exe", ""] {
+            assert!(!auto_tray(name, false));
+        }
+    }
+
+    #[test]
+    fn installed_identities_are_stable_and_not_claimed_by_downloads() {
+        assert_eq!(identity(false, false), None);
+        assert_eq!(identity(true, true), Some(MACHINE_ICON));
+        assert_eq!(identity(false, true), Some(USER_ICON));
+        assert_ne!(MACHINE_ICON, USER_ICON);
+    }
+
+    #[test]
+    fn callback_rejects_another_icon_in_either_shell_layout() {
+        let menu = |id: u32| LPARAM(((id << 16) | WM_CONTEXTMENU) as isize);
+        assert_eq!(callback(WPARAM(0), menu(ICON_ID)), Some((WM_CONTEXTMENU, true)));
+        assert_eq!(callback(WPARAM(ICON_ID as usize), menu(0)), Some((WM_CONTEXTMENU, false)));
+        assert_eq!(callback(WPARAM(2), menu(0)), None);
+        assert_eq!(callback(WPARAM(ICON_ID as usize), menu(2)), None);
+    }
 }

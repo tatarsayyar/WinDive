@@ -280,19 +280,29 @@ impl Registry {
         };
         Ok((field(f, "sha256")?, f["size"].as_u64().ok_or(INVALID)?))
     }
-    pub fn for_install(stop: &AtomicBool) -> R<Self> {
-        let base = Self::parse(BUNDLED)?;
+    pub(crate) fn bundled() -> R<Self> {
+        Self::parse(BUNDLED)
+    }
+    // The installer's offline fallback is safe to install, but is not proof
+    // that the local package is the latest one published.
+    pub(crate) fn online(stop: &AtomicBool) -> R<Option<Self>> {
+        let base = Self::bundled()?;
         match update::get(FEED, LIMIT, stop) {
             Ok(Some(bytes)) => {
                 let remote = Self::parse(&bytes)?;
-                if remote.revision() < base.revision() {
+                if remote.revision() < base.revision()
+                    || remote.revision() == base.revision() && remote.envelope != base.envelope
+                {
                     return Err(INVALID.into());
                 }
-                Ok(remote)
+                Ok(Some(remote))
             }
             _ if stop.load(std::sync::atomic::Ordering::Acquire) => Err("Установка отменена.".into()),
-            _ => Ok(base),
+            _ => Ok(None),
         }
+    }
+    pub fn for_install(stop: &AtomicBool) -> R<Self> {
+        Self::online(stop)?.map_or_else(Self::bundled, Ok)
     }
     pub fn installed(path: &Path) -> R<Self> {
         let mut buf = Vec::new();

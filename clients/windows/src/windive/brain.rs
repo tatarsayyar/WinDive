@@ -748,19 +748,11 @@ fn main_plan(
         }
     }
     let started = Instant::now();
-    let (name, result) = if cfg.provider != super::settings::Provider::Api {
-        if cfg.provider!=settings::Provider::OpenCode {return Err("Выберите прямой API.".into())}
-        let name="OpenCode";
-        (
-            name,
-            super::subscription::ask(cfg, &format!("{instructions}\n{prompt}"), Some(&view.jpeg), stop),
-        )
-    } else {
-        (
-            cfg.model.as_str(),
-            query(cfg, planner.native, &planner.level, instructions, &prompt, &view.jpeg, stop),
-        )
-    };
+    if cfg.provider != settings::Provider::Api {
+        return Err("Выберите прямой API.".into());
+    }
+    let name = cfg.model.as_str();
+    let result = query(cfg, planner.native, &planner.level, instructions, &prompt, &view.jpeg, stop);
     report(format!("{name} {} ms", started.elapsed().as_millis()));
     let reply = result?;
     if !cfg.key.is_empty() && reply.contains(&cfg.key) {

@@ -22,7 +22,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -205,6 +205,7 @@ impl Drop for StopAudio {
 
 #[derive(Default)]
 struct Gate {
+    hotkey: bool,
     stop_audio: StopAudio,
     addressed: bool,
     wake: Option<super::addressed::Wake>,
@@ -306,7 +307,7 @@ impl Gate {
             if self.voiced == 0 {
                 // Snapshot on speech onset, before the silence timer and ASR.
                 // No desktop contents are queried. Capture stays on its own thread.
-                self.onset = Some(super::addressed::focus());
+                self.onset = Some(speech_focus(self.hotkey));
             }
             self.voiced += 1;
             if self.voiced < 2 {
@@ -429,6 +430,7 @@ const NO_WORKER: &str = "Модуль речи завершил работу. С
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
 pub(super) struct Origin {
+    pub(super) hotkey: bool,
     focus: super::addressed::Focus,
     epoch: Arc<AtomicU64>,
     generation: u64,
@@ -439,6 +441,7 @@ pub(super) fn track_for_check(done: &AtomicBool) {
 impl Origin {
     pub(super) fn current_for_check() -> Self {
         Self {
+            hotkey: false,
             focus: super::addressed::focus(),
             epoch: Arc::new(AtomicU64::new(0)),
             generation: 0,
@@ -449,13 +452,13 @@ impl Origin {
     }
 
     pub(super) fn valid(&self) -> bool {
-        self.matches(super::addressed::focus())
+        self.matches(speech_focus(self.hotkey))
     }
 
     pub(super) fn input_valid(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation
             && self.focus.1 != u64::MAX
-            && self.focus.1 == freefall_windows::win::monitor::user_input_count()
+            && self.focus.1 == speech_input(self.hotkey)
     }
 
     pub(super) fn retarget(&mut self, window: isize) {
@@ -464,8 +467,32 @@ impl Origin {
         self.focus.0 = window;
     }
 }
+pub(super) fn speech_input(hotkey: bool) -> u64 {
+    use freefall_windows::win::monitor;
+    if hotkey { monitor::dictation_input_count() } else { monitor::user_input_count() }
+}
+
+pub(super) fn speech_focus(hotkey: bool) -> super::addressed::Focus {
+    let mut focus = super::addressed::focus();
+    if hotkey { focus.1 = speech_input(true); }
+    focus
+}
+
+// A second hotkey press closes this capture at a fixed PCM timestamp. This
+// is deliberately separate from Esc/Stop, which MUST discard all pending text.
+type Cutoff = OnceLock<Instant>;
+static DICTATION_END_REQUEST: Mutex<Weak<Cutoff>> = Mutex::new(Weak::new());
+pub(crate) fn finish_dictation() -> bool {
+    let Some(request) = DICTATION_END_REQUEST.lock().ok().and_then(|active| active.upgrade()) else {
+        return false;
+    };
+    request.get_or_init(Instant::now);
+    true
+}
+
 type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool), String>;
 struct Listening {
+    cutoff: Option<Arc<Cutoff>>,
     dictate: bool,
     wake: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -587,6 +614,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 &live.cancel,
                 &live.epoch,
                 &live.wake,
+                live.cutoff.as_deref(),
                 |generation, text, end, focus, addressed| {
                     if live.events.send(Ok((generation, text, end, focus, addressed))).is_err() {
                         live.cancel.store(true, Ordering::Release)
@@ -708,11 +736,13 @@ pub fn timed_with_wake(
         }
     }
     let guard = Cancel(cancel.clone());
+    let cutoff = dictate.then(|| Arc::new(Cutoff::new()));
     submit(Request {
         pack: pack.to_owned(),
         live: Some(Listening {
             dictate,
             wake: wake.clone(),
+            cutoff: cutoff.clone(),
             playback: None,
             cancel,
             events,
@@ -728,12 +758,16 @@ pub fn timed_with_wake(
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok(Ok((generation, text, end, focus, addressed))) => {
+                if text.is_empty() && let Some(cutoff) = &cutoff {
+                    *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(cutoff);
+                }
                 // Never reinterpret a queued dictated sentence as an instruction.
                 if !text.trim().is_empty() && addressed != wake.load(Ordering::SeqCst) {
                     continue;
                 }
                 forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
                     let origin = focus.filter(|_| bind_origin(addressed, &text)).map(|focus| Origin {
+                        hotkey: dictate,
                         focus,
                         generation,
                         epoch: epoch.clone(),
@@ -744,7 +778,7 @@ pub fn timed_with_wake(
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return if stop.load(Ordering::Acquire) {
+                return if stop.load(Ordering::Acquire) || cutoff.as_ref().is_some_and(|c| c.get().is_some()) {
                     Ok(())
                 } else {
                     Err(NO_WORKER.into())
@@ -790,6 +824,7 @@ fn stream(
     stop: &AtomicBool,
     epoch: &AtomicU64,
     wake: &AtomicBool,
+    cutoff: Option<&Cutoff>,
     mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
@@ -815,7 +850,9 @@ fn stream(
                 break;
             }
             let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
+                Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
                 Ok(item) => item,
+                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some() => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
@@ -858,6 +895,7 @@ fn stream(
             if switch.discard(&mut gate, &pcm, at) {
                 continue;
             }
+            gate.hotkey = cutoff.is_some();
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
                 if !gate.addressed && let Decoder::Giga(g)=decoder
                     && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(g.partial()) {
@@ -873,9 +911,38 @@ fn stream(
                 }
             }
         }
+        // Flush only the already-started phrase. Synthetic quiet drives the
+        // usual decoder endpoint; no post-toggle speech enters recognition.
+        if let Some(end) = cutoff.and_then(Cutoff::get)
+            && let Some(generation) = current
+        {
+            for _ in 0..DICTATION_END.max(END_FRAMES) {
+                if gate.voiced < 2 || !can_flush(stop, epoch, generation) { break; }
+                if let Some((text, last_voice)) = gate.feed(decoder, &[0; FRAME], *end)? {
+                    if can_flush(stop, epoch, generation) {
+                        emit(generation, text, last_voice, gate.onset, gate.addressed);
+                    }
+                    break;
+                }
+            }
+        }
         drop(guard);
         read.join().map_err(|_| "Ошибка потока захвата.")?
     })
+}
+
+fn can_flush(stop: &AtomicBool, epoch: &AtomicU64, generation: u64) -> bool {
+    !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation
+}
+
+#[test]
+fn hotkey_finish_never_overrides_cancel_or_mic_handoff() {
+    let epoch = AtomicU64::new(1);
+    let stop = AtomicBool::new(false);
+    assert!(can_flush(&stop, &epoch, 1));
+    assert!(!can_flush(&stop, &epoch, 0));
+    stop.store(true, Ordering::Release);
+    assert!(!can_flush(&stop, &epoch, 1));
 }
 
 fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
@@ -1081,6 +1148,7 @@ fn playback(
         live: Some(Listening {
             dictate,
             wake: Arc::new(AtomicBool::new(addressed)),
+            cutoff: None,
             cancel,
             epoch: epoch.clone(),
             events,
@@ -1094,6 +1162,7 @@ fn playback(
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Ok((file, text, end, focus, _))) => {
                 let origin = focus.map(|focus| Origin {
+                    hotkey: false,
                     focus,
                     generation: 0,
                     epoch: epoch.clone(),

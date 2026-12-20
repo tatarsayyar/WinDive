@@ -71,7 +71,7 @@ fn animation_does_not_restart_a_wait_loop() {
 }
 
 fn validate_planner(cfg: &Settings) -> Result<(), String> {
-    if cfg.provider == settings::Provider::Api && cfg.key.trim().is_empty() && !cfg.endpoint.starts_with("http://") {
+    if cfg.provider != settings::Provider::Api || cfg.key.trim().is_empty() && !cfg.endpoint.starts_with("http://") {
         return Err(crate::i18n::bi(
             "No API key. Open Settings → API key and save your key.",
             "Нет ключа API. Откройте Настройки → Ключ API и сохраните ключ.",
@@ -728,7 +728,7 @@ fn text_commands_are_local_without_any_provider() {
     assert!(!ai_configured(&cfg));
     let mut configured = cfg;
     configured.provider = settings::Provider::Codex;
-    assert!(ai_configured(&configured));
+    assert!(!ai_configured(&configured));
     configured.provider = settings::Provider::Api;
     configured.key = "test".into();
     configured.model = "test-model".into();

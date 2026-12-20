@@ -223,7 +223,10 @@ impl Field {
             // Continuous dictation requires positive evidence of an editable field.
             match el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                 Ok(p) if p.CurrentIsReadOnly().ok()?.as_bool() => return None,
-                Err(_) if continuous => return None,
+                // Rich editors can expose TextPattern without ValuePattern.
+                // Require explicit writable status at the caret. Unknown,
+                // mixed, read-only or protected ranges stay ineligible.
+                Err(_) if continuous && !witness::writable_selection(&el) => return None,
                 _ => {}
             }
             Some(el)
@@ -309,6 +312,7 @@ struct Recipient {
     // A physical interaction, another recording, or an unknown audio session
     // permanently ends this binding, even if focus later returns to the app.
     focus: addressed::Focus,
+    hotkey: bool,
     stream: Stream,
     pid: u32,
     birth: u64,
@@ -319,7 +323,7 @@ struct Recipient {
 }
 impl Recipient {
     fn bind(origin: &Origin) -> Option<Self> {
-        let focus = addressed::focus();
+        let focus = super::voice::speech_focus(origin.hotkey);
         let idle = dictation::idle_since()?;
         let pid = probe::owner_of(probe::hwnd(focus.0)).0;
         if pid == 0 || pid == std::process::id() || !origin.valid() {
@@ -329,6 +333,7 @@ impl Recipient {
         let field = Field::bind(pid, true)?;
         let recipient = Self {
             focus,
+            hotkey: origin.hotkey,
             stream: Stream {
                 idle,
                 last: Instant::now(),
@@ -342,7 +347,8 @@ impl Recipient {
         (origin.valid() && recipient.current()).then_some(recipient)
     }
     fn live(&self) -> bool {
-        addressed::valid_focus(self.focus, addressed::focus()) && dictation::idle_since() == Some(self.stream.idle)
+        addressed::valid_focus(self.focus, super::voice::speech_focus(self.hotkey))
+            && dictation::idle_since() == Some(self.stream.idle)
     }
     fn current(&self) -> bool {
         self.live() && probe::start_time(self.pid) == Some(self.birth) && self.field.current(self.pid) && self.live()
@@ -395,6 +401,25 @@ impl Session {
         "Диктовка WinDive включена. Команды начинайте со слова «Компьютер»."
     }
     pub fn dictate(&mut self, engine: &mut Drive, text: &str, end: Instant, started: Instant) -> Result<(), String> {
+        if engine.origin.as_ref().is_some_and(|origin| origin.hotkey) {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU};
+            let held = || [VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU].iter()
+                .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0);
+            let deadline = Instant::now() + Duration::from_millis(650);
+            while held() {
+                engine.check(false)?;
+                if Instant::now() >= deadline {
+                    return Err("Отпустите горячие клавиши и повторите фразу.".into());
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            // Drain the release of the hotkey before executing, still using the
+            // speech-onset window and physical event counter as authoritative.
+            engine.check(false)?;
+            if !engine.origin.as_ref().is_some_and(Origin::valid) {
+                return Err(CHANGED.into());
+            }
+        }
         // The WinDive window still has focus when the button is pressed.
         // Bind on the first phrase only. Never follow focus into another field.
         if !self.active {

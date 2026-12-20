@@ -184,6 +184,70 @@ fn expected(reg: &super::giga::registry::Registry, enhanced: bool) -> Option<Vec
     }
     Some(files)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelState {
+    Missing,
+    Choose,
+    Installed,
+    Current,
+    Update,
+    Optional,
+    Repair,
+    Invalid,
+}
+
+fn version_state(local: u64, bundled: u64, online: Option<u64>, optional: bool) -> ModelState {
+    if local < bundled.max(online.unwrap_or_default()) {
+        ModelState::Update
+    } else if optional {
+        ModelState::Optional
+    } else if online == Some(local) {
+        ModelState::Current
+    } else {
+        ModelState::Installed
+    }
+}
+
+// Fast path for UI: check the signed revision and package layout. This
+// does not replace the loader's file verification and never loads ONNX.
+pub(crate) fn pack_state(path: &Path, online: Option<u64>) -> ModelState {
+    use super::giga::registry::Registry;
+    let (Ok(local), Ok(base)) = (Registry::installed(path), Registry::bundled()) else {
+        return ModelState::Invalid;
+    };
+    if local.legacy {
+        return ModelState::Update;
+    }
+    let enhanced = path.join("dictation").is_dir();
+    if !complete(path, &local, enhanced) {
+        return ModelState::Repair;
+    }
+    version_state(
+        local.revision(),
+        base.revision(),
+        online,
+        !enhanced && local.data["profiles"]["dictation"]["head"] == "e2e_rnnt",
+    )
+}
+
+fn complete(path: &Path, reg: &super::giga::registry::Registry, enhanced: bool) -> bool {
+    expected(reg, enhanced).is_some_and(|files| {
+        files.into_iter().all(|(k, size)| path.join(k).metadata().is_ok_and(|m| m.len() == size))
+    })
+}
+
+#[test]
+fn only_a_newer_registry_is_an_update() {
+    use ModelState::*;
+    assert_eq!(version_state(2, 2, Some(2), false), Current);
+    assert_eq!(version_state(2, 2, None, false), Installed);
+    assert_eq!(version_state(3, 2, Some(2), false), Installed);
+    assert_eq!(version_state(2, 2, Some(2), true), Optional);
+    assert_eq!(version_state(2, 2, Some(3), true), Update);
+    assert_eq!(version_state(1, 2, None, false), Update);
+}
+
 // A missing selector can recover the latest complete signed pack. This is
 // discovery only. Loading still hashes each actual DLL and graph.
 pub(crate) fn default_pack(base: &Path) -> PathBuf {
@@ -193,11 +257,7 @@ pub(crate) fn default_pack(base: &Path) -> PathBuf {
         };
         if !reg.legacy
             && rev == reg.revision()
-            && expected(&reg, path.join("dictation").is_dir()).is_some_and(|files| {
-                files
-                    .into_iter()
-                    .all(|(k, size)| path.join(k).metadata().is_ok_and(|m| m.len() == size))
-            })
+            && complete(&path, &reg, path.join("dictation").is_dir())
         {
             return path;
         }

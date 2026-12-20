@@ -173,7 +173,7 @@ fn functions(google: bool) -> Vec<Value> {
         json!({"name":"observe_ui","description":"Read current screen, UIA elements and revision."}),
         json!({"name":"act","description":"Execute 1-6 Windows actions requested by the user on the observed screen. Select all: {\"action\":\"press\",\"value\":\"ctrl+a\"}. Switch window: {\"action\":\"switch\",\"value\":\"title fragment\"}. Use value, never keys. No Markdown.",
             "parameters":{"type":"object","properties":{"revision":{"type":"integer"},"plan":{"type":"string","description":"JSON object encoded as string, e.g. {\"action\":\"ax\",\"id\":\"@1\",\"op\":\"activate\"}"}},"required":["revision","plan"]}}),
-        json!({"name":"stop","description":"Stop Live conversation and release devices."}),
+        json!({"name":"stop","description":"End the session only on the user's explicit stop request. After completing a task, stay connected and listen for the next command."}),
     ];
     if !google {
         for f in &mut tools {
@@ -712,6 +712,7 @@ fn realtime_tools_wait_for_final_response_and_use_call_ids() {
 
 enum Event {
     Prefetch,
+    Listening,
     Text(String),
     Call(u64, Value),
 }
@@ -761,6 +762,11 @@ fn desktop(
             last = Instant::now();
         }
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
+            Ok(Event::Listening) => {
+                crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                emit(crate::i18n::bi("Listening for the next command", "Слушаю следующую команду").into());
+                continue;
+            }
             Ok(Event::Prefetch) => {
                 if last.elapsed()>=Duration::from_millis(300) && allow.is_none() {
                     let tick=Instant::now();
@@ -952,6 +958,38 @@ fn upload_respects_epoch_handoff_and_deadline_without_output_pump() {
     assert_eq!(sent,1);
 }
 
+// Gemini signals "interrupted" on barge-in, not on ordinary follow-ups.
+// Give each new user utterance its own tool grants and duplicate checks,
+// without starting a new turn for each partial transcription.
+#[derive(Default)]
+struct GeminiTurns {
+    awaiting_user: bool,
+}
+impl GeminiTurns {
+    fn advance(&mut self, content: &Value, interrupted: bool) -> bool {
+        let next = interrupted || (self.awaiting_user
+            && content["inputTranscription"]["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+        if next { self.awaiting_user = false; }
+        if !interrupted && content["turnComplete"] == true { self.awaiting_user = true; }
+        next
+    }
+}
+
+#[test]
+fn live_follow_up_gets_new_revision_without_requiring_barge_in() {
+    let mut turns = GeminiTurns::default();
+    let transcript = json!({"inputTranscription":{"text":"выдели всё"}});
+    let complete = json!({"turnComplete":true});
+    assert!(!turns.advance(&transcript, false));
+    assert!(!turns.advance(&complete, false));
+    assert!(!turns.advance(&Value::Null, false));
+    assert!(turns.advance(&transcript, false));
+    assert!(!turns.advance(&transcript, false));
+    assert!(!turns.advance(&complete, false));
+    assert!(turns.advance(&Value::Null, true));
+    assert!(!turns.advance(&transcript, false));
+}
+
 fn loop_io(
     live: &Session,
     task: Option<&str>,
@@ -968,6 +1006,7 @@ fn loop_io(
     let mut transcript = String::new();
     let mut response_turn = None;
     let mut stop_prefix = StopPrefix::default();
+    let mut gemini_turns = GeminiTurns::default();
     let mut pulse=None::<Instant>;
     let send = |event| {
         events
@@ -1007,6 +1046,9 @@ fn loop_io(
         let interrupted = content["interrupted"] == true
             || kind == "input_audio_buffer.speech_started"
             || msg.get("toolCallCancellation").is_some();
+        if (live.google && gemini_turns.advance(content, interrupted)) || (!live.google && interrupted) {
+            turn.fetch_add(1, SeqCst);
+        }
         if interrupted {
             crate::overlay::hide();
             if trace {
@@ -1014,7 +1056,6 @@ fn loop_io(
             }
             audio_active=false;
             out.clear();
-            turn.fetch_add(1, SeqCst);
             transcript.clear();
             stop_prefix.0.clear();
         }
@@ -1077,7 +1118,12 @@ fn loop_io(
                 }
             }
         }
-        if content["turnComplete"] == true || kind == "response.done" { audio_active=false; }
+        if content["turnComplete"] == true || kind == "response.done" {
+            audio_active=false;
+            if task.is_none() && msg.get("toolCall").is_none() && realtime_calls(&msg).next().is_none() {
+                let _ = events.try_send(Event::Listening);
+            }
+        }
         if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
             send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
         }

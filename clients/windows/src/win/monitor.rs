@@ -38,13 +38,37 @@ fn now() -> f64 {
 /// tagged input), counted on the hook thread. Drive mode reads it between
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
+static ALT_DICTATION: AtomicBool = AtomicBool::new(false);
+pub fn dictation_alt_shortcut(enabled: bool) {
+    ALT_DICTATION.store(enabled,Ordering::Release);
+}
+
+fn dictation_modifier(vk:u32) -> bool {
+    if ALT_DICTATION.load(Ordering::Acquire) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_CONTROL,VK_MENU};
+        matches!(vk,0x11 | 0xa2 | 0xa3 | 0x12 | 0xa4 | 0xa5)
+            || vk == 0x44 && unsafe {GetAsyncKeyState(VK_CONTROL.0.into())<0 && GetAsyncKeyState(VK_MENU.0.into())<0}
+    } else {
+        matches!(vk, 0x11 | 0xa2 | 0xa3 | 0x5b | 0x5c)
+    }
+}
+
+static DICT_INPUT: AtomicU64 = AtomicU64::new(0);
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 /// A new utterance changes the generation watched by an in-flight type
 /// command, even when the main thread is busy inside SendInput. The next
 /// command snapshots this new value and can type normally.
+pub fn dictation_input_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    DICT_INPUT.load(Ordering::SeqCst)
+}
+
 pub fn interrupt_typing() {
+    DICT_INPUT.fetch_add(1, Ordering::SeqCst);
     USER_INPUT.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -82,6 +106,10 @@ impl Drop for WatchMotion {
 }
 
 fn forward(e: Option<UserEvent>) {
+    forward_input(e, false);
+}
+
+fn forward_input(e: Option<UserEvent>, dictation_modifier: bool) {
     let Some(e) = e else {
         return;
     };
@@ -92,7 +120,13 @@ fn forward(e: Option<UserEvent>) {
         if watching {
             let _ = TAKEOVER_US.compare_exchange(0, (e.t * 1_000_000.) as u64, Ordering::Release, Ordering::Relaxed);
         }
-        interrupt_typing();
+        if dictation_modifier {
+            // Stop active injection even on modifiers. Only the pending utterance
+            // may survive Ctrl+Win until both modifiers have been released.
+            USER_INPUT.fetch_add(1, Ordering::SeqCst);
+        } else {
+            interrupt_typing();
+        }
     }
     // InputArbiter ignores releases completely; skip locking/sending them inside LL hooks.
     if matches!(e.kind, UserEventKind::KeyUp | UserEventKind::MouseUp) {
@@ -129,7 +163,8 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        forward_input(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
+            dictation_modifier(k.vkCode));
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

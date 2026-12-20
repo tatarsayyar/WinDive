@@ -55,7 +55,7 @@ fn release_gallery() {
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
             command(h, OPEN_HOME);
             command(h, TAB);
-            command(h, PLAN);
+
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
             if lang==Lang::Ru && let Some(out)=std::env::var_os("WINDIVE_UI_SHOWCASE"){
                 let mut panels=Vec::new();
@@ -75,8 +75,8 @@ fn release_gallery() {
                         page(h,false);
                         status(h,bi("Ready", "Готов к работе"),false);
                         let home=pixels(h);
-                        command(h,HOME_MODE);
-                        assert!(modes::open());
+                        command(h,TAB);
+                        assert!(PREFS.get());
                         let settings=pixels(h);
                         if dpi==120 {panels.extend([home,settings]);}
                         command(h,TAB);
@@ -130,7 +130,11 @@ fn pixels(hwnd:HWND)->Vec<u8> {
             IntersectClipRect(dc, 0, 0, px(w), px(h));
             // No editable user content is allowed on a published screen.
             if is_edit(id) {
-                assert!(text(ctrl).is_empty());
+                match id {
+                    ENDPOINT => assert!(text(ctrl)==crate::settings::ROUTER),
+                    MODEL => assert!(text(ctrl)==crate::settings::DEFAULT_MODEL),
+                    _ => assert!(text(ctrl).is_empty()),
+                }
             }
             SendMessageW(ctrl, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
             assert!(RestoreDC(dc, save).as_bool());

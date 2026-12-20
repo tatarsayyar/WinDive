@@ -101,6 +101,24 @@ fn selection(p: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
         ranges.GetElement(0).ok()
     }
 }
+pub(super) fn writable_selection(el: &IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_IsReadOnlyAttributeId;
+    // Check only the Boolean attribute. Do not read the selected text.
+    pattern(el).and_then(|p| selection(&p)).and_then(|range| unsafe {
+        range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()
+    }).is_some_and(|v| explicit_writable(&v))
+}
+fn explicit_writable(value: &windows::Win32::System::Variant::VARIANT) -> bool {
+    value.vt() == windows::Win32::System::Variant::VT_BOOL && bool::try_from(value).ok() == Some(false)
+}
+#[test]
+fn rich_editor_requires_explicit_false_readonly_attribute() {
+    use windows::Win32::System::Variant::VARIANT;
+    assert!(explicit_writable(&VARIANT::from(false)));
+    assert!(!explicit_writable(&VARIANT::from(true)));
+    assert!(!explicit_writable(&VARIANT::default()));
+    assert!(!explicit_writable(&VARIANT::from(0i32)));
+}
 fn offset(range: &IUIAutomationTextRange) -> Option<i32> {
     // Bounded count. Changing a clone never selects anything on screen.
     const CAP: i32 = 32768;

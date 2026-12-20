@@ -8,17 +8,18 @@ fn description(id: i32) -> String {
         return catalog::row(id).unwrap_or_default();
     }
     let lang = i18n::hints();
-    if let Some((en,ru))=match id {
-        HOME_MODE|PREF_MODE=>Some(("Choose a mode and check provider response times.","Выберите режим и проверьте задержку подключённых сервисов.")),
-        FAST=>Some(("Go Fast, Terra and RouterAI use your saved keys. Tasks may reach more than one service.","Go Fast, Terra и RouterAI используют ваши ключи. Задачу могут получить несколько сервисов.")),
-        ACCURATE=>Some(("Use GPT-6.1 Terra via OpenAI for planning.","Планирует GPT-6.1 Terra напрямую через OpenAI.")),
-        RU_FAST=>Some(("Use DeepSeek Flash via RouterAI for planning.","Планирует DeepSeek Flash через RouterAI.")),
-        LOCAL=>Some(("Local commands and dictation. No screen or speech upload.","Локальные команды и диктовка без передачи экрана или речи.")),
-        CUSTOM=>Some(("Use the provider saved in Settings.","Использовать провайдера, сохранённого в настройках.")),
-        CONFIGURE=>Some(("Manage API keys and voice models.","Настроить ключи API и голосовые модели.")),
-        _=>None,
-    } { return (if lang==Lang::Ru {ru}else{en}).into(); }
+    if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE) && MODE.get() != Mode::Download {
+        return setup::model_status(id).into();
+    }
+    if matches!(id, GO_TAB | GOOGLE_TAB | OPENAI_TAB | ROUTER_TAB | ROUTES | PREF_MODE | OFFLINE_TOGGLE | HOME_MODE) {
+        return match id {
 
+            PREF_MODE => return hotkey::hint(),
+            OFFLINE_TOGGLE => bi("Allow AI for complex commands or stay offline.","Включить ИИ для сложных команд или работать без интернета."),
+            HOME_MODE => bi("Check for WinDive updates.","Проверить обновления WinDive."),
+            _ => bi("Edit the API key for this service.","Выбрать сервис и настроить ключ API."),
+        }.into();
+    }
     if lang != Lang::Ru {
         let key = match id {
             SETUP_BTN if SETUP.get() => Key::Back,
@@ -32,17 +33,17 @@ fn description(id: i32) -> String {
             LIVE if MODE.get() != Mode::Idle => Key::StopTip,
             LIVE if CLOUD.get() => Key::AiTip,
             LIVE => Key::Mic,
-            RUN | PLAN | OPEN_CODE => Key::AiTip,
+            RUN => Key::AiTip,
             CONVERSE => Key::Share,
             TASK => Key::Task,
-            API | KEY => Key::KeyTip,
-            ROUTES => Key::Routes,
-            LOGIN => Key::Login,
+            KEY => Key::KeyTip,
+
+
             CHOOSE => Key::Choose,
             ENDPOINT => Key::Address,
             SEARCH => Key::Model,
-            OC_MODELS | MODELS => Key::Find,
-            MODEL | OC_MODEL => Key::Vision,
+            MODELS => Key::Find,
+            MODEL => Key::Vision,
             PREVIOUS => Key::Back,
             NEXT => Key::Next,
             SPEECH | SPEECH_FOLDER | VOICE_FOLDER | SPEECH_DIR => Key::Folder,
@@ -61,7 +62,7 @@ fn description(id: i32) -> String {
     let message = match id {
         LANGUAGE => "Язык интерфейса, подсказок и ответов. Для речи на других языках выберите Live WS.",
         CONVERSE => i18n::hint(Key::Share),
-        ROUTES => "Выберите модели проверки, исполнения и живого разговора.",
+
         SETUP_BTN if SETUP.get() => "Вернуться к командам или настройкам.",
         SETUP_BTN => "Установка в Program Files, модели речи, значок у часов и выход.",
         THEME_BTN => "Сменить светлую или тёмную тему. Выбор останется на этом компьютере.",
@@ -90,17 +91,6 @@ fn description(id: i32) -> String {
         RUN => {
             "Выполнить введённую команду в предыдущем окне. Для сложных задач возможна отправка снимка выбранному сервису."
         }
-        API => "Подключить совместимый с OpenAI API. Оплата и ключ у вашего провайдера, отдельно от ChatGPT.",
-        PLAN => {
-            "WinDive запускает Codex CLI в фоновом режиме через ваш вход в ChatGPT. Для сложной команды может передаваться снимок экрана."
-        }
-        OPEN_CODE => {
-            "Запускает установленный OpenCode в фоне. Используется подключение из OpenCode, без ключа из вкладки «Ключ API»."
-        }
-        OC_MODEL => {
-            "Укажите название из opencode models в формате провайдер/модель. Выберите вариант, который понимает изображения."
-        }
-        LOGIN => "Проверить вход в Codex CLI. Если вы уже вошли через ChatGPT, повторный вход не понадобится.",
         CHOOSE => "Выберите провайдера или свой сервер. Ключ привязан к адресу и не переносится на другой сервер.",
         ENDPOINT => {
             "Укажите базовый URL OpenAI-совместимого API из документации сервера, например https://example.org/v1. Не добавляйте /chat/completions."
@@ -108,7 +98,7 @@ fn description(id: i32) -> String {
         KEY => {
             "Ключ из кабинета провайдера. Хранится в защищённом профиле Windows. Для локального сервера можно оставить пустым."
         }
-        OC_MODELS => "Показать модели, доступные в OpenCode. Ключи из WinDive не используются.",
+
         MODELS => {
             "Запросить список моделей по адресу API с указанным ключом. Запрос не содержит снимков экрана и текста команды."
         }

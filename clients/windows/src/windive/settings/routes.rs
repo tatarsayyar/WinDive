@@ -2,17 +2,6 @@
 use super::*;
 pub const WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const REST: &str = "https://generativelanguage.googleapis.com";
-pub const PRESETS: &[&str] = &[
-    super::DEFAULT_MODEL,
-    super::FAST_OPENAI[0],
-    super::FAST_OPENAI[1],
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-helium",
-    "gemini-3.8-flash",
-    "openai/gpt-6.1-terra",
-    "glm-5.3-flash-free",
-];
 #[derive(Clone, Default)]
 pub struct Slot {
     pub protocol: String,
@@ -20,7 +9,24 @@ pub struct Slot {
     pub key: String,
     pub model: String,
 }
+pub(super) const REALTIME: &str = "wss://api.openai.com/v1/realtime";
+
+pub(crate) fn set_live_provider(google:bool)->Result<(),String>{
+    write_bytes(&local()?.join(r"WinDive\live-provider"), if google {b"google".to_vec()} else {b"openai".to_vec()})
+}
 impl Slot {
+    fn use_saved_key(&mut self, root:&Path, cfg:&Settings) {
+        if !self.key.is_empty() { return; }
+        // Only the exact, built-in websocket may borrow its own provider key.
+        let endpoint=match (self.protocol.as_str(),self.url.as_str()) {
+            ("google-live",WS)=>GOOGLE,
+            ("openai-realtime",REALTIME)=>OPENAI,
+            _=>return,
+        };
+        if cfg.endpoint!=endpoint {
+            self.key=read_api(root,endpoint).key;
+        }
+    }
     fn json(&self) -> Value {
         json!({"protocol":self.protocol,"base_url":self.url,"api_key":self.key,"model_id":self.model})
     }
@@ -68,7 +74,23 @@ fn path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
 }
 impl Routes {
     pub fn load(cfg: &Settings) -> Result<Self, String> {
-        Self::load_at(&local()?, cfg)
+        let root = local()?;
+        let mut routes = Self::load_at(&root, cfg)?;
+        let path = root.join(r"WinDive\live-provider");
+        match fs::read(path) {
+            Ok(v) if v == b"openai" => routes.live = Slot {
+                url:REALTIME.into(), protocol:"openai-realtime".into(),
+                key:String::new(), model:"gpt-realtime".into(),
+            },
+            Ok(v) if v == b"google" => routes.live = Slot {
+                url:WS.into(), protocol:"google-live".into(),
+                key:String::new(), model:"gemini-4-live".into(),
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+            _=>return Err("Не удалось прочитать выбор сервиса разговора.".into()),
+        }
+        routes.live.use_saved_key(&root,cfg);
+        Ok(routes)
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
         let endpoint = cfg.endpoint.trim_end_matches('/');
@@ -180,4 +202,23 @@ pub fn import(profile: &Value) -> Result<(), String> {
     };
     routes.save(&cfg)?;
     save(&cfg)
+}
+
+#[test]
+fn saved_conversation_key_is_bound_to_the_official_socket() {
+    let dir=std::env::temp_dir().join(format!("WinDive-live-route-{}",std::process::id()));
+    let cfg=empty(GO);
+    let mut google=empty(GOOGLE);
+    google.key="test-only".into();
+    let path=api_path(&dir,GOOGLE).unwrap();
+    write_profile(&path,&google).unwrap();
+    let mut slot=Routes::load_at(&dir,&cfg).unwrap().live;
+    slot.url.push_str("/other");
+    slot.use_saved_key(&dir,&cfg);
+    assert!(slot.key.is_empty());
+    slot.url=WS.into();
+    slot.use_saved_key(&dir,&cfg);
+    assert!(slot.key==google.key);
+    fs::remove_file(path).unwrap();
+    for p in [dir.join(r"WinDive\providers-v2"),dir.join("WinDive"),dir] {let _=fs::remove_dir(p);}
 }

@@ -42,16 +42,10 @@ pub fn probe(
     settings::validate(cfg)?;
     let now = Instant::now();
     emit("Отправляю тестовую картинку с четырьмя цифрами. Снимок экрана не нужен.".into());
-    let answer = if cfg.provider != super::settings::Provider::Api {
-        super::subscription::ask(
-            cfg,
-            "Прочитай четыре цифры на картинке. Верни только эти цифры без пояснений.",
-            Some(&fixture()?),
-            stop,
-        )?
-    } else {
-        brain::probe(&cfg.endpoint, &cfg.key, &cfg.model, &fixture()?)?
-    };
+    if cfg.provider != settings::Provider::Api || stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Проверка API отменена".into());
+    }
+    let answer = brain::probe(&cfg.endpoint, &cfg.key, &cfg.model, &fixture()?)?;
     if answer.trim() != "3168" {
         return Err("Модель неправильно прочитала тестовые цифры".into());
     }
@@ -585,22 +579,10 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 run_task(cfg, task)?;
             }
         }
-        (Some("--probe-opencode"), [model]) => {
-            let mut cfg = load();
-            cfg.provider = settings::Provider::OpenCode;
-            cfg.opencode_model = model.to_string_lossy().into_owned();
-            cfg.key.clear();
-            probe(&cfg, &false.into(), &mut |s| println!("{s}"))?;
-        }
-        (Some("--probe-codex"), []) => {
-            let mut cfg = load();
-            cfg.provider = super::settings::Provider::Codex;
-            cfg.key.clear();
-            probe(&cfg, &false.into(), &mut |s| println!("{s}"))?;
-        }
+        (Some("--live-probe"), []) => drive::agent::live::probe(&load())?,
         (Some("--profiles"), []) => {
             for (name, url) in settings::providers() {
-                if matches!(url.as_str(), settings::ROUTER | "https://api.openai.com/v1") {
+                if matches!(url.as_str(), settings::ROUTER | settings::GO | settings::GOOGLE | settings::OPENAI) {
                     let profile = settings::for_endpoint(&url);
                     println!(
                         "{} · загружен {}",

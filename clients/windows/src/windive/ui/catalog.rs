@@ -22,11 +22,7 @@ pub fn show(hwnd: HWND, models: Vec<String>) {
     render_page(hwnd, true);
     status(
         hwnd,
-        if PROVIDER.get() == Provider::OpenCode {
-            bi("Select an OpenCode model that supports images and click Test model.", "Модели из OpenCode. Выберите вариант с поддержкой изображений и нажмите «Проверить модель».")
-        } else {
-            bi("Includes models with unknown image support. Test your choice.", "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель.")
-        },
+        bi("Includes models with unknown image support. Test your choice.", "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель."),
         false,
     );
 }
@@ -112,11 +108,7 @@ pub fn action(hwnd: HWND, id: i32) {
             };
             PAGE.take();
             set(child(hwnd, SEARCH), "");
-            let target = if PROVIDER.get() == Provider::OpenCode {
-                OC_MODEL
-            } else {
-                MODEL
-            };
+            let target = MODEL;
             if let Some(model) = value {
                 set(child(hwnd, target), &model);
                 status(hwnd, bi("Model selected. Test it and click Save.", "Модель выбрана. Проверьте её и нажмите «Сохранить»."), false);

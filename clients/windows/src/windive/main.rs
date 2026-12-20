@@ -23,13 +23,12 @@ mod panorama;
 mod scene;
 mod settings;
 mod speech_setup;
-mod subscription;
 mod ui;
 mod update;
 mod voice;
 
 use freefall_windows::win;
-use settings::{Settings, load, save, sha256};
+use settings::{Settings, load, sha256};
 use std::{
     path::Path,
     sync::{
@@ -45,7 +44,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.1.1";
 const READY_DICTATE: &str = "Диктовка · выберите поле ввода и говорите · слушаю";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -115,6 +114,47 @@ enum Listening {
     Dictate,
 }
 
+// A completed one-shot action can clear the transient overlay. In an ongoing
+// voice session re-arm the listening indicator once, after the answer expires.
+// Do the same after the user clicks into an editor, never repaint while idle.
+#[derive(Default)]
+struct ListeningBadge {
+    input: u64,
+    restore: Option<Instant>,
+}
+impl ListeningBadge {
+    fn after(&mut self, now: Instant, delay_ms: u64, input: u64) {
+        self.input = input;
+        self.restore = Some(now + Duration::from_millis(delay_ms));
+    }
+    fn due(&mut self, now: Instant, input: u64) -> bool {
+        if self.input != input { self.after(now, 180, input); }
+        if self.restore.is_some_and(|at| now >= at) {
+            self.restore = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn listening_badge_resumes_once_after_command_or_focus_change() {
+    let mut badge = ListeningBadge::default();
+    let t = Instant::now();
+    badge.after(t, 1500, 7);
+    assert!(!badge.due(t, 7));
+    assert!(badge.due(t + Duration::from_millis(1501), 7));
+    assert!(!badge.due(t + Duration::from_secs(2), 7));
+    assert!(!badge.due(t + Duration::from_secs(3), 8));
+    assert!(badge.due(t + Duration::from_secs(4), 8));
+    assert!(!badge.due(t + Duration::from_secs(5), 8));
+}
+
+fn dictation_hint() -> &'static str {
+    i18n::bi("Select an editable field and restart dictation.",
+        "Выберите поле ввода и перезапустите диктовку.")
+}
+
 fn live(
     mut engine: drive::Drive,
     cfg: &Settings,
@@ -139,6 +179,8 @@ fn live(
     let mut resumes = 0_usize;
     let mut paused = false;
     let mut heard_pcm = false;
+    let mut badge = ListeningBadge::default();
+    let mut missed_dictation = false;
     let mut times = std::collections::VecDeque::<u128>::new();
     let mut errors = 0usize;
     let mut confirmed = 0usize;
@@ -227,7 +269,7 @@ fn live(
                 let _ = tx.send(Event::Text(
                     generation.load(SeqCst),
                     id,
-                    win::monitor::user_input_count(),
+                    voice::speech_input(dictate),
                     text,
                     end,
                     origin,
@@ -262,6 +304,9 @@ fn live(
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
             }
+            if heard_pcm && !paused && trial.is_none() && badge.due(Instant::now(), win::monitor::user_input_count()) {
+                overlay::show(scene::window(), i18n::hint(i18n::Key::Listening), None);
+            }
             let pulse=voice::PARTIAL.load(SeqCst);
             if pulse!=partial {
                 partial=pulse;
@@ -269,7 +314,12 @@ fn live(
             }
             if let Some(status) = duplex.update() {
                 health(format_args!("dictation_suspended"));
-                emit(status.into());
+                let hint = if dictate { dictation_hint() } else { status };
+                if trial.is_none() {
+                    overlay::answer(scene::window(), hint, None);
+                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                }
+                emit(hint.into());
             }
             match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(Event::Ready) => {
@@ -282,6 +332,10 @@ fn live(
                     lab::signal("ready");
                     health(format_args!("ready"));
                     overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                    badge.after(Instant::now(), 200, win::monitor::user_input_count());
+                    if dictate && trial.is_none() {
+                        badge.after(Instant::now(), 2300, win::monitor::user_input_count());
+                    }
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if dictate {
@@ -335,21 +389,21 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    if (dictate || origin.is_some())
-                        && !origin.as_ref().is_some_and(voice::Origin::valid)
-                    {
+                    if ((dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid))
+                        || physical != voice::speech_input(dictate) {
                         errors += 1;
                         pending = None;
+                        missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin"));
-                        emit("Окно или ввод изменились. Повторите команду в нужном окне.".into());
-                        continue;
-                    }
-                    if physical != win::monitor::user_input_count() {
-                        errors += 1;
-                        pending = None;
-                        health(format_args!("input_changed"));
-                        println!("live skipped input");
-                        emit("Вы изменили ввод. Повторите команду в нужном окне.".into());
+                        let hint = if dictate { dictation_hint() } else {
+                            i18n::bi("Input changed. Repeat the command in the target window.",
+                                "Окно или ввод изменились. Повторите команду в нужном окне.")
+                        };
+                        if trial.is_none() {
+                            overlay::answer(scene::window(), hint, None);
+                            badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                        }
+                        emit(hint.into());
                         continue;
                     }
                     engine.origin = origin;
@@ -445,6 +499,11 @@ fn live(
                     };
                     match outcome {
                         Ok(()) => {
+                            missed_dictation = false;
+                            if trial.is_none() {
+                                badge.after(Instant::now(), if engine.result.is_some() { 5100 } else { 1600 },
+                                    win::monitor::user_input_count());
+                            }
                             if engine.sent_text {
                                 engine.nav.remember_edit(engine.verified_note);
                             }
@@ -506,8 +565,21 @@ fn live(
                             health(format_args!("rejected route={route} class={class} heard_ms={heard}"));
                             println!("live interrupted {route} reason={class} heard_ms={heard}");
                             if literal {
+                                missed_dictation |= dictate;
+                                if trial.is_none() {
+                                    overlay::answer(scene::window(), if dictate { dictation_hint() } else {
+                                        i18n::bi("Select an editable field and enable dictation again.",
+                                            "Выберите поле и включите диктовку заново.")
+                                    }, None);
+                                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                                }
                                 emit(e)
                             } else {
+                                if trial.is_none() {
+                                    overlay::answer(scene::window(),
+                                        i18n::bi("Action failed. Still listening.", "Команда не выполнена. Слушаю дальше."), None);
+                                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                                }
                                 engine.nav.respond("Не удалось выполнить");
                                 emit(e)
                             }
@@ -530,6 +602,7 @@ fn live(
                 }
             }
         };
+        let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
         stop.store(true, SeqCst);
         overlay::hide();
         duplex.cancel();
@@ -541,6 +614,14 @@ fn live(
             health(format_args!(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
+            if finished_by_toggle {
+                let message = if missed_dictation { dictation_hint() }
+                    else if inputs == 0 { i18n::bi("No speech recognized. Try again.", "Речь не распознана. Попробуйте ещё раз.") }
+                    else { i18n::bi("Dictation finished", "Диктовка завершена") };
+                overlay::show(scene::window(), message, None);
+                emit(message.into());
+                return Ok(());
+            }
             let timing = if times.is_empty() {
                 String::new()
             } else {
@@ -572,11 +653,6 @@ pub fn work(
     }
     if task == "::probe" {
         return lab::probe(&cfg, &stop, &mut emit);
-    }
-    if task == "::login" {
-        emit("Проверяю вход через Codex…".into());
-        emit(subscription::status().or_else(|_| subscription::login())?);
-        return Ok(());
     }
     if stop.load(SeqCst) {
         return Err(i18n::bi("Session canceled.", "Сеанс отменён.").into());
