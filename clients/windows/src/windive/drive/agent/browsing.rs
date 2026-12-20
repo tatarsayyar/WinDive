@@ -72,6 +72,36 @@ fn history_is_not_address_navigation(){
     assert_eq!(history_key("Что случилось год назад?"),None);
 }
 
+// A browser button and its shortcut perform the same history move. Once
+// the title changed, switching input mechanisms must not spend another
+// move for a single-step readback request.
+pub(super) fn history_readback(task: &str) -> bool {
+    let s = task.to_lowercase();
+    ["один раз", "на одну страницу", "ничего больше не нажим", "once", "one page"]
+        .iter().any(|m| s.contains(m))
+        && ["назови", "прочитай", "заголов", "процитируй", "read", "title", "report"]
+            .iter().any(|m| s.contains(m))
+        && !["затем наж", "затем откр", "потом наж", "then click", "then open"]
+            .iter().any(|m| s.contains(m))
+}
+
+pub(super) fn readback_step(step: &Value) -> bool {
+    final_reply(step) || matches!(step["action"].as_str(), Some("wait" | "wait_for" | "error" | "highlight"))
+}
+
+#[test]
+fn single_history_readback_excludes_other_input_methods() {
+    assert!(history_readback("Вернись назад по истории один раз. Назови заголовок."));
+    assert!(history_readback("Go forward one page and read the title."));
+    assert!(!history_readback("Go back once then click the title."));
+    for action in ["ax", "click", "press", "type", "open_url"] {
+        assert!(!readback_step(&json!({"action":action,"op":"activate"})));
+    }
+    for action in ["answer", "done", "wait", "error"] {
+        assert!(readback_step(&json!({"action":action})));
+    }
+}
+
 pub(super) fn requested(task: &str) -> bool {
     let lower = task.to_lowercase();
     let mut previous = "";

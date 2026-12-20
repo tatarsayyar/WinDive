@@ -1335,9 +1335,10 @@ impl Drive {
         let mut completed_steps = 0;
         let mut previous_slot = None;
         let history_key=browsing::history_key(task);
+        let history_readback=history_key.is_some() && browsing::history_readback(task);
         let require_navigation = history_key.is_some() || browsing::requested(task);
         let required_drags = feedback::requested_strokes(task);
-        let mut verify_drawing = false;
+        let mut verify_only = false;
         let mut paper:Option<sketch::Tools>=None;
         let mut strokes = std::collections::VecDeque::<Value>::new();
         let mut paper_owner = None;
@@ -1546,6 +1547,8 @@ impl Drive {
             let transfer_pending=transfer && (switched_to!=Some(window) || written_to!=Some(window));
             if transfer_pending && switched_to==Some(window) {
                 feedback::note(&mut context,"pending_edit","The window is now active. No text was entered here yet. Use type for the requested text, not answer or another switch. Verify after entry.");
+            } else if transfer && !transfer_pending {
+                feedback::note(&mut context,"verify_edit","Text entry completed in the requested window. Read it on screen. If it matches the task, finish without retyping or switching.");
             }
             if tabs && !browsing::current_tab(task) {
                 feedback::note(&mut context,"tabs","Create one tab per ctrl+t. Count successful ctrl+t in history. For switching use ctrl+tab, ctrl+shift+tab or ctrl+1..9. Browser find: ctrl+f, verify focus, then type. Never close tabs unless requested.");
@@ -1645,16 +1648,16 @@ impl Drive {
                 !steps[0]["value"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("Downloads"))) {
                 return Err("Ожидалось открытие папки без других действий".into());
             }
-            // One read-only recheck if a model reports failure after visible strokes.
+            // One read-only recheck after visible strokes or a completed transfer.
             // Do not authorize a new action or convert an error to success.
-            if verify_drawing && !steps.iter().all(|a| browsing::final_reply(a) || a["action"]=="error") {
-                return Err("Не удалось подтвердить результат рисования без повторного ввода.".into());
+            if verify_only && !steps.iter().all(|a| browsing::final_reply(a) || a["action"]=="error") {
+                return Err("Не удалось подтвердить результат без повторного ввода.".into());
             }
-            if !verify_drawing && !guide_only && canvas.witnessed(required_drags)
+            if !verify_only && !guide_only && (canvas.witnessed(required_drags) || (transfer && !transfer_pending))
                 && steps.len()==1 && steps[0]["action"]=="error" {
-                verify_drawing = true;
+                verify_only = true;
                 feedback::note(&mut history,"verify","Recheck the fresh frame once. Read-only: answer if verified, otherwise return error.");
-                if self.trace { println!("canvas_verify_only"); }
+                if self.trace { println!("{}", if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
                 device = None;
                 continue 'observe;
             }
@@ -1701,6 +1704,13 @@ impl Drive {
                 }
             } else { steps };
             malformed = false;
+            if history_readback && navigation.navigated && !guide_only
+                && steps.iter().any(|step| !browsing::readback_step(step)) {
+                feedback::note(&mut history,"duplicate_blocked","History move confirmed. Read only. Report the current page title without any further input.");
+                if self.trace { println!("history_extra_input_blocked"); }
+                cascade.rejected(slot);
+                continue 'observe;
+            }
             if !guide_only && transfer_pending && steps.first().is_some_and(browsing::final_reply) {
                 feedback::note(&mut history,"missing_edit","No successful text entry in the destination. Verify the requested window, enter the requested text there first. Do not report success.");
                 if self.trace {println!("invalid_plan:missing_edit");}
