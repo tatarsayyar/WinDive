@@ -1,4 +1,4 @@
-//! Only signed IDs change. Credentials, origins and transports stay local.
+//! Resolve signed capabilities only on allowlisted origins. Credentials stay local.
 use super::{GO, OPENAI, ROUTER, routes::REST};
 use serde_json::Value;
 use std::{
@@ -10,7 +10,8 @@ use std::{
 const BASE: &[u8] = include_bytes!("models-routes.json");
 const PATH: &str = "/tatarsayyar/WinDive/releases/latest/download/models-routes.json";
 const CAP: usize = 65536;
-const ROLES: [(&str, &str, &str); 7] = [
+const REQUIRED: usize = 7;
+const ROLES: [(&str, &str, &str); 9] = [
     ("planner.fast", GO, "chat"),
     ("planner.fast_fallback", ROUTER, "chat"),
     ("planner.escalate", GO, "chat"),
@@ -18,7 +19,16 @@ const ROLES: [(&str, &str, &str); 7] = [
     ("decision.default", REST, "google-decisions"),
     ("live.google", REST, "google-live"),
     ("live.openai", OPENAI, "openai-realtime"),
+    // Optional in v1 so older offline bundles remain valid.
+    ("planner.google", REST, "google-native"),
+    ("decision.fallback", REST, "google-decisions"),
 ];
+fn origin(endpoint: &str) -> &str {
+    let url = endpoint.trim_end_matches('/');
+    if crate::brain::is_go(url) { GO }
+    else if url == super::GOOGLE { REST }
+    else { url }
+}
 fn version(v: &str) -> Option<[u64; 3]> {
     let mut parts = v.split('.');
     let mut out = [0; 3];
@@ -41,18 +51,33 @@ fn valid(data: &Value, after: u64, time: u64) -> bool {
             .as_str()
             .and_then(version)
             .is_some_and(|v| Some(v) <= version(crate::VERSION))
-        && data["roles"].as_object().is_some_and(|m| m.len() == ROLES.len())
-        && ROLES.iter().all(|&(role, endpoint, protocol)| {
+        && data["roles"].as_object().is_some_and(|m| {
+            m.keys().all(|role| ROLES.iter().any(|p| p.0 == role.as_str()))
+        })
+        && ROLES.iter().enumerate().all(|(i, &(role, endpoint, protocol))| {
+            if i >= REQUIRED && data["roles"].get(role).is_none() {
+                return true;
+            }
             let a = &data["roles"][role];
+            let compatible = a["protocol"] == protocol
+                || (role.starts_with("planner.") && endpoint == GO
+                    && matches!(a["protocol"].as_str(), Some("chat" | "responses")));
             a["endpoint"] == endpoint
-                && a["protocol"] == protocol
+                && compatible
                 && a["vision"] == true
-                && a["json_mode"] == role.starts_with("planner.")
+                && a["json_mode"].is_boolean()
+                && (role.starts_with("planner.") || a["json_mode"] == false)
+                && a.get("deprecated").is_none_or(Value::is_boolean)
                 && matches!(a["effort"].as_str(), Some("none" | "minimal" | "low"))
                 && a["model_id"].as_str().is_some_and(|m| {
                     !m.is_empty()
+                        && !m.eq_ignore_ascii_case("auto")
                         && m.len() <= 128
                         && !m.contains("..")
+                        && !m.split('/').any(|part| part.is_empty() || part == ".")
+                        && !ROLES[..i].iter().any(|&(other, url, _)| {
+                            endpoint == url && data["roles"][other]["model_id"] == m
+                        })
                         && m.bytes().all(|b| {
                             b.is_ascii_alphanumeric() || b"-_.".contains(&b) || (b == b'/' && endpoint == ROUTER)
                         })
@@ -83,35 +108,69 @@ fn parse(bytes: &[u8]) -> Option<Value> {
 struct State {
     active: Value,
     previous: Value,
-    failures: [u8; 7],
+    failures: [u8; ROLES.len()],
 }
 impl State {
     fn revision(&self) -> u64 {
         self.active["revision"].as_u64().unwrap_or(0)
     }
     fn current(&self, i: usize) -> &Value {
-        let live = |v: &Value| v["not_after"].as_u64().is_some_and(|t| now() < t);
-        let doc = if self.failures[i] >= 2 || !live(&self.active) {
-            &self.previous
-        } else {
-            &self.active
-        };
-        if !live(doc) {
-            return &Value::Null;
+        let role = ROLES[i].0;
+        let time = now();
+        let live = |v: &Value| v["not_after"].as_u64().is_some_and(|t| time < t);
+        if self.failures[i] < 2 && live(&self.active) {
+            return &self.active["roles"][role];
         }
-        &doc["roles"][ROLES[i].0]
+        if live(&self.previous) && self.previous["roles"][role].is_object()
+            && self.previous["roles"][role] != self.active["roles"][role]
+        {
+            return &self.previous["roles"][role];
+        }
+        if role == "decision.default" && live(&self.active) && self.active["roles"]["decision.fallback"].is_object() {
+            return &self.active["roles"]["decision.fallback"];
+        }
+        // Neither a stale download nor its expired predecessor can suppress
+        // the signed offline bundle. Keep its own expiry check.
+        if live(bundled()) { &bundled()["roles"][role] } else { &Value::Null }
     }
     fn update(&mut self, doc: Value) {
         self.previous = std::mem::replace(&mut self.active, doc);
-        self.failures = [0; 7];
+        self.failures = [0; ROLES.len()];
     }
+    fn route(&self, endpoint: &str, model: &str) -> Option<&Value> {
+        let url = origin(endpoint);
+        ROLES.iter().enumerate().filter(|(_, p)| p.1 == url).find_map(|(i, _)| {
+            let entry = self.current(i);
+            (entry["model_id"] == model).then_some(entry)
+        })
+    }
+    fn observe(&mut self, endpoint: &str, model: &str, outcome: Outcome) {
+        for (i, &(role, url, _)) in ROLES.iter().enumerate() {
+            let active = &self.active["roles"][role];
+            let prior = &self.previous["roles"][role];
+            let fallback = role == "decision.default" && self.active["roles"]["decision.fallback"].is_object();
+            if endpoint == url && active["model_id"] == model && self.failures[i] < 2
+                && ((prior.is_object() && active != prior) || fallback || (i >= REQUIRED && !prior.is_object()))
+            {
+                self.failures[i] = match outcome {
+                    Outcome::Success => 0,
+                    Outcome::NotFound => 2,
+                    Outcome::Malformed => self.failures[i] + 1,
+                };
+            }
+        }
+    }
+}
+fn bundled() -> &'static Value {
+    static BUNDLE: OnceLock<Value> = OnceLock::new();
+    BUNDLE.get_or_init(|| parse(BASE).unwrap_or_default())
 }
 fn state() -> std::sync::MutexGuard<'static, State> {
     static CACHE: OnceLock<Mutex<State>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
             let mut s = State {
-                active: parse(BASE).unwrap_or_default(),
+                active: bundled().clone(),
                 ..State::default()
             };
             if !cfg!(test)
@@ -190,44 +249,62 @@ pub(crate) fn id(role: &str, default: &str) -> String {
 }
 pub(crate) fn effort(endpoint: &str, model: &str) -> Option<&'static str> {
     let s = state();
-    let i = ROLES
-        .iter()
-        .enumerate()
-        .find(|(i, p)| p.1 == endpoint && s.current(*i)["model_id"] == model)?
-        .0;
-    match s.current(i)["effort"].as_str()? {
+    match s.route(endpoint, model)?["effort"].as_str()? {
         "none" => Some("none"),
         "minimal" => Some("minimal"),
-        _ => Some("low"),
+        "low" => Some("low"),
+        _ => None,
     }
 }
-pub(crate) fn observe<T>(endpoint: &str, model: &str, result: &Result<T, String>) {
-    if let Err(e) = result
-        && !e.contains("HTTP 404")
-        && !matches!(e.as_str(), crate::brain::BAD_REPLY | crate::brain::INVALID_ACTION)
-    {
-        return;
-    }
-    let success = result.is_ok();
-    let mut s = state();
-    for (i, &(role, url, _)) in ROLES.iter().enumerate() {
-        if endpoint == url
-            && s.active["roles"][role]["model_id"] == model
-            && s.previous["roles"][role]["model_id"].is_string()
-            && s.previous["roles"][role]["model_id"] != model
-            && s.failures[i] < 2
+pub(crate) fn protocol(endpoint: &str, model: &str) -> Option<&'static str> {
+    let s = state();
+    let proto = s.route(endpoint, model)?["protocol"].as_str()?;
+    ["chat","responses","google-native","google-decisions","google-live","openai-realtime"]
+        .into_iter().find(|name| *name == proto)
+}
+pub(crate) fn json_mode(endpoint: &str, model: &str) -> Option<bool> {
+    state().route(endpoint, model)?["json_mode"].as_bool()
+}
+pub(crate) fn models(endpoint: &str, known: &[&str]) -> Vec<String> {
+    let url = origin(endpoint);
+    let s = state();
+    let mut ids = Vec::new();
+    for (i, &(role, host, _)) in ROLES.iter().enumerate() {
+        let a = s.current(i);
+        if host == url && role.starts_with("planner.") && a["deprecated"] != true
+            && let Some(name) = a["model_id"].as_str()
         {
-            s.failures[i] = if success { 0 } else { s.failures[i] + 1 };
+            ids.push(name.to_owned());
         }
     }
+    // Built-in model IDs still work for explicitly selected legacy profiles.
+    for &id in known {
+        if !ids.iter().any(|s| s == id) && s.route(endpoint, id).is_none_or(|a| a["deprecated"] != true) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
 }
-pub(super) fn deprecated(model: &str) -> bool {
-    state().active["deprecated"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == model))
+#[derive(Clone, Copy)]
+enum Outcome { Success, NotFound, Malformed }
+pub(crate) fn observe<T>(endpoint: &str, model: &str, result: &Result<T, String>) {
+    let outcome = match result {
+        Ok(_) => Outcome::Success,
+        Err(e) if e.contains("HTTP 404") => Outcome::NotFound,
+        Err(e) if matches!(e.as_str(), crate::brain::BAD_REPLY | crate::brain::INVALID_ACTION) => Outcome::Malformed,
+        _ => return,
+    };
+    state().observe(origin(endpoint), model, outcome);
+}
+pub(super) fn deprecated(endpoint: &str, model: &str) -> bool {
+    let s = state();
+    s.route(endpoint, model).is_some_and(|a| a["deprecated"] == true)
+        || s.active["deprecated"].as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|id| id.eq_ignore_ascii_case(model))))
 }
 #[test]
 fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
+    assert!(parse(include_bytes!("../giga/models.json")).is_none());
     let mut d = parse(BASE).expect("signed bundled routes");
     assert!(valid(&d, 0, now()));
     assert!(!valid(&d, d["revision"].as_u64().unwrap(), now()));
@@ -239,13 +316,66 @@ fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
     assert!(!valid(&d, 0, now()));
 }
 #[test]
+fn decision_fallback_and_expired_cache_stay_on_signed_ids() {
+    let mut s = State::default();
+    let mut d = parse(BASE).unwrap();
+    let mut fallback = d["roles"]["decision.default"].clone();
+    fallback["model_id"] = Value::from("decision-alt");
+    d["roles"]["decision.fallback"] = fallback;
+    assert!(valid(&d, 0, now()));
+    s.update(d);
+    s.observe(REST, super::DECISION, Outcome::NotFound);
+    assert_eq!(s.current(4)["model_id"], "decision-alt");
+    s.active["not_after"] = Value::from(1);
+    assert_eq!(s.current(4)["model_id"], super::DECISION);
+}
+#[test]
 fn rollback_is_limited_to_failed_alias() {
     let mut s = State::default();
     let mut doc = parse(BASE).unwrap();
     s.update(doc.clone());
     doc["roles"]["planner.fast"]["model_id"] = Value::from("new");
+    doc["roles"]["planner.fast"]["protocol"] = Value::from("responses");
+    doc["roles"]["planner.fast"]["effort"] = Value::from("minimal");
+    doc["roles"]["planner.fast"]["json_mode"] = Value::from(false);
+    assert!(valid(&doc, 0, now()));
     s.update(doc);
     assert_eq!(s.current(0)["model_id"], "new");
-    s.failures[0] = 2;
+    assert!(s.route(GO,"new").is_some_and(|a| a["protocol"]=="responses" && a["effort"]=="minimal" && a["json_mode"]==false));
+    assert!(s.route(ROUTER,"new").is_none());
+    s.observe(GO, "new", Outcome::Malformed);
+    s.observe(GO, "new", Outcome::Success);
+    s.observe(GO, "new", Outcome::Malformed);
+    assert_eq!(s.current(0)["model_id"], "new");
+    s.observe(GO, "new", Outcome::Malformed);
     assert_eq!(s.current(0)["model_id"], super::GO_MODELS[0]);
+    assert_eq!(s.failures[2], 0);
+}
+#[test]
+fn immediate_404_rollback_and_closed_metadata() {
+    let mut s = State::default();
+    let mut doc = parse(BASE).unwrap();
+    s.update(doc.clone());
+    doc["roles"]["planner.spatial"]["model_id"] = Value::from("updated");
+    s.update(doc.clone());
+    s.observe(OPENAI, "updated", Outcome::NotFound);
+    assert_eq!(s.current(3)["model_id"], super::FAST_OPENAI[1]);
+    for (key, bad) in [
+        ("protocol", Value::from("google-decisions")),
+        ("vision", Value::from(false)),
+        ("deprecated", Value::from("false")),
+        ("effort", Value::from("huge")),
+        ("model_id", Value::from("auto")),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["roles"]["planner.fast"][key] = bad;
+        assert!(!valid(&invalid, 0, now()));
+    }
+    doc["roles"]["planner.google"] = serde_json::json!({
+        "endpoint": REST, "model_id":"gemini-new", "protocol":"google-native",
+        "effort":"low", "vision":true, "json_mode":true, "deprecated":false
+    });
+    assert!(valid(&doc, 0, now()));
+    doc["roles"]["untrusted"] = Value::Null;
+    assert!(!valid(&doc, 0, now()));
 }

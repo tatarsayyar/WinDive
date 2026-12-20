@@ -155,11 +155,11 @@ pub const GO_MODELS: [&str; 6] = [
     "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1",
 ];
 pub fn go_effort(model: &str) -> Option<&'static str> {
-    match model {
+    registry::effort(GO, model).or_else(|| match model {
         "muse-ember-1.1" => Some("minimal"),
         _ if GO_MODELS.contains(&model) => Some("none"),
-        _ => registry::effort(GO,model),
-    }
+        _ => None,
+    })
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";
@@ -256,7 +256,7 @@ fn profile_warning_at(root: &Path) -> Option<&'static str> {
             "Маршруты ИИ не читаются. Проверьте «Настройки» → «Ключ API» → «Три контура».",
         ));
     }
-    if read(&path).is_some_and(|p|registry::deprecated(&p.model)) {
+    if read(&path).is_some_and(|p|registry::deprecated(&p.endpoint, &p.model)) {
         return Some(super::i18n::bi("An older model is selected. Choose Auto to follow updates.",
             "Выбрана устаревшая модель. Для обновлений выберите Auto."));
     }

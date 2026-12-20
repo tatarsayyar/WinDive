@@ -93,8 +93,14 @@ fn polling_ends_on_change_or_timeout() {
 }
 
 fn address_field(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bool {
+    feedback::focused(n,n,task) && address_candidate(n,task,url,browser,top)
+}
+// A candidate can be focused via UIA, but never authorizes typing by itself.
+fn address_candidate(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bool {
     if !matches!(browser,"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe")
-        || !feedback::focused(n,n,task) || !n.enabled || !url.starts_with("https://") && !url.starts_with("http://")
+        || n.kind!=freefall_windows::uia::control::EDIT || !n.enabled
+        || private_text(&n.name) || sensitive(&n.name) || session::denied(&n.name,task)
+        || !url.starts_with("https://") && !url.starts_with("http://")
         || private_text(url) || url.contains('@') || url.chars().any(char::is_whitespace) {return false;}
     let name=n.name.trim().to_lowercase();
     let offset=n.rect[1]-top;
@@ -118,6 +124,8 @@ fn replace_only_a_focused_browser_address() {
     n.name="Адресная и поисковая строка".into();
     assert!(address_field(&n,"",url,"chrome.exe",0));
     n.focus=false;
+    assert!(address_candidate(&n,"",url,"chrome.exe",0));
+    assert!(!address_candidate(&n,"",url,"chrome.exe",-300));
     assert!(!address_field(&n,"",url,"chrome.exe",0));
 }
 
@@ -157,6 +165,11 @@ impl Navigation {
         }
         Ok(None)
     }
+    fn pending_focus(&self, history:&[Value])->bool {
+        self.typed.is_none() && self.submitted.is_none() && !self.awaiting_page
+            && history.iter().rev().find(|v|v["action"]!="unavailable")
+                .is_some_and(|v|v["action"]=="press" && v["value"]=="ctrl+l")
+    }
     fn duplicate(&self, step: &Value) -> ResultOf<bool> {
         if self.awaiting_page && browsing::enter(step) {return Ok(true);}
         Ok(matches!(step["action"].as_str(),Some("open_url"|"type"|"ax"))
@@ -189,6 +202,18 @@ impl Navigation {
     }
 }
 
+#[test]
+fn resume_only_an_unfinished_address_focus() {
+    let mut nav=Navigation::default();
+    let history=[action("press","ctrl+l")];
+    assert!(!nav.pending_focus(&[]));
+    assert!(nav.pending_focus(&history));
+    nav.committed(&action("type","https://example.org")).unwrap();
+    assert!(!nav.pending_focus(&history));
+    nav.committed(&action("press","enter")).unwrap();
+    assert!(!nav.pending_focus(&history));
+    assert!(nav.duplicate(&action("press","enter")).unwrap());
+}
 #[test]
 fn navigation_does_not_repeat_a_submitted_url() {
     let mut nav = Navigation::default();
@@ -1357,8 +1382,11 @@ impl Drive {
         // Re-resolve it before selecting anything, including after Ctrl+L.
         if self.trace { println!("omnibox_probe"); }
         let refreshed=self.address_witness(g,n,task,false)?;
+        if !address_field(&refreshed,task,value,&exe,rect.top) {
+            if address_candidate(n,task,value,&exe,rect.top) {return Err(STALE.into());}
+            return Ok(false);
+        }
         let n=&refreshed;
-        if !address_field(n,task,value,&exe,rect.top) {return Ok(false)}
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
         let selected=self.address_witness(g,n,task,true)?;
@@ -1542,6 +1570,8 @@ impl Drive {
         let mut pending = Vec::<feedback::Before>::new();
         let mut paint_deadline=None;
         let mut navigation = Navigation::default();
+        let mut address_owner = None;
+        let mut waited_after_submit = false;
         let mut base=UiBase::default();
         let started = Instant::now();
         let mut retries = 0u32;
@@ -1815,7 +1845,11 @@ impl Drive {
             } else if canvas.witnessed(required_drags) {
                 feedback::note(&mut context, "verify", "Pixels changed in the requested drag regions. Inspect the current image. If all shapes are visible, answer or done. Do not repeat existing strokes. Report only what you see.");
             } else if is_browser && navigation.submitted.is_some() {
-                feedback::note(&mut context,"browser","URL already submitted. Inspect the page now and answer if visible. If loading wait, never resubmit.");
+                feedback::note(&mut context,"browser",if waited_after_submit {
+                    "Already waited. Read now. Inspect the visible page or return error. Do not wait or resubmit."
+                } else {
+                    "URL submitted. Read now. Wait once ONLY for a visible loading indicator; if still missing inspect or error. Never resubmit."
+                });
             } else if is_browser && navigation.typed.is_some() {
                 feedback::note(&mut context,"browser","URL entered. Verify focus and press enter if requested. Do not retype.");
             } else if is_browser && let Some(key)=history_key {
@@ -2129,9 +2163,13 @@ impl Drive {
                 cascade.rejected(slot);
                 continue 'observe;
             }
+            let address_batch=is_browser && location_batch(&steps);
+            // Resume the unexecuted suffix only. Never replay Ctrl+L, type or Enter.
+            let resume_address=address_batch && navigation.pending_focus(&history);
+            if resume_address && address_owner!=Some(window) {return Err(STALE.into());}
             progress.observe(
                 hash,
-                &Value::Array(steps.clone()).to_string(),
+                &Value::Array(steps[usize::from(resume_address)..].to_vec()).to_string(),
                 steps.iter().all(|a| a["action"] == "wait"),
             )?;
             for a in &steps {
@@ -2183,6 +2221,10 @@ impl Drive {
             let mut confirmed = None;
             let mut witnessed = None;
             let mut steps = steps.into_iter().peekable();
+            if resume_address {
+                steps.next();
+                if self.trace {println!("omnibox_resume_focus");}
+            }
             while let Some(mut a) = steps.next() {
                 self.active()?;
                 let edit=a["action"]=="type" || a["action"]=="ax" && a["value"].as_str().is_some_and(|v|!v.is_empty());
@@ -2265,15 +2307,42 @@ impl Drive {
                 let field = if a["action"] == "type" {
                     match typing_field(previous, || {
                         let start=Instant::now();
+                        let mut recovered=false;
+                        let url=a["value"].as_str().unwrap_or("");
+                        let browser=address_batch.then(||exe_of(window)).unwrap_or_default();
+                        let top=ax.bounds[1] as i32;
                         loop {
                             if let Some(n)=crate::duplex::focused_edit(window)
-                                && guard.valid() && view.contains(n.center()) && feedback::focused(&n,&n,task) {
+                                && guard.valid() && view.contains(n.center()) && feedback::focused(&n,&n,task)
+                                && (!address_batch || address_field(&n,task,url,&browser,top)) {
                                 return Ok(Some(n));
                             }
                             // Loading the whole document during Ctrl+L can occupy
                             // Chromium's provider and delay the edit beyond its lease.
-                            // On a URL-only turn wait for the focused edit itself.
-                            if location_only {
+                            // Rebind once if Chromium replaced the UIA root. Only a unique,
+                            // verified browser edit may receive SetFocus. Never click or type
+                            // on the strength of an unfocused snapshot.
+                            if address_batch && !recovered && start.elapsed()>=Duration::from_millis(120) {
+                                recovered=true;
+                                self.active()?;
+                                if !guard.valid() {return Err(STALE.into());}
+                                crate::duplex::clear_focus_cache();
+                                if let Ok(now)=self.nav.observer().read(360)
+                                    && now.valid() && now.window==window && guard.valid() {
+                                    let mut candidates=now.nodes.into_iter().filter(|n|
+                                        view.contains(n.center()) && address_candidate(n,task,url,&browser,top));
+                                    if let Some(n)=candidates.next() && candidates.next().is_none() {
+                                        if address_field(&n,task,url,&browser,top) {return Ok(Some(n));}
+                                        if n.actionable() {
+                                            self.active()?;
+                                            if !guard.valid() {return Err(STALE.into());}
+                                            if self.trace {println!("omnibox_refocus");}
+                                            self.nav.observer().act(n,true,guard.clone())?;
+                                        }
+                                    }
+                                }
+                            }
+                            if location_only || address_batch {
                                 if !guard.valid() || start.elapsed()>=Duration::from_millis(1100) {
                                     return Err(STALE.into());
                                 }
@@ -2315,7 +2384,7 @@ impl Drive {
                 } else {
                     None
                 };
-                if location_only && a["action"]=="type" && !field.as_ref().is_some_and(|n|
+                if (location_only || address_batch) && a["action"]=="type" && !field.as_ref().is_some_and(|n|
                     address_field(n,task,a["value"].as_str().unwrap_or(""),&exe_of(window),ax.bounds[1] as i32)) {
                     feedback::note(&mut notes,"pending_focus","Address field not confirmed. No text sent.");
                     continue 'observe;
@@ -2527,6 +2596,12 @@ impl Drive {
                 transient = 0;
                 if self.trace && is_browser && browsing::enter(&a) && navigation.typed.is_some() {
                     println!("url_submit=enter");
+                }
+                if is_browser && kind=="press" && v=="ctrl+l" {address_owner=Some(window);}
+                if is_browser && browsing::enter(&a) && navigation.typed.is_some() {
+                    waited_after_submit=false;
+                } else if navigation.submitted.is_some() && matches!(kind.as_str(),"wait"|"wait_for") {
+                    waited_after_submit=true;
                 }
                 navigation.committed(&a)?;
                 if kind != "wait" {

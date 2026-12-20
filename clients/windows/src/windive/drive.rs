@@ -872,6 +872,10 @@ pub struct Drive {
 impl Drop for Drive {
     fn drop(&mut self) {
         let _ = self.input.release_all();
+        // A worker can outlive its Drive. Keep the COM caches warm within a
+        // session, but release them before the next user or window takes over.
+        crate::duplex::clear_focus_cache();
+        crate::panorama::clear_jpeg();
     }
 }
 impl Drive {
@@ -1161,6 +1165,9 @@ impl Drive {
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
             self.work=goal::Work::default();
+            self.preview = None;
+            crate::duplex::clear_focus_cache();
+            crate::panorama::clear_jpeg();
             self.nav.cancel();
             self.result = Some("Память сеанса очищена.".into());
             self.sent_text = false;

@@ -77,28 +77,13 @@ impl Routes {
         let root = local()?;
         let mut routes = Self::load_at(&root, cfg)?;
         let path = root.join(r"WinDive\live-provider");
-        match fs::read(path) {
-            Ok(v) if v == b"openai" => routes.live = Slot {
-                url:REALTIME.into(), protocol:"openai-realtime".into(),
-                key:String::new(), model:registry::id("live.openai","gpt-realtime"),
-            },
-            Ok(v) if v == b"google" => routes.live = Slot {
-                url:WS.into(), protocol:"google-live".into(),
-                key:String::new(), model:registry::id("live.google","gemini-4-live"),
-            },
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+        let choice = match fs::read(path) {
+            Ok(v) if v == b"openai" => Some(("openai-realtime", REALTIME)),
+            Ok(v) if v == b"google" => Some(("google-live", WS)),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
             _=>return Err("Не удалось прочитать выбор сервиса разговора.".into()),
-        }
-        if routes.live.model.eq_ignore_ascii_case("auto") {
-            routes.live.model=match (routes.live.protocol.as_str(),routes.live.url.as_str()){
-                ("google-live",WS)=>registry::id("live.google","gemini-4-live"),
-                ("openai-realtime",REALTIME)=>registry::id("live.openai","gpt-realtime"),
-                _=>"auto".into(),
-            };
-        }
-        if routes.router.model.eq_ignore_ascii_case("auto") && routes.router.url==REST && routes.router.protocol=="google-decisions" {
-            routes.router.model=registry::id("decision.default",DECISION);
-        }
+        };
+        routes.resolve_auto(choice);
         routes.live.use_saved_key(&root,cfg);
         // A hand-configured route (including explicit "off") always wins.
         // Only the built-in Google host may receive its own provider key.
@@ -111,6 +96,24 @@ impl Routes {
             }
         }
         Ok(routes)
+    }
+    fn resolve_auto(&mut self, choice: Option<(&str, &str)>) {
+        if let Some((protocol, url)) = choice
+            && (self.live.protocol != protocol || self.live.url != url)
+        {
+            // An explicit provider switch must not carry over another provider's key.
+            self.live = Slot {url:url.into(), protocol:protocol.into(), key:String::new(), model:"auto".into()};
+        }
+        if self.live.model.eq_ignore_ascii_case("auto") {
+            self.live.model=match (self.live.protocol.as_str(),self.live.url.as_str()){
+                ("google-live",WS)=>registry::id("live.google","gemini-4-live"),
+                ("openai-realtime",REALTIME)=>registry::id("live.openai","gpt-realtime"),
+                _=>"auto".into(),
+            };
+        }
+        if self.router.model.eq_ignore_ascii_case("auto") && self.router.url==REST && self.router.protocol=="google-decisions" {
+            self.router.model=registry::id("decision.default",DECISION);
+        }
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
         let endpoint = cfg.endpoint.trim_end_matches('/');
@@ -130,9 +133,12 @@ impl Routes {
                     key: String::new(),
                     model: registry::id("live.google","gemini-4-live"),
                 },
-                native: google && GOOGLE_MODELS.contains(&cfg.model.as_str()),
+                native: google && (registry::protocol(endpoint, &cfg.model) == Some("google-native")
+                    || GOOGLE_MODELS.contains(&cfg.model.as_str())),
                 level: if crate::brain::is_go(endpoint) {
                     go_effort(&cfg.model).unwrap_or("low")
+                } else if cfg.provider == Provider::Api && let Some(level) = registry::effort(endpoint, &cfg.model) {
+                    level
                 } else if endpoint == OPENAI && FAST_OPENAI.contains(&cfg.model.as_str()) {
                     "none"
                 } else {
@@ -222,6 +228,25 @@ pub fn import(profile: &Value) -> Result<(), String> {
     };
     routes.save(&cfg)?;
     save(&cfg)
+}
+
+#[test]
+fn saved_ids_survive_auto_resolution_and_switching_provider_drops_credentials() {
+    let mut r = Routes {
+        router: Slot { protocol:"google-decisions".into(), url:REST.into(), model:"manual-decision".into(), ..Slot::default() },
+        live: Slot { protocol:"google-live".into(), url:WS.into(), model:"manual-live".into(), key:"test-only".into() },
+        native: false,
+        level: "none".into(),
+    };
+    r.resolve_auto(Some(("google-live",WS)));
+    assert_eq!(r.live.model, "manual-live");
+    assert_eq!(r.router.model, "manual-decision");
+    assert!(!r.live.key.is_empty());
+    r.router.model="Auto".into();
+    r.resolve_auto(Some(("openai-realtime",REALTIME)));
+    assert!(r.live.key.is_empty());
+    assert_eq!(r.live.model, registry::id("live.openai","gpt-realtime"));
+    assert_eq!(r.router.model, registry::id("decision.default",DECISION));
 }
 
 #[test]

@@ -19,6 +19,7 @@ struct Counts {
     losers: u64,
     missing: [u64; 6],
     latency: u64,
+    recent_ms: [u32; 12],
 }
 // These are accounting lanes, NOT the task-dependent planner slot order.
 // Only literal, public identifiers can leave this module. An arbitrary custom
@@ -32,9 +33,10 @@ const LABELS: [(&str,&str); 14] = [
     ("google","other"), ("custom","other"), ("openai","gpt-6-luna"),
     ("custom","decision"), ("google","other_decision"),
 ];
+pub(super) fn label(i:usize)->&'static str { LABELS[i].1 }
 static COUNTS: Mutex<[Counts; LABELS.len()]> = Mutex::new([Counts {
     sent:0, responses:0, input:0, cached:0, output:0, reasoning:0,
-    unknown:0, canceled:0, losers:0, latency:0, missing:[0;6]
+    unknown:0, canceled:0, losers:0, latency:0, recent_ms:[0;12], missing:[0;6]
 }; LABELS.len()]);
 pub(super) fn lane(endpoint:&str, model: &str, decision: bool) -> usize {
     let Ok(ep)=super::Endpoint::parse(endpoint) else {return 10};
@@ -103,14 +105,29 @@ fn loss_is_not_inferred_from_the_final_loser_count() {
 pub(super) fn lost(i: usize) {
     COUNTS.lock().unwrap_or_else(|e| e.into_inner())[i].losers += 1;
 }
+fn hedge_ms(mut v: Counts) -> u64 {
+    // Long tails and large artwork replies must not permanently shift the
+    // threshold. Repeated paid races warrant a more conservative delay.
+    if v.responses < 3 { return 5500; }
+    let used=v.responses.min(v.recent_ms.len() as u64) as usize;
+    v.recent_ms[..used].sort_unstable();
+    let median=u64::from(v.recent_ms[used/2]);
+    let wasted=(v.losers*1800/v.sent.max(1)).min(1200);
+    (median*3+wasted).clamp(3000,8000)
+}
 pub(super) fn delay(i: usize) -> Duration {
     let v = COUNTS.lock().unwrap_or_else(|e| e.into_inner())[i];
-    let ms = if v.responses < 3 {
-        5500
-    } else {
-        (v.latency * 3 / v.responses).clamp(3000, 8000)
-    };
-    Duration::from_millis(ms)
+    Duration::from_millis(hedge_ms(v))
+}
+#[test]
+fn hedge_ignores_an_outlier_and_prices_lost_races() {
+    let mut c=Counts::default();
+    assert_eq!(hedge_ms(c),5500);
+    c.sent=5;c.responses=5;
+    c.recent_ms[..5].copy_from_slice(&[1300,1200,15000,1120,1110]);
+    assert_eq!(hedge_ms(c),3600);
+    c.losers=2;
+    assert_eq!(hedge_ms(c),4320);
 }
 pub(super) struct Meter<'a> {
     index: usize,
@@ -205,6 +222,8 @@ impl<'a> Meter<'a> {
         }
         let mut stats = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
         let v = &mut stats[self.index];
+        let pos=v.responses as usize%v.recent_ms.len();
+        v.recent_ms[pos]=ms.min(u32::MAX as u64) as u32;
         v.responses += 1;
         v.latency += ms;
         if tokens.is_none() {
@@ -252,7 +271,7 @@ pub(crate) fn report() {
             );
             let (provider,model)=LABELS[i];
             let [hedge_cancel,canceled_other,timeout,transport,http,malformed]=v.missing;
-            println!("usage_loss slot={i} provider={provider} model={model} hedge_cancel={hedge_cancel} canceled_other={canceled_other} timeout={timeout} transport={transport} http={http} malformed={malformed} pending={}",v.pending());
+            println!("usage_loss slot={i} provider={provider} model={model} hedge_cancel={hedge_cancel} canceled_other={canceled_other} timeout={timeout} transport={transport} http={http} malformed={malformed} pending={} usage_available={} latency_ms={} losing_hedges={}",v.pending(),v.responses-v.unknown,v.latency,v.losers);
         }
     }
 }

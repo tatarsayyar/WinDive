@@ -33,6 +33,9 @@ jobs:
       - name: Test the entire locked workspace
         working-directory: clients
         run: cargo test --locked
+      - name: Check regex timing with optimizations
+        working-directory: clients
+        run: cargo test --locked --release -p freefall-gate --test backtracking
       - name: Verify paste and cancellation on a private window station
         env:
           WD_ISOLATED_PASTE: "1"

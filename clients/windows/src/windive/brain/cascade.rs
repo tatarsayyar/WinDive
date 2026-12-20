@@ -139,6 +139,7 @@ impl Planner {
             (settings::GO,m) if m==settings::GO_MODELS[2]=>"planner.escalate",
             (settings::ROUTER,settings::DEFAULT_MODEL) if self.cfg.endpoint.trim_end_matches('/')==settings::ROUTER=>"planner.fast_fallback",
             (settings::OPENAI,TERRA)=>"planner.spatial",
+            (REST,m) if m==settings::GOOGLE_MODELS[0]=>"planner.google",
             _=>return,
         };
         self.cfg.model=registry::id(role,model);
@@ -215,6 +216,7 @@ impl Cascade {
         if auto {
             primary.model=match origin(&cfg.endpoint) {
                 settings::GO=>settings::GO_MODELS[0],
+                REST=>settings::GOOGLE_MODELS[0],
                 settings::OPENAI=>TERRA,
                 settings::ROUTER=>settings::DEFAULT_MODEL,
                 _=>cfg.model.as_str(),
@@ -222,7 +224,7 @@ impl Cascade {
         }
         let mut c=Self::configured(&primary)?;
         for (i,p) in c.plans.iter_mut().enumerate() {
-            if i>0 || auto || crate::ui::hybrid_route() {p.auto_alias();}
+            if i>0 || auto || (crate::ui::hybrid_route() && crate::lab::MEASURE.get().is_none()) {p.auto_alias();}
         }
         Ok(c)
     }
@@ -412,8 +414,7 @@ impl Cascade {
 
     pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
         let guard=history.is_empty() && super::google::needs_guard(&task.to_lowercase());
-        let readback=has_controls && super::google::title_on_landing(task,history);
-        if !guard && (spatial(task) || !readback && !super::google::shortcut(task, history, has_controls)) {
+        if !guard && (spatial(task) || !super::google::shortcut(task, history, has_controls)) {
             return None;
         }
         self.decision

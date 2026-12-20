@@ -8,10 +8,11 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    thread,
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::thread;
 #[cfg(test)]
 const DELAY: Duration = Duration::from_millis(3200);
 const STOP: &str = "Запрос отменён.";
@@ -84,8 +85,7 @@ fn launch(
     stop: Arc<AtomicBool>,
     won: Arc<AtomicBool>,
 ) -> bool {
-    thread::Builder::new()
-        .spawn(move || {
+    crate::brain::planner_worker(move || {
             if stop.load(Ordering::Acquire) {
                 return;
             }
@@ -94,7 +94,6 @@ fn launch(
             let result = plan(&stop, &mut log);
             let _ = tx.send((idx, result, log));
         })
-        .is_ok()
 }
 
 fn race(
