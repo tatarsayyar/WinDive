@@ -182,7 +182,9 @@ pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::Li
             rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
         })
     }
-    let element=Field::focused(&focus_api()?,pid,true)?;
+    let api=focus_api()?;
+    if let Some(edit)=focused_snapshot(&api,window,pid) {return Some(edit);}
+    let element=Field::focused(&api,pid,true)?;
     // SAFETY: Field::focused has already verified process, password, enabled and read-only flags.
     // Read label and geometry only. Never read the text value of an edit.
     unsafe {
@@ -196,6 +198,37 @@ pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::Li
         Some(freefall_windows::win::ax::LiveControl {
             name, focus:true, enabled:true, kind:freefall_windows::uia::control::EDIT,
             rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
+        })
+    }
+}
+
+// One element, one UIA transaction. A full Chromium subtree can take seconds
+// to settle. Do not cache the element, the edit's value or any protected name.
+fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<freefall_windows::win::ax::LiveControl>{
+    use windows::Win32::UI::Accessibility::*;
+    // SAFETY: caller owns the UIA client on this thread. Only inspect the name
+    // after an affirmative focus/writable check, then validate foreground again.
+    unsafe {
+        let properties=api.CreateCacheRequest().ok()?;
+        properties.SetTreeScope(TreeScope_Element).ok()?;
+        for id in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
+                   UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId,
+                   UIA_BoundingRectanglePropertyId] {
+            properties.AddProperty(id).ok()?;
+        }
+        let e=api.GetFocusedElementBuildCache(&properties).ok()?;
+        if e.CachedProcessId().ok()? as u32!=pid || e.CachedControlType().ok()?!=UIA_EditControlTypeId
+            || !e.CachedHasKeyboardFocus().ok()?.as_bool() || !e.CachedIsEnabled().ok()?.as_bool()
+            || e.CachedIsOffscreen().ok()?.as_bool() || e.CachedIsPassword().ok()?.as_bool(){return None;}
+        let r=e.CachedBoundingRectangle().ok()?;
+        if r.left>=r.right || r.top>=r.bottom || e.CurrentIsPassword().ok()?.as_bool()
+            || e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentIsReadOnly().ok()?.as_bool(){return None;}
+        let name=e.CurrentName().ok()?.to_string();
+        if !e.CurrentHasKeyboardFocus().ok()?.as_bool() || GetForegroundWindow()!=probe::hwnd(window)
+            || probe::pid_of(probe::hwnd(window))!=pid {return None;}
+        Some(freefall_windows::win::ax::LiveControl {
+            name,focus:true,enabled:true,kind:freefall_windows::uia::control::EDIT,
+            rect:[r.left,r.top,r.right,r.bottom],..Default::default()
         })
     }
 }

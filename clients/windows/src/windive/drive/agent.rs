@@ -98,7 +98,7 @@ fn address_field(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bo
         || private_text(url) || url.contains('@') || url.chars().any(char::is_whitespace) {return false;}
     let name=n.name.trim().to_lowercase();
     let offset=n.rect[1]-top;
-    (0..=200).contains(&offset) && (matches!(name.as_str(),"address and search bar"|"адресная строка"|"адресная строка и строка поиска"|"search or enter address"|"адресная строка и поиск")
+    (0..=200).contains(&offset) && (matches!(name.as_str(),"address and search bar"|"адресная строка"|"адресная строка и строка поиска"|"адресная и поисковая строка"|"search or enter address"|"адресная строка и поиск")
         || name=="url" && (offset<90 || n.id.to_lowercase().contains("urlbar")))
 }
 #[test]
@@ -114,6 +114,8 @@ fn replace_only_a_focused_browser_address() {
         assert!(!address_field(&n,"",url,"chrome.exe",0));
     }
     n.name="Адресная строка".into();
+    assert!(address_field(&n,"",url,"chrome.exe",0));
+    n.name="Адресная и поисковая строка".into();
     assert!(address_field(&n,"",url,"chrome.exe",0));
     n.focus=false;
     assert!(!address_field(&n,"",url,"chrome.exe",0));
@@ -313,6 +315,48 @@ fn transfer_needs_an_actual_write_before_completion() {
     assert!(requested_write("переключись в блокнот и запиши результат"));
     assert!(!requested_write("переключись и не вводи, не напечатай ничего"));
     assert!(!requested_write("switch to the window but don't type"));
+}
+
+// Shrink only the first post-navigation observation. Keep the full image,
+// stable control IDs and focus candidates. Never use a delta as authority to
+// perform an action on an omitted control.
+#[derive(Default)]
+struct UiBase {
+    owner: isize,
+    rows: Vec<Value>,
+    used: bool,
+}
+impl UiBase {
+    fn update(&mut self, owner:isize, rows:&mut Vec<Value>, transitioned:bool) -> Option<std::collections::BTreeSet<String>> {
+        if !transitioned {
+            self.owner=owner;
+            self.rows.clone_from(rows);
+            return None;
+        }
+        if self.used || self.owner!=owner || rows.len()<16 {return None;}
+        self.used=true;
+        let keep=|i:usize,n:&Value| i<4 || self.rows.get(i)!=Some(n)
+            || matches!(n["role"].as_str(), Some("edit"|"text"|"document"));
+        let removed=rows.iter().enumerate().filter(|(i,n)| !keep(*i,n)).count();
+        if removed<8 {return None;}
+        let mut i=0;
+        rows.retain(|n| {let v=keep(i,n); i+=1; v});
+        Some(rows.iter().filter_map(|n|n["id"].as_str().map(str::to_owned)).collect())
+    }
+}
+#[test]
+fn delta_only_skips_unchanged_controls_once_in_the_same_window() {
+    let mut base=UiBase::default();
+    let mut rows:Vec<_>=(1..=25).map(|i|json!({"id":format!("@{i}"),"role":"button","name":"static"})).collect();
+    rows[8]["role"]=json!("edit");
+    assert!(base.update(1,&mut rows,false).is_none());
+    assert!(base.update(2,&mut rows,true).is_none());
+    rows[17]["name"]=json!("updated");
+    let mut full=rows.clone();
+    let ids=base.update(1,&mut rows,true).unwrap();
+    assert!(ids.contains("@9") && ids.contains("@18") && !ids.contains("@17"));
+    assert!(base.update(1,&mut full,true).is_none());
+    assert_eq!(full.len(),25);
 }
 
 fn typing_field(
@@ -1191,6 +1235,18 @@ impl Drive {
         }
         Err(STALE.into())
     }
+    // A slow Chromium document can detach the UIA tree during Ctrl+L or
+    // Ctrl+A. Only retry the read, never the input. Retain the original field
+    // identity and physical-input epoch across the retry.
+    fn address_witness(&mut self,g:&scene::Guard,n:&LiveControl,task:&str,selected:bool)->ResultOf<LiveControl>{
+        let first=self.confirm_edit(g,n,task,if selected {700} else {480});
+        if let Err(e)=&first && transient_uia(e) && g.valid() {
+            if self.trace {println!("omnibox_retry selected={selected}");}
+            self.active()?;
+            return self.confirm_edit(g,n,task,900);
+        }
+        first
+    }
     fn replace_address(&mut self, g:&scene::Guard, n:&LiveControl, value:&str, task:&str, bounds:[f64;4]) -> ResultOf<()> {
         if !value.starts_with("https://") && !value.starts_with("http://") {return Ok(());}
         let h=probe::hwnd(g.window);
@@ -1203,12 +1259,12 @@ impl Drive {
         // An ax focus step can leave a pre-focus snapshot as the witness.
         // Re-resolve it before selecting anything, including after Ctrl+L.
         if self.trace { println!("omnibox_probe"); }
-        let refreshed=self.confirm_edit(g,n,task,480)?;
+        let refreshed=self.address_witness(g,n,task,false)?;
         let n=&refreshed;
         if !address_field(n,task,value,&exe,rect.top) {return Ok(())}
         if !g.valid() {return Err(STALE.into());}
         self.execute(&action("press","ctrl+a"),bounds)?;
-        let selected=self.confirm_edit(g,n,task,700)?;
+        let selected=self.address_witness(g,n,task,true)?;
         if !address_field(&selected,task,value,&exe,rect.top) || !g.valid() { return Err(STALE.into()); }
         if self.trace {println!("omnibox_replace");}
         Ok(())
@@ -1372,9 +1428,11 @@ impl Drive {
         let mut pending = Vec::<feedback::Before>::new();
         let mut paint_deadline=None;
         let mut navigation = Navigation::default();
+        let mut base=UiBase::default();
         let started = Instant::now();
         let mut retries = 0u32;
         let mut transient = 0;
+        let mut fault_injected=false;
         let mut turns = 0;
         let mut malformed = false;
         let mut path_retry=false;
@@ -1650,6 +1708,14 @@ impl Drive {
                     });
                 }
             }
+            let mut ui=ui;
+            let visible_ids=if is_browser && require_navigation && !guide_only && !marks && !original && !transfer {
+                base.update(window,&mut ui,navigation.navigated)
+            } else {None};
+            if visible_ids.is_some() {
+                if self.trace {println!("ui_delta rows={}",ui.len());}
+                feedback::note(&mut context,"ui_delta","Full screenshot, UI lists changed controls and anchors. Use only listed IDs.");
+            }
             let input = self.observation(task, context, ui, jpeg, preview);
             if self.trace {
                 println!(
@@ -1669,11 +1735,16 @@ impl Drive {
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
             let (tx, rx) = mpsc::sync_channel(1);
-            // Explicit, process-local fault injection exercises the real failure
-            // policy before any provider request, only in the hybrid CLI fixture.
-            if self.trace && turns == 1 && slot == 0 && crate::lab::HYBRID.get().is_some()
-                && std::env::var("WINDIVE_SIMULATE_HTTP").as_deref() == Ok("429")
+            // Only a PID-bound QA process may inject a mid-task failure.
+            // No provider call, action or cost is fabricated in the meter.
+            if self.trace && !fault_injected && slot == 0
+                && ((turns == 1 && crate::lab::HYBRID.get().is_some()
+                     && std::env::var("WINDIVE_SIMULATE_HTTP").as_deref() == Ok("429"))
+                    || (completed_steps > 0 && strokes.is_empty()
+                        && crate::lab::ROUTED.get().is_some() && crate::lab::bound_pid().is_some()
+                        && std::env::var("WINDIVE_SIMULATE_HTTP").as_deref() == Ok("429-after-action")))
             {
+                fault_injected=true;
                 println!("injected_http=429");
                 if cascade.failed(slot, "HTTP 429 key") {continue 'observe;}
                 return Err("HTTP 429 key".into());
@@ -1864,7 +1935,8 @@ impl Drive {
             for a in &steps {
                 if ["id", "from_id", "to_id"]
                     .iter()
-                    .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()))
+                    .any(|k| a.get(*k).is_some_and(|id| ax.get(id).is_err()
+                        || visible_ids.as_ref().is_some_and(|ids|!ids.contains(id.as_str().unwrap_or("")))))
                 {
                     if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
                     feedback::note(&mut notes,"invalid_plan","missing_target. Use integer x,y (0..1000) if no visible @id matches. Return exactly one valid JSON object matching schema.");
@@ -2067,7 +2139,7 @@ impl Drive {
                     && let Some(n)=crate::duplex::focused_edit(window)
                     && let Some(next)=steps.peek()
                     && feedback::focused(&n,&n,task) && guard.valid() && view.contains(n.center())
-                    && matches!(n.name.trim().to_lowercase().as_str(), "address and search bar"|"адресная строка"|"адресная строка и строка поиска")
+                    && matches!(n.name.trim().to_lowercase().as_str(), "address and search bar"|"адресная строка"|"адресная строка и строка поиска"|"адресная и поисковая строка")
                     && address_field(&n,task,next["value"].as_str().unwrap_or(""),&exe_of(window),ax.bounds[1] as i32) {
                     confirmed=Some(n);
                     if self.trace {println!("omnibox_already_focused");}
@@ -2187,7 +2259,16 @@ impl Drive {
                     _ => match {
                         progress.clicks.before(&mut scene,&ax,&a)?;
                         if kind=="type" && let Some(n)=field.as_ref() {
-                            self.replace_address(&guard,n,v,task,ax.bounds)?;
+                            if let Err(e)=self.replace_address(&guard,n,v,task,ax.bounds) {
+                                if !transient_uia(&e) || !guard.valid() || transient>=3 {return Err(e);}
+                                // No type was dispatched. Re-observe the page rather
+                                // than acting on the remainder of the stale batch.
+                                self.active()?;
+                                transient+=1;
+                                if self.trace {println!("omnibox_unconfirmed");}
+                                feedback::note(&mut notes,"pending_focus","No text entered. Address bar could not be verified. Re-focus with Ctrl+L before typing the requested URL. Do not use another field.");
+                                continue 'observe;
+                            }
                         }
                         if edit {self.verified_note=false;}
                         self.apply_focused(&a,&ax,&guard,task,field.as_ref())
