@@ -265,6 +265,39 @@ fn writes_result(step: &Value, result: Option<&str>) -> bool {
                 .any(|word| word.trim_end_matches(['.', ',']) == n))
 }
 
+// A successful view change is not a reply to a request for file details.
+fn asks_file_size(request: &str) -> bool {
+    ["размер", "size"].iter().any(|p| request.contains(p))
+        && ["файл", "file"].iter().any(|p| request.contains(p))
+        && ["назови", "прочит", "прочти", "сообщи", "read", "report", "tell me"].iter().any(|p| request.contains(p))
+}
+
+fn reports_size(step: &Value) -> bool {
+    let Some(s) = step["value"].as_str() else { return false; };
+    let mut after_digit = false;
+    for part in s.split(|c:char| !c.is_alphanumeric()).filter(|s| !s.is_empty()) {
+        let unit = part.trim_start_matches(|c:char| c.is_ascii_digit());
+        let digit = unit.len() < part.len();
+        if (digit || after_digit) && matches!(unit.to_lowercase().as_str(),
+            "b"|"bytes"|"byte"|"kb"|"kib"|"mb"|"mib"|"gb"|"gib"|"tb"|"tib"|
+            "б"|"байт"|"байта"|"байтов"|"кб"|"киб"|"мб"|"миб"|"гб"|"гиб"|"тб"|"тиб") {return true;}
+        after_digit = digit && unit.is_empty();
+    }
+    false
+}
+
+#[test]
+fn view_confirmation_is_not_file_metadata() {
+    assert!(asks_file_size("прочитай размер файла"));
+    assert!(!asks_file_size("измени размер окна"));
+    for s in ["Report 10 KB", "Документ 1,4 МБ", "file 200bytes"] {
+        assert!(reports_size(&json!({"value":s})));
+    }
+    for s in ["готово", "Doc123.xlsx", "колонка КБ", "2026"] {
+        assert!(!reports_size(&json!({"value":s})));
+    }
+}
+
 #[test]
 fn repeat_result_is_recognized_across_input_methods() {
     for op in ["type", "ax"] {
@@ -1327,6 +1360,9 @@ impl Drive {
             && ["блокнот","notepad","editor","редактор"].iter().any(|n|request.contains(n));
         let mut written_to = None;
         let mut delivered_to = None;
+        let mut saved_in = None;
+        let file_details = asks_file_size(&request);
+        let mut recheck_size = false;
         let mut progress = Progress::default();
         let mut views = feedback::Views::default();
         let mut replay = feedback::Replay::default();
@@ -1514,6 +1550,14 @@ impl Drive {
             paper_owner=Some((ax.window,ax.bounds));
             if tools.is_some() {paper=tools;}
             let mut context=history.clone();
+            let need_size = file_details && exe_of(window)=="explorer.exe";
+            if need_size {
+                feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
+            }
+            let saved_edit=saved_in==Some(window) && written_to==Some(window);
+            if saved_edit {
+                feedback::note(&mut context,"saved_edit","Save was sent after typing. Inspect the document and title for the modified marker. If complete, finish. Do not retype or resave. Never claim to have checked the disk.");
+            }
             if tools.is_some() {
                 if self.trace {println!("paint_toolbar=detected");}
                 for item in &mut context {
@@ -1670,16 +1714,23 @@ impl Drive {
                 !steps[0]["value"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("Downloads"))) {
                 return Err("Ожидалось открытие папки без других действий".into());
             }
-            // One read-only recheck after visible strokes or a completed transfer.
+            // One read-only recheck after strokes, an edit or a transfer.
             // Do not authorize a new action or convert an error to success.
             if verify_only && !steps.iter().all(|a| browsing::final_reply(a) || a["action"]=="error") {
                 return Err("Не удалось подтвердить результат без повторного ввода.".into());
             }
-            if !verify_only && !guide_only && (canvas.witnessed(required_drags) || (transfer && !transfer_pending))
+            if need_size && !guide_only && !recheck_size && steps.len()==1
+                && browsing::final_reply(&steps[0]) && !reports_size(&steps[0]) {
+                recheck_size = true;
+                feedback::note(&mut history,"missing_detail","The reply omitted a numeric file size with units. Verify the actual visible row and answer, or report that the size is unavailable.");
+                if self.trace {println!("missing_detail=size");}
+                continue 'observe;
+            }
+            if !verify_only && !guide_only && (saved_edit || canvas.witnessed(required_drags) || (transfer && !transfer_pending))
                 && steps.len()==1 && steps[0]["action"]=="error" {
                 verify_only = true;
                 feedback::note(&mut history,"verify","Recheck the fresh frame once. Read-only: answer if verified, otherwise return error.");
-                if self.trace { println!("{}", if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
+                if self.trace { println!("{}", if saved_edit {"edit_verify_only"} else if transfer && !transfer_pending {"transfer_verify_only"} else {"canvas_verify_only"}); }
                 device = None;
                 continue 'observe;
             }
@@ -2144,11 +2195,15 @@ impl Drive {
                 let jump = viewport_jump(&a) && is_browser;
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
                 if kind=="type" || kind=="ax" && !v.is_empty() {
+                    saved_in=None;
                     if transfer && switched_to==Some(window) && writes_result(&a, readout.as_deref()) {
                         delivered_to=Some(window);
                     }
                     written_to=Some(window);
                     paint_deadline=Some(Instant::now()+Duration::from_millis(240));
+                } else if kind=="press" && v.eq_ignore_ascii_case("ctrl+s") && written_to==Some(window) {
+                    saved_in=Some(window);
+                    refresh_if_same=Some((window,hash));
                 }
                 feedback::sanitize(&mut a,target,task);
                 if let Some(before)=sample {
