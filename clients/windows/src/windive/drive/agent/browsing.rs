@@ -6,6 +6,27 @@ pub(super) fn one_relative_move(s:&str)->bool {
         !["дважды","два раза","ещё","еще","затем","twice","again","then"].iter().any(|x|s.contains(x))
 }
 
+// Compare a user-specified title against the active top-level caption. A
+// tab title in the accessibility tree alone is not evidence of activation.
+pub(super) fn requested_title(request:&str)->Option<&str> {
+    let tail=["вкладку с заголовком ","вкладку с названием ","tab titled ","tab named "]
+        .iter().find_map(|p|request.split_once(p).map(|(_,s)|s.trim()))?;
+    let title=match tail.chars().next()? {
+        '«'=>tail.trim_start_matches('«').split_once('»')?.0,
+        '"'=>tail.strip_prefix('"')?.split_once('"')?.0,
+        _=>tail.split([',',';','?','!','\n']).next()?.split(". ").next()?
+            .split(" по ").next()?.split(" in the ").next()?.trim_end_matches('.'),
+    }.trim();
+    (title.len()>=2 && title.len()<=160 && !title.contains(['\n','\r'])).then_some(title)
+}
+
+#[test]
+fn active_title_is_not_a_label_from_an_inactive_tab() {
+    assert_eq!(requested_title("переключись на вкладку с заголовком план работ по видимому порядку вкладок."),Some("план работ"));
+    assert_eq!(requested_title("switch to tab named \"example.org\" and read"),Some("example.org"));
+    assert_eq!(requested_title("open the next tab"),None);
+}
+
 pub(super) fn tab_selection(step:&Value)->bool {
     if step["action"]!="press" {return false;}
     let key=step["value"].as_str().unwrap_or_default().to_ascii_lowercase()

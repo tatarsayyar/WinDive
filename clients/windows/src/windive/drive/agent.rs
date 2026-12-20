@@ -1299,6 +1299,7 @@ impl Drive {
         let request = task.to_lowercase();
         let switch_requested = ["переключи", "перейди в окно", "switch", "перенеси"]
             .iter().any(|s| request.contains(s));
+        let named_tab = switch_requested.then(||browsing::requested_title(&request)).flatten();
         let mut switched_to=None;
         let mut readout=None;
         let transfer = switch_requested && requested_write(&request)
@@ -1520,6 +1521,11 @@ impl Drive {
                 feedback::note(&mut context,"calculator","Use press only, one per digit. Operator keys: multiply/add/divide/subtract. End with enter. Max SIX steps per batch. For longer expressions send only first operand and operator now, remaining digits and enter next turn. Never repeat entered digits. After enter read display, not keys.");
             }
             let tabs=is_browser && (request.contains("вкладк") || request.split_whitespace().any(|w|matches!(w,"tab"|"tabs")));
+            let title_mismatch = is_browser && named_tab.is_some_and(|name|
+                !String::from_utf16_lossy(&browsing::caption(window)).to_lowercase().contains(name));
+            if title_mismatch {
+                feedback::note(&mut context,"inactive_tab","The requested title is NOT active. A label on the tab strip is insufficient. Select its visible tab index using ctrl+1..8 before answering. Do not create a tab.");
+            }
             if switch_requested && !tabs {
                 if is_calc && let Some(d)=arithmetic::carry(task,&history,&ax) {readout=Some(d);}
                 let info=if switched_to==Some(window) {
@@ -1817,12 +1823,25 @@ impl Drive {
                     }
                 }
                 // A focus witness belongs only to the immediately following step.
+                if title_mismatch && !guide_only && browsing::final_reply(&a) {
+                    if self.trace {println!("invalid_plan:inactive_tab");}
+                    feedback::note(&mut history,"inactive_tab","Active title not confirmed. Check the tab strip and activate the requested tab first.");
+                    cascade.rejected(slot);
+                    continue 'observe;
+                }
                 if !guide_only && transfer && browsing::final_reply(&a)
                     && (switched_to!=Some(window) || written_to!=Some(window)) {
                     feedback::note(&mut history,"pending_transfer","Entry not yet confirmed in the requested destination.");
                     continue 'observe;
                 }
                 let mut previous = confirmed.take();
+                // Chromium can replace a focused control and transiently detach
+                // the tree on SetFocus. Never send text to a replacement window.
+                if is_browser && a["action"]=="type" && previous.is_some() {
+                    self.wait(35)?;
+                    self.active()?;
+                    if !guard.valid() {return Err(STALE.into());}
+                }
                 if is_browser && a["action"]=="type" && let Some(expected)=previous.as_ref() {
                     // A successful SetFocus does not imply the Chromium edit is ready.
                     // Re-acquire the intended field before taking a write lease.
@@ -1854,7 +1873,8 @@ impl Drive {
                                         return Ok(node);
                                     }
                                 }
-                                Err(e) if !is_browser || (e!=scene::BUSY && !e.starts_with("uia: live tree:")) =>return Err(e),
+                                Err(e) if !is_browser || (e!=scene::BUSY && !e.starts_with("uia: live tree:")
+                                    && e!="Окно сменилось") =>return Err(e),
                                 Err(_)=>(),
                                 _=>return Err(STALE.into()),
                             }
@@ -1866,7 +1886,7 @@ impl Drive {
                         Err(e) if transient_uia(&e) => {
                             if is_browser {
                                 if self.trace { println!("omnibox_focus_timeout"); }
-                                feedback::note(&mut history, "unavailable", "Edit focus was not confirmed. No text typed. Verify the focused control on the new screen.");
+                                feedback::note(&mut history, "unavailable", "Edit focus was not confirmed. No text typed. If searching a public site, use its search URL in the address bar via ctrl+l, type, enter instead of retrying the same field. Never include sensitive text.");
                             }
                             if transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                             self.wait(85)?;
