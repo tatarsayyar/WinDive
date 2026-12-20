@@ -11,7 +11,7 @@ use windows::Win32::{
     UI::{
         Accessibility::{
             CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
-            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
+            UIA_EditControlTypeId, UIA_ValuePatternId,
         },
         WindowsAndMessaging::{
             GUITHREADINFO, GWL_STYLE, GetDesktopWindow, GetShellWindow, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
