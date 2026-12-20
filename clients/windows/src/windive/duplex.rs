@@ -283,21 +283,22 @@ enum Field {
 }
 impl Field {
     fn focused(api: &IUIAutomation, pid: u32, continuous: bool) -> Option<IUIAutomationElement> {
-        // SAFETY: the Live executor owns this MTA and all the interfaces.
+        use windows::Win32::UI::Accessibility::*;
+        // One focused-element snapshot replaces six cross-process calls.
+        // No element, name, text or Value is cached across verifications.
         unsafe {
-            let el = api.GetFocusedElement().ok()?;
-            if el.CurrentProcessId().ok()? as u32 != pid
-                || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || el.CurrentIsPassword().ok()?.as_bool()
-                || !el.CurrentIsEnabled().ok()?.as_bool()
-                || el.CurrentIsOffscreen().ok()?.as_bool()
-            {
-                return None;
+            let cache=api.CreateCacheRequest().ok()?;
+            cache.SetTreeScope(TreeScope_Element).ok()?;
+            for key in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
+                        UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId] {
+                cache.AddProperty(key).ok()?;
             }
-            let kind = el.CurrentControlType().ok()?;
-            if continuous && kind != UIA_EditControlTypeId && kind != UIA_DocumentControlTypeId {
-                return None;
-            }
+            let el=api.GetFocusedElementBuildCache(&cache).ok()?;
+            if el.CachedProcessId().ok()? as u32!=pid || !el.CachedHasKeyboardFocus().ok()?.as_bool()
+                || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool()
+                || el.CachedIsOffscreen().ok()?.as_bool(){return None;}
+            let kind=el.CachedControlType().ok()?;
+            if continuous && kind!=UIA_EditControlTypeId && kind!=UIA_DocumentControlTypeId {return None;}
             // Explicit single commands also work in custom editors and spreadsheets.
             // Continuous dictation requires positive evidence of an editable field.
             match el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -308,6 +309,7 @@ impl Field {
                 Err(_) if continuous && !witness::writable_selection(&el) => return None,
                 _ => {}
             }
+            if el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool(){return None;}
             Some(el)
         }
     }

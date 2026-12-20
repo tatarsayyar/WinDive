@@ -254,39 +254,29 @@ impl TextWitness {
         // before and after binding, and again immediately before dispatch.
         let url = (text.starts_with("https://") || text.starts_with("http://"))
             && !text.chars().any(char::is_whitespace);
+        if address && !url {return Err(BLOCKED.into());}
         let mut candidate = url.then(|| Field::browser_address(pid)).flatten();
-        // Ctrl+A has already been sent to a verified browser address bar.
-        // During a large page's UIA rebuild, never fall through to a generic
-        // writable control. Retry the read only, not selection or input.
-        if address {
-            if !url { return Err(BLOCKED.into()); }
-            while candidate.is_none() {
-                if !addressed::valid_focus(focus, addressed::focus())
-                    || dictation::insert_lease() != Ok(lease)
-                    || probe::start_time(pid) != Some(birth)
-                {
-                    return Err(BLOCKED.into());
-                }
-                if start.elapsed() >= LIMIT { return Err(Self::ADDRESS_BUSY.into()); }
-                std::thread::sleep(Duration::from_millis(18));
-                candidate = Field::browser_address(pid);
-            }
-        }
-        if let Some(field) = candidate {
-            let w = Self { focus, lease, pid, birth, field, expected: Expectation::Address };
+        if address || candidate.is_some() {
+            // During Ctrl+A Chrome can destroy the accessibility proxy. A
+            // stale COM pointer never becomes valid by polling it. Re-bind
+            // before ANY input, with the original HWND, user epoch, PID,
+            // birth time, lease, exact address label and writable edit proof.
+            // After dispatch confirmed() uses only the original element.
             loop {
-                let valid = w.valid();
                 if !addressed::valid_focus(focus, addressed::focus())
                     || dictation::insert_lease() != Ok(lease)
-                    || probe::start_time(pid) != Some(birth)
-                {
+                    || probe::start_time(pid) != Some(birth) {
                     return Err(BLOCKED.into());
                 }
-                if valid && start.elapsed() <= Duration::from_millis(1250) { return Ok(w); }
-                if start.elapsed() >= Duration::from_millis(350) {
-                    return Err(if address { Self::ADDRESS_BUSY } else { BLOCKED }.into());
+                if let Some(field)=candidate.take(){
+                    let witness=Self{focus,lease,pid,birth,field,expected:Expectation::Address};
+                    if witness.valid() && start.elapsed()<=Duration::from_millis(1250){return Ok(witness)}
+                }
+                if !address || start.elapsed()>=Duration::from_millis(850){
+                    return Err(if address{Self::ADDRESS_BUSY}else{BLOCKED}.into());
                 }
                 std::thread::sleep(Duration::from_millis(18));
+                candidate=Field::browser_address(pid);
             }
         }
         let field = Field::bind(pid, false).ok_or(BLOCKED)?;

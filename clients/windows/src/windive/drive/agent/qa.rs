@@ -85,6 +85,22 @@ pub(super) struct Viewport {
     attempt: u8,
     owner: Option<isize>,
 }
+// A cold HTTPS document can easily outlive one compositor frame or
+// the first 540 ms of composition probes. Never resubmit the address.
+fn paint_delay(browser: bool, n: u8) -> Option<u64> {
+    let wait: &[u64] = if browser {
+        &[75, 155, 310, 385, 460, 550, 640]
+    } else {
+        &[75, 155, 310]
+    };
+    wait.get(n as usize).copied()
+}
+#[test]
+fn slow_first_document_has_a_bounded_read_only_fallback() {
+    assert_eq!((0..12).filter_map(|i| paint_delay(true, i)).sum::<u64>(), 2575);
+    assert_eq!(paint_delay(false, 3), None);
+    assert_eq!(paint_delay(true, 7), None);
+}
 impl Viewport {
     pub fn check(
         &mut self,
@@ -125,7 +141,7 @@ impl Viewport {
             return Ok(Read::Pixels);
         }
         self.owner = Some(window);
-        if self.attempt < 3 {
+        if let Some(delay) = paint_delay(browser, self.attempt) {
             self.attempt += 1;
             // First allow ordinary composition; then remove only our own
             // overlays for a bounded occlusion probe. Never change Chrome flags.
@@ -139,7 +155,7 @@ impl Viewport {
                     self.attempt >= 2
                 );
             }
-            return Ok(Read::Retry([75, 155, 310][self.attempt as usize - 1]));
+            return Ok(Read::Retry(delay));
         }
         let rows = watcher
             .read(450)
