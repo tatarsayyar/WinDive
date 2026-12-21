@@ -85,9 +85,23 @@ impl Routes {
         };
         routes.resolve_auto(choice);
         routes.live.use_saved_key(&root,cfg);
+        // With no explicit provider pinned, resolve the first usable
+        // signed live role. Never reuse the previous service's key.
+        let automatic=choice.is_none() && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?
+            .try_exists().map_err(|_|"Профиль маршрутов недоступен")?;
+        if automatic {
+            for (host,model) in registry::chain("live"){
+                let (protocol,url)=match host {
+                    REST=>("google-live",WS),OPENAI=>("openai-realtime",REALTIME),_=>continue,
+                };
+                let mut slot=Slot{protocol:protocol.into(),url:url.into(),key:String::new(),model};
+                slot.use_saved_key(&root,cfg);
+                if slot.resolved(cfg).is_ok(){routes.live=slot;break;}
+            }
+        }
         // A hand-configured route (including explicit "off") always wins.
         // Only the built-in Google host may receive its own provider key.
-        if crate::brain::is_go(&cfg.endpoint)
+        if cfg.provider==Provider::Api && !matches!(cfg.endpoint.as_str(),GOOGLE|REST)
             && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?.try_exists().map_err(|_|"Профиль маршрутов недоступен")?
         {
             let profile=super::for_endpoint(GOOGLE);

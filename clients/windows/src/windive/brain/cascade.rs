@@ -87,6 +87,9 @@ fn available(endpoint: &str, model: &str) -> bool {
         .any(|s| s.open && s.until > now && s.endpoint == endpoint && (s.model.is_empty() || s.model == model))
 }
 
+fn transient(e:&str)->bool {
+    network(e) || e.contains("HTTP 429") || e.contains("HTTP 5")
+}
 fn network(e: &str) -> bool {
     e.contains("WinHTTP") || e.starts_with("Истекло время") || e.contains("HTTP 408")
 }
@@ -175,13 +178,11 @@ fn dedup(plans:&mut Vec<Planner>){
 // The UI has resolved the first available leg. Only later legs of this
 // preset may be added, even when the first available one is RouterAI.
 fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Vec<Planner>, String> {
-    let order = [
-        (settings::GO, settings::GO_MODELS[0]),
-        (settings::GO, settings::GO_MODELS[2]),
-        (settings::GO, settings::GO_MODELS[3]),
-        (settings::OPENAI, TERRA),
-        (settings::ROUTER, settings::DEFAULT_MODEL),
-    ];
+    let chain=registry::chain("planner");
+    let mut order:Vec<_>=chain.iter().map(|(host,id)|(*host,id.as_str())).collect();
+    if order.is_empty(){
+        order.extend([(settings::GO,settings::GO_MODELS[0]), (settings::OPENAI,TERRA), (settings::ROUTER,settings::DEFAULT_MODEL)]);
+    }
     let first = order.iter().position(|&(endpoint, model)| {
         cfg.provider == Provider::Api && origin(&cfg.endpoint) == endpoint && role_matches(endpoint,model,&cfg.model)
             && !cfg.key.trim().is_empty()
@@ -192,12 +193,13 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
     primary.auto_alias();
     plans.push(primary);
     for &(endpoint, model) in &order[first + 1..] {
-        let mut profile = if endpoint==settings::GO {cfg.clone()}else{read(endpoint)};
+        if endpoint==settings::GO && origin(&cfg.endpoint)!=settings::GO {continue;}
+        let mut profile = if endpoint==origin(&cfg.endpoint) {cfg.clone()}else{read(endpoint)};
         if profile.provider != Provider::Api || origin(&profile.endpoint) != endpoint || profile.key.trim().is_empty() {
             continue;
         }
         profile.model = model.into();
-        let mut backup=Planner{cfg:profile,native:false,level:"none".into()};
+        let mut backup=Planner{cfg:profile,native:endpoint==REST,level:"none".into()};
         backup.auto_alias();
         plans.push(backup);
     }
@@ -205,22 +207,6 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
     Ok(plans)
 }
 
-fn spatial(task: &str) -> bool {
-    let lower = task.to_lowercase();
-    let mut surface = false;
-    let mut navigation = false;
-    for word in lower.split(|c:char| !c.is_alphanumeric()) {
-        if ["нарис", "рису", "начерт", "изобраз", "обвед", "дорис", "перерис", "квадрат",
-            "прямоугольник", "эллипс", "рисован", "перетащи"].iter().any(|prefix| word.starts_with(prefix))
-            || matches!(word, "draw"|"drawing"|"sketch"|"circle"|"круг"|"круга"|"square"|"rectangle"|"ellipse"|"drag") {
-            return true;
-        }
-        navigation |= matches!(word,"open"|"go"|"navigate"|"visit"|"find"|"search"|"перейди"|"перейти"|"открой"|"открыть"|"найди"|"покажи");
-        surface |= matches!(word,"paint"|"jspaint"|"canvas"|"холст"|"холсте");
-    }
-    surface && !navigation && !lower.contains("://") && !lower.contains('→')
-        && !lower.starts_with("из ") && !lower.starts_with("from ")
-}
 pub(crate) struct Cascade {
     plans: Vec<Planner>,
     decision: Option<Slot>,
@@ -364,18 +350,16 @@ impl Cascade {
                 self.plans.push(p);
             }
         };
-        if go {
-            if let Some(first)=primary {
-                for &m in &settings::GO_MODELS[2..4] {
-                    if first.model!=m {
-                        add(&first, settings::GO,m);
-                    }
-                }
+        if go && let Some(first)=primary {
+            for (host,id) in registry::chain("planner") {
+                let profile=match host {
+                    settings::GO=>&first,settings::OPENAI=>openai,settings::ROUTER=>relay,REST=>google,_=>continue
+                };
+                add(profile,host,&id);
             }
-            add(openai,settings::OPENAI,TERRA);
+            return;
         }
         add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
-        if go { return; }
         add(openai,settings::OPENAI,TERRA);
         add(google,REST,LIGHT);
         if direct {
@@ -426,11 +410,7 @@ impl Cascade {
         extra
     }
 
-    pub fn decision(&self, task: &str, history: &[serde_json::Value], has_controls: bool) -> Option<Slot> {
-        let guard=history.is_empty() && super::google::needs_guard(&task.to_lowercase());
-        if !guard && (spatial(task) || !super::google::shortcut(task, history, has_controls)) {
-            return None;
-        }
+    pub fn decision(&self, _task:&str, _history:&[serde_json::Value], _has_controls:bool)->Option<Slot>{
         self.decision
             .as_ref()
             .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model) && decision_available(&s.url, &s.model))
@@ -440,9 +420,9 @@ impl Cascade {
         self.escalate
     }
 
-    pub fn route(&mut self, task: &str) {
+    pub fn route(&mut self, artwork: bool) {
         if self.manual || !self.plans[0].fast() { return; }
-        if spatial(task) {
+        if artwork {
             if let Some(index) = self.plans.iter().position(|p| p.spatial()
                 && available(&p.cfg.endpoint, &p.cfg.model)) {
                 // Keep the original as a last resort if no other slot remains.
@@ -457,30 +437,21 @@ impl Cascade {
         {
             let cfg = settings::for_endpoint(settings::GO);
             if cfg.provider == Provider::Api && !cfg.key.is_empty() && super::is_go(&cfg.endpoint) {
-                let go = Planner {
-                    cfg: Settings { model: settings::GO_MODELS[0].into(), ..cfg },
-                    native: false, level: "none".into(),
-                };
-                // No cross-host credential reuse. Keep the saved profile unchanged.
-                let mut chain=vec![go.clone()];
-                for model in &settings::GO_MODELS[2..4]{
-                    let mut alt=go.clone();alt.cfg.model=(*model).to_owned();
-                    chain.push(alt);
-                }
-                for p in &mut chain {p.auto_alias();}
-                if let Some(i)=self.plans.iter().position(Planner::spatial){chain.push(self.plans.remove(i));}
+                // A provider key is bound to its configured profile. Signed
+                // role IDs and order replace a second local fallback table.
+                let go=Settings{model:registry::id("planner.fast",settings::GO_MODELS[0]),..cfg};
+                let Ok(mut chain)=fast_plans(&go,settings::for_endpoint) else {return};
                 chain.append(&mut self.plans);
                 dedup(&mut chain);
                 self.plans=chain;
             }
         }
     }
-    pub fn hedge(&self, slot: usize) -> Option<(usize,Planner)> {
-        if !self.plans[slot].fast() { return None; }
-        self.plans.iter().enumerate().skip(slot+1)
-            .find(|(i,p)| (p.spatial() || p.fast() || settings::GO_MODELS[2..4].iter().any(|m|role_matches(settings::GO,m,&p.cfg.model)))
-                && !self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
-            .map(|(i,p)| (i,p.clone()))
+    pub fn hedge(&self, slot: usize) -> Option<hedge::Reserve> {
+        let next:Vec<_>=self.plans.iter().enumerate().skip(slot+1)
+            .filter(|(i,p)|!self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
+            .map(|(i,p)|(i,p.clone())).collect();
+        (!next.is_empty()).then_some(hedge::Reserve(next))
     }
     pub fn unchanged(&mut self) {
         if let Some(&(i,_)) = self.committed.last()
@@ -526,6 +497,9 @@ impl Cascade {
             self.attempted.pop();
             false
         }
+    }
+    pub fn already_executed(&self,key:[u8;32])->bool {
+        self.committed.iter().any(|(_,step)|*step==key)
     }
     pub fn replay(&self, i: usize, key: [u8; 32]) -> bool {
         self.committed.iter().any(|(slot, step)| *slot != i && *step == key)
@@ -593,19 +567,13 @@ fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
             level: "none".into(), native: false,
         });
     }
-    for task in ["Открой GitHub из JS Paint", "Go to the latest release from JS Paint",
-        "из JS Paint на GitHub", "JS Paint → GitHub", "Find a page about Slovakia"] {
-        c.route(task);
-        assert_eq!(c.pick().unwrap().0,0);
-    }
-    for task in ["нарисуй квадрат", "draw a circle", "Paint", "эскиз на холсте", "canvas"] {
-        c.active = 0;
-        c.route(task);
-        assert_eq!(c.pick().unwrap().0,1);
-        assert!(c.hedge(1).is_none());
-    }
-    c.active = 0;
-    assert_eq!(c.hedge(0).unwrap().0,1);
+    c.route(false);
+    assert_eq!(c.pick().unwrap().0,0);
+    c.route(true);
+    assert_eq!(c.pick().unwrap().0,1);
+    assert!(!c.plans[1].fast()); // sequential failover, no speculative request
+    c.active=0;
+    assert_eq!(c.hedge(0).unwrap().0[0].0,1);
     c.commit(0,[1;32]);
     c.unchanged();
     assert_eq!(c.pick().unwrap().0,1);
@@ -616,7 +584,7 @@ fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
     assert_eq!(c.pick().unwrap().0,0);
     c.plans.remove(1);
     c.active = 0;
-    assert_eq!(c.hedge(0).unwrap().1.cfg.model,settings::DEFAULT_MODEL);
+    assert_eq!(c.hedge(0).unwrap().0[0].1.cfg.model,settings::DEFAULT_MODEL);
 }
 
 #[test]
@@ -653,7 +621,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
     let all = |endpoint: &str| profile(endpoint, "custom");
     let models = |plans: Vec<Planner>| plans.into_iter().map(|p| p.cfg.model).collect::<Vec<_>>();
     assert_eq!(models(fast_plans(&go, all).unwrap()),
-        [settings::GO_MODELS[0], settings::GO_MODELS[2],settings::GO_MODELS[3], TERRA, settings::DEFAULT_MODEL]);
+        [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL, settings::GO_MODELS[2],settings::GO_MODELS[3]]);
     assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
     assert_eq!(models(fast_plans(&relay, |_| panic!("no further profiles")).unwrap()),
         [settings::DEFAULT_MODEL]);
@@ -662,7 +630,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
         if endpoint == settings::OPENAI { cfg.key.clear(); }
         cfg
     }).unwrap();
-    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::GO_MODELS[2],settings::GO_MODELS[3], settings::DEFAULT_MODEL]);
+    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::DEFAULT_MODEL, settings::GO_MODELS[2],settings::GO_MODELS[3]]);
     assert_eq!(models(fast_plans(&terra, |_| profile(REST, LIGHT)).unwrap()), [TERRA]);
     assert!(fast_plans(&profile(REST, LIGHT), all).is_err());
 }
@@ -680,11 +648,11 @@ fn go_uses_only_configured_reserves_in_order() {
     let mut openai = Settings { endpoint: settings::OPENAI.into(), ..cfg.clone() };
     c.reserves(&cfg, &relay, &openai, false);
     assert_eq!(c.plans.iter().map(|p|p.cfg.model.as_str()).collect::<Vec<_>>(),
-        [settings::GO_MODELS[0],settings::GO_MODELS[2],settings::GO_MODELS[3],TERRA,settings::DEFAULT_MODEL]);
+        [settings::GO_MODELS[0],TERRA,settings::DEFAULT_MODEL,settings::GO_MODELS[2],settings::GO_MODELS[3]]);
     c.plans.truncate(1);
     openai.key.clear();
     c.reserves(&cfg, &relay, &openai, false);
-    assert_eq!(c.plans[3].cfg.endpoint, settings::ROUTER);
+    assert_eq!(c.plans[1].cfg.endpoint, settings::ROUTER);
     assert!(c.plans.iter().all(|p|p.cfg.model!=TERRA));
 }
 
@@ -813,6 +781,7 @@ fn failover_and_cancel() {
         let (i, p) = c.pick().unwrap();
         assert_eq!(p.cfg.model, LIGHT);
         assert!(c.replay(i, first) && !c.replay(i, second));
+        assert!(c.already_executed(first) && !c.already_executed(second));
         assert_eq!(call().unwrap(), b"ok");
         c.commit(i, second);
         assert!(c.replay(i, first) && c.replay(0, second));

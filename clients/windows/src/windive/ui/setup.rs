@@ -4,7 +4,6 @@ use crate::speech_setup::ModelState;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-type VoiceProbe = mpsc::Receiver<Result<Vec<i16>, String>>;
 
 thread_local! {
     static MIC: Cell<bool> = const { Cell::new(false) };
@@ -17,7 +16,6 @@ thread_local! {
     static KNOWN_GIGA: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static ASR_STATE: Cell<ModelState> = const { Cell::new(ModelState::Missing) };
     static TTS_STATE: Cell<ModelState> = const { Cell::new(ModelState::Missing) };
-    static VOICE_JOB: RefCell<Option<VoiceProbe>> = const { RefCell::new(None) };
     static ONLINE_REV: Cell<Option<u64>> = const { Cell::new(None) };
     static REGISTRY_JOB: RefCell<Option<mpsc::Receiver<Option<u64>>>> = const { RefCell::new(None) };
     static NEXT_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -60,7 +58,6 @@ pub(super) fn speech_label() -> &'static str {
     match () {
         _ if MODE.get() == Mode::Download && !VOICE_DOWNLOAD.get() => bi("Installing GigaAM v4", "Установка GigaAM v4"),
         _ if GIGA_SELECTED.get() => bi("GigaAM v4 selected", "Выбран GigaAM v4"),
-        _ if speech_ready() => bi("Vosk selected", "Выбран Vosk"),
         _ if !needs_giga() => bi("GigaAM v4 found", "GigaAM v4 найден"),
         _ => bi("No speech pack", "Нет пакета речи"),
     }
@@ -136,21 +133,12 @@ fn refresh_asr() {
     });
 }
 fn refresh_voice() {
-    // GigaEdge ships pinned to the app version. Use the existing warm-up
-    // worker to verify its files AND synthesize speech before marking ready.
     if !crate::giga::edge::present() {
-        VOICE_JOB.replace(None);
         let partial = std::env::var_os("LOCALAPPDATA").is_some_and(|p| {
             PathBuf::from(p).join(r"WinDive\Models\gigaedge-tts\model").exists()
         });
         TTS_STATE.set(if partial { ModelState::Repair } else { ModelState::Missing });
-    } else if matches!(TTS_STATE.get(), ModelState::Missing | ModelState::Repair) {
-        if let Ok(rx) = crate::feedback::warm() {
-            VOICE_JOB.replace(Some(rx));
-            TTS_STATE.set(ModelState::Installed);
-        } else {
-            TTS_STATE.set(ModelState::Repair);
-        }
+    } else { TTS_STATE.set(ModelState::Current);
     }
 }
 
@@ -168,17 +156,6 @@ fn check_registry() {
     }
 }
 pub(super) fn model_tick(hwnd: HWND) {
-    let voice = VOICE_JOB.with_borrow(|r| r.as_ref().map(mpsc::Receiver::try_recv));
-    if let Some(Ok(_) | Err(mpsc::TryRecvError::Disconnected)) = voice {
-        VOICE_JOB.replace(None);
-        TTS_STATE.set(if matches!(voice, Some(Ok(Ok(_)))) {
-            ModelState::Current
-        } else {
-            ModelState::Repair
-        });
-        buttons(hwnd);
-        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
-    }
     if REGISTRY_JOB.with_borrow(Option::is_some) {
         let result = REGISTRY_JOB.with_borrow(|r| r.as_ref().map(mpsc::Receiver::try_recv));
         let rev = match result {
@@ -254,7 +231,6 @@ pub(super) fn model_action(hwnd: HWND, id: i32) {
                     return status(hwnd, &error, true);
                 }
                 set(child(hwnd, SPEECH), &path.to_string_lossy());
-                crate::voice::warm(&path);
                 labels(hwnd);
                 status(hwnd, bi("GigaAM selected.", "Выбрана модель GigaAM."), false);
             }

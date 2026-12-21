@@ -240,17 +240,12 @@ fn trim(t: &dsp::Timeline, duration: u64) -> R<Cuts> {
 }
 fn transcript(pcm: &[i16], time: &dsp::Timeline, stop: &AtomicBool) -> R<Vec<Value>> {
     let path = crate::settings::load().speech;
-    let mut g = crate::giga::Giga::profile(Path::new(&path), true)?;
-    g.dictation = true;
     let mut out = vec![];
     for (a, b) in dsp::segments(time) {
         check(stop)?;
-        g.reset();
-        for buf in pcm[a as usize * 16..b as usize * 16].chunks(6400) {
-            check(stop)?;
-            g.accept(buf)?;
-        }
-        let text = g.finish()?;
+        let segment = pcm.get(a as usize * 16..b as usize * 16).ok_or(BAD)?;
+        let text = crate::voice::transcribe_segment(Path::new(&path), segment, stop)?;
+        check(stop)?;
         if text.trim().is_empty() {
             continue;
         }

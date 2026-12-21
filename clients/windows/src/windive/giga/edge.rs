@@ -167,18 +167,8 @@ impl Edge {
         let mut p = null_mut();
         ort!(a, 3, (i32, *const i8, *mut P), 3, c"WinDive".as_ptr(), &mut p);
         let env = Obj(p, a.clone(), 92);
-        ort!(a, 10, (*mut P), &mut p);
-        let opts = Obj(p, a.clone(), 100);
-        ort!(a, 24, (P, i32), opts.0, 2);
-        ort!(a, 25, (P, i32), opts.0, 1);
-        ort!(
-            a,
-            130,
-            (P, *const i8, *const i8),
-            opts.0,
-            c"session.intra_op.allow_spinning".as_ptr(),
-            c"0".as_ptr()
-        );
+        ort!(a, 6, (P), env.0);
+        let opts = session_options(&a, 1, 2)?;
         let load =
             |name: &str| Session::from_path(&env, &opts, &pack.join(name)).map_err(|_| format!("{ERROR} · {name}"));
         let vocab = std::fs::read_to_string(pack.join("bert_vocab.txt"))

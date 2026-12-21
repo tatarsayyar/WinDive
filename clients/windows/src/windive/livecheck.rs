@@ -231,7 +231,7 @@ pub fn run() -> Result<(), String> {
             log("STOP");
             return;
         }
-        let Some(plan) = super::drive::local(&s).or_else(|| super::drive::arithmetic(&s)) else {
+        let Some(plan) = super::drive::local(&s) else {
             let diag = s
                 .split_whitespace()
                 .map(|w| {
@@ -433,7 +433,7 @@ fn replay(
         false,
         |index, text, end, origin| {
             let s = super::drive::spoken(text).to_lowercase();
-            let plan = |v: &str| super::drive::local(v).or_else(|| super::drive::arithmetic(v));
+            let plan = |v: &str| super::drive::local(v);
             let step = index + 1;
             if index != times.len() || plan(&s).is_none() || plan(&s) != plan(expected[index]) {
                 return Err(format!("Шаг {step} · фраза не совпала с контрольной."));

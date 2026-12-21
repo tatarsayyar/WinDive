@@ -21,8 +21,6 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 mod witness;
-mod recipient;
-pub(crate) use recipient::draft_field;
 pub(super) use witness::TextWitness;
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
@@ -55,36 +53,30 @@ pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<S
 }
 
 // In text-only mode even "Компьютер, открой почту" is prose.
-// Reserve only the explicit stop and the command to rebind after a focus change.
+// Rebind with the hotkey, not an ambiguous spoken command.
 pub(super) fn dictated(raw: &str) -> Option<Speech> {
     let text = raw.trim();
     if text.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    if addressed::mode_stop(text) || addressed::stop_request(text) {
+    // Do not feed prose into mode inference, phonetic correction or the
+    // command parser. Only a complete, named stop can end dictation.
+    if addressed::MODE_STOPS.contains(&addressed::control_words(text).as_str()) || addressed::stop_request(text) {
         return Some(Speech::Command("стоп".into()));
-    }
-    if let Some(command) = addressed::addressed(text) {
-        let cmd = super::drive::spoken(command);
-        match super::commands::parse(&cmd) {
-            Some(Intent::Dictate(false)) => return Some(Speech::Command("стоп".into())),
-            Some(Intent::Dictate(true)) => return Some(Speech::Command(cmd)),
-            _ => {}
-        }
     }
     Some(Speech::Literal(text.into()))
 }
 
 #[test]
 fn named_voice_stops_never_become_text_or_plans() {
-    for raw in ["stop dictoka", "Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
+    for raw in ["Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
                 "Компьютер, стоп диктовку", "STOP LIVE"] {
         let stop = Some(Speech::Command("стоп".into()));
         assert_eq!(dictated(raw), stop);
         assert_eq!(recognize(raw, false, false), stop);
         assert_eq!(recognize(raw, true, true), stop);
     }
-    for raw in ["стоп", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
+    for raw in ["стоп", "stop dictoka", "Компьютер, включи диктовку", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
         assert_eq!(dictated(raw), Some(Speech::Literal(raw.into())));
     }
 }
@@ -243,7 +235,7 @@ fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<crate::plat
             || e.CachedIsOffscreen().ok()?.as_bool() || e.CachedIsPassword().ok()?.as_bool(){return None;}
         let r=e.CachedBoundingRectangle().ok()?;
         if r.left>=r.right || r.top>=r.bottom || e.CurrentIsPassword().ok()?.as_bool()
-            || e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentIsReadOnly().ok()?.as_bool(){return None;}
+            || !writable(&e, true) {return None;}
         let name=e.CurrentName().ok()?.to_string();
         if !e.CurrentHasKeyboardFocus().ok()?.as_bool() || GetForegroundWindow()!=probe::hwnd(window)
             || probe::pid_of(probe::hwnd(window))!=pid {return None;}
@@ -298,13 +290,14 @@ fn clipboard_safe()->bool {
     }
 }
 
+#[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "requires a focused, empty Codex draft; no input is injected"]
 fn keep_codex_focus_without_typing() {
     let _apt = crate::Apartment::new().unwrap();
     let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
     let pid = probe::pid_of(probe::hwnd(owner));
-    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\chatgpt.exe"));
+    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\codex.exe"));
     let birth = probe::start_time(pid).unwrap();
     assert_eq!(crate::scene::window(), owner);
     let field = Field::bind(pid, true).expect("could not bind the focused edit");
@@ -323,13 +316,14 @@ fn keep_codex_focus_without_typing() {
     println!("checks=20 p50_us={} max_us={}", timings[9], timings[19]);
 }
 
+#[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "requires an explicitly selected empty Codex test draft and a synthetic GigaEdge WAV"]
 fn verify_codex_dictation_without_submit() {
     let _apt = crate::Apartment::new().unwrap();
     let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
     let pid = probe::pid_of(probe::hwnd(owner));
-    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\chatgpt.exe"));
+    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\codex.exe"));
     let birth = probe::start_time(pid).unwrap();
     let path = std::env::var_os("WINDIVE_TEST_WAV").unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -362,6 +356,18 @@ fn verify_codex_dictation_without_submit() {
     assert!(sent && engine.held_count() == 0);
 }
 
+// A focused Edit or Document need not implement ValuePattern, nor expose a
+// Boolean IsReadOnly TextPattern attribute (common in contenteditable). Only
+// an explicit read-only indication is decisive. Password state must be known.
+fn writable(el:&IUIAutomationElement, editor:bool) -> bool {
+    let value=unsafe{el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+         .and_then(|p| p.CurrentIsReadOnly()).ok().map(|v|v.as_bool())};
+    match value {
+        Some(ro) => !ro,
+        None => editor && !witness::read_only_selection(el),
+    }
+}
+
 #[derive(Clone)]
 enum Field {
     Native(isize),
@@ -382,7 +388,7 @@ impl Field {
             let el=api.GetFocusedElementBuildCache(&cache).or_else(|e| {
                 // Chromium can briefly time out while rebuilding its accessibility tree.
                 // Query again once, never retry input or relax any field checks.
-                if continuous && matches!(e.code().0 as u32, 0x80131505 | 0x800705b4 | 0x8001010a) {
+                if matches!(e.code().0 as u32, 0x80131505 | 0x800705b4 | 0x8001010a) {
                     std::thread::sleep(Duration::from_millis(16));
                     api.GetFocusedElementBuildCache(&cache)
                 } else { Err(e) }
@@ -392,15 +398,8 @@ impl Field {
                 || el.CachedIsOffscreen().ok()?.as_bool(){return None;}
             let kind=el.CachedControlType().ok()?;
             if continuous && kind!=UIA_EditControlTypeId && kind!=UIA_DocumentControlTypeId {return None;}
-            // Explicit single commands also work in custom editors and spreadsheets.
-            // Continuous dictation requires positive evidence of an editable field.
-            match el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                Ok(p) if p.CurrentIsReadOnly().ok()?.as_bool() => return None,
-                // Rich editors can expose TextPattern without ValuePattern.
-                // Require explicit writable status at the caret. Unknown,
-                // mixed, read-only or protected ranges stay ineligible.
-                Err(_) if continuous && !witness::writable_selection(&el) => return None,
-                _ => {}
+            if !writable(&el,kind==UIA_EditControlTypeId || kind==UIA_DocumentControlTypeId) {
+                return None;
             }
             if el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool(){return None;}
             Some(el)
@@ -410,8 +409,7 @@ impl Field {
         // Reuse the UIA client that just verified the omnibox. A new client
         // can rebuild the whole accessibility tree on a large Chromium page.
         let path=probe::image_path(pid)?;
-        if !matches!(path.rsplit('\\').next()?.to_ascii_lowercase().as_str(),
-            "chrome.exe"|"msedge.exe"|"vivaldi.exe"|"brave.exe"|"opera.exe"|"firefox.exe") {return None;}
+        if !crate::apps::is_browser_exe(&path) {return None;}
         let api=focus_api()?;
         let el=Self::focused(&api,pid,true)?;
         // SAFETY: this element already passed the focused editable-field checks.
@@ -425,25 +423,9 @@ impl Field {
             return Some(Self::Native(h));
         }
         // Reuse only the apartment's client, never the previous focused element.
-        if continuous {
-            let api = focus_api()?;
-            let el = Self::focused(&api, pid, true)?;
-            return Some(Self::Automation(api, el, true));
-        }
-        // SAFETY: a private read-only UIA client, never shared across threads.
-        unsafe {
-            let host: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-            // Large Chromium documents rebuild the accessibility provider on Ctrl+L.
-            // Only the field query gets a longer transaction, not microphone polling.
-            let chromium=probe::image_path(pid).is_some_and(|p|matches!(
-                p.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase().as_str(),
-                "chrome.exe"|"msedge.exe"|"brave.exe"|"vivaldi.exe"|"opera.exe"|"chatgpt.exe"|"codex.exe"));
-            host.SetConnectionTimeout(if chromium{300}else{90}).ok()?;
-            host.SetTransactionTimeout(if chromium{220}else{55}).ok()?;
-            let api: IUIAutomation = host.cast().ok()?;
-            let el = Self::focused(&api, pid, continuous)?;
-            Some(Self::Automation(api, el, continuous))
-        }
+        let api = focus_api()?;
+        let el = Self::focused(&api, pid, continuous)?;
+        Some(Self::Automation(api, el, continuous))
     }
     // Query equality on this one UIA element. The provider compares the proposed
     // value. We never request the field contents through ValuePattern.
@@ -723,11 +705,11 @@ impl Session {
             prefix.push_str(&literal);
             Some(prefix)
         });
-        let bound = recipient.hotkey && matches!(recipient.field, Field::Automation(_, _, true));
+        let bound = recipient.hotkey;
         let outcome = if bound {
             // Reuse the positively verified edit. Do not open a second UIA
             // client or retarget a different field while the hotkey drains.
-            let proof = TextWitness::bound(recipient);
+            let proof = TextWitness::bound(recipient, &literal);
             engine.insert_bound(&literal, &proof)
         } else {
             engine.insert_literal(&literal)

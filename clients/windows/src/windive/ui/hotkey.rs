@@ -135,7 +135,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let mut chord = CHORD.get();
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if super::coach::active() && event.flags.contains(LLKHF_INJECTED) {
+        if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
             return unsafe { CallNextHookEx(None, code, wp, lp) };
         }
         let (fire, mask) = chord.transition(event.vkCode, down, event.dwExtraInfo);
@@ -145,7 +145,8 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let replaced = mask.is_some_and(|win| {
             replace_win_up(win, |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) })
         });
-        if fire && super::coach::active() {
+        if fire && super::coaching() {
+            #[cfg(feature="desktop-lab")]
             super::coach::toggle();
         } else if fire {
             let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(0), LPARAM(0)) };

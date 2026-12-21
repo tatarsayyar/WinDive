@@ -268,13 +268,6 @@ fn menu(map: &mut Map, dir: &Path, depth: u8) {
     }
 }
 
-static DEFAULT_BROWSER: OnceLock<String> = OnceLock::new();
-
-pub(super) fn is_default_browser(image: &str) -> bool {
-    init();
-    DEFAULT_BROWSER.get().is_some_and(|path| path.eq_ignore_ascii_case(image))
-}
-
 pub fn init() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -307,27 +300,227 @@ pub fn init() {
         // can never blank them out.
         apps.extend(crate::platform::win::input::system_apps().clone());
 
-        // Register default Windows browser (e.g. Chrome or Edge) under Russian/English aliases.
-        if let Some(browser) = detect_default_browser(&apps) {
-            let _ = DEFAULT_BROWSER.set(browser.clone());
+        let default_browser = detect_default_browser(&apps);
+        register_aliases(&mut apps);
+        if let Some(browser) = default_browser {
             apps.insert("браузер".into(), browser.clone());
-            apps.entry("browser".into()).or_insert(browser);
+            apps.insert("browser".into(), browser);
         }
-        for (alias, stem) in [
-            ("хром", "chrome"),
-            ("гугл хром", "chrome"),
-            ("эдж", "msedge"),
-            ("ворд", "winword"),
-            ("эксель", "excel"),
-            ("таблица символов", "charmap"),
-            ("таблицу символов", "charmap"),
-            ("телеграм", "telegram"),
-        ] {
-            if let Some(path) = apps.get(stem).cloned() {
-                apps.entry(alias.into()).or_insert(path);
-            }
-        }
-
         crate::platform::win::input::set_apps(apps);
     });
+}
+
+struct App {
+    exe: &'static str,
+    aliases: &'static [&'static str],
+    browser: bool,
+}
+
+impl App {
+    fn stem(&self) -> &'static str {
+        self.exe.trim_end_matches(".exe")
+    }
+}
+
+const fn app(exe: &'static str, aliases: &'static [&'static str]) -> App {
+    App {
+        exe,
+        aliases,
+        browser: false,
+    }
+}
+
+const fn browser(exe: &'static str, aliases: &'static [&'static str]) -> App {
+    App {
+        exe,
+        aliases,
+        browser: true,
+    }
+}
+
+// One mapping for the installer index, native window tools and launch verification.
+const APPS: &[App] = &[
+    app("codex.exe", &["кодекс", "codex desktop", "кодекс десктоп"]),
+    app("chatgpt.exe", &["чат джипити", "чат гпт", "чат gpt", "чат джи пи ти"]),
+    app("antigravity.exe", &["антигравити", "антигравитация"]),
+    app("code.exe", &["vs code", "vscode", "visual studio code"]),
+    app("notepad.exe", &["блокнот", "блок нот", "блок-нот"]),
+    app(
+        "calc.exe",
+        &[
+            "калькулятор",
+            "calculator",
+            "calculator.exe",
+            "calculatorapp.exe",
+            "win32calc.exe",
+        ],
+    ),
+    app("mspaint.exe", &["paint", "рисование", "пейнт"]),
+    app("explorer.exe", &["проводник", "проводнике", "file explorer"]),
+    app("winword.exe", &["ворд", "word", "microsoft word"]),
+    app("excel.exe", &["эксель", "microsoft excel"]),
+    app("charmap.exe", &["таблица символов", "таблицу символов"]),
+    app("telegram.exe", &["телеграм", "телеграмм", "телеграме"]),
+    browser("chrome.exe", &["хром", "гугл хром", "хроме", "google chrome"]),
+    browser("msedge.exe", &["эдж", "эджи", "edge", "microsoft edge"]),
+    browser("firefox.exe", &["firefox", "mozilla firefox"]),
+    browser("brave.exe", &["brave"]),
+    browser("opera.exe", &["opera"]),
+    browser("vivaldi.exe", &["vivaldi"]),
+    browser("browser.exe", &["яндекс браузер", "yandex browser"]),
+];
+
+fn lookup(name: &str) -> Option<&'static App> {
+    let name = name.trim().to_lowercase();
+    APPS.iter()
+        .find(|a| name == a.exe || (name == a.stem() && name != "browser") || a.aliases.contains(&name.as_str()))
+}
+pub(crate) fn alias(name: &str) -> Option<&'static str> {
+    lookup(name).map(|a| a.exe)
+}
+pub(crate) fn is_browser_exe(image: &str) -> bool {
+    let name = image.rsplit(['/', '\\']).next().unwrap_or_default();
+    APPS.iter().any(|a| a.browser && a.exe.eq_ignore_ascii_case(name))
+}
+pub(crate) fn is_calc_exe(image: &str) -> bool {
+    alias(image.rsplit(['/', '\\']).next().unwrap_or_default()) == Some("calc.exe")
+}
+
+fn register_aliases(apps: &mut Map) {
+    for app in APPS {
+        // A shortcut's label alone must never remap Codex to ChatGPT, etc.
+        let path = apps
+            .get(app.stem())
+            .filter(|p| {
+                p.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|file| alias(file) == Some(app.exe))
+            })
+            .cloned();
+        for name in app.aliases.iter().copied().chain([app.stem(), app.exe]) {
+            if let Some(path) = &path {
+                apps.insert(name.to_owned(), path.clone());
+            } else {
+                apps.remove(name);
+            }
+        }
+    }
+}
+
+pub(crate) fn system_apps() -> Map {
+    let mut apps = Map::new();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        for a in APPS {
+            let directory = match a.exe {
+                "notepad.exe" | "mspaint.exe" | "calc.exe" => "System32",
+                "explorer.exe" => "",
+                _ => continue,
+            };
+            let path = Path::new(&root).join(directory).join(a.exe);
+            if is_valid_exe(&path) {
+                for name in a.aliases.iter().copied().chain([a.stem(), a.exe]) {
+                    apps.insert(name.to_owned(), path.display().to_string());
+                }
+            }
+        }
+    }
+    apps
+}
+
+pub(crate) fn package_family(pid: u32) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPackageFamilyName(process: HANDLE, length: *mut u32, name: *mut u16) -> i32;
+    }
+    let mut name = [0u16; 128];
+    let mut length = name.len() as u32;
+    // SAFETY: read-only query on the owning process. Windows supplies the
+    // installed package identity independently of the user's install drive.
+    let result = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = GetPackageFamilyName(process, &mut length, name.as_mut_ptr());
+        let _ = CloseHandle(process);
+        result
+    };
+    if result != 0 {
+        return None;
+    }
+    String::from_utf16(&name[..name.iter().position(|&c| c == 0)?]).ok()
+}
+
+pub(crate) fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
+    let Some(file) = Path::new(image).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(expected_exe) = alias(target) else {
+        return false;
+    };
+    if alias(file) != Some(expected_exe) {
+        return false;
+    }
+    let expected = match expected_exe {
+        "notepad.exe" => "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+        "calc.exe" => "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+        "mspaint.exe" => "Microsoft.Paint_8wekyb3d8bbwe",
+        "explorer.exe" => return false, // shell: only allow the registered, exact path
+        _ => return true,
+    };
+    if let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        && root.is_absolute()
+        && (root
+            .join("System32")
+            .join(file)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(image)
+            || expected_exe == "notepad.exe" && root.join(file).to_string_lossy().eq_ignore_ascii_case(image))
+    {
+        return true;
+    }
+    family().is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+#[test]
+fn aliases_do_not_confuse_shells_or_electron_with_chromium() {
+    assert_eq!(alias("Кодекс"), Some("codex.exe"));
+    assert_eq!(alias("ChatGPT.exe"), Some("chatgpt.exe"));
+    assert_ne!(alias("кодекс"), alias("чат гпт"));
+    assert_eq!(alias("Антигравити"), Some("antigravity.exe"));
+    assert_eq!(alias("CalculatorApp.exe"), Some("calc.exe"));
+    for app in APPS {
+        assert_eq!(alias(app.exe), Some(app.exe));
+        for name in app.aliases {
+            assert_eq!(alias(name), Some(app.exe));
+        }
+    }
+    for name in [
+        "Code.exe",
+        "Codex.exe",
+        "ChatGPT.exe",
+        "Antigravity.exe",
+        "fakechrome.exe",
+    ] {
+        assert!(!is_browser_exe(name));
+    }
+    for name in [r"C:\Apps\CHROME.EXE", "firefox.exe", "msedge.exe", "brave.exe"] {
+        assert!(is_browser_exe(name));
+    }
+}
+
+#[test]
+fn launcher_aliases_require_the_target_executable() {
+    let mut apps = Map::from([
+        ("codex".into(), r"C:\example\ChatGPT.exe".into()),
+        ("кодекс".into(), r"C:\example\ChatGPT.exe".into()),
+        ("chatgpt".into(), r"C:\example\ChatGPT.exe".into()),
+    ]);
+    register_aliases(&mut apps);
+    assert!(!apps.contains_key("codex"));
+    assert!(!apps.contains_key("кодекс"));
+    assert_eq!(apps["чат гпт"], r"C:\example\ChatGPT.exe");
+    assert!(is_calc_exe(r"C:\apps\CalculatorApp.exe"));
+    assert!(!is_calc_exe("calculator-helper.exe"));
 }

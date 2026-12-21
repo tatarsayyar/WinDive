@@ -138,11 +138,6 @@ fn decode(frame: &Frame) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Always derive the small model image from the exact same validated frame.
-pub fn preview(frame: &Frame) -> Result<Vec<u8>, String> {
-    scaled(frame, 768)
-}
-
 // Rescale the masked frame or active crop. Hit testing continues to
 // use the original monitor bounds and the original full resolution JPEG.
 pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
@@ -294,8 +289,8 @@ pub struct Scene {
     initial_pixels: Decoded,
     raw: Option<std::sync::Arc<snapshot::Reference>>,
     // Keep the masked image separate. Unmasked reference pixels are never sent.
-    masked: Option<Bgra>,
-    small: std::sync::OnceLock<Bgra>,
+    masked: Option<std::sync::Arc<Bgra>>,
+    small: snapshot::Reductions,
     pub(crate) signal: Option<Signal>,
 }
 fn grab(cap: &mut WinCapture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
@@ -399,7 +394,7 @@ impl Scene {
                 }
             }
             frame.jpeg = with_jpeg(|j|j.encode(&dst))?;
-            scene.masked=Some(dst);
+            scene.masked=Some(dst.into());
         }
         Ok((scene, frame))
     }
@@ -426,15 +421,15 @@ impl Scene {
         if let Some(raw) = &self.raw { return Ok((&raw.pixels.data, 4)); }
         Ok((self.pixels()?, 3))
     }
-    fn reduced(&self, limit:u32)->Result<&Bgra,String> {
+    fn reduced(&self, limit:u32)->Result<std::sync::Arc<Bgra>,String> {
         if let Some(raw) = &self.raw {
             return Ok(raw.reduced(self.region, limit));
         }
         let mask=self.masked.as_ref().ok_or(CHANGED)?;
         let side=mask.width.max(mask.height);
-        if side<=limit {return Ok(mask);}
+        if side<=limit {return Ok(mask.clone());}
         let w=(mask.width*limit/side).max(1);
-        Ok(self.small.get_or_init(||downscale_ref(mask,w)))
+        Ok(self.small.get(self.region,limit,||downscale_ref(mask,w)))
     }
     pub(crate) fn scale(&self,frame:&Frame,limit:u32)->Result<Vec<u8>,String> {
         self.planner_scale(frame, limit, false)
@@ -445,9 +440,9 @@ impl Scene {
         let side=img.width.max(img.height);
         if side>limit {
             let w=(img.width*limit/side).max(1);
-            encode_planner(&downscale_ref(img,w),limit,fine)
+            encode_planner(&downscale_ref(&img,w),limit,fine)
         } else {
-            encode_planner(img,limit,fine)
+            encode_planner(&img,limit,fine)
         }
     }
     pub fn current(&self) -> bool {

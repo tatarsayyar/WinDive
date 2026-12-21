@@ -1,7 +1,7 @@
 {
-  "schema": "WinDive-Routes-v1",
-  "revision": 2,
-  "min_app_version": "2.0.0",
+  "schema": "WinDive-Routes-v2",
+  "revision": 3,
+  "min_app_version": "3.0.0",
   "not_after": 1893456000,
   "roles": {
     "planner.fast": {
@@ -10,7 +10,13 @@
       "protocol": "chat",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": true,
+      "json_schema": false,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.fast_fallback": {
       "endpoint": "https://routerai.ru/api/v1",
@@ -18,7 +24,13 @@
       "protocol": "chat",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": true,
+      "json_schema": false,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.escalate": {
       "endpoint": "https://opencode.ai/inference/go/openai/v1",
@@ -26,7 +38,13 @@
       "protocol": "chat",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": true,
+      "json_schema": false,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.spatial": {
       "endpoint": "https://api.openai.com/v1",
@@ -34,7 +52,13 @@
       "protocol": "responses",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "decision.default": {
       "endpoint": "https://generativelanguage.googleapis.com",
@@ -66,7 +90,13 @@
       "protocol": "chat",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": true,
+      "json_schema": false,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.standard": {
       "endpoint": "https://opencode.ai/inference/go/openai/v1",
@@ -74,7 +104,13 @@
       "protocol": "chat",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": true,
+      "json_schema": false,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.luna": {
       "endpoint": "https://opencode.ai/inference/go/openai/v1",
@@ -82,7 +118,13 @@
       "protocol": "responses",
       "effort": "none",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "none"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.ember": {
       "endpoint": "https://opencode.ai/inference/go/openai/v1",
@@ -90,7 +132,13 @@
       "protocol": "responses",
       "effort": "minimal",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "minimal"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.google": {
       "endpoint": "https://generativelanguage.googleapis.com",
@@ -98,7 +146,13 @@
       "protocol": "google-native",
       "effort": "low",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "low"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.helium": {
       "endpoint": "https://generativelanguage.googleapis.com",
@@ -106,7 +160,13 @@
       "protocol": "google-native",
       "effort": "low",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "low"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.strong": {
       "endpoint": "https://generativelanguage.googleapis.com",
@@ -114,7 +174,13 @@
       "protocol": "google-native",
       "effort": "low",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "low"
+      ],
+      "max_output_tokens": 4096
     },
     "planner.google_alt": {
       "endpoint": "https://generativelanguage.googleapis.com",
@@ -122,7 +188,21 @@
       "protocol": "google-native",
       "effort": "low",
       "vision": true,
-      "json_mode": true
+      "json_mode": true,
+      "tool_calling": false,
+      "json_schema": true,
+      "reasoning_efforts": [
+        "low"
+      ],
+      "max_output_tokens": 4096
+    },
+    "live.google_fallback": {
+      "endpoint": "https://generativelanguage.googleapis.com",
+      "model_id": "gemini-3.8-live",
+      "protocol": "google-live",
+      "effort": "none",
+      "vision": true,
+      "json_mode": false
     }
   },
   "deprecated": [
@@ -130,5 +210,23 @@
     "google/gemini-3.1-flash-lite",
     "google/gemini-2.5-flash-lite",
     "gigachat-2-pro"
-  ]
+  ],
+  "chains": {
+    "planner": [
+      "planner.fast",
+      "planner.spatial",
+      "planner.fast_fallback",
+      "planner.escalate",
+      "planner.escalate_alt"
+    ],
+    "live": [
+      "live.google",
+      "live.google_fallback",
+      "live.openai"
+    ]
+  },
+  "transcription": "gpt-4o-mini-transcribe",
+  "hedge_ms": 3200,
+  "timeout_ms": 15000,
+  "artwork_timeout_ms": 32000
 }

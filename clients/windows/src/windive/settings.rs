@@ -133,7 +133,7 @@ fn speech() -> PathBuf {
             }
         }
     }
-    // A saved Vosk selection is still respected. New profiles should never
+    // New profiles should never
     // silently switch to a legacy speech engine installed by an old MSI.
     local().unwrap_or_default().join(r"WinDive\Models\gigaam-v4")
 }

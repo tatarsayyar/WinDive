@@ -27,49 +27,118 @@ impl Drop for Cancel {
     }
 }
 
+pub(crate) struct Reserve(pub(super) Vec<(usize, Planner)>);
+
+impl Reserve {
+    // Preserve signed order on transport failure. A high-confidence
+    // complexity signal may instead start the configured spatial provider.
+    fn next(&self, complex: bool) -> Option<&(usize, Planner)> {
+        let mut ready = self
+            .0
+            .iter()
+            .filter(|(_, p)| super::available(&p.cfg.endpoint, &p.cfg.model));
+        if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
+            return Some(hit);
+        }
+        ready.next()
+    }
+}
+
+fn attempt(p: &Planner, view: &Observation, cancel: &AtomicBool, log: &mut Vec<String>) -> Steps {
+    if cancel.load(Ordering::Acquire) {
+        return Err(STOP.into());
+    }
+    main_plan(p, view, cancel, &mut |s| log.push(s)).inspect_err(|e| {
+        if super::transient(e) && !cancel.load(Ordering::Acquire) {
+            super::record(&p.cfg.endpoint, &p.cfg.model, Some(e));
+        }
+    })
+}
+
 impl Cascade {
     pub fn plan(
         slot: usize,
         primary: Planner,
-        backup: Option<(usize, Planner)>,
+        backup: Option<Reserve>,
         decision: Option<Slot>,
         input: Observation,
         stop: &AtomicBool,
         log: &mut Vec<String>,
     ) -> (usize, Steps) {
-        let Some((reserve, other)) = backup else {
+        let Some(routes) = backup else {
             return (slot, plan_steps(&primary, decision, input, stop, &mut |s| log.push(s)));
         };
+        if input.exposes(&primary.cfg.key) || routes.0.iter().any(|(_, p)| input.exposes(&p.cfg.key)) {
+            return (slot, Err(crate::brain::VETO.into()));
+        }
         let winner = Arc::new(AtomicUsize::new(slot));
         let selected = winner.clone();
-        let result = checked_plan(decision, input, stop, &mut |s| log.push(s), move |view, halt, lines| {
-            let run = move |planner: Planner| {
-                let image = view.clone();
-                move |cancel: &AtomicBool, out: &mut Vec<String>| {
-                    main_plan(&planner, &image, cancel, &mut |s| out.push(s))
+        let result = checked_plan(
+            decision,
+            input,
+            stop,
+            &mut |s| log.push(s),
+            move |view, halt, lines, complex| {
+                // All providers inspect one immutable capture. HTTP failures do
+                // not consume an observation or invalidate a UIA witness.
+                let routes = Arc::new(routes);
+                let alternate = Arc::new(AtomicUsize::new(usize::MAX));
+                let (mut idx, mut result) = if primary.fast() {
+                    let first = view.clone();
+                    let second = view.clone();
+                    let options = routes.clone();
+                    let used = alternate.clone();
+                    let signal = complex.clone();
+                    let lane = crate::brain::meter::lane(&primary.cfg.endpoint, &primary.cfg.model, false);
+                    let (i, result) = race(
+                        (super::registry::hedge(crate::brain::meter::delay(lane)), &complex),
+                        halt,
+                        lines,
+                        (slot, move |cancel, out| attempt(&primary, &first, cancel, out)),
+                        (usize::MAX, move |cancel, out| {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(STOP.into());
+                            }
+                            let Some((i, p)) = options.next(signal.load(Ordering::Acquire)) else {
+                                return Err("Резерв временно недоступен.".into());
+                            };
+                            used.store(*i, Ordering::Release);
+                            out.push(format!("reserve slot={i}"));
+                            crate::overlay::hedging(p.spatial());
+                            attempt(p, &second, cancel, out)
+                        }),
+                    );
+                    let other = alternate.load(Ordering::Acquire);
+                    if result.is_ok()
+                        && let Some((_, p)) = routes.0.iter().find(|(k, _)| *k == other)
+                    {
+                        crate::brain::meter::lost(if i == slot {
+                            crate::brain::meter::lane(&p.cfg.endpoint, &p.cfg.model, false)
+                        } else {
+                            lane
+                        });
+                    }
+                    (if i == slot { slot } else { other }, result)
+                } else {
+                    (slot, attempt(&primary, &view, halt, lines))
+                };
+                for (n, p) in &routes.0 {
+                    let Err(e) = &result else { break };
+                    if !super::transient(e) || halt.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if *n == alternate.load(Ordering::Acquire) || !super::available(&p.cfg.endpoint, &p.cfg.model) {
+                        continue;
+                    }
+                    lines.push(format!("same_frame slot={n}"));
+                    crate::overlay::hedging(p.spatial());
+                    idx = *n;
+                    result = attempt(p, &view, halt, lines);
                 }
-            };
-            let terra = other.spatial();
-            let backup_lane=crate::brain::meter::lane(&other.cfg.endpoint,&other.cfg.model,false);
-            let primary_lane=crate::brain::meter::lane(&primary.cfg.endpoint,&primary.cfg.model,false);
-            let launched=Arc::new(AtomicBool::new(false));
-            let active=launched.clone();
-            let backup = run(other);
-            let notify_and_plan = move |cancel: &AtomicBool, out: &mut Vec<String>| {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(STOP.into());
-                }
-                active.store(true,Ordering::Release);
-                crate::overlay::hedging(terra);
-                backup(cancel, out)
-            };
-            let (idx, result) = race(crate::brain::meter::delay(primary_lane), halt, lines, (slot, run(primary)), (reserve, notify_and_plan));
-            if result.is_ok() && launched.load(Ordering::Acquire) {
-                crate::brain::meter::lost(if idx==reserve {primary_lane} else {backup_lane});
-            }
-            selected.store(idx, Ordering::Release);
-            result
-        });
+                selected.store(idx, Ordering::Release);
+                result
+            },
+        );
         (winner.load(Ordering::Acquire), result)
     }
 }
@@ -86,18 +155,18 @@ fn launch(
     won: Arc<AtomicBool>,
 ) -> bool {
     crate::brain::planner_worker(move || {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            crate::brain::meter::register_race(won);
-            let mut log = Vec::new();
-            let result = plan(&stop, &mut log);
-            let _ = tx.send((idx, result, log));
-        })
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        crate::brain::meter::register_race(won);
+        let mut log = Vec::new();
+        let result = plan(&stop, &mut log);
+        let _ = tx.send((idx, result, log));
+    })
 }
 
 fn race(
-    delay: Duration,
+    (delay, complex): (Duration, &AtomicBool),
     stop: &AtomicBool,
     log: &mut Vec<String>,
     primary: (
@@ -134,8 +203,25 @@ fn race(
         match rx.recv_timeout(wait) {
             Ok((idx, result, lines)) => {
                 log.extend(lines);
+                if let Err(e) = &result
+                    && super::transient(e)
+                    && !stop.load(Ordering::Acquire)
+                    && let Some((backup, tx)) = pending.take()
+                {
+                    let id = backup.0;
+                    racing = launch(backup, tx, cancel.0.clone(), won.clone());
+                    if racing {
+                        log.push(if id == usize::MAX {
+                            "same_frame".into()
+                        } else {
+                            format!("same_frame slot={id}")
+                        });
+                    }
+                }
                 if result.is_ok() || !racing {
-                    if racing && result.is_ok() { won.store(true, Ordering::Release); }
+                    if racing && result.is_ok() {
+                        won.store(true, Ordering::Release);
+                    }
                     return (idx, result);
                 }
                 // An error from the faster lane must not discard a valid slower
@@ -149,14 +235,18 @@ fn race(
                 return failure.unwrap_or_else(|| (slot, Err("Прерван запрос к модели".into())));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if Instant::now() >= deadline
+                if (Instant::now() >= deadline || complex.load(Ordering::Acquire))
                     && !stop.load(Ordering::Acquire)
                     && let Some((backup, tx)) = pending.take()
                 {
                     let id = backup.0;
                     racing = launch(backup, tx, cancel.0.clone(), won.clone());
                     if racing {
-                        log.push(format!("hedge slot={id}"));
+                        log.push(if id == usize::MAX {
+                            "hedge".into()
+                        } else {
+                            format!("hedge slot={id}")
+                        });
                     }
                 }
             }
@@ -208,7 +298,7 @@ mod tests {
         });
         let mut log = vec![];
         let (winner, result) = race(
-            DELAY,
+            (DELAY, &false.into()),
             &false.into(),
             &mut log,
             (0, move |cancel, _| {
@@ -233,7 +323,7 @@ mod tests {
         let start = Instant::now();
         let delay = Duration::from_millis(25);
         let (lane, got) = race(
-            delay,
+            (delay, &false.into()),
             &false.into(),
             &mut log,
             (0, move |stop, _| {
@@ -258,7 +348,7 @@ mod tests {
     fn no_duplicate_when_fast_and_no_loss_on_hedge_error() {
         let mut log = vec![];
         let (lane, got) = race(
-            DELAY,
+            (DELAY, &false.into()),
             &false.into(),
             &mut log,
             (0, |_, _| Ok(vec![])),
@@ -268,7 +358,7 @@ mod tests {
         assert!(got.is_ok() && log.is_empty());
         let (tx, rx) = mpsc::channel();
         let (lane, got) = race(
-            Duration::from_millis(5),
+            (Duration::from_millis(5), &false.into()),
             &false.into(),
             &mut log,
             (0, move |_, _| {
@@ -283,4 +373,19 @@ mod tests {
         assert_eq!(lane, 0);
         assert!(got.is_ok());
     }
+}
+
+#[test]
+fn retryable_error_does_not_wait_for_hedge_deadline_or_recapture() {
+    let mut log = vec![];
+    let (i, result) = race(
+        (Duration::from_secs(30), &false.into()),
+        &false.into(),
+        &mut log,
+        (0, |_, _| Err("HTTP 429 key".into())),
+        (1, |_, _| Ok(vec![Value::Bool(true)])),
+    );
+    assert_eq!(i, 1);
+    assert!(result.is_ok());
+    assert_eq!(log, ["same_frame slot=1"]);
 }

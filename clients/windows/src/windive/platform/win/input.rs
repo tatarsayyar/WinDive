@@ -65,34 +65,12 @@ impl WinInput {
         };
         let mut pending = Vec::new();
         for op in batch {
-            if let PlannedEvent::Unicode { text } = op {
-                if !self.held.is_empty() || !pending.is_empty() || text.is_empty() || text.contains('\0') {
-                    return Err("Не удалось безопасно ввести текст".into());
-                }
-                let mut thread = GUITHREADINFO {
-                    cbSize: size_of::<GUITHREADINFO>() as _,
-                    ..Default::default()
-                };
-                unsafe { GetGUIThreadInfo(0, &mut thread) }.map_err(|_| "Не удалось проверить курсор")?;
-                let original = thread.hwndFocus;
-                // Other controls (especially RichEdit) can drop or repeat
-                // characters even when SendInput accepts a whole burst.
-                text_packets(
-                    text,
-                    TypingMode::Paced,
-                    || {
-                        unchanged(before)?;
-                        unsafe { GetGUIThreadInfo(0, &mut thread) }.map_err(|_| "Нет фокуса")?;
-                        if owner != thread.hwndActive || thread.hwndFocus != original || original.is_invalid() {
-                            return Err("Сменилось поле ввода".into());
-                        }
-                        keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0, &[])
-                    },
-                    send,
-                )?;
-            } else {
-                pending.extend(keys::records(std::slice::from_ref(op), area)?);
+            if matches!(op, PlannedEvent::Unicode { .. }) {
+                // All real text goes through the focused-field witness. A raw
+                // planned event must never bypass password and focus checks.
+                return Err("Требуется проверка поля ввода.".into());
             }
+            pending.extend(keys::records(std::slice::from_ref(op), area)?);
         }
         if pending.is_empty() {
             return Ok(());
@@ -188,16 +166,13 @@ fn open(raw: &str) -> Result<String, String> {
     let matches = |h: HWND| {
         let pid = probe::owner_of(h).0;
         probe::image_path(pid).is_some_and(|p| {
-            p.eq_ignore_ascii_case(path)
-                || crate::drive::target_image(crate::drive::accessory_name(name).unwrap_or(name), &p, || {
-                    crate::drive::package_family(pid)
-                })
+            p.eq_ignore_ascii_case(path) || crate::apps::target_image(name, &p, || crate::apps::package_family(pid))
         })
     };
     unchanged(before)?;
     // A request for a new document must never bind to an existing note,
     // including the interval before the newly launched window appears.
-    let previous = if switch.is_none() && crate::drive::accessory_name(name) == Some("блокнот") {
+    let previous = if switch.is_none() && crate::apps::alias(name) == Some("notepad.exe") {
         probe::raw_windows()
             .into_iter()
             .filter(|w| matches(probe::hwnd(w.hwnd)))
@@ -288,6 +263,7 @@ enum TypingMode {
     VerifiedEdit,
 }
 
+#[cfg(test)]
 fn classic_packets(
     text: &str,
     check: impl FnMut() -> Result<(), String>,
@@ -348,43 +324,6 @@ fn classic_state(edit: HWND) -> Option<(usize, u32, u32)> {
     query(0xb0, (&mut a as *mut u32) as usize, (&mut b as *mut u32) as isize)?;
     let n = query(WM_GETTEXTLENGTH, 0, 0)?;
     (a <= b && b as usize <= n).then_some((n, a, b))
-}
-// Only a freshly opened, previously empty document is eligible for exact readback.
-fn new_note_matches(edit: HWND, expected: &str) -> bool {
-    use windows::Win32::{
-        Foundation::{LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT},
-    };
-    let units = expected.encode_utf16().count();
-    if units > 65535 {
-        return false;
-    }
-    let mut buf = vec![0u16; units + 2];
-    let mut count = 0usize;
-    // SAFETY: WM_GETTEXT is system-marshalled and the buffer is sized in UTF-16 units.
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            edit,
-            WM_GETTEXT,
-            WPARAM(buf.len()),
-            LPARAM(buf.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            60,
-            Some(&mut count),
-        )
-    };
-    ok.0 != 0 && count == units && buf[..units].iter().copied().eq(expected.encode_utf16())
-}
-fn edit_after((n, a, b): (usize, u32, u32), text: &str) -> (usize, u32, u32) {
-    let units = text.encode_utf16().count();
-    let caret = a.saturating_add(units as u32);
-    (n - (b - a) as usize + units, caret, caret)
-}
-#[test]
-fn verify_classic_length_and_caret() {
-    assert_eq!(edit_after((8, 2, 7), "я😀"), (6, 5, 5));
-    assert_eq!(edit_after((8, 8, 8), "ветер"), (13, 13, 13));
-    assert_eq!(edit_after((3, 0, 3), "кот"), (3, 3, 3));
 }
 // Ctrl+A goes through SendInput once. Poll only selection offsets, never the
 // document's contents. A stale caret is not permission to insert a replacement.
@@ -495,123 +434,53 @@ impl WinInput {
         if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
             return Err("Нет безопасного ввода для этой фразы".into());
         }
-        text_packets(text, if batch { TypingMode::VerifiedEdit } else { TypingMode::Paced }, || {
-            let start = std::time::Instant::now();
-            loop {
-                if !valid() { return Err("Ввод прерван. Проверьте поле.".into()); }
-                let ready = keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[]);
-                if ready.is_ok() || start.elapsed() >= Duration::from_millis(650) { return ready; }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        }, send)
-    }
-
-    pub fn type_verified_phrase(&self, text: &str, valid: impl Fn() -> bool) -> Result<(), String> {
-        self.type_draft(text, true, valid)
-    }
-    pub fn type_draft(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
-        if !self.held.is_empty() || text.is_empty() || text.chars().count() > 96 || text.chars().any(char::is_control) {
-            return Err("Нет безопасного ввода для этой фразы".into());
-        }
-        let before = monitor::user_input_count();
         text_packets(
             text,
-            if batch { TypingMode::VerifiedEdit } else { TypingMode::Paced },
+            if batch {
+                TypingMode::VerifiedEdit
+            } else {
+                TypingMode::Paced
+            },
             || {
-                if !valid() || before == u64::MAX || monitor::user_input_count() != before {
-                    return Err("Ввод прерван. Проверьте поле.".into());
+                let start = std::time::Instant::now();
+                loop {
+                    if !valid() {
+                        return Err("Ввод прерван. Проверьте поле.".into());
+                    }
+                    let ready = keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[]);
+                    if ready.is_ok() || start.elapsed() >= Duration::from_millis(650) {
+                        return ready;
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
                 }
-                // SAFETY: only query modifier state before each packet.
-                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
             },
             send,
         )
     }
 
-    /// Opt-in only for WinDive. Ok(false) means no input has been attempted,
-    /// and the caller should use the regular character-paced path.
-    pub fn type_classic_notepad(&self, text: &str, stop: impl Fn() -> bool) -> Result<bool, String> {
-        self.send_note(text, None, stop)
-    }
-    pub fn type_new_note(&self, text: &str, top: HWND, stop: impl Fn() -> bool) -> Result<bool, String> {
-        // A window may be foreground before its child edit has keyboard focus.
-        // Retry only when the callee guarantees that zero events were posted.
-        let started = std::time::Instant::now();
-        let initial = monitor::user_input_count();
-        while started.elapsed() < Duration::from_millis(330) {
-            if stop() || initial != monitor::user_input_count() || unsafe { GetForegroundWindow() } != top {
-                return Err("Сменилось активное окно. Текст не отправлен.".into());
-            }
-            if self.send_note(text, Some(top), &stop)? {
-                return Ok(true);
-            }
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        Err("Блокнот открылся, но поле ввода не получило фокус.".into())
-    }
-    fn send_note(&self, text: &str, required: Option<HWND>, stop: impl Fn() -> bool) -> Result<bool, String> {
-        if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
-            return Ok(false);
+    /// Explicit insertion: no simulated Return, Tab, clipboard or microphone.
+    pub fn type_text(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
+        if !self.held.is_empty() || text.is_empty() || text.len() > 262144 || text.chars().any(char::is_control) {
+            return Err("Нет безопасного ввода для этой фразы".into());
         }
         let before = monitor::user_input_count();
-        // SAFETY: read the current foreground window without changing focus.
-        let top = unsafe { GetForegroundWindow() };
-        if top.is_invalid() || !probe::class_name(top).eq_ignore_ascii_case("Notepad") {
-            return Ok(false);
-        }
-        let pid = probe::pid_of(top);
-        let Some(edit) = classic_focus(top, pid) else {
-            return Ok(false);
-        };
-        let Some(start) = probe::start_time(pid) else {
-            return Ok(false);
-        };
-        let Some(root) = std::env::var_os("SystemRoot") else {
-            return Ok(false);
-        };
-        let expected = std::path::PathBuf::from(root).join(r"System32\notepad.exe");
-        if !probe::image_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(&expected.to_string_lossy())) {
-            return Ok(false);
-        }
-        let original = classic_state(edit).ok_or("Блокнот не готов к вводу. Проверьте курсор.")?;
-        if required.is_some_and(|h| h != top || original.0 != 0) {
-            return Err("Нужен новый пустой Блокнот.".into());
-        }
-        let expected = edit_after(original, text);
-        classic_packets(
+        text_packets(
             text,
+            if batch {
+                TypingMode::VerifiedEdit
+            } else {
+                TypingMode::Paced
+            },
             || {
-                if stop() || before == u64::MAX || monitor::user_input_count() != before {
-                    return Err("interrupted: typing cancelled".into());
+                if !valid() {
+                    return Err("Ввод прерван. Проверьте поле.".into());
                 }
-                // SAFETY: GetAsyncKeyState only reads modifier state.
-                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])?;
-                if probe::start_time(pid) != Some(start) || classic_focus(top, pid) != Some(edit) {
-                    return Err("off_target_window: Notepad focus changed".into());
-                }
-                Ok(())
+                unchanged(before)?;
+                // SAFETY: only query modifier state before each packet.
+                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
             },
             send,
-        )?;
-        // Input is asynchronous. Never repeat a possibly partial insertion.
-        let deadline = std::time::Instant::now() + Duration::from_millis(380);
-        loop {
-            if classic_focus(top, pid) != Some(edit) || probe::start_time(pid) != Some(start) {
-                return Err("Фокус изменился. Проверьте текст в Блокноте.".into());
-            }
-            if if required.is_some() {
-                new_note_matches(edit, text)
-            } else {
-                classic_state(edit).is_some_and(|actual| actual == expected)
-            } {
-                return Ok(true);
-            }
-            if stop() || std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Err("Блокнот не подтвердил ввод. Проверьте текст перед повтором.".into())
+        )
     }
 }
 
@@ -624,7 +493,11 @@ fn paced_typing_checks_before_each_scalar_and_stops_without_replay() {
         TypingMode::Paced,
         || {
             checks += 1;
-            if checks == 3 { Err("focus changed".into()) } else { Ok(()) }
+            if checks == 3 {
+                Err("focus changed".into())
+            } else {
+                Ok(())
+            }
         },
         |batch| {
             packets.push(batch.to_vec());
@@ -705,23 +578,5 @@ fn classic_partial_send_only_releases_dangling_key() {
 /// No PATH search and no arguments or file names supplied by the caller.
 pub fn system_apps() -> &'static Applications {
     static SYSTEM: std::sync::OnceLock<Applications> = std::sync::OnceLock::new();
-    SYSTEM.get_or_init(|| {
-        let mut apps = Applications::new();
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            for (aliases, rel) in [
-                (&["notepad", "блокнот"][..], r"System32\notepad.exe"),
-                (&["calc", "калькулятор"][..], r"System32\calc.exe"),
-                (&["mspaint", "рисование", "paint"][..], r"System32\mspaint.exe"),
-                (&["explorer", "проводник"][..], r"explorer.exe"),
-            ] {
-                let p = std::path::PathBuf::from(&root).join(rel);
-                if p.is_absolute() && p.is_file() {
-                    for &alias in aliases {
-                        apps.insert(alias.to_owned(), p.display().to_string());
-                    }
-                }
-            }
-        }
-        apps
-    })
+    SYSTEM.get_or_init(crate::apps::system_apps)
 }

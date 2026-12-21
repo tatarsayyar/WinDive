@@ -17,10 +17,15 @@ mod giga_source;
 mod hints;
 mod i18n;
 mod install;
+#[cfg(feature="desktop-lab")]
 mod lab;
+mod runtime;
+#[cfg(not(feature="desktop-lab"))]
+use runtime as lab;
 mod media;
 mod runtime_tmp;
 mod discovery;
+#[cfg(feature="desktop-lab")]
 mod livecheck;
 mod navigator;
 mod overlay;
@@ -49,7 +54,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.6";
+const VERSION: &str = "3.0.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -116,144 +121,9 @@ fn health(args: std::fmt::Arguments<'_>) {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Listening<'a> {
+enum Listening {
     Commands,
     Dictate,
-    Interactive(&'a VoiceChoice),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VoiceMode { Dictate, Commands, Conversation }
-
-impl VoiceMode {
-    fn switches_worker(self) -> bool { matches!(self, Self::Commands | Self::Conversation) }
-}
-
-// Dictation stays in the local worker. Its selection must not consume the
-// one handoff that starts control or Live after this worker releases the mic.
-#[derive(Default, PartialEq)]
-struct VoiceChoice {
-    dictate: std::sync::OnceLock<()>,
-    handoff: std::sync::OnceLock<VoiceMode>,
-}
-impl VoiceChoice {
-    fn new(choose: bool) -> Self {
-        let choice = Self::default();
-        if !choose { choice.select(VoiceMode::Dictate); }
-        choice
-    }
-    fn get(&self) -> Option<&VoiceMode> {
-        self.handoff.get().or_else(|| self.dictate.get().map(|_| &VoiceMode::Dictate))
-    }
-    fn select(&self, mode: VoiceMode) {
-        if mode.switches_worker() { let _ = self.handoff.set(mode); }
-        else { let _ = self.dictate.set(()); }
-    }
-}
-
-// Ctrl+Win never assumes dictation. Only the dedicated Dictate button
-// accepts free text immediately. A refused choice stays entirely local.
-#[derive(Debug, PartialEq)]
-enum VoiceRoute {
-    Select(VoiceMode),
-    Repeat,
-    Text,
-}
-
-fn route_voice(choosing: bool, text: &str) -> VoiceRoute {
-    match (choosing, first_mode(text)) {
-        (true, Some(mode)) => VoiceRoute::Select(mode),
-        (true, None) => VoiceRoute::Repeat,
-        (false, Some(mode)) => VoiceRoute::Select(mode),
-        // A mode and a command may arrive in the same segment. Do not type
-        // the instruction or execute the tail under an unintended mode.
-        (false, None) if text.split_once(['.', '!', '?', '…', '—'])
-            .is_some_and(|(head, rest)| first_mode(head).is_some() && !rest.trim().is_empty()) => VoiceRoute::Repeat,
-        (false, _) => VoiceRoute::Text,
-    }
-}
-
-fn first_mode(text: &str) -> Option<VoiceMode> {
-    if text.len() > 160 || text.chars().any(char::is_control) { return None; }
-    match addressed::control_words(text).as_str() {
-        "диктовка" | "включи диктовку" | "режим диктовки" | "dictation" => Some(VoiceMode::Dictate),
-        "управление" | "управление голосом" | "голосовое управление" | "режим управления"
-            | "включи управление" | "voice control" => Some(VoiceMode::Commands),
-        "живой разговор" | "режим лайв" | "лайв" | "live" => Some(VoiceMode::Conversation),
-        name => match addressed::mode_label(&name.replace(' ', "")) {
-            Some("диктовка") => Some(VoiceMode::Dictate),
-            Some("управление") => Some(VoiceMode::Commands),
-            Some("живой разговор") => Some(VoiceMode::Conversation),
-            _ => None,
-        },
-    }
-}
-
-#[test]
-fn noise_and_merged_labels_cannot_arm_dictation() {
-    assert_eq!(route_voice(false, "Диктовка."), VoiceRoute::Select(VoiceMode::Dictate));
-    assert_eq!(route_voice(false, "Upravlenie"), VoiceRoute::Select(VoiceMode::Commands));
-    assert_eq!(route_voice(true, "Живо и разговор."), VoiceRoute::Select(VoiceMode::Conversation));
-    assert_eq!(route_voice(false, "Управление. Выдели всё."), VoiceRoute::Repeat);
-    for sample in ["", "Ага.", "Диктовка управления", "Диктовка. Управление!", "Управление, диктовка",
-                   "Живой разговор, диктовка", "Диктовка, живой разговор", "Управление проектом"] {
-        assert_eq!(route_voice(true, sample), VoiceRoute::Repeat);
-    }
-    for sample in ["«Управление».", "Управление!", "Компьютер, управление", "Управление   голосом"] {
-        assert_eq!(route_voice(true, sample), VoiceRoute::Select(VoiceMode::Commands));
-        assert_eq!(route_voice(false, sample), VoiceRoute::Select(VoiceMode::Commands));
-    }
-    assert_eq!(route_voice(false, "Управление проектом"), VoiceRoute::Text);
-    assert_eq!(route_voice(false, "Живой разговор"), VoiceRoute::Select(VoiceMode::Conversation));
-}
-
-#[test]
-fn direct_and_shortcut_dictation_hand_off_once_without_inserting_the_mode() {
-    for choose in [false, true] {
-        let c = VoiceChoice::new(choose);
-        assert_eq!(c.get().is_none(), choose);
-        if choose { c.select(VoiceMode::Dictate); }
-        assert_eq!(c.get(), Some(&VoiceMode::Dictate));
-        let VoiceRoute::Select(mode) = route_voice(false, "Виндайв, управление!") else { panic!() };
-        c.select(mode);
-        c.select(VoiceMode::Conversation);
-        assert_eq!(c.get(), Some(&VoiceMode::Commands));
-        assert_eq!(route_voice(false, "Сегодня обсуждаем управление."), VoiceRoute::Text);
-    }
-}
-
-#[test]
-fn only_complete_mode_names_select_a_mode() {
-    assert!(!VoiceMode::Dictate.switches_worker());
-    assert!(VoiceMode::Commands.switches_worker());
-    assert!(VoiceMode::Conversation.switches_worker());
-    assert_eq!(first_mode(" Диктовка. "), Some(VoiceMode::Dictate));
-    assert_eq!(first_mode("Управление!"), Some(VoiceMode::Commands));
-    assert_eq!(first_mode("Живой разговор"), Some(VoiceMode::Conversation));
-    for text in ["Управление проектом", "Это диктовка", "Live music", "Открой окно"] {
-        assert_eq!(first_mode(text), None);
-    }
-}
-
-#[test]
-#[ignore = "requires installed GigaEdge and GigaAM RNN-T"]
-fn synthesized_voice_modes() {
-    let speaker = giga::edge::Edge::new().unwrap();
-    let pack = lab::speech_pack(&load()).unwrap();
-    let mut decoder = giga::Giga::profile(&pack, true).unwrap();
-    for (utterance, expected) in [("Диктовка.", VoiceMode::Dictate), ("Управление.", VoiceMode::Commands),
-                                  ("Живой разговор.", VoiceMode::Conversation)] {
-        let pcm = speaker.render(utterance).unwrap();
-        for block in pcm.chunks(480) {
-            decoder.accept(&voice::resample(block)).unwrap();
-        }
-        let heard = decoder.finish().unwrap();
-        let Some(duplex::Speech::Literal(heard)) = duplex::dictated(&heard) else {
-            panic!("unexpected voice event for {expected:?}");
-        };
-        // Only this fixture's synthesized, fixed utterance can appear here.
-        assert_eq!(route_voice(true, &heard), VoiceRoute::Select(expected), "mode: {expected:?}, synthetic: {heard:?}");
-    }
 }
 
 // A completed one-shot action can clear the transient overlay. In an ongoing
@@ -351,17 +221,12 @@ fn interrupted_input_does_not_ask_to_retype_or_reselect() {
 fn live(
     mut engine: drive::Drive,
     cfg: &Settings,
-    mode: Listening<'_>,
+    mode: Listening,
     emit: &mut impl FnMut(String),
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
     let dictate = mode != Listening::Commands;
-    let mut choosing = matches!(mode, Listening::Interactive(c) if c.get().is_none());
-    if !dictate && trial.is_none() && engine.nav.restore_speech() && giga::edge::present() {
-        // The speaker owns its own queue. Never delay opening the microphone for TTS.
-        let _ = feedback::warm();
-    }
     if !dictate && trial.is_some() && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
@@ -393,7 +258,6 @@ fn live(
     // Keep the wake word mandatory after a suspended field. Otherwise a
     // dictated sentence could turn into a command upon a focus change.
     let addressed_only = Arc::new(AtomicBool::new(dictate));
-    let mut pending: Option<(String, Instant, u64, isize)> = None;
     let mut duplex = duplex::Session::default();
     let typing = duplex.typing.clone();
     let (tx, rx) = mpsc::channel();
@@ -430,13 +294,12 @@ fn live(
                     });
                     return;
                 }
-                let finish_dictation = dictate && addressed::mode_stop(&text);
+                let finish_dictation = dictate && matches!(addressed::control_words(&text).as_str(), "стоп диктовка"|"стоп диктовку"|"stop dictation");
                 let addressed = addressed::addressed(&text).is_some();
-                let before_stop = if dictate && !finish_dictation { addressed::before_stop(&text) } else { None };
-                let speech = if let Some(body) = before_stop {
-                    Some(duplex::Speech::Literal(body.to_owned()))
+                let speech = if finish_dictation {
+                    Some(duplex::Speech::Command("стоп".into()))
                 } else if dictate {
-                    duplex::dictated(&text)
+                    Some(duplex::Speech::Literal(text.clone()))
                 } else {
                     duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
                 };
@@ -514,7 +377,7 @@ fn live(
                         && !wake_required.load(SeqCst)
                         && !matches!(commands::parse(cmd), Some(commands::Intent::Dictate(_)))
                     {
-                        if drive::partial(cmd) || !pause.finish(cmd) {
+                        if !pause.finish(cmd) {
                             health(format_args!("steer_rejected reason=continuation"));
                         }
                         return;
@@ -529,12 +392,9 @@ fn live(
                     end,
                     origin,
                 ));
-                if before_stop.is_some() {
-                    finished.store(true, SeqCst);
-                    let _ = tx.send(Event::FinishDictation);
-                }
             };
             let result = match trial {
+                #[cfg(feature="desktop-lab")]
                 Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, process),
                 _ => voice::timed_with_wake(
                     Path::new(&cfg.speech),
@@ -548,11 +408,8 @@ fn live(
         });
         emit(LOADING.into());
         // A short pause can split "стоп" and the mode into two ASR events.
-        // Delay only this isolated word. Keep its original focus, time and
-        // delivery lease, and replay unrelated events in their original order.
-        let mut prefix: Option<(Instant, Event)> = None;
-        let mut queued = None;
         let outcome = loop {
+            #[cfg(feature="desktop-lab")]
             if let Some(t) = trial {
                 if began.elapsed() > Duration::from_secs(115) {
                     break Err("Истекло время проверки".into());
@@ -568,7 +425,7 @@ fn live(
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
             }
-            if heard_pcm && !paused && trial.is_none() && !ui::coach::active()
+            if heard_pcm && !paused && trial.is_none() && !ui::coaching()
                 && badge.due(Instant::now(), win::monitor::user_input_count()) {
                 overlay::show(scene::window(), i18n::hint(i18n::Key::Listening), None);
             }
@@ -585,32 +442,7 @@ fn live(
                 }
                 emit(hint.into());
             }
-            let incoming = queued.take().map_or_else(|| rx.recv_timeout(Duration::from_millis(30)), Ok);
-            let incoming = if let Some((at, first)) = prefix.take() {
-                match incoming {
-                    Ok(Event::Text(_, _, _, duplex::Speech::Literal(ref tail), _, _))
-                        if at.elapsed() <= Duration::from_millis(1500) && addressed::completes_stop(tail) => {
-                            spoken_finish.store(true, SeqCst);
-                            Ok(Event::FinishDictation)
-                        }
-                    Err(mpsc::RecvTimeoutError::Timeout) if at.elapsed() < Duration::from_millis(1500)
-                        && !voice::finishing(at) => {
-                            prefix = Some((at, first));
-                            continue;
-                        }
-                    Ok(Event::Paused) => Ok(Event::Paused),
-                    Ok(Event::FinishDictation) => Ok(Event::FinishDictation),
-                    Ok(next) => { queued = Some(next); Ok(first) }
-                    Err(mpsc::RecvTimeoutError::Timeout) => Ok(first),
-                    Err(e) => Err(e),
-                }
-            } else if dictate && !choosing && trial.is_none() && !ui::coach::active()
-                && matches!(&incoming, Ok(Event::Text(_, _, _, duplex::Speech::Literal(word), _, _))
-                    if addressed::stop_prefix(word))
-            {
-                prefix = Some((Instant::now(), incoming.unwrap()));
-                continue;
-            } else { incoming };
+            let incoming = rx.recv_timeout(Duration::from_millis(30));
             match incoming {
                 Ok(Event::FinishDictation) => break Ok(()),
                 Ok(Event::Ready) => {
@@ -647,9 +479,6 @@ fn live(
                     engine.nav.cancel();
                     duplex.suspend();
                     paused = true;
-                    if pending.take().is_some() {
-                        errors += 1;
-                    }
                     health(format_args!("paused"));
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("paused");
@@ -661,16 +490,16 @@ fn live(
                     let _delivery = origin.as_mut().and_then(|o| o.delivery.take());
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
-                        pending = None;
                         health(format_args!("stale"));
                         println!("live skipped stale");
                         continue;
                     }
-                    let (mut task, literal) = match speech {
+                    let (task, literal) = match speech {
                         duplex::Speech::Command(command) => (command, false),
                         duplex::Speech::Literal(text) => (text, true),
                     };
-                    if ui::coach::active() && (!literal || !ui::coach::accept(&task)) {
+                    #[cfg(feature="desktop-lab")]
+                    if ui::coaching() && (!literal || !ui::coach::accept(&task)) {
                         ui::coach::retry();
                         continue;
                     }
@@ -681,7 +510,6 @@ fn live(
                             "отмена" | "отмени"
                         )
                     {
-                        pending = None;
                         engine.nav.cancel();
                         duplex.cancel();
                         engine.local_only = commands_offline;
@@ -693,7 +521,6 @@ fn live(
                     let changed_input = physical != voice::speech_input(dictate);
                     if invalid_origin || changed_input {
                         errors += 1;
-                        pending = None;
                         missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
                         let hint = if dictate {
@@ -710,78 +537,17 @@ fn live(
                         emit(hint.into());
                         continue;
                     }
-                    if let Listening::Interactive(choice) = mode {
-                        match route_voice(choosing, &task) {
-                            VoiceRoute::Select(selected) if selected.switches_worker() => {
-                                if !voice::finishing(start) && !stop.load(SeqCst) {
-                                    choice.select(selected);
-                                }
-                                break Ok(());
-                            }
-                            VoiceRoute::Select(_) => {
-                                if !choosing { continue; }
-                                choosing = false;
-                                // Failed attempts to choose a mode are not lost dictation.
-                                errors = 0;
-                                missed_dictation = false;
-                                choice.select(VoiceMode::Dictate);
-                                diagnostic::step("dictate", "mode_dictation");
-                                let hint = i18n::bi("Dictation · say “Stop dictation” to finish", "Диктовка · для завершения скажите «Стоп диктовка»");
-                                overlay::coach(scene::window(), hint);
-                                emit(hint.into());
-                                continue;
-                            }
-                            VoiceRoute::Repeat => {
-                                if !choosing {
-                                    let hint = i18n::bi("Say just the mode, then pause.", "Скажите только название режима и сделайте паузу.");
-                                    overlay::coach(scene::window(), hint);
-                                    emit(hint.into());
-                                }
-                                // Keep the same instructions visible. No redisplay, no
-                                // clipboard fallback and no action on a partial match.
-                                diagnostic::step("dictate", "select_mode");
-                                continue;
-                            }
-                            VoiceRoute::Text => {}
-                        }
-                    }
-                    if dictate && literal && !ui::coach::active() {
+                    if dictate && literal && !ui::coaching() {
                         overlay::hide();
                     }
                     engine.origin = origin;
                     engine.current = id;
                     engine.epoch = n;
-                    if literal {
-                        pending = None;
-                    }
-                    // Retain only an incomplete prefix, never across handoff or focus change.
-                    let focus = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
-                    if let Some((prefix, at, input, window)) = pending.take() {
-                        if input == physical
-                            && focus == window
-                            && at.elapsed() < Duration::from_millis(2200)
-                            && drive::continuation(&prefix, &task)
-                        {
-                            task = format!("{prefix} {task}");
-                        } else {
-                            errors += 1;
-                        }
-                    }
-                    if !literal && drive::partial(&task) {
-                        health(format_args!("partial"));
-                        pending = Some((
-                            task.trim_end_matches(['.', ',', '!', '?', ':']).to_string(),
-                            Instant::now(),
-                            physical,
-                            focus,
-                        ));
-                        emit("Слушаю продолжение команды…".into());
-                        continue;
-                    }
                     let heard = start.elapsed().as_millis();
                     // Focus, input and generation validate this utterance. Slow recognition
                     // alone must not silently discard a valid command.
                     let intent = if literal { None } else { commands::parse(&task) };
+                    #[cfg(feature="desktop-lab")]
                     if trial.is_some_and(|t| !t.permit(intent.as_ref(), literal)) {
                         errors += 1;
                         println!("skipped outside exercise");
@@ -815,18 +581,15 @@ fn live(
                     }
                     let route = if literal {
                         "literal".into()
-                    } else if drive::directed_draft(&task) {
-                        "draft".into()
                     } else if intent.is_some() || excel::parse(&task).is_some() {
                         "element".into()
-                    } else if drive::note_request(&task).is_some() {
-                        "note".into()
                     } else {
                         drive::local(&task)
                             .and_then(|plan| plan.first().and_then(|v| v["action"].as_str().map(str::to_string)))
                             .unwrap_or_else(|| "context".into())
                     };
                     let passive = duplex::passive(intent.as_ref());
+                    #[cfg(feature="desktop-lab")]
                     let previous = trial.filter(|t| literal && !t.paths.is_empty()).and_then(|t| t.title());
                     let outcome = if literal {
                         if dictate {
@@ -844,7 +607,7 @@ fn live(
                     match outcome {
                         Ok(()) => {
                             if dictate && duplex.clipboard.active() {
-                                if ui::coach::active() { break Err("coach_no_field".into()); }
+                                if ui::coaching() { break Err("coach_no_field".into()); }
                                 let caption = i18n::bi("Clipboard · stop to copy", "Диктовка в буфер · остановите для копирования");
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
@@ -855,10 +618,12 @@ fn live(
                                     win::monitor::user_input_count());
                             }
                             if engine.sent_text {
-                                if ui::coach::active() { ui::coach::inserted(); }
+                                #[cfg(feature="desktop-lab")]
+                                if ui::coaching() { ui::coach::inserted(); }
                                 engine.nav.remember_edit(engine.verified_note);
                             }
                             let ms = start.elapsed().as_millis();
+                            #[cfg(feature="desktop-lab")]
                             if let Some(t) = trial {
                                 t.report(start, intent.as_ref(), &engine, previous.as_deref())
                             }
@@ -951,21 +716,6 @@ fn live(
                 Ok(Event::Exit(result)) => break result,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Err("Голосовой поток прерван".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if pending
-                        .as_ref()
-                        .is_some_and(|(_, at, _, _)| at.elapsed() >= Duration::from_millis(2200))
-                    {
-                        pending = None;
-                        errors += 1;
-                        health(format_args!("incomplete"));
-                        let prompt=i18n::bi("Incomplete command. Say the whole command again.",
-                            "Фраза не закончена. Повторите команду целиком.");
-                        if trial.is_none() {
-                            overlay::answer(scene::window(), prompt, None);
-                            badge.after(Instant::now(), 9500, win::monitor::user_input_count());
-                        }
-                        emit(prompt.into());
-                    }
                 }
             }
         };
@@ -975,28 +725,17 @@ fn live(
         let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
         stop.store(true, SeqCst);
         overlay::hide();
-        let copied = !ui::coach::active() && (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
+        let copied = !ui::coaching() && (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
             && outcome.is_ok() && duplex.clipboard.active();
         let published=if copied {duplex.clipboard.publish()}else{Ok(())};
         duplex.cancel();
         engine.nav.cancel();
         released?;
         published?;
-        if matches!(mode, Listening::Interactive(choice) if choice.get().is_some_and(|v| v.switches_worker())) {
-            return outcome;
-        }
         if outcome.is_ok() {
-            if pending.is_some() {
-                errors += 1
-            }
             health(format_args!(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
-            if choosing {
-                diagnostic::step("dictate", "selection_closed");
-                emit(i18n::bi("Mode selection closed.", "Выбор режима закрыт.").into());
-                return Ok(());
-            }
             if finished_by_toggle || copied || dictate && spoken_finish.load(SeqCst) {
                 let (code, message) = dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed);
                 diagnostic::step("dictate", code);
@@ -1022,20 +761,15 @@ fn live(
         outcome
     })
 }
-pub fn work(cfg: Settings, task: String, stop: Arc<AtomicBool>, local_only: bool,
-            emit: impl FnMut(String)) -> Result<(), String> {
-    work_with_choice(cfg, task, stop, local_only, emit, None)
-}
-
-fn work_with_choice(
+pub fn work(
     cfg: Settings,
     task: String,
     stop: Arc<AtomicBool>,
     local_only: bool,
     mut emit: impl FnMut(String),
-    choice: Option<&VoiceChoice>,
 ) -> Result<(), String> {
     let _com = Apartment::new()?;
+    #[cfg(feature="desktop-lab")]
     if task == "Проверить речь в Блокноте и Калькуляторе" {
         return livecheck::fixtures(cfg, stop, &mut emit);
     }
@@ -1067,13 +801,14 @@ fn work_with_choice(
     }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
-        "::dictate" => Some(choice.map_or(Listening::Dictate, Listening::Interactive)),
+        "::dictate" => Some(Listening::Dictate),
         _ => None,
     };
     if let Some(mode) = mode {
         emit(i18n::bi("Checking the microphone…", "Проверяю микрофон…").into());
         voice::check_input(&stop)?;
         engine.local_only = local_only || mode != Listening::Commands;
+        engine.nav.restore_speech();
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);
         hints::hide();

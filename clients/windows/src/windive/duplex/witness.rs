@@ -83,6 +83,19 @@ impl Range {
     }
 }
 
+#[test]
+fn verify_classic_length_and_caret() {
+    let after = |(length, start, end), text: &str| {
+        Range { length, start, end }
+            .after(text)
+            .map(|r| (r.length, r.start, r.end))
+    };
+    assert_eq!(after((8, 2, 7), "я😀"), Some((6, 5, 5)));
+    assert_eq!(after((8, 8, 8), "ветер"), Some((13, 13, 13)));
+    assert_eq!(after((3, 0, 3), "кот"), Some((3, 3, 3)));
+    assert_eq!(after((3, 0, 4), "нет"), None);
+}
+
 // UIA can expose text ranges even when no native Edit HWND exists. FindText
 // receives the insertion itself as a plain string and never returns the field text.
 fn pattern(el: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
@@ -101,23 +114,25 @@ fn selection(p: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
         ranges.GetElement(0).ok()
     }
 }
-pub(super) fn writable_selection(el: &IUIAutomationElement) -> bool {
+pub(super) fn read_only_selection(el: &IUIAutomationElement) -> bool {
     use windows::Win32::UI::Accessibility::UIA_IsReadOnlyAttributeId;
-    // Check only the Boolean attribute. Do not read the selected text.
-    pattern(el).and_then(|p| selection(&p)).and_then(|range| unsafe {
-        range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()
-    }).is_some_and(|v| explicit_writable(&v))
+    pattern(el)
+        .and_then(|p| selection(&p))
+        .and_then(|range| unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok() })
+        .is_some_and(|v| explicit_read_only(&v))
 }
-fn explicit_writable(value: &windows::Win32::System::Variant::VARIANT) -> bool {
-    value.vt() == windows::Win32::System::Variant::VT_BOOL && bool::try_from(value).ok() == Some(false)
+
+fn explicit_read_only(value: &windows::Win32::System::Variant::VARIANT) -> bool {
+    value.vt() == windows::Win32::System::Variant::VT_BOOL && bool::try_from(value).ok() == Some(true)
 }
+
 #[test]
-fn rich_editor_requires_explicit_false_readonly_attribute() {
+fn omitted_readonly_attribute_is_not_a_denial() {
     use windows::Win32::System::Variant::VARIANT;
-    assert!(explicit_writable(&VARIANT::from(false)));
-    assert!(!explicit_writable(&VARIANT::from(true)));
-    assert!(!explicit_writable(&VARIANT::default()));
-    assert!(!explicit_writable(&VARIANT::from(0i32)));
+    assert!(!explicit_read_only(&VARIANT::from(false)));
+    assert!(explicit_read_only(&VARIANT::from(true)));
+    assert!(!explicit_read_only(&VARIANT::default()));
+    assert!(!explicit_read_only(&VARIANT::from(0i32)));
 }
 fn offset(range: &IUIAutomationTextRange) -> Option<i32> {
     // Bounded count. Changing a clone never selects anything on screen.
@@ -138,9 +153,9 @@ fn append_prefix(start: i32, caret: i32) -> Option<i32> {
 }
 #[test]
 fn chromium_offsets_are_relative_to_the_editor() {
-    assert_eq!(append_prefix(12,18), Some(6));
-    assert_eq!(append_prefix(12,12), Some(0));
-    assert_eq!(append_prefix(12,10), None);
+    assert_eq!(append_prefix(12, 18), Some(6));
+    assert_eq!(append_prefix(12, 12), Some(0));
+    assert_eq!(append_prefix(12, 10), None);
 }
 fn place(el: &IUIAutomationElement) -> Option<Place> {
     let p = pattern(el)?;
@@ -239,16 +254,14 @@ enum Expectation {
     Unsupported,
 }
 
-fn batch_proof(hotkey: bool, continuous: bool, has_range: bool) -> bool {
-    has_range || (hotkey && continuous)
-}
-
-#[test]
-fn missing_range_only_allows_packets_in_a_bound_hotkey_editor() {
-    assert!(batch_proof(true, true, false));
-    assert!(!batch_proof(false, true, false));
-    assert!(!batch_proof(true, false, false));
-    assert!(batch_proof(false, false, true));
+impl Expectation {
+    fn new(field: &Field, text: &str) -> Self {
+        match field {
+            Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Self::Native),
+            Field::Automation(_, el, _) => place(el).map(Self::Automation),
+        }
+        .unwrap_or(Self::Unsupported)
+    }
 }
 
 pub(crate) struct TextWitness {
@@ -258,27 +271,25 @@ pub(crate) struct TextWitness {
     birth: u64,
     field: Field,
     expected: Expectation,
-    hotkey: bool,
 }
 
 impl TextWitness {
     // Emitted exclusively before dispatch. A failed postcondition must never
     // prompt the planner to insert the same URL again.
     pub(crate) const ADDRESS_BUSY: &'static str = "Адресная строка занята. Адрес не введён.";
-    pub(super) fn bound(r: &super::Recipient) -> Self {
-        let expected = match &r.field {
-            Field::Automation(_, el, true) => place(el).map(Expectation::Automation),
-            _ => None,
-        }.unwrap_or(Expectation::Unsupported);
+    pub(super) fn bound(r: &super::Recipient, text: &str) -> Self {
         Self {
-            focus: r.focus, lease: Some(r.stream.idle), pid: r.pid, birth: r.birth,
-            field: r.field.clone(), expected, hotkey: true,
+            focus: r.focus,
+            lease: Some(r.stream.idle),
+            pid: r.pid,
+            birth: r.birth,
+            field: r.field.clone(),
+            expected: Expectation::new(&r.field, text),
         }
     }
     pub fn begin(text: &str, address: bool) -> Result<Self, String> {
         let start = Instant::now();
         let focus = addressed::focus();
-        let lease = dictation::insert_lease().map_err(|_| "Состояние микрофона изменилось. Повторите диктовку.")?;
         if text.is_empty() || text.contains('\0') || !addressed::valid_focus(focus, focus) {
             return Err(BLOCKED.into());
         }
@@ -289,137 +300,106 @@ impl TextWitness {
         let birth = probe::start_time(pid).ok_or(BLOCKED)?;
         // Only a full URL in the actual browser address field can use the
         // whole-value witness. Compare locally without fetching its contents.
-        // The same HWND, physical input generation and audio lease are required
+        // The same HWND, process identity and physical input generation are required
         // before and after binding, and again immediately before dispatch.
-        let url = (text.starts_with("https://") || text.starts_with("http://"))
-            && !text.chars().any(char::is_whitespace);
-        if address && !url {return Err(BLOCKED.into());}
+        let url =
+            (text.starts_with("https://") || text.starts_with("http://")) && !text.chars().any(char::is_whitespace);
+        if address && !url {
+            return Err(BLOCKED.into());
+        }
         let mut candidate = url.then(|| Field::browser_address(pid)).flatten();
         if address || candidate.is_some() {
             // During Ctrl+A Chrome can destroy the accessibility proxy. A
             // stale COM pointer never becomes valid by polling it. Re-bind
             // before ANY input, with the original HWND, user epoch, PID,
-            // birth time, lease, exact address label and writable edit proof.
+            // birth time, exact address label and writable edit proof.
             // After dispatch confirmed() uses only the original element.
             loop {
-                if !addressed::valid_focus(focus, addressed::focus())
-                    || dictation::insert_lease() != Ok(lease)
-                    || probe::start_time(pid) != Some(birth) {
+                if !addressed::valid_focus(focus, addressed::focus()) || probe::start_time(pid) != Some(birth) {
                     return Err(BLOCKED.into());
                 }
-                if let Some(field)=candidate.take(){
-                    let witness=Self{focus,lease,pid,birth,field,expected:Expectation::Address,hotkey:false};
-                    if witness.valid() && start.elapsed()<=Duration::from_millis(1250){return Ok(witness)}
+                if let Some(field) = candidate.take() {
+                    let witness = Self {
+                        focus,
+                        lease: None,
+                        pid,
+                        birth,
+                        field,
+                        expected: Expectation::Address,
+                    };
+                    if witness.valid() && start.elapsed() <= Duration::from_millis(1250) {
+                        return Ok(witness);
+                    }
                 }
-                if !address || start.elapsed()>=Duration::from_millis(850){
-                    return Err(if address{Self::ADDRESS_BUSY}else{BLOCKED}.into());
+                if !address || start.elapsed() >= Duration::from_millis(850) {
+                    return Err(if address { Self::ADDRESS_BUSY } else { BLOCKED }.into());
                 }
                 std::thread::sleep(Duration::from_millis(18));
-                candidate=Field::browser_address(pid);
+                candidate = Field::browser_address(pid);
             }
         }
         let field = Field::bind(pid, false).ok_or(BLOCKED)?;
-        let expected = match &field {
-            Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Expectation::Native),
-            Field::Automation(_, el, _) => place(el).map(Expectation::Automation),
-        }
-        .unwrap_or(Expectation::Unsupported);
-        if start.elapsed() > Duration::from_millis(300) || !addressed::valid_focus(focus, addressed::focus()) {
+        let expected = Expectation::new(&field, text);
+        if !addressed::valid_focus(focus, addressed::focus()) {
             return Err(BLOCKED.into());
         }
         Ok(Self {
             focus,
-            lease,
+            lease: None,
             pid,
             birth,
             field,
             expected,
-            hotkey: false,
         })
     }
 
-    /// Drafting may insert at a caret but must never replace a selection.
-    pub(crate) fn draft_caret(&self) -> bool {
-        self.valid() && match &self.field {
-            Field::Native(h) => Range::native(*h).is_some_and(|r| r.start == r.end),
-            Field::Automation(_, el, _) => pattern(el)
-                .and_then(|p| selection(&p))
-                .is_some_and(|r| unsafe { r.CompareEndpoints(START, &r, END).ok() == Some(0) }),
-        }
-    }
-
-    pub(crate) fn batch_draft(&self) -> bool {
+    pub fn can_batch(&self) -> bool {
         match &self.field {
             Field::Native(h) => probe::class_name(probe::hwnd(*h)).eq_ignore_ascii_case("edit"),
-            Field::Automation(..) => self.can_batch(),
-        }
-    }
-
-    pub fn can_batch(&self) -> bool {
-        let Field::Automation(_, el, continuous) = &self.field else { return false; };
-        // Contenteditable fields can expose a writable ValuePattern without
-        // a TextPattern range. This allows short packets, never a fake receipt.
-        if !batch_proof(self.hotkey, *continuous, matches!(self.expected, Expectation::Automation(_))) {
-            return false;
-        }
-        // The caller must still revalidate focus and the audio lease before sending.
-        unsafe {
-            el.CurrentControlType().ok() == Some(super::UIA_EditControlTypeId)
-                && el
-                    .CurrentClassName()
+            // Validated browsers and UIA editors accept a bounded packet.
+            // Readback support is independent of the right to insert text.
+            Field::Automation(_, el, _) => unsafe {
+                el.CurrentClassName()
                     .is_ok_and(|s| !s.to_string().to_ascii_lowercase().contains("richedit"))
-                && el
-                    .GetCurrentPatternAs::<super::IUIAutomationValuePattern>(super::UIA_ValuePatternId)
-                    .and_then(|v| v.CurrentIsReadOnly())
-                    .is_ok_and(|ro| !ro.as_bool())
+            },
         }
     }
 
     pub fn valid(&self) -> bool {
-        let same = || addressed::valid_focus(self.focus, crate::voice::speech_focus(self.hotkey));
+        let same = || addressed::valid_focus(self.focus, crate::voice::speech_focus(self.lease.is_some()));
         same()
             && probe::start_time(self.pid) == Some(self.birth)
             && self.field.current(self.pid)
-            && dictation::insert_lease() == Ok(self.lease)
+            && self
+                .lease
+                .is_none_or(|expected| dictation::idle_since() == Some(expected))
             && same()
     }
 
-    /// Re-query only. An unavailable proof must never cause a second insertion.
     pub fn confirmed(&self, text: &str) -> bool {
-        if matches!(self.expected, Expectation::Address) {
-            // The omnibox value may trail the key events by a UIA update.
-            // Re-read only the original field without sending any further input.
-            let until = Instant::now() + LIMIT;
-            loop {
-                if !self.valid() { return false; }
-                if self.field.equals(text) { return self.valid(); }
-                if Instant::now() >= until { return false; }
-                std::thread::sleep(Duration::from_millis(12));
-            }
-        }
+        self.verify(text) == Some(true)
+    }
+
+    /// No readback is different from a confirmed mismatch. Neither permits a retry.
+    pub fn verify(&self, text: &str) -> Option<bool> {
         if matches!(self.expected, Expectation::Unsupported) {
-            return false;
+            return None;
         }
         let until = Instant::now() + LIMIT;
-        while Instant::now() < until && self.valid() {
-            if Instant::now() >= until {
-                return false;
+        loop {
+            if !self.valid() {
+                return None;
             }
-            let ok = match (&self.field, &self.expected) {
+            let observed = match (&self.field, &self.expected) {
                 (Field::Native(h), Expectation::Native(want)) => Range::native(*h).map(|now| now == *want),
-                // UIA can temporarily return no range or no match while Chrome
-                // publishes a new accessibility tree. Retry the query only.
-                (Field::Automation(_, el, _), Expectation::Automation(pos)) => {
-                    Some(inserted(el, *pos, text, until).unwrap_or(false))
-                }
+                (Field::Automation(_, el, _), Expectation::Automation(pos)) => inserted(el, *pos, text, until),
+                (_, Expectation::Address) => Some(self.field.equals(text)),
                 _ => None,
             };
-            match ok {
-                Some(true) => return Instant::now() < until && self.valid() && Instant::now() < until,
-                Some(false) => std::thread::sleep(Duration::from_millis(6)),
-                None => return false,
+            if observed == Some(true) || Instant::now() >= until {
+                return self.valid().then_some(observed).flatten();
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        false
     }
 }

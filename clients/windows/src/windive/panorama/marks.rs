@@ -76,8 +76,8 @@ fn paint(img: &mut Bgra, ui: &[Value]) -> usize {
 }
 impl Scene {
     pub(crate) fn marked(&self, _frame: &Frame, limit: u32, ui: &[Value]) -> Result<(Vec<u8>, usize), String> {
-        let mut small = self.reduced(limit)?.clone();
-        let count = paint(&mut small, ui);
+        let mut small = self.reduced(limit)?;
+        let count = paint(std::sync::Arc::make_mut(&mut small), ui);
         Ok((model_jpeg(&small, limit)?, count))
     }
 }

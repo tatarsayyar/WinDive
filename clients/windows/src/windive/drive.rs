@@ -2,13 +2,12 @@ pub(crate) mod agent;
 mod cdp;
 pub(crate) use cdp::browser_path;
 pub(crate) mod steer;
+#[cfg(any(test,feature="desktop-lab"))]
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
 mod draft;
-pub(crate) fn directed_draft(task: &str) -> bool { draft::parse(task).is_some() }
 mod password;
-mod goal;
 pub(crate) use session::{private_display, private_text};
 
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
@@ -92,488 +91,20 @@ fn action(a: &str, v: &str) -> Value {
 fn press(key: &str) -> Vec<Value> {
     vec![action("press", key)]
 }
-fn number(word: &str) -> Option<u64> {
-    match word {
-        "ноль" => Some(0),
-        "один" | "одна" => Some(1),
-        "два" | "две" => Some(2),
-        "три" => Some(3),
-        "четыре" => Some(4),
-        "пять" => Some(5),
-        "шесть" => Some(6),
-        "семь" => Some(7),
-        "восемь" => Some(8),
-        "девять" => Some(9),
-        "десять" => Some(10),
-        _ => word.parse().ok(),
-    }
-}
-pub fn arithmetic(s: &str) -> Option<Vec<Value>> {
-    let normalized = s
-        .trim()
-        .trim_end_matches(['.', '?', '!'])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let s = normalized.as_str();
-    let s = s
-        .strip_prefix("вычисли ")
-        .or_else(|| s.strip_prefix("посчитай "))
-        .unwrap_or(s);
-    let s = s
-        .strip_prefix("умножь ")
-        .or_else(|| s.strip_prefix("умножить "))
-        .or_else(|| s.strip_prefix("умнож "))
-        .map(|v| v.replace(" на ", " умножить на "))
-        .unwrap_or(s.into());
-    for (sep, key) in [
-        (" умножить на ", "multiply"),
-        (" умножь на ", "multiply"),
-        (" плюс ", "add"),
-        (" минус ", "subtract"),
-        (" разделить на ", "divide"),
-    ] {
-        if let Some((lhs, rhs)) = s.split_once(sep) {
-            let mut steps = press("escape");
-            for k in number(lhs)?.to_string().chars() {
-                steps.extend(press(&k.to_string()))
-            }
-            steps.extend(press(key));
-            for k in number(rhs)?.to_string().chars() {
-                steps.extend(press(&k.to_string()))
-            }
-            steps.extend(press("enter"));
-            return Some(steps);
-        }
-    }
-    None
-}
-// Normalize command words, never the case or punctuation inside dictated text.
-pub fn spoken(raw: &str) -> String {
-    let mut s = raw.trim();
-    let sep = |c: char| c.is_whitespace() || matches!(c, ',' | ':' | '—');
-    for _ in 0..2 {
-        if let Some((word, rest)) = s.split_once(sep)
-            && matches!(
-                word.to_lowercase().as_str(),
-                "пожалуйста" | "виндайв" | "windive" | "виндайф"
-            )
-        {
-            s = rest.trim_start_matches(sep);
-        } else {
-            break;
-        }
-    }
-    // A pause after the verb can end the first speech segment. Use the
-    // same canonical prefix as in uninterrupted dictation so the existing
-    // focus, input, generation and timeout checks apply to its continuation.
-    if is_dictation(
-        &s.trim_end_matches(['.', ',', '!', '?', ':', '…', '—'])
-            .trim_end()
-            .to_lowercase(),
-    ) {
-        return "напечатай".into();
-    }
-    if let Some((word, rest)) = s.split_once(sep) {
-        let verb = word.to_lowercase();
-        if is_dictation(&verb) {
-            let rest = rest.trim_start_matches(sep);
-            // Explicit formatting commands. Plain dictation keeps its original case.
-            if let Some(value) = rest.to_lowercase().strip_prefix("число ")
-                && let Some(n) = number(value.trim_end_matches(['.', '!', '?']))
-            {
-                return format!("напечатай {n}");
-            }
-            if let Some(value) = rest.strip_prefix("с большой буквы")
-                && value.starts_with(sep)
-            {
-                let text = value
-                    .trim_start_matches(sep)
-                    .trim_end_matches(['.', '!', '?'])
-                    .trim_matches(['«', '»', '"']);
-                let mut chars = text.chars();
-                if let Some(first) = chars.next()
-                    && text.chars().all(char::is_alphabetic)
-                {
-                    return format!("напечатай слово {}{}", first.to_uppercase(), chars.as_str());
-                }
-            }
-            if let Some((word, body)) = rest.split_once(sep)
-                && matches!(word.to_lowercase().as_str(), "слово" | "текст")
-            {
-                let body = body.trim_start_matches(sep);
-                let body = if word.to_lowercase() == "слово" {
-                    let bare = body.trim_end_matches(['.', '!', '?', '…']).trim_end();
-                    // End-to-end ASR often wraps a dictated word in quotes
-                    // and places sentence punctuation outside the quoted part.
-                    [('"', '"'), ('«', '»'), ('“', '”'), ('„', '“')]
-                        .into_iter()
-                        .find_map(|(a, b)| bare.strip_prefix(a)?.strip_suffix(b))
-                        .filter(|word| !word.trim().is_empty())
-                        .unwrap_or(body)
-                } else {
-                    body
-                };
-                return format!("напечатай {} {}", word.to_lowercase(), body);
-            }
-            return format!("напечатай {rest}");
-        }
-    }
-    if s.trim_end_matches(['.', '!', '?']).to_lowercase() == "выдели всю" {
-        return "выдели всё".into();
-    }
-    s.to_owned()
-}
-fn is_dictation(verb: &str) -> bool {
-    matches!(
-        verb,
-        "напечатай"
-            | "напечатать"
-            | "напечатайте"
-            | "напишите"
-            | "напиши"
-            | "введи"
-            | "введите"
-            | "набери"
-            | "запиши"
-            | "печатай"
-    )
-}
-pub fn partial(task: &str) -> bool {
-    let control = task.trim().trim_end_matches(['.', ',', '!', '?', ':']).to_lowercase();
-    if let Some((verb, rest)) = control.split_once(' ')
-        && matches!(verb, "умножь" | "умножить" | "умнож")
-        && number(rest.strip_suffix(" на").unwrap_or(rest)).is_some()
-    {
-        return true;
-    }
-    matches!(
-        control.as_str(),
-        "напечатай"
-            | "напечатай слово"
-            | "напечатай текст"
-            | "открой"
-            | "открыть"
-            | "запусти"
-            | "переключись на"
-            | "умножь"
-            | "умножить"
-            | "умнож"
-            | "открой блокнот и"
-            | "открой блокнот и напечатай"
-            | "открой блокнот и напечатай слово"
-    )
-}
-// A number can itself be a local command. Only consume it as a continuation
-// when the completed expression parses, or the user explicitly dictated text.
-pub fn continuation(prefix: &str, tail: &str) -> bool {
-    let head = prefix.trim().to_lowercase();
-    if matches!(head.split_whitespace().next(), Some("умножь" | "умножить" | "умнож")) {
-        return arithmetic(&format!("{head} {tail}")).is_some();
-    }
-    if number(&tail.trim().to_lowercase()).is_some()
-        && matches!(
-            head.as_str(),
-            "напечатай" | "напечатай слово" | "напечатай текст" | "открой блокнот и напечатай слово"
-        )
-    {
-        return true;
-    }
-    local(tail).is_none() && note_request(tail).is_none() && !partial(tail)
-}
+pub fn spoken(raw: &str) -> String { raw.trim().to_owned() }
 
-pub(crate) fn accessory_name(name: &str) -> Option<&'static str> {
-    match name {
-        "колкулятор" | "калкулятор" | "калькулятор" | "calculator" | "calc" => {
-            Some("калькулятор")
-        }
-        "блокнот" | "блок нот" | "блок-нот" | "блог нот" | "блогнот" | "блакнот" | "блок нод" | "notepad" => {
-            Some("блокнот")
-        }
-        "ворд" | "word" | "winword" | "microsoft word" => Some("ворд"),
-        "эксель" | "excel" | "microsoft excel" => Some("эксель"),
-        "пейнт" | "рисование" | "paint" | "mspaint" => Some("paint"),
-        "браузер" | "браузере" | "браузёр" | "browser" => Some("браузер"),
-        "хром" | "гугл хром" | "хроме" | "chrome" => Some("хром"),
-        "эдж" | "эджи" | "edge" => Some("эдж"),
-        "проводник" | "проводнике" | "explorer" => Some("проводник"),
-        "телеграм" | "телеграмм" | "телеграме" | "telegram" => Some("телеграм"),
-        _ => None,
-    }
-}
-
-// Strip conversational fillers only if the entire remaining name is known.
-// Never reinterpret literal dictation, an arbitrary path or a compound task.
-fn named_app(raw: &str) -> Option<&'static str> {
-    let s = raw.trim();
-    let s = s.strip_prefix("мне ").unwrap_or(s).trim_start();
-    let s = s.strip_prefix("приложение ").unwrap_or(s).trim_start();
-    let s = s
-        .strip_suffix(", пожалуйста")
-        .or_else(|| s.strip_suffix(" пожалуйста"))
-        .unwrap_or(s)
-        .trim_end();
-    accessory_name(s)
-}
-
-// Reuse is deliberate only for a plain "open <app>". Explicit launches,
-// "new", document creation and compound dictation keep the original path.
-fn reopen_target(task: &str) -> Option<&'static str> {
-    let lower = task.trim().to_lowercase();
-    let s = lower.trim_end_matches(['.', '!', '?']).trim_end();
-    ["открой ", "откройте ", "открыть "]
-        .into_iter()
-        .find_map(|prefix| s.strip_prefix(prefix).and_then(named_app))
-}
-
-pub(crate) fn package_family(pid: u32) -> Option<String> {
-    use windows::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetPackageFamilyName(process: HANDLE, length: *mut u32, name: *mut u16) -> i32;
-    }
-    let mut name = [0u16; 128];
-    let mut length = name.len() as u32;
-    // SAFETY: read-only query on the owning process. Windows supplies the
-    // installed package identity independently of the user's install drive.
-    let result = unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = GetPackageFamilyName(process, &mut length, name.as_mut_ptr());
-        let _ = CloseHandle(process);
-        result
-    };
-    if result != 0 {
-        return None;
-    }
-    String::from_utf16(&name[..name.iter().position(|&c| c == 0)?]).ok()
-}
-
-pub(crate) fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
-    let Some(file) = std::path::Path::new(image).file_name().and_then(|f| f.to_str()) else {
-        return false;
-    };
-    let expected = match (target, file.to_ascii_lowercase().as_str()) {
-        ("браузер", _) => return apps::is_default_browser(image),
-        ("блокнот", "notepad.exe") => "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
-        ("калькулятор", "win32calc.exe" | "calc.exe" | "calculator.exe" | "calculatorapp.exe") => {
-            "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
-        }
-        ("paint", "mspaint.exe") => "Microsoft.Paint_8wekyb3d8bbwe",
-        ("ворд", "winword.exe")
-        | ("эксель", "excel.exe")
-        | ("хром", "chrome.exe")
-        | ("эдж", "msedge.exe")
-        | ("телеграм", "telegram.exe") => return true,
-        _ => return false,
-    };
-    if let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
-        && root.is_absolute()
-        && (root
-            .join("System32")
-            .join(file)
-            .to_string_lossy()
-            .eq_ignore_ascii_case(image)
-            || target == "блокнот" && root.join(file).to_string_lossy().eq_ignore_ascii_case(image))
-    {
-        return true;
-    }
-    family().is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-}
-
-fn window_visible(h: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::{
-        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
-        UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
-    };
-    // SAFETY: query placement only. A positive rectangle alone is insufficient
-    // after the RDP desktop has shrunk. Do not relocate an existing document.
-    unsafe {
-        IsWindowVisible(h).as_bool()
-            && !IsIconic(h).as_bool()
-            && !MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0.is_null()
-    }
-}
-// Strict local shortcuts: multi-intent phrases go to the planner as a single task.
-// Compound dictation is permitted only after verifying the NEW Notepad window.
-pub fn note_request(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    let raw = raw.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let lower = raw.to_lowercase();
-    let lower = lower.replace([',', ':', ';'], " ");
-    let phrase = lower.trim_end_matches(['.', '!', '?']);
-    let phrase = phrase
-        .strip_prefix("пожалуйста ")
-        .or_else(|| phrase.strip_prefix("виндайв "))
-        .unwrap_or(phrase)
-        .trim_start();
-    for verb in [
-        "открой",
-        "откройте",
-        "запусти",
-        "открыть",
-        "запустить",
-        "открывай",
-        "создай",
-    ] {
-        let Some(rest) = phrase.strip_prefix(verb).map(str::trim_start) else {
-            continue;
-        };
-        for target in [
-            "блокнот",
-            "блок нот",
-            "блок-нот",
-            "блог нот",
-            "блокнотик",
-            "блогнот",
-            "блок ноту",
-            "блокноте",
-            "блокнота",
-            "мне блокнот",
-            "новый блокнот",
-            "приложение блокнот",
-            "блакнот",
-            "блок нод",
-        ] {
-            let Some(rest) = rest.strip_prefix(target) else {
-                continue;
-            };
-            let tail = rest.trim_start_matches([' ', ',']);
-            if tail.is_empty() || tail == "пожалуйста" {
-                return Some(String::new());
-            }
-            let tail = tail.strip_prefix("и ").unwrap_or(tail).trim_start();
-            let tail = tail.strip_prefix("там ").unwrap_or(tail).trim_start();
-            if ![
-                "напечатай ",
-                "напиши ",
-                "введи ",
-                "набери ",
-                "напечатать ",
-                "напечатайте ",
-                "напиши мне ",
-                "запиши ",
-            ]
-            .iter()
-            .any(|p| tail.starts_with(p))
-            {
-                continue;
-            }
-            let offset = lower.trim_end_matches(['.', '!', '?']).chars().count() - tail.chars().count();
-            let suffix = raw.trim().chars().skip(offset).collect::<String>();
-            let plan = local(&spoken(&suffix))?;
-            if plan.len() == 1 && plan[0]["action"] == "type" {
-                return plan[0]["value"].as_str().map(str::to_owned);
-            }
-        }
-    }
-    None
-}
-// Accept a complete, literal web address. Never invent a domain from speech,
-// run a shell protocol or treat an ambiguous sentence as navigation.
-fn web_address(raw: &str) -> Option<String> {
-    let lower = raw.to_lowercase();
-    let url = [
-        "открой адрес ",
-        "открой сайт ",
-        "перейди по адресу ",
-        "открой ",
-        "перейди на ",
-    ]
-    .iter()
-    .find_map(|p| lower.starts_with(p).then(|| raw.get(p.len()..)).flatten())
-    .unwrap_or(raw);
-    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        ("https", rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        ("http", rest)
-    } else if url.len() < raw.len() {
-        ("https", url)
-    } else {
-        return None;
-    };
-    let host = rest.split(['/', '?', '#']).next()?;
-    let domain = if let Some((name, port)) = host.split_once(':') {
-        if !port.parse::<u16>().is_ok_and(|n| n > 0) {
-            return None;
-        }
-        name
-    } else {
-        host
-    };
-    if scheme == "https"
-        && !url.starts_with("https://")
-        && !lower.starts_with("открой сайт ")
-        && !lower.starts_with("открой адрес ")
-        && !lower.starts_with("перейди по адресу ")
-        && !matches!(
-            domain.rsplit('.').next(),
-            Some("ru" | "рф" | "com" | "net" | "org" | "io" | "dev" | "edu" | "gov")
-        )
-    {
-        return None;
-    }
-    if !domain.contains('.')
-        || domain.split('.').any(|part| {
-            part.is_empty()
-                || part.starts_with('-')
-                || part.ends_with('-')
-                || !part.chars().all(|c| c.is_alphanumeric() || c == '-')
-        })
-        || !domain
-            .rsplit('.')
-            .next()
-            .is_some_and(|s| s.chars().count() >= 2 && (s.chars().all(char::is_alphabetic) || s.starts_with("xn--")))
-        || domain.to_lowercase().ends_with(".exe")
-        || url.contains(['\\', '"', '<', '>'])
-        || url.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    Some(format!("{scheme}://{rest}"))
-}
-
-fn compound_input(text:&str)->bool {
-    let t=text.trim();
-    // Explicitly quoted literals and dictation are data even when the text
-    // contains imperative verbs. Do not split arbitrary prose at punctuation.
-    if t.strip_prefix('«').and_then(|s|s.strip_suffix('»')).is_some_and(|s| !s.contains('»'))
-        || t.strip_prefix('"').and_then(|s|s.strip_suffix('"')).is_some_and(|s| !s.contains('"')) {return false;}
-    let lower=t.to_lowercase();
-    [" и сохрани", " затем ", " потом ", ". сохрани", ". затем", ". переключись", " и нажми ", " и прочитай ", " и переключись "]
-        .iter().any(|p|lower.contains(p))
-        || ["в ","во ","на ","из ","in ","into ","to ","две строки:"].iter().any(|p|lower.starts_with(*p))
-        || lower.split(|c:char| !c.is_alphabetic()).any(|w|matches!(w,
-            "в"|"во"|"на"|"из"|"into"|"in"|"to"|"from"|"затем"|"после"|"then"|"сохрани"|"save"
-            |"powerpoint"|"word"|"excel"|"notepad"|"браузере"|"слайде"|"таблице"|"презентации"))
-        || goal::references(&lower)
-}
-#[test]
-fn composed_requests_are_not_blind_dictation() {
-    assert!(local("Напечатай в этом Блокноте две строки: лето и зима. Сохрани файл.").is_none());
-    assert!(local("Напечатай тест и сохрани файл").is_none());
-    assert_eq!(local("Напечатай «Прочитай и сохрани»").unwrap()[0]["value"],"Прочитай и сохрани");
-    assert_eq!(local("Напечатай текст открой и сохрани").unwrap()[0]["value"],"открой и сохрани");
-    for t in ["Введи итог в Excel","Напиши заголовок на слайде","Запиши две строки в Word",
-        "Введи текст в браузере","Набери «тест» в окне «Черновик»","Напиши результат, затем переключись",
-        "Напиши текст пример в Word","Введи слово пример на слайде"] {
-        assert!(local(t).is_none(),"{t}");
-    }
-    assert_eq!(local("Введи «Встреча в Москве»").unwrap()[0]["value"],"Встреча в Москве");
-}
-
+/// Only standalone key gestures belong here. Free-form tasks have one planner.
 pub fn local(task: &str) -> Option<Vec<Value>> {
-    let raw = task.trim();
-    let lower = raw.to_lowercase();
+    let lower = task.trim().to_lowercase();
     let s = lower.trim_end_matches(['.', '!', '?']).trim();
-    if s.is_empty() {
+    if s.contains('+') {
+        let parts = s.split('+').map(str::trim).collect::<Vec<_>>();
+        if (2..=4).contains(&parts.len()) && parts[..parts.len()-1].iter()
+            .all(|k|matches!(*k,"ctrl"|"alt"|"shift"|"win"))
+            && parts.iter().all(|k|keys::virtual_key(k).is_ok()) {
+            return Some(press(&parts.join("+")));
+        }
         return None;
-    }
-    if let Some(app) = accessory_name(s) {
-        return Some(vec![action("open", app)]);
     }
     let key = match s {
         "выдели всё" | "выдели все" | "выделить всё" | "выделить все" => {
@@ -627,111 +158,14 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     if !key.is_empty() {
         return Some(press(key));
     }
-    if let Some(n) = number(s) {
-        return Some(vec![action("type", &n.to_string())]);
-    }
-    if matches!(
-        s,
-        "прокрути вниз"
-            | "прокрути вверх"
-            | "пролистай вниз"
-            | "пролистай вверх"
-            | "скролл вверх"
-            | "скролл вниз"
-    ) {
-        return Some(vec![action("scroll", if s.ends_with("вниз") { "-5" } else { "5" })]);
-    }
-    for prefix in [
-        "напечатай слово ",
-        "напечатать слово ",
-        "введи слово ",
-        "напиши слово ",
-        "замени на слово ",
-        "напечатай текст ",
-        "напиши текст ",
-        "напечатать текст ",
-        "набери слово ",
-        "напишите слово ",
-        "напечатайте слово ",
-        "напечатайте ",
-        "запиши слово ",
-        "запиши ",
-        "напиши ",
-        "набери ",
-        "напечатай ",
-        "напечатать ",
-        "введи текст ",
-        "набери текст ",
-        "введи ",
-        "замени на ",
-    ] {
-        if lower.starts_with(prefix) {
-            let suffix=raw.get(prefix.len()..)?;
-            let literal = prefix.ends_with("текст ") || prefix.ends_with("слово ");
-            let directed=||suffix.split_whitespace().any(|p| matches!(p.to_lowercase().as_str(),
-                "в"|"во"|"на"|"into"|"in"|"затем"|"потом"|"then"|"переключись"));
-            if (!literal || directed()) && compound_input(suffix) {return None}
-            let text = raw.get(prefix.len()..)?.trim().trim_matches(['«', '»', '"']);
-            if !text.is_empty() {
-                return Some(vec![action("type", text)]);
-            }
-        }
-    }
-    if let Some(url) = web_address(raw) {
-        return Some(vec![action("open_url", &url)]);
-    }
-    if s.contains(" и ") || s.contains(" затем ") || s.contains(" потом ") {
-        return None;
-    }
-    for prefix in ["переключись в ", "переключи на ", "переключиться на ", "перейди на "]
-    {
-        if let Some(target) = s.strip_prefix(prefix).and_then(named_app) {
-            return Some(vec![action("switch", target)]);
-        }
-    }
-    for (prefix, kind) in [
-        ("переключись на ", "switch"),
-        ("перейди в ", "switch"),
-        ("запусти ", "open"),
-        ("открой ", "open"),
-        ("открыть ", "open"),
-        ("откройте ", "open"),
-        ("запустить ", "open"),
-    ] {
-        let Some(name) = s.strip_prefix(prefix) else { continue };
-        if let Some(known) = named_app(name) {
-            return Some(vec![action(kind, known)]);
-        }
-        if !name.is_empty()
-            && name.chars().all(|c| c.is_alphanumeric() || " _-.".contains(c))
-            && !name.contains(" в ")
-            && !name.contains(" на ")
-            && !name.contains(".ру")
-            && !name.contains(".com")
-        {
-            return Some(vec![action(kind, name)]);
-        }
-    }
     None
 }
 #[test]
-fn text_commands_are_local_without_any_provider() {
-    for (task, kind, arg) in [
-        ("открой блокнот", "open", "блокнот"),
-        ("Открой Калькулятор.", "open", "калькулятор"),
-        ("Ctrl+F", "press", "ctrl+f"),
-        ("Нажми CTRL + F!", "press", "ctrl+f"),
-        ("Поиск на странице", "press", "ctrl+f"),
-    ] {
-        assert!(crate::commands::parse(task).is_none(), "{task}");
-        let plan = local(task).unwrap();
-        assert_eq!(plan, [action(kind, arg)]);
-        if kind == "press" {
-            assert_eq!(events(&plan[0], [0.; 4]).unwrap().len(), 4);
-        }
+fn explicit_hotkeys_only() {
+    assert_eq!(local("Ctrl + F").unwrap(),press("ctrl+f"));
+    for task in ["впечатай Ctrl+F","Ctrl+F и затем отправь отчёт","сверни кодекс","открой Chrome","напиши в Блокнот привет"] {
+        assert!(local(task).is_none());
     }
-    assert!(local("Ctrl+F и затем отправь отчёт").is_none());
-    assert_eq!(local("Напечатай Ctrl+F").unwrap(), [action("type", "Ctrl+F")]);
     let cfg = Settings {
         provider: settings::Provider::Api,
         endpoint: "https://example.invalid/v1".into(),
@@ -904,7 +338,7 @@ pub struct Drive {
     pub(crate) redirected:bool,
     edit_risk: Option<isize>,
     browser:cdp::Browser,
-    work:goal::Work,
+    pub text_proof: Option<bool>,
     pub(crate) preview:Option<agent::prefetch::Cache>,
     planned: bool,
     remote: bool,
@@ -942,7 +376,7 @@ impl Drive {
             redirected:false,
             edit_risk:None,
             browser:Default::default(),
-            work:goal::Work::default(),
+            text_proof: None,
             preview:None,
             planned: false,
             remote: false,
@@ -1004,88 +438,7 @@ impl Drive {
     pub(super) fn active_calculator() -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
         let pid = crate::platform::win::probe::owner_of(hwnd).0;
-        crate::platform::win::probe::image_path(pid).is_some_and(|p| {
-            [
-                "\\calculatorapp.exe",
-                "\\calculator.exe",
-                "\\win32calc.exe",
-                "\\calc.exe",
-            ]
-            .iter()
-            .any(|s| p.to_lowercase().ends_with(s))
-        })
-    }
-    fn reuse_window(&mut self, target: &str) -> Result<bool, String> {
-        use crate::platform::win::{input::activate_window, monitor::user_input_count, probe};
-        // Explorer also owns the shell. Browsers must match the full path
-        // resolved by the same application registry that launches them.
-        if target == "проводник" {
-            return Ok(false);
-        }
-        let before = user_input_count();
-        // SAFETY: read-only foreground snapshot, checked again before activation.
-        let front = unsafe { GetForegroundWindow() };
-        let mut best = None;
-        for w in probe::raw_windows()
-            .into_iter()
-            .filter(|w| w.visible && !w.cloaked && !w.tool)
-        {
-            if (!w.iconic && !w.on_screen())
-                || w.class == "#32770"
-                || target == "браузер" && !matches!(w.class.as_str(), "Chrome_WidgetWin_1" | "MozillaWindowClass")
-                || target == "блокнот"
-                    && !w.class.eq_ignore_ascii_case("Notepad")
-                    && w.class != "ApplicationFrameWindow"
-            {
-                continue;
-            }
-            let h = probe::hwnd(w.hwnd);
-            let pid = probe::owner_of(h).0;
-            if !probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)))
-                || !w.iconic && !window_visible(h)
-            {
-                continue;
-            }
-            let Some(created) = probe::start_time(pid) else {
-                continue;
-            };
-            if best.is_none() || h == front {
-                best = Some((h, pid, created));
-            }
-            if h == front {
-                break;
-            }
-        }
-        let Some((h, pid, created)) = best else {
-            return Ok(false);
-        };
-        let valid = || {
-            before != u64::MAX
-                && before == user_input_count()
-                && probe::owner_of(h).0 == pid
-                && probe::start_time(pid) == Some(created)
-                && probe::image_path(pid).is_some_and(|path| target_image(target, &path, || package_family(pid)))
-        };
-        self.check(true)?;
-        if !valid() || unsafe { GetForegroundWindow() } != front {
-            return Err("Окно или ввод изменились. Повторите команду.".into());
-        }
-        if front == h && window_visible(h) {
-            return Ok(true);
-        }
-        // One activation, no title matching, Alt+Tab or launch on failure.
-        activate_window(h);
-        let until = std::time::Instant::now() + Duration::from_millis(220);
-        while std::time::Instant::now() < until && (unsafe { GetForegroundWindow() } != h || !window_visible(h)) {
-            if self.stop.load(SeqCst) || before != user_input_count() {
-                return Err("Действие прервано".into());
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if unsafe { GetForegroundWindow() } != h || !window_visible(h) || !valid() {
-            return Err("Не удалось подтвердить переход в открытое окно.".into());
-        }
-        Ok(true)
+        crate::platform::win::probe::image_path(pid).is_some_and(|p|crate::apps::is_calc_exe(&p))
     }
     // A previous step may have moved focus. Never reuse a batch's starting
     // target to authorize Enter or Space on a different control.
@@ -1140,56 +493,8 @@ impl Drive {
             return agent::start_url(a["value"].as_str().ok_or("Неверный адрес")?);
         }
         let text = a["value"].as_str().filter(|_| a["action"] == "type");
-        let witness = text.map(|v| super::duplex::TextWitness::begin(v, address)).transpose()?;
-        if witness.as_ref().is_some_and(|w| !w.valid()) {
-            return Err("Поле ввода изменилось. Повторите команду.".into());
-        }
-        if let Some(text) = text
-            && self.input.type_classic_notepad(text, || {
-                self.stop.load(SeqCst)
-                    || self.origin.as_ref().is_some_and(|origin| !origin.valid())
-                    || superseded(
-                        self.remote,
-                        self.current,
-                        self.sequence.load(SeqCst),
-                        self.epoch,
-                        self.generation.load(SeqCst),
-                    )
-            })?
-        {
-            self.verified_note = true;
-            self.sent_text = true;
-            return Ok(());
-        }
-        self.check(true)?;
-        if witness.as_ref().is_some_and(|w| !w.valid()) {
-            return Err("Поле ввода изменилось. Повторите команду.".into());
-        }
-        if let (Some(value), Some(w)) = (text, witness.as_ref())
-            && !self.remote
-            && self.origin.is_some()
-            && value.chars().count() <= 96
-            && !value.chars().any(char::is_control)
-            && w.can_batch()
-        {
-            self.input.type_verified_phrase(value, || {
-                w.valid()
-                    && !self.stop.load(SeqCst)
-                    && self.origin.as_ref().is_some_and(|o| o.valid())
-                    && self.epoch == self.generation.load(SeqCst)
-            })?;
-        } else {
-            dispatch(&mut self.input, a, bounds)?;
-        }
-        if let (Some(value), Some(witness)) = (text, witness) {
-            self.sent_text = true;
-            self.verified_note = witness.confirmed(value);
-            if address && !self.verified_note {
-                // Input has already been sent. Never retry or press Enter.
-                return Err("Не удалось проверить введённый адрес. Переход отменён.".into());
-            }
-        }
-        Ok(())
+        if let Some(text)=text { return self.type_text(text,address); }
+        dispatch(&mut self.input, a, bounds)
     }
     pub(super) fn insert_bound(&mut self, text: &str, field: &super::duplex::TextWitness) -> Result<(), String> {
         self.remote = false;
@@ -1222,11 +527,7 @@ impl Drive {
         self.caption = None;
         self.annotation = None;
         self.planned = false;
-        // Directed composition owns the whole request, including failures.
-        // Never feed a draft into a browser planner, session memory or a retry.
-        if let Some(request) = draft::parse(task) {
-            return self.compose(cfg, task, request, emit);
-        }
+        self.text_proof=None;
         if let Some(request) = task.trim().strip_prefix("/cdp ") {
             self.physical = crate::platform::win::monitor::user_input_count();
             self.check(false)?;
@@ -1244,42 +545,10 @@ impl Drive {
             emit(format!("Ответ · {reply}"));
             return Ok(());
         }
-        if matches!(task.trim().to_lowercase().as_str(),"повтори последний ответ со страницы"|"repeat last web answer")
-            && let Some(reply)=self.browser.previous_answer(){
-            self.result=Some(reply.to_owned());
-            emit(format!("Ответ · {reply}"));
-            return Ok(())
-        }
-        if !self.local_only && !crate::lab::baseline()
-            && let Some(request)=cdp::natural(task,self.browser.active()){
-            if private_text(task)||sensitive(task)||(!cfg.key.is_empty()&&task.contains(&cfg.key)){return Err("Защищённое содержимое.".into())}
-            self.physical=crate::platform::win::monitor::user_input_count();
-            self.check(false)?;
-            self.sent_text=false;
-            self.verified_note=false;
-            self.result=None;
-            self.remote=true;
-            let stop=self.stop.clone();
-            let mut browser=std::mem::take(&mut self.browser);
-            let trace=self.trace;
-            emit(crate::i18n::bi("Reading page…","Читаю страницу…").into());
-            let res=browser.run(request,cfg,&stop,||self.check(true),trace);
-            self.remote=false;
-            if !self.stop.load(SeqCst){ self.browser=browser; }
-            let answer=res?;
-            self.result=Some(answer.clone());
-            if self.epoch==self.generation.load(SeqCst) {
-                self.session_memory.remember("Opened public document",&cfg.key,"read verified web document");
-            }
-            crate::overlay::answer(crate::scene::window(),&answer,None);
-            emit(format!("Ответ · {answer}"));
-            return Ok(())
-        }
         if session::reset(task) {
             self.browser=Default::default();
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
-            self.work=goal::Work::default();
             self.preview = None;
             crate::duplex::clear_focus_cache();
             crate::panorama::clear_jpeg();
@@ -1291,7 +560,7 @@ impl Drive {
             return Ok(());
         }
         let result = self.execute_inner(cfg, task, emit);
-        if self.epoch==self.generation.load(SeqCst) && (!self.sent_text || self.planned) && password::request(task).is_none() {
+        if self.epoch==self.generation.load(SeqCst) && password::request(task).is_none() {
             let summary = if result.is_err() {"not completed"} else if self.planned {
                 "AI task completed"
             }
@@ -1303,7 +572,8 @@ impl Drive {
                         Some("press") => "shortcut sent", _ => "local action completed"
                     }
                 } else {"local action completed"};
-            self.session_memory.remember(task, &cfg.key, summary);
+            let result=if result.is_ok(){self.result.as_deref().unwrap_or(summary)}else{summary};
+            self.session_memory.remember(task, &cfg.key, result);
         }
         if result.is_ok() && self.physical == crate::platform::win::monitor::user_input_count() {
             if let Some((owner, label, mark)) = self.caption.take() {
@@ -1355,145 +625,14 @@ impl Drive {
             if let Some(label) = &self.result { emit(label.clone()); }
             return Ok(());
         }
-        if let Some(addr) = super::excel::parse(task)
-            && super::excel::foreground()
-        {
-            self.check(true)?;
-            let status = super::excel::navigate(&addr?, || {
-                !self.stop.load(SeqCst)
-                    && self.generation.load(SeqCst) == self.epoch
-                    && self.origin.as_ref().is_none_or(|v| v.valid())
-            })?;
-            self.nav.respond("Выбрано");
-            emit(status.clone());
-            self.result = Some(status);
-            return Ok(());
-        }
-        if let Some(intent) = super::commands::parse(task) {
-            self.check(true)?;
-            let guard = super::scene::Guard {
-                stop: self.stop.clone(),
-                generation: self.generation.clone(),
-                epoch: self.epoch,
-                physical: crate::platform::win::monitor::user_input_count(),
-                window: super::scene::window(),
-                view: None,
-            };
-            use super::commands::Intent;
-            let can_plan = !self.local_only
-                && matches!(
-                    &intent,
-                    Intent::See(_) | Intent::Focus(_) | Intent::Set(_, _) | Intent::Press(_)
-                )
-                && !matches!(&intent,Intent::Press(q) if q.starts_with("номер "));
-            match self.nav.run(intent, guard, &mut self.input, task) {
-                Ok(result) => {
-                    if let Some((window, rect)) = self.nav.hint.take() {
-                        self.caption = Some((window, result.clone(), Some(crate::overlay::Mark::Rect(rect))));
-                    }
-                    emit(result.clone());
-                    self.result = Some(result);
-                    return Ok(());
-                }
-                Err(e) if can_plan && matches!(e.as_str(), super::navigator::MISSING | super::scene::BUSY) => (),
-                Err(e) => return Err(e),
-            }
-        }
-        if let Some(target) = reopen_target(task)
-            && self.reuse_window(target)?
-        {
-            return Ok(());
-        }
-        if !agent::guidance(task) && (!self.local_only || crate::excel::foreground() || self.work.token().is_some()) {
-            let _motion=crate::platform::win::monitor::watch_motion();
-            self.remote=true;
-            let result=self.document_goal(task);
-            let released=self.input.release_all();
-            self.remote=false;
-            released?;
-            if let Some(status)=result? {
-                if self.trace{println!("local_verified=1 held={}",self.input.held().len());}
-                if self.origin.is_some(){self.nav.respond(if self.verified_note {"Ввод проверен"}else{"Результат проверен"});}
-                self.result=Some(status.clone());
-                emit(status);
-                return Ok(())
-            }
-        }
-        let mut steps = local(task);
-        let foreground = unsafe { GetForegroundWindow() };
-        let own = crate::platform::win::probe::pid_of(foreground) == std::process::id();
-        let self_dictation = own
-            && steps.as_ref().is_some_and(|p| p.len() == 1 && p[0]["action"] == "type")
-            && ["напечат", "напиш", "введи ", "набери ", "запиши "]
-                .iter()
-                .any(|v| task.trim().to_lowercase().starts_with(v));
-        let note = note_request(task).or_else(|| {
-            if self_dictation {
-                steps.as_ref()?[0]["value"].as_str().map(str::to_owned)
-            } else {
-                None
-            }
-        });
-        if let Some(text) = note {
-            let old = unsafe { GetForegroundWindow() };
-            self.execute(&action("open", "блокнот"), [0.; 4])?;
-            let top = unsafe { GetForegroundWindow() };
-            let pid = crate::platform::win::probe::pid_of(top);
-            if top == old
-                || !crate::platform::win::probe::image_path(pid)
-                    .is_some_and(|p| p.to_lowercase().ends_with(r"\notepad.exe"))
-            {
-                return Err("Не удалось подтвердить новое окно Блокнота. Ввод остановлен.".into());
-            }
-            if !text.is_empty() {
-                // Require an empty, newly opened classic Edit. Never fall back to typing into another app.
-                if let Some(origin) = self.origin.as_mut() {
-                    origin.retarget(top.0 as isize);
-                }
-                self.check(true)?;
-                self.edit_risk = Some(top.0 as isize);
-                if unsafe { GetForegroundWindow() } != top
-                    || !self.input.type_new_note(&text, top, || {
-                        self.stop.load(SeqCst)
-                            || self.epoch != self.generation.load(SeqCst)
-                            || self.origin.as_ref().is_some_and(|origin| !origin.valid())
-                    })?
-                {
-                    return Err("Новый Блокнот открыт. Выберите пустую строку и повторите диктовку.".into());
-                }
-                self.verified_note = true;
-                self.sent_text = true;
+        if let Some(steps)=local(task) {
+            for a in steps {
+                self.check_activation(&a,task)?;
+                self.execute(&a,[0.;4])?;
             }
             return Ok(());
         }
-        if steps.is_none() && Self::active_calculator() {
-            steps = arithmetic(&task.trim().to_lowercase())
-        }
-        // An offline session never constructs a capture or invokes a planner.
-        if steps.is_none() && self.local_only {
-            return Err("Для этой команды подключите ИИ в настройках.".into());
-        }
-        if let Some(steps) = steps {
-            // An unresolved app name is safe to replan. Never replay a failed input.
-            let mut unresolved = false;
-            for a in &steps {
-                self.check_activation(a,task)?;
-                match self.execute(a, [0.; 4]) {
-                    Err(e)
-                        if !self.local_only
-                            && steps.len() == 1
-                            && e.starts_with("open_not_found:")
-                            && matches!(a["action"].as_str(), Some("open" | "switch")) =>
-                    {
-                        unresolved = true
-                    }
-                    result => result?,
-                }
-            }
-            if !unresolved {
-                return Ok(());
-            }
-        }
+        if self.local_only { return Err("Для этой команды подключите ИИ в настройках.".into()); }
         self.check(true)?;
         validate_planner(cfg)?;
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());

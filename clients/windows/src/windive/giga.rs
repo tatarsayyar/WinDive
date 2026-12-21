@@ -35,17 +35,14 @@ unsafe extern "system" {
     fn LoadLibraryExW(path: *const u16, file: P, flags: u32) -> P;
     fn GetProcAddress(module: P, name: *const u8) -> P;
     fn FreeLibrary(module: P) -> i32;
-    fn CreateFileMappingW(file: P, attrs: P, protect: u32, high: u32, low: u32, name: *const u16) -> P;
-    fn MapViewOfFile(mapping: P, access: u32, high: u32, low: u32, size: usize) -> P;
-    fn UnmapViewOfFile(view: P) -> i32;
-    fn CloseHandle(handle: P) -> i32;
+
 }
 
 // Stream-hash large ONNX/DLL files in 64 KiB chunks while holding a FILE_SHARE_READ
 // lock so we verify SHA-256 without allocating a ~542 MiB Vec<u8> copy in RAM
 // (which previously caused ~1.5 GB spikes and Windows RADAR_PRE_LEAK_64 warnings).
 pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs::File> {
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
         .open(path)
@@ -53,6 +50,11 @@ pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs:
     if file.metadata().map_err(|_| INVALID)?.len() > max {
         return Err(INVALID.into());
     }
+    verify_digest(&file, expected)?;
+    Ok(file)
+}
+
+fn verify_digest(mut file: &std::fs::File, expected: &str) -> R<()> {
     let mut digest = [0u8; 32];
     // SAFETY: standard CNG SHA-256 streaming hash; handles always released before return.
     unsafe {
@@ -102,7 +104,7 @@ pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs:
     if !HEXLOWER.encode(&digest).eq_ignore_ascii_case(expected) {
         return Err(INVALID.into());
     }
-    Ok(file)
+    Ok(())
 }
 
 // Lock a small file (JSON/NPY) for reading while verifying its SHA-256 in memory.
@@ -368,10 +370,11 @@ struct Session {
     outputs: Vec<CString>,
 }
 impl Session {
-    // Read the encoder through one locked, read-only mapping. Hash precisely the
-    // bytes passed to ONNX, without trusting an mtime or reopening the 948 MB file.
+    // Hash a receipt miss through the same FILE_SHARE_READ handle. Pin every
+    // ancestor and recheck physical identity before ORT reopens the path.
+    // No second full-size mapping or 948 MB array on either path.
     fn from_encoder(env: &Obj, options: &Obj, path: &Path, hash: &str, size: u64) -> R<Self> {
-        use std::os::windows::io::AsRawHandle;
+        let started = std::time::Instant::now();
         let file = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
@@ -380,66 +383,19 @@ impl Session {
         if !(1..=registry::GRAPH_LIMIT).contains(&size) || file.metadata().map_err(|_| INVALID)?.len() != size {
             return Err(INVALID.into());
         }
-        struct View(P);
-        impl Drop for View {
-            fn drop(&mut self) {
-                unsafe {
-                    UnmapViewOfFile(self.0);
-                }
-            }
+        let receipt = stamp::Receipt::new(&file, hash);
+        let hit = receipt.as_ref().is_some_and(stamp::Receipt::matches);
+        if !hit {
+            verify_digest(&file, hash)?;
         }
-        // PAGE_READONLY, FILE_MAP_READ. The handle is closed immediately after
-        // mapping. The file lock and the mapped view outlive CreateSessionFromArray.
-        let mapping = unsafe { CreateFileMappingW(file.as_raw_handle(), null_mut(), 2, 0, 0, std::ptr::null()) };
-        if !mapping.is_null() {
-            let ptr = unsafe { MapViewOfFile(mapping, 4, 0, 0, size as usize) };
-            unsafe {
-                CloseHandle(mapping);
-            }
-            if !ptr.is_null() {
-                let view = View(ptr);
-                let bytes = unsafe { std::slice::from_raw_parts(view.0.cast::<u8>(), size as usize) };
-                let started = std::time::Instant::now();
-                let receipt = stamp::Receipt::new(&file, hash);
-                let hit = receipt.as_ref().is_some_and(stamp::Receipt::matches);
-                if !hit {
-                    if !crate::sha256(bytes)?.eq_ignore_ascii_case(hash) {
-                        return Err(INVALID.into());
-                    }
-                }
-                let trace = std::env::args_os().nth(1).is_some_and(|s| s=="--test-dictation-wav" || s=="--test-asr");
-                if trace {println!("encoder_verified_ms={} verified_stamp={hit}",started.elapsed().as_millis());}
-                let inference = std::time::Instant::now();
-                // The receipt is issued only after a successful session
-                // from the signed, self-contained bytes (no external data).
-                if hit && let Some(_parents) = stamp::pin_parents(path, &file) {
-                    let loaded = Self::from_path(env, options, path)?;
-                    if trace {println!("encoder_init_ms={} native_path=true",inference.elapsed().as_millis());}
-                    return Ok(loaded);
-                }
-                let mut p = null_mut();
-                let a = &env.1;
-                // Slot 8 copies/deserializes ONNX bytes synchronously, without
-                // external tensor data or use_ort_model_bytes_directly.
-                ort!(
-                    a,
-                    8,
-                    (P, *const u8, usize, P, *mut P),
-                    env.0,
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    options.0,
-                    &mut p
-                );
-                let loaded = Self::describe(a, p)?;
-                if !hit && let Some(r) = receipt { r.publish(); }
-                if trace {println!("encoder_init_ms={} native_path=false",inference.elapsed().as_millis());}
-                return Ok(loaded);
-            }
-        }
-        let guard = verified_file(path, hash, size)?;
-        let _parents = stamp::pin_parents(path, &guard).ok_or(INVALID)?;
-        Self::from_path(env, options, path)
+        let _parents = stamp::pin_parents(path, &file).ok_or(INVALID)?;
+        let trace = std::env::args_os().nth(1).is_some_and(|s| s=="--test-dictation-wav" || s=="--test-asr");
+        if trace { println!("encoder_verified_ms={} verified_stamp={hit}", started.elapsed().as_millis()); }
+        let inference = std::time::Instant::now();
+        let loaded = Self::from_path(env, options, path)?;
+        if !hit && let Some(r) = receipt { r.publish(); }
+        if trace { println!("encoder_init_ms={} native_path=true", inference.elapsed().as_millis()); }
+        Ok(loaded)
     }
     fn from_path(env: &Obj, options: &Obj, path: &Path) -> R<Self> {
         let a = &env.1;
@@ -624,6 +580,33 @@ impl Fft320 {
 
 const E2E: &str = r#" !"%&'+,-./0123456789:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё—№"#;
 
+// OrtApi v20 slots in onnxruntime_c_api.h. In particular, ORT_ENABLE_ALL
+// (99) is *not* a thread count. Passing it to slot 24 creates 98 workers
+// per session, including each of the four RNN-T graphs.
+fn session_options(a: &Rc<Api>, threads: i32, optimization: i32) -> R<Obj> {
+    const SET_GRAPH_OPTIMIZATION: usize = 23;
+    const SET_INTRA_OP_THREADS: usize = 24;
+    const SET_INTER_OP_THREADS: usize = 25;
+    if !(1..=4).contains(&threads) || !matches!(optimization, 0 | 1 | 2 | 99) {
+        return Err(INVALID.into());
+    }
+    let mut p = null_mut();
+    ort!(a, 10, (*mut P), &mut p);
+    let opts = Obj(p, a.clone(), 100);
+    ort!(a, SET_GRAPH_OPTIMIZATION, (P, i32), opts.0, optimization);
+    ort!(a, SET_INTRA_OP_THREADS, (P, i32), opts.0, threads);
+    ort!(a, SET_INTER_OP_THREADS, (P, i32), opts.0, 1);
+    ort!(
+        a,
+        130,
+        (P, *const i8, *const i8),
+        opts.0,
+        c"session.intra_op.allow_spinning".as_ptr(),
+        c"0".as_ptr()
+    );
+    Ok(opts)
+}
+
 fn ort_config(rnnt: bool) -> (i32, i32) {
     if !rnnt {
         return (1, 2);
@@ -685,6 +668,7 @@ pub struct Giga {
     _manifest: std::fs::File,
 }
 impl Giga {
+    #[cfg(feature = "desktop-lab")]
     pub fn new(pack: &Path) -> R<Self> {
         Self::profile(pack, false)
     }
@@ -723,19 +707,8 @@ impl Giga {
         ort!(a, 3, (i32, *const i8, *mut P), 3, c"WinDive".as_ptr(), &mut p);
         let env = Obj(p, a.clone(), 92);
         ort!(a, 6, (P), env.0);
-        ort!(a, 10, (*mut P), &mut p);
-        let opts = Obj(p, a.clone(), 100);
         let (threads, optimization) = ort_config(rnnt);
-        ort!(a, 24, (P, i32), opts.0, optimization);
-        ort!(a, 25, (P, i32), opts.0, threads);
-        ort!(
-            a,
-            130,
-            (P, *const i8, *const i8),
-            opts.0,
-            c"session.intra_op.allow_spinning".as_ptr(),
-            c"0".as_ptr()
-        );
+        let opts = session_options(&a, threads, optimization)?;
         let session = |name: &str| -> R<Session> {
             let full = pack.join(name);
             if name == encoder {
@@ -832,6 +805,7 @@ impl Giga {
         Ok(())
     }
     // Offline WAV comparison only, never used by Live.
+    #[cfg(feature = "desktop-lab")]
     pub(crate) fn reference_tail(&mut self) -> R<String> {
         let n = (self.pcm.len() / 160).saturating_sub(1);
         if n > 0 {

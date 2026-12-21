@@ -300,7 +300,7 @@ fn realtime_session(rules: &str) -> Value {
     json!({"type":"session.update","session":{
         "type":"realtime","instructions":rules,"tools":functions(false),"output_modalities":["audio"],
         "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},
-            "transcription":{"model":"gpt-4o-mini-transcribe"},
+            "transcription":{"model":crate::settings::registry::transcription()},
             "turn_detection":{"type":"server_vad","interrupt_response":true}},
             "output":{"format":{"type":"audio/pcm","rate":24000}}}
     }})
@@ -353,19 +353,16 @@ impl Session {
         let mut slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
             && crate::lab::MEASURE.get().is_some() {
             Slot{protocol:"openai-realtime".into(),url:"wss://api.openai.com/v1/realtime".into(),
-                model:"gpt-realtime".into(),key:cfg.key.clone()}
+                model:crate::settings::registry::id("live.openai", "gpt-realtime"),key:cfg.key.clone()}
         } else {Routes::load(cfg)?.live.resolved(cfg)?};
         let now = Instant::now();
         let live = match Self::setup(&slot, cfg.lang, stop) {
             Ok(s) => s,
-            Err(e)
-                if slot.protocol == "google-live"
-                    && slot.model.trim_start_matches("models/") == "gemini-4-live"
-                    && !stop.load(SeqCst)
-                    && !e.contains("429") =>
-            {
-                emit(format!("gemini-4-live · {e}"));
-                slot.model = "gemini-3.8-live".into();
+            Err(e) if slot.protocol=="google-live" && !stop.load(SeqCst) && !e.contains("429") => {
+                let fallback=crate::settings::registry::live_fallback(slot.model.trim_start_matches("models/"))
+                    .ok_or(e)?;
+                emit(crate::i18n::bi("Connecting to the backup model…","Подключаю резервную модель…").to_string());
+                slot.model=fallback;
                 Self::setup(&slot, cfg.lang, stop)?
             }
             Err(e) => return Err(e),
@@ -556,8 +553,11 @@ impl Snapshot {
         old: Option<&Self>,
         force: bool,
     ) -> ResultOf<Option<Self>> {
-        let (scene, frame, view) = d.capture_bound(cap,true)?;
-        let hash = settings::digest(&frame.jpeg)?;
+        // Match planner capture: mask and resize directly from one WGC generation.
+        // Compare the image actually sent; hit testing keeps full-resolution pixels.
+        let (scene, frame, view) = d.capture_view(cap,true,true)?;
+        let jpeg = scene.scale(&frame,768)?;
+        let hash = settings::digest(&jpeg)?;
         if !force
             && old
                 .is_some_and(|s| s.hash == hash && s.scene.current() && s.sent.elapsed() < Duration::from_millis(2500))
@@ -574,7 +574,6 @@ impl Snapshot {
             epoch: d.epoch,
         };
         let targets = Targets::read(&mut d.nav, &scene, &view, &guard, false, "");
-        let jpeg = panorama::preview(&frame)?;
         d.active()?;
         if !guard.valid() || !scene.current() {
             return Err(STALE.into());

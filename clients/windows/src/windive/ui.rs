@@ -4,7 +4,14 @@ mod catalog;
 mod mark;
 mod modes;
 mod hotkey;
+#[cfg(feature="desktop-lab")]
 pub(crate) mod coach;
+pub(crate) fn coaching()->bool {
+    #[cfg(feature="desktop-lab")]
+    { coach::active() }
+    #[cfg(not(feature="desktop-lab"))]
+    { false }
+}
 use modes::{HOME_MODE, PREF_MODE, OFFLINE_TOGGLE, GO_TAB, GOOGLE_TAB, OPENAI_TAB, ROUTER_TAB};
 pub(crate) fn hybrid_route() -> bool { modes::hybrid() }
 pub(crate) fn manual_route() -> bool { modes::manual() }
@@ -13,7 +20,7 @@ mod tips;
 mod tour;
 mod tray;
 use crate::i18n::{self, Key, Lang, bi};
-use super::{Settings, load, settings::Provider, work};
+use super::{Settings, load, settings::Provider};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -24,7 +31,9 @@ use std::{
     },
     thread,
 };
-pub(crate) use tray::{tray_status, RESTORE as RESTORE_MAIN};
+#[cfg(feature="desktop-lab")]
+pub(crate) use tray::tray_status;
+pub(crate) use tray::RESTORE as RESTORE_MAIN;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -225,7 +234,6 @@ enum Event {
     Finished(Result<(), String>),
 }
 struct Job {
-    choice: Option<Arc<super::VoiceChoice>>,
     conversation: bool,
     models: Option<Vec<String>>,
     progress: std::time::Instant,
@@ -1203,27 +1211,10 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     OFFLINE.set(false);
     modes::update_label(hwnd);
     mode(hwnd, Mode::Idle);
-    // The previous worker has joined its audio thread before sending Finished.
-    if result.is_ok() && previous == Mode::Live && was_dictating
-        && let Some(selected) = job.choice.as_deref().and_then(|c| c.get())
-        && selected.switches_worker()
-    {
-        let conversation = *selected == super::VoiceMode::Conversation;
-        command(hwnd, if conversation { CONVERSE } else { LIVE });
-        if MODE.get() == Mode::Idle {
-            tray::show(hwnd);
-        } else {
-            let hint = if conversation { bi("Connecting Live…", "Подключаю живой разговор…") }
-                else { bi("Starting voice control…", "Включаю управление…") };
-            crate::overlay::show(crate::scene::window(), hint, None);
-        }
-        return;
-    }
     if job.downloading {
         if result.is_ok() && !VOICE_DOWNLOAD.get() {
             let cfg = load();
             set(child(hwnd, SPEECH), &cfg.speech);
-            super::voice::warm(std::path::Path::new(&cfg.speech));
         }
         setup::labels(hwnd);
     }
@@ -1305,12 +1296,10 @@ fn receive(hwnd: HWND) {
                             ready = true;
                         }
                         // A quiet, connected session is healthy. Only watch its startup.
-                        if ready || job.listening && job.choice.as_deref()
-                            .is_some_and(|c| c.get() == Some(&super::VoiceMode::Dictate)) {
+                        if ready {
                             job.listening = true;
                             if MODE.get()==Mode::Live {
-                                let picking = job.choice.as_deref().is_some_and(|c| c.get().is_none());
-                                crate::overlay::controls(hwnd, if picking {7} else if job.conversation {8}
+                                crate::overlay::controls(hwnd, if job.conversation {8}
                                     else if DICTATING.get() {2} else {3});
                             }
                         }
@@ -1376,14 +1365,6 @@ fn receive(hwnd: HWND) {
     } else if ready && MODE.get() == Mode::Live {
         crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         tray::ready(hwnd);
-        // Render after hiding the settings window, when the new owner is known.
-        // Use the multiline surface. The short status pill cuts off the stop gesture.
-        if JOB.with_borrow(|j| j.as_ref().and_then(|job| job.choice.as_deref()).is_some_and(|c| c.get().is_none())) {
-            crate::overlay::coach(crate::scene::window(), bi(
-                "Say one mode, then pause.\nDictation   ·   Voice control   ·   Live",
-                "Скажите один режим и сделайте паузу.\nДиктовка   ·   Управление   ·   Живой разговор"));
-            return;
-        }
         let prompt = if DICTATING.get() {
             hotkey::hint()
         } else if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
@@ -1412,10 +1393,6 @@ fn start(hwnd: HWND, next: Mode, task: String) {
     start_session(hwnd, next, task, false)
 }
 fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
-    run_session(hwnd, next, task, local_only, false)
-}
-fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_voice: bool) {
-    let choice = (task == "::dictate").then(|| Arc::new(super::VoiceChoice::new(select_voice)));
     if MODE.get() != Mode::Idle {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
@@ -1437,7 +1414,6 @@ fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_vo
         cfg.endpoint.clear();
     }
     if next == Mode::Download && task != "::voice" {
-        // Reuse an already installed pack even if the saved selection was Vosk.
         cfg.speech = setup::giga_path().unwrap_or_default().to_string_lossy().into_owned();
     }
     let desktop = next.controls_desktop();
@@ -1498,7 +1474,6 @@ fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_vo
     let (tx, rx) = mpsc::channel();
     JOB.replace(Some(Job {
         conversation: task == "::conversation",
-        choice: choice.clone(),
         models: None,
         progress: std::time::Instant::now(),
         warned: false,
@@ -1570,7 +1545,7 @@ fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_vo
             } else if next == Mode::Download {
                 super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
             } else {
-                super::work_with_choice(cfg, task, stop, local_only, &mut emit, choice.as_deref())
+                super::work(cfg, task, stop, local_only, &mut emit)
             };
             let _ = tx.send(Event::Finished(result));
         })
@@ -1599,10 +1574,6 @@ unsafe extern "system" {
 
 fn is_pack(path: &std::path::Path) -> bool {
     setup::giga_present(path)
-        || (path.is_absolute()
-            && include_str!("voice/vosk.sha256")
-                .lines()
-                .all(|line| path.join(&line[66..]).is_file()))
 }
 
 fn select_pack(hwnd: HWND, path: &std::path::Path) {
@@ -1620,17 +1591,12 @@ fn select_pack(hwnd: HWND, path: &std::path::Path) {
             return;
         }
         set(child(hwnd, SPEECH), &path.to_string_lossy());
-        super::voice::warm(path);
         setup::labels(hwnd);
         status(hwnd, bi("Speech folder selected. You can now use voice control.", "Папка речи выбрана. Теперь можно перейти к командам."), false);
         return;
     }
     set(child(hwnd, SPEECH), &path.to_string_lossy());
-    let name = if path.join("network").is_dir() {
-        "GigaAM v4"
-    } else {
-        "Vosk"
-    };
+    let name="GigaAM v4";
     status(hwnd, &if i18n::ui() == Lang::Ru { format!("Выбран {name}. Нажмите «Сохранить».") } else { format!("{name} selected. Click Save.") }, false);
 }
 
@@ -1670,7 +1636,7 @@ fn toggle_voice(hwnd: HWND) {
         Mode::Idle => {
             tour::close(hwnd);
             ACTION.set("dictate");
-            run_session(hwnd, Mode::Live, "::dictate".into(), true, true);
+            start_session(hwnd, Mode::Live, "::dictate".into(), true);
             if MODE.get() == Mode::Idle { tray::show(hwnd); }
         }
         Mode::Live if !DICTATING.get() => stop(hwnd),
@@ -1829,7 +1795,6 @@ fn command(hwnd: HWND, id: i32) {
             match crate::settings::save_from_ui(&cfg) {
                 Ok(()) => {
                     modes::saved(hwnd);
-                    super::voice::warm(std::path::Path::new(&cfg.speech));
                     fill(hwnd, &load());
                     page(hwnd, false);
                     status(hwnd, bi("Settings saved.", "Настройки сохранены."), false);
@@ -2100,7 +2065,7 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn window(class: PCWSTR) -> windows::core::Result<()> {
+fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
     // SAFETY: this thread owns the window, controls, and all associated GDI state.
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2164,9 +2129,10 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         create_controls(hwnd)?;
         setup::refresh_devices();
         tips::attach(hwnd);
-        super::voice::warm(std::path::Path::new(&cfg.speech));
-        hotkey::install(hwnd);
-        let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
+        if !isolated {
+            hotkey::install(hwnd);
+            let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
+        }
         // Building the Start menu index can take longer than launching Notepad.
         // Populate the existing OnceLock outside the voice/action threads using STA.
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(|| {
@@ -2174,9 +2140,11 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         });
         fill(hwnd, &cfg);
         // Probe availability without taking the shortcut away while idle.
-        BACKUP.set(!shortcut(hwnd, false));
-        if !BACKUP.get() {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+        if !isolated {
+            BACKUP.set(!shortcut(hwnd, false));
+            if !BACKUP.get() {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+            }
         }
         mark::reload(hwnd);
         tray::prepare(hwnd, wc.hIcon);
@@ -2273,15 +2241,17 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
 pub fn run() -> Result<(), String> {
     // SAFETY: the shell folder picker requires an initialized STA.
     unsafe {
-        let class = w!("WinDiveLiveRust.Tray");
+        let isolated = tray::isolated();
+        let class = if isolated { w!("WinDiveLiveRust.Isolated") } else { w!("WinDiveLiveRust.Tray") };
         let Some(_instance) = tray::claim(class).map_err(|e| e.to_string())? else {
             return Ok(());
         };
         OleInitialize(None).map_err(|e| e.to_string())?;
-        let result = window(class).map_err(|e| e.to_string());
+        let result = window(class, isolated).map_err(|e| e.to_string());
         mark::release();
         OleUninitialize();
         result?;
+        if isolated { return Ok(()); }
         let restart = if setup::restart_pending() {
             Some(super::install::machine_target()?)
         } else {

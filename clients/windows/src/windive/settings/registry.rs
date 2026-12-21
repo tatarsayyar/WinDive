@@ -11,7 +11,7 @@ const BASE: &[u8] = include_bytes!("models-routes.json");
 const PATH: &str = "/tatarsayyar/WinDive/releases/latest/download/models-routes.json";
 const CAP: usize = 65536;
 const REQUIRED: usize = 7;
-const ROLES: [(&str, &str, &str); 16] = [
+const ROLES: [(&str, &str, &str); 17] = [
     ("planner.fast", GO, "chat"),
     ("planner.fast_fallback", ROUTER, "chat"),
     ("planner.escalate", GO, "chat"),
@@ -29,6 +29,7 @@ const ROLES: [(&str, &str, &str); 16] = [
     ("planner.helium", REST, "google-native"),
     ("planner.strong", REST, "google-native"),
     ("planner.google_alt", REST, "google-native"),
+    ("live.google_fallback", REST, "google-live"),
 ];
 fn origin(endpoint: &str) -> &str {
     let url = endpoint.trim_end_matches('/');
@@ -50,8 +51,33 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+// Keep the signed envelope domain stable across payload versions. Every
+// role is bound to a compiled origin; a chain can never redirect a key.
+fn valid_policy(d: &Value) -> bool {
+    let bound = |key:&str, lo,hi| d[key].as_u64().is_some_and(|v|(lo..=hi).contains(&v));
+    let valid_chain = |kind: &str| d["chains"][kind].as_array().is_some_and(|chain| {
+        !chain.is_empty() && chain.len()<=ROLES.len() && chain.iter().enumerate().all(|(i,k)| {
+            !chain[..i].contains(k) && k.as_str().is_some_and(|role| {
+                role.split_once('.').is_some_and(|(prefix,_)|prefix==kind) && d["roles"][role].is_object()
+            })
+        })
+    });
+    bound("hedge_ms",300,10000) && bound("timeout_ms",1500,60000) &&
+        d["hedge_ms"].as_u64()<d["timeout_ms"].as_u64() && bound("artwork_timeout_ms",5000,90000)
+        && valid_chain("planner") && valid_chain("live")
+        && d["transcription"].as_str().is_some_and(|id| !id.is_empty() && id.len()<=96
+            && id.bytes().all(|b|b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        && d["roles"].as_object().is_some_and(|r|r.iter().all(|(name,v)|{
+            !name.starts_with("planner.") || (v["tool_calling"].is_boolean()
+            && v["json_schema"].is_boolean()
+            && v["max_output_tokens"].as_u64().is_some_and(|n|(256..=32768).contains(&n))
+            && v["reasoning_efforts"].as_array().is_some_and(|m|m.contains(&v["effort"]) &&
+                m.iter().all(|e|matches!(e.as_str(),Some("none"|"minimal"|"low")))))
+        }))
+}
+
 fn valid(data: &Value, after: u64, time: u64) -> bool {
-    data["schema"] == "WinDive-Routes-v1"
+    (data["schema"] == "WinDive-Routes-v1" || (data["schema"] == "WinDive-Routes-v2" && valid_policy(data)))
         && data["revision"].as_u64().is_some_and(|r| r > after)
         && data["not_after"].as_u64().is_some_and(|expiry| time < expiry)
         && data["min_app_version"]
@@ -259,6 +285,54 @@ pub(crate) fn id(role: &str, default: &str) -> String {
     };
     state().current(i)["model_id"].as_str().unwrap_or(default).to_owned()
 }
+fn policy(s:&State)->&Value {
+    if s.active["schema"]=="WinDive-Routes-v2" && s.active["not_after"].as_u64().unwrap_or(0)>now() {
+        &s.active
+    } else if bundled()["not_after"].as_u64().unwrap_or(0)>now() {
+        bundled()
+    } else { &Value::Null }
+}
+pub(crate) fn chain(kind:&str)->Vec<(&'static str,String)> {
+    let s=state();
+    policy(&s)["chains"][kind].as_array().into_iter().flatten().filter_map(|k|{
+        let i=ROLES.iter().position(|r|k==r.0)?;
+        let v=s.current(i);
+        if v["deprecated"]==true {return None;}
+        Some((ROLES[i].1, v["model_id"].as_str()?.to_owned()))
+    }).collect()
+}
+pub(crate) fn timeout(artwork:bool)->Duration {
+    let key=if artwork {"artwork_timeout_ms"}else{"timeout_ms"};
+    Duration::from_millis(policy(&state())[key].as_u64().unwrap_or(if artwork{32000}else{15000}))
+}
+pub(crate) fn hedge(default:Duration)->Duration {
+    policy(&state())["hedge_ms"].as_u64().map_or(default,Duration::from_millis)
+}
+pub(crate) fn live_fallback(current:&str)->Option<String> {
+    let chain=chain("live");
+    let pos=chain.iter().position(|(endpoint,id)|*endpoint==REST && id==current)?;
+    chain.into_iter().skip(pos+1).find(|(endpoint,_)|*endpoint==REST).map(|(_,id)|id)
+}
+pub(crate) fn transcription()->String {
+    policy(&state())["transcription"].as_str().unwrap_or("gpt-4o-mini-transcribe").to_owned()
+}
+#[derive(Default)]
+pub(crate) struct Capabilities {
+    pub tools:bool,
+    pub schema:bool,
+    pub tokens:Option<u64>,
+    pub efforts:Vec<String>,
+}
+pub(crate) fn capabilities(endpoint:&str,model:&str)->Capabilities {
+    let s=state();
+    let Some(r)=s.route(endpoint,model) else{return Capabilities::default()};
+    Capabilities{
+        tools:r["tool_calling"]==true, schema:r["json_schema"]==true,
+        tokens:r["max_output_tokens"].as_u64(),
+        efforts:r["reasoning_efforts"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect()
+    }
+}
+
 pub(crate) fn effort(endpoint: &str, model: &str) -> Option<&'static str> {
     let s = state();
     match s.route(endpoint, model)?["effort"].as_str()? {
@@ -349,6 +423,7 @@ fn rollback_is_limited_to_failed_alias() {
     doc["roles"]["planner.fast"]["model_id"] = Value::from("new");
     doc["roles"]["planner.fast"]["protocol"] = Value::from("responses");
     doc["roles"]["planner.fast"]["effort"] = Value::from("minimal");
+    doc["roles"]["planner.fast"]["reasoning_efforts"]=serde_json::json!(["minimal"]);
     doc["roles"]["planner.fast"]["json_mode"] = Value::from(false);
     assert!(valid(&doc, 0, now()));
     s.update(doc);
@@ -385,9 +460,26 @@ fn immediate_404_rollback_and_closed_metadata() {
     }
     doc["roles"]["planner.google"] = serde_json::json!({
         "endpoint": REST, "model_id":"gemini-new", "protocol":"google-native",
-        "effort":"low", "vision":true, "json_mode":true, "deprecated":false
+        "effort":"low", "vision":true, "json_mode":true, "deprecated":false,
+        "tool_calling":false,"json_schema":true,"reasoning_efforts":["low"],"max_output_tokens":4096
     });
     assert!(valid(&doc, 0, now()));
     doc["roles"]["untrusted"] = Value::Null;
     assert!(!valid(&doc, 0, now()));
+}
+
+#[test]
+fn v2_policy_rejects_confused_roles_and_unbounded_limits() {
+    let d:Value=serde_json::from_slice(include_bytes!("models-routes.payload.json")).unwrap();
+    assert!(valid(&d,0,now()));
+    for (path,bad) in [
+        ("/hedge_ms",Value::from(0)),("/chains/planner/0",Value::from("live.google")),
+        ("/chains/live/1",Value::from("live.google")),("/transcription",Value::from("a/b")),
+        ("/roles/planner.fast/max_output_tokens",Value::from(0)),
+        ("/roles/planner.fast/reasoning_efforts",serde_json::json!(["minimal"])),
+    ]{
+        let mut x=d.clone();
+        *x.pointer_mut(path).unwrap()=bad;
+        assert!(!valid(&x,0,now()));
+    }
 }

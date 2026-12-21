@@ -22,14 +22,14 @@ pub(crate) fn private_display(text: &str) -> bool {
     check_private(text, true)
 }
 
-fn credential_word(lower: &str, display: bool) -> bool {
+fn credential_word(lower: &str, _display: bool) -> bool {
     for word in ["key", "ключ", "token", "токен"] {
         for (pos, _) in lower.match_indices(word) {
             let rest = &lower[pos + word.len()..];
             let tail = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
             if tail.starts_with([':', '=', '：', '＝']) { return true; }
             if matches!(word, "token" | "токен") {
-                if !display || lower[..pos].ends_with(['_', '-']) || rest.starts_with(['_', '-']) {
+                if lower[..pos].ends_with(['_', '-']) || rest.starts_with(['_', '-']) {
                     return true;
                 }
                 // Bare values following a label are unsafe even without '='.
@@ -244,7 +244,8 @@ pub(super) fn blocked(task: &str) -> bool {
             .iter()
             .any(|v| w.starts_with(v))
         }) || s.contains(['$', '₽', '€'])
-            || s.chars().any(|c| c.is_ascii_digit())))
+            || (s.chars().any(|c| c.is_ascii_digit())
+                && words.iter().any(|w| matches!(*w, "перечисли" | "wire" | "transfer" | "переведи" | "перевести")))))
 }
 
 fn permission(label: &str) -> bool {
@@ -337,32 +338,12 @@ impl Memory {
     pub fn remember(&mut self, task: &str, key: &str, result: &str) {
         let lower = task.trim().to_lowercase();
         if lower.is_empty()
-            || lower.contains("://")
-            || lower.contains("www.")
             || private_text(task)
-            // A bare quantity may be used immediately, but must not become
-            // an implicit code or identifier in a later request.
-            || lower.bytes().all(|b| b.is_ascii_digit())
             || blocked(task)
             || (!key.is_empty() && task.contains(key))
-            || [
-                "напечат",
-                "введ",
-                "набери",
-                "запиши",
-                "напиш",
-                "встав",
-                "заполни",
-                "замени",
-                "type ",
-                "insert ",
-                "paste ",
-                "write ",
-                "enter ",
-                "set ",
-            ]
-            .iter()
-            .any(|prefix| lower.contains(prefix))
+            || private_text(result) || (!key.is_empty() && result.contains(key))
+            || [task,result].iter().any(|s|s.split_whitespace().any(|part|
+                part.contains("://") && part.contains(['?', '#', '@', '%'])))
         {
             return;
         }
@@ -370,7 +351,8 @@ impl Memory {
             self.0.pop_front();
         }
         self.0
-            .push_back(json!({"user":task.trim().chars().take(160).collect::<String>(),"result":result}));
+            .push_back(json!({"user":task.trim().chars().take(512).collect::<String>(),
+                "result":result.chars().take(512).collect::<String>()}));
     }
 }
 
@@ -382,10 +364,9 @@ fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
     }
     for text in [
         "введи пароль тест",
-        "напиши что-то",
-        "token test",
+        "напиши пароль: тест", "token: test",
         "secret",
-        "012345",
+        "код подтверждения 012345",
         "ключ API",
         "покажи sample",
     ] {
@@ -394,6 +375,10 @@ fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
     assert_eq!(log.snapshot().len(), 8);
     assert_eq!(log.snapshot()[0]["user"], "выбери профиль 2");
     assert_eq!(log.snapshot()[7]["user"], "выбери профиль 9");
+    for t in ["введи Москва","token","Slovakia","408","https://example.org/a"] {
+        log.remember(t, "", "Москва");
+        assert_eq!(log.snapshot().last().unwrap()["user"], t);
+    }
     assert!(reset("Новая задача!"));
     assert!(!requested("открой браузер"));
 }
@@ -417,6 +402,7 @@ fn scoped_access_and_financial_denials() {
     for s in [
         "выбери профиль",
         "войти",
+        "отправь текст в окно 2",
         "переведи текст на русский",
         "зайди в аккаунт",
         "разреши доступ",

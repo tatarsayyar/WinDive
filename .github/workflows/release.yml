@@ -27,16 +27,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '^v[12][.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)\z') { throw 'Expected a stable v1 or v2 tag' }
+          if ($env:RELEASE_TAG -cnotmatch '^v[123][.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)\z') { throw 'Expected a stable v1, v2 or v3 tag' }
           $assets = @('-p', 'WinDive.exe', '-p', 'WinDive-Rust.json', '-p', 'SHA256SUMS.txt')
-          if ($env:RELEASE_TAG.StartsWith('v2.')) { $assets += @('-p', 'models.json', '-p', 'models-routes.json') }
+          if ($env:RELEASE_TAG -cmatch '^v[23][.]') { $assets += @('-p', 'models.json', '-p', 'models-routes.json') }
           gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY -D release-assets @assets
           if ($LASTEXITCODE) { throw 'Missing release files' }
       - name: Authenticate the exact Windows x64 release before starting it
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          $v2 = $tag.StartsWith('v2.')
+          $withModels = $tag -cmatch '^v[23][.]'
           $dir = (Resolve-Path -LiteralPath 'release-assets').Path
           foreach ($name in 'SHA256SUMS.txt','WinDive.exe','WinDive-Rust.json') {
             if (!(Test-Path -LiteralPath "$dir\$name" -PathType Leaf)) { throw "Missing $name" }
@@ -46,7 +46,7 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           $checks = @(Get-Content -LiteralPath "$dir\SHA256SUMS.txt")
           $expected = @('WinDive.exe')
-          if ($v2) { $expected += @('WinDive-Rust.json', 'models.json', 'models-routes.json') }
+          if ($withModels) { $expected += @('WinDive-Rust.json', 'models.json', 'models-routes.json') }
           if ($checks.Count -ne $expected.Count) { throw 'Unexpected checksum count' }
           foreach ($name in $expected) {
             $digest = (Get-FileHash -LiteralPath "$dir\$name" -Algorithm SHA256).Hash
@@ -67,7 +67,7 @@ jobs:
             if (!$rsa.VerifyData($payload, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Invalid update signature' }
           } finally { $rsa.Dispose() }
           $checks = @('--self-test', '--verify-update "WinDive-Rust.json" "WinDive.exe"')
-          if ($v2) { $checks += '--verify-models "models.json"' }
+          if ($withModels) { $checks += '--verify-models "models.json"' }
           foreach ($arg in $checks) {
             $p = Start-Process -FilePath $exe -ArgumentList $arg -WorkingDirectory $dir -PassThru -Wait -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw 'Release checks failed' }

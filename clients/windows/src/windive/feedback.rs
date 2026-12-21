@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -17,9 +17,12 @@ use windows::Win32::{
 };
 // The last mixer read precedes playback on the RDP client. Keep an
 // acoustic tail after drain, not after enqueue. Explicit stop stays first.
-const TAIL: Duration = Duration::from_millis(1450);
-const REMOTE_TAIL: Duration = Duration::from_millis(2850);
+const TAIL: Duration = Duration::from_millis(120);
+const REMOTE_TAIL: Duration = Duration::from_millis(320);
 const MAX_PLAYBACK: Duration = Duration::from_secs(14);
+// Only the worker publishes readiness. A cold first reply needs time to
+// load and verify the TTS models; warm feedback retains its short deadline.
+static READY: AtomicBool = AtomicBool::new(false);
 static SPEAKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
 static PLAYED: Mutex<VecDeque<Interval>> = Mutex::new(VecDeque::new());
 
@@ -55,16 +58,23 @@ fn sketch(text: &str) -> u128 {
 
 fn late_copy(item: Interval, end: Instant, words: u128) -> bool {
     words.count_ones() >= 2 && words & item.words == words
-        && item.includes(end, Duration::from_secs(5))
+        && item.includes(end, Duration::from_secs(3))
+}
+
+// Half-duplex is local to GigaEdge, not Gemini Live. Compare capture time
+// against actual WASAPI playback, never the time at which ASR finishes.
+pub(super) fn playing(at: Instant, remote: bool) -> bool {
+    let tail = if remote { REMOTE_TAIL } else { TAIL };
+    PLAYED.lock().is_ok_and(|history| history.iter().rev().any(|item| item.includes(at, tail)))
 }
 
 pub fn reject_echo(end: Instant, addressed: bool, heard: &str) -> bool {
+    if playing(end, super::voice::session_rdp()) {
+        return true;
+    }
     let words = sketch(heard);
-    let tail=if super::voice::session_rdp(){REMOTE_TAIL}else{TAIL};
-    PLAYED.lock().map_or(true, |history| {
-        history
-            .iter()
-            .any(|item| (!addressed || item.contains_wake) && (item.includes(end, tail) || late_copy(*item, end, words)))
+    PLAYED.lock().is_ok_and(|history| {
+        history.iter().any(|item| (!addressed || item.contains_wake) && late_copy(*item, end, words))
     })
 }
 
@@ -388,6 +398,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
     let Ok(_com) = super::Apartment::new() else { return };
     let mut voice = None;
     let mut held: Option<Held> = None;
+    let mut last_use = Instant::now();
     loop {
         let job = if let Some(last) = &held {
             match rx.recv_timeout(Duration::from_millis(80)) {
@@ -403,6 +414,16 @@ fn worker(rx: mpsc::Receiver<Job>) {
                     continue;
                 }
             }
+        } else if voice.is_some() {
+            match rx.recv_timeout(super::voice::MODEL_IDLE.saturating_sub(last_use.elapsed())) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    READY.store(false, Ordering::Release);
+                    voice = None;
+                    continue;
+                }
+            }
         } else {
             let Ok(job) = rx.recv() else { break };
             job
@@ -415,7 +436,10 @@ fn worker(rx: mpsc::Receiver<Job>) {
         }
         if voice.is_none() {
             match Voice::new() {
-                Ok(v) => voice = Some(v),
+                Ok(v) => {
+                    voice = Some(v);
+                    READY.store(true, Ordering::Release);
+                }
                 Err(e) => {
                     match job {
                         Job::Say(r) => {
@@ -460,6 +484,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
                 end();
             }
         }
+        last_use = Instant::now();
     }
 }
 fn submit(mut job: Job) -> Result<(), String> {
@@ -513,6 +538,11 @@ pub(crate) fn narrate(message: &str, canceled: &std::sync::atomic::AtomicBool) -
 
 fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: Duration) -> Result<(), String> {
     REQUESTED.set(None);
+    let start_budget = if READY.load(Ordering::Acquire) {
+        start_budget
+    } else {
+        Duration::from_secs(8)
+    };
     if message.chars().count() > 180
         || message
             .chars()
@@ -550,13 +580,25 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
         mark(ticket, |v| v.error = Some(FAILED));
         return Err(e);
     }
-    match result.recv_timeout(start_budget + Duration::from_millis(70)) {
-        Ok(Ok(())) if GENERATION.load(Ordering::Acquire) != ticket => Err(STOPPED.into()),
-        Ok(status) => status,
-        Err(_) => {
-            mark(ticket, |v| v.error = Some(FAILED));
+    let deadline = Instant::now() + start_budget + Duration::from_millis(70);
+    loop {
+        if GENERATION.load(Ordering::Acquire) != ticket {
+            return Err(STOPPED.into());
+        }
+        if canceled.load(Ordering::Acquire) {
             let _ = GENERATION.compare_exchange(ticket, ticket.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
-            Err(FAILED.into())
+            return Err(STOPPED.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match result.recv_timeout(remaining.min(Duration::from_millis(30))) {
+            Ok(Ok(())) if GENERATION.load(Ordering::Acquire) != ticket => return Err(STOPPED.into()),
+            Ok(status) => return status,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(_) => {
+                mark(ticket, |v| v.error = Some(FAILED));
+                let _ = GENERATION.compare_exchange(ticket, ticket.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
+                return Err(FAILED.into());
+            }
         }
     }
 }
@@ -627,18 +669,20 @@ fn playback_rejects_accidental_wake_and_own_speech_until_tail_expires() {
     let zero = Instant::now();
     let finished = zero + Duration::from_secs(1);
     let status = Interval { contains_wake: false, words: sketch("Голосовые ответы включены."), start: zero, end: Some(finished) };
-    let delayed = finished + Duration::from_millis(4346);
+    let delayed = finished + Duration::from_millis(2346);
     assert!(late_copy(status, delayed, sketch("голосовые ответы включены")));
     assert!(!late_copy(status, delayed, sketch("открой блокнот")));
     assert!(!late_copy(status, delayed + Duration::from_secs(1), status.words));
-    assert!(status.includes(finished + Duration::from_millis(2200), REMOTE_TAIL));
-    assert!(!status.includes(finished + Duration::from_millis(3000), REMOTE_TAIL));
+    assert!(status.includes(finished + Duration::from_millis(280), REMOTE_TAIL));
+    assert!(!status.includes(finished + Duration::from_millis(340), REMOTE_TAIL));
     assert!(status.includes(zero + Duration::from_millis(100), TAIL));
-    assert!(status.includes(finished + Duration::from_millis(150), TAIL));
+    assert!(status.includes(finished + Duration::from_millis(110), TAIL));
     assert!(!status.includes(finished + TAIL + Duration::from_millis(1), TAIL));
     begin("Компьютер, проверка.");
     let middle = Instant::now();
+    assert!(playing(middle, true));
     end();
+    assert!(!playing(Instant::now() + Duration::from_millis(400), true));
     assert!(reject_echo(middle, true, ""));
     assert!(reject_echo(middle, false, ""));
 }

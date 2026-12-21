@@ -1,4 +1,4 @@
-//! Task-local feedback. Never propagate verbatim edits, parse errors or UIA values.
+//! Task-local feedback. Keep non-sensitive edits in memory. Exclude protected values and raw errors.
 use super::*;
 use crate::platform::uia::control::EDIT;
 use std::collections::BTreeMap;
@@ -71,7 +71,7 @@ pub(super) fn sanitize(a: &mut Value, field: Option<&LiveControl>, task: &str) {
         || sensitive(v)
         || field.is_some_and(|n| !safe(n, task))
         || (v.contains("://") && (v.contains(['?', '#', '@', '%']) || v.split('/').any(|p| private_text(p))));
-    let redact=edit || private || kind == "open_path" || (kind == "open_url" && destination(a).is_err()) || v.len() > 512;
+    let redact=private || kind == "open_path" || (kind == "open_url" && destination(a).is_err()) || v.len() > 512;
     if edit && !private {
         let target = a["id"].as_str().unwrap_or("focused control");
         a["effect"] = json!(format!(
@@ -347,12 +347,12 @@ mod tests {
         assert!(views.repeat("ctrl+n", "несколько окон"));
     }
     #[test]
-    fn history_has_no_raw_edits() {
+    fn history_preserves_only_non_secret_edits() {
         for url in [
             "https://site/a?b",
             "https://site/a#tab",
             "https://name@site/a",
-            "https://site/token",
+            "https://site/token=secret",
         ] {
             let mut a = action("open_url", url);
             sanitize(&mut a, None, "");
@@ -364,7 +364,7 @@ mod tests {
         for kind in ["ax", "type"] {
             let mut a = action(kind, "поиск");
             sanitize(&mut a, None, "");
-            assert!(a.to_string().contains("5 chars") && !a.to_string().contains("поиск"));
+            assert!(a.to_string().contains("5 chars") && a["value"]=="поиск");
             let mut a = action(kind, "demo");
             sanitize(
                 &mut a,

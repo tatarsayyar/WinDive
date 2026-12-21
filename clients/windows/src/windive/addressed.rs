@@ -93,7 +93,7 @@ fn trim_marks(s: &str) -> &str {
 pub(crate) const MODE_STOPS: &[&str] = &[
     "стоп диктовка", "стоп диктовку", "стоп управление", "стоп живой",
     "стоп живой разговор", "стоп лайв", "стоп live",
-    "stop dictation", "stop voice control", "stop live",
+    "stop dictation", "stop voice control", "stop live", "stop живой", "стоп live conversation",
 ];
 
 pub(crate) fn control_words(raw: &str) -> String {
@@ -103,73 +103,9 @@ pub(crate) fn control_words(raw: &str) -> String {
         .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-// GigaAM can change alphabet mid-utterance ("stop dictoka"). Fold only the
-// small control vocabulary, never change a user's text or match a substring.
-pub(crate) fn mode_label(name: &str) -> Option<&'static str> {
-    match name {
-        "диктовка" | "диктовку" | "диктока" | "диктовко" | "диктофка" | "диктовки"
-        | "diktovka" | "dictovka" | "diktoka" | "dictoka" | "dictofka"
-        | "diktovku" | "dictovku" | "dictation" => Some("диктовка"),
-        "управление" | "управленье" | "upravlenie" | "upravleniye"
-        | "upravlenia" | "voicecontrol" => Some("управление"),
-        "живойразговор" | "живоиразговор" | "zhivoyrazgovor" | "zhivoirazgovor"
-        | "лайв" | "live" => Some("живой разговор"),
-        _ => None,
-    }
+pub(crate) fn mode_stop(raw:&str)->bool {
+    MODE_STOPS.contains(&control_words(raw).as_str())
 }
-
-pub(crate) fn mode_stop(raw: &str) -> bool {
-    if raw.len() > 128 || raw.chars().any(char::is_control) { return false; }
-    let words = control_words(raw);
-    if MODE_STOPS.contains(&words.as_str()) { return true; }
-    let Some((verb, target)) = words.split_once(' ') else { return false };
-    if !matches!(verb, "стоп" | "stop" | "стопп" | "стопь" | "стопе") { return false; }
-    let target = target.replace(' ', "");
-    mode_label(&target).is_some() || matches!(target.as_str(),
-        "живой" | "живои" | "zhivoy" | "zhivoi" | "живого" | "управления" | "control")
-}
-
-pub(crate) fn stop_prefix(raw: &str) -> bool {
-    raw.len() <= 32 && matches!(trim_marks(raw).to_lowercase().as_str(), "стоп" | "stop")
-}
-
-pub(crate) fn completes_stop(raw: &str) -> bool {
-    raw.len() <= 110 && mode_stop(&format!("стоп {raw}"))
-}
-
-// A recognizer can combine the last dictated sentence and a stop. Preserve
-// everything through its sentence boundary. Never parse the prefix as an action.
-pub(crate) fn before_stop(raw: &str) -> Option<&str> {
-    if raw.chars().any(char::is_control) { return None; }
-    for (i, mark) in raw.rmatch_indices(['.', '!', '?', '…']) {
-        let (body, tail) = raw.split_at(i + mark.len());
-        if tail.len() > 128 { break; }
-        if tail.starts_with(space) && mode_stop(tail) && !trim_marks(body).is_empty() {
-            return Some(body);
-        }
-    }
-    None
-}
-
-#[test]
-fn isolated_controls_accept_asr_script_changes_but_not_prose() {
-    for s in ["stop dictoka", "STOP dictated", "Стоп управление проектом", "напиши stop dictoka"] {
-        assert_eq!(mode_stop(s), s == "stop dictoka");
-    }
-    for s in ["stop диктовка", "стоп, dictovka!", "Стоп дик товка", "stop upravlenie",
-              "стоп voice control", "stop живой разговор", "стоп. Live!"] {
-        assert!(mode_stop(s), "{s}");
-    }
-    assert_eq!(before_stop("Маяк. Stop dictoka."), Some("Маяк."));
-    assert_eq!(before_stop("Покажи текст! Стоп, диктовка."), Some("Покажи текст!"));
-    assert_eq!(before_stop("Напиши стоп диктовка"), None);
-    assert_eq!(before_stop("Маяк. Стоп управление проектом."), None);
-    assert!(stop_prefix("Стоп!"));
-    assert!(completes_stop("Dictoka."));
-    assert!(!stop_prefix("Скажи стоп"));
-    assert!(!completes_stop("управление проектом"));
-}
-
 pub(super) fn stop_word(raw: &str) -> bool {
     matches!(
         trim_marks(raw).to_lowercase().as_str(),
@@ -190,13 +126,6 @@ pub(super) fn stop_word(raw: &str) -> bool {
             | "стоп, стоп"
             | "стоп стоп"
     )
-}
-
-// Ambiguity permits a local second listen, never a command. A number with
-// a dictation verb, a missing address, or trailing words must not match.
-pub(super) fn needs_stop_check(raw: &str) -> bool {
-    after_name(raw.trim_start_matches(space))
-        .is_some_and(|s| matches!(trim_marks(s).to_lowercase().as_str(), "100" | "сто"))
 }
 
 pub(super) fn stop_request(raw: &str) -> bool {

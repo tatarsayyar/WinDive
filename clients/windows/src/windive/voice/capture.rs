@@ -683,6 +683,7 @@ impl Monitor {
 }
 // Exercise the same ownership checks during real-time WAV replay. The observer
 // enumerates active sessions, never creates a capture client or acquires PCM.
+#[cfg(any(feature = "desktop-lab", test))]
 pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
     let Some(mut monitor) = Monitor::new(Instant::now()) else {
         return;
@@ -906,14 +907,13 @@ fn exhausted(remote: bool, restarts: u32, recovering: bool, elapsed: Duration) -
 
 #[derive(Default)]
 struct Tail {
-    gate: super::Gate,
+    vad: super::AdaptiveVad,
     quiet: u32,
 }
 impl Tail {
     fn ended(&mut self, samples: &Samples) -> bool {
-        let level = (samples.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / FRAME as f32).sqrt();
-        self.gate.voiced = 2;
-        self.quiet = if self.gate.talking(level) { 0 } else { self.quiet + 1 };
+        use super::VoiceActivity;
+        self.quiet = if self.vad.voiced(samples, true) { 0 } else { self.quiet + 1 };
         self.quiet >= super::END_FRAMES
     }
 }

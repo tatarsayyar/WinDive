@@ -145,7 +145,7 @@ fn exercise(target: &Target, cfg: Settings) -> Result<(), &'static str> {
     let (tx, rx) = mpsc::channel();
     let cancel = stop.clone();
     let worker = thread::spawn(move || {
-        work(cfg, "::dictate".into(), cancel, true, |message| {
+        crate::work(cfg, "::dictate".into(), cancel, true, |message| {
             if message == crate::READY_DICTATE || message.starts_with("Пауза ·") {
                 let _ = tx.send(message == crate::READY_DICTATE);
             }

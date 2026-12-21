@@ -146,9 +146,33 @@ impl Drop for Instance {
         }
     }
 }
+// Portable automation may use a private Win32 desktop. Never forward
+// that window to the installed tray, or take its hotkeys. A flag alone
+// cannot create a second instance on the interactive desktop.
+pub(super) fn isolated() -> bool {
+    if std::env::var_os("WINDIVE_NO_TRAY").as_deref() != Some(std::ffi::OsStr::new("1"))
+        || crate::STORE || crate::install::installed_here() {
+        return false;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetThreadDesktop(tid: u32) -> HANDLE;
+        fn GetUserObjectInformationW(h: HANDLE, index: i32, dst: *mut c_void, n: u32, used: *mut u32) -> i32;
+    }
+    let mut name = [0u16; 64];
+    let mut used = 0;
+    // SAFETY: borrowed desktop handle, fixed writable buffer measured in bytes.
+    unsafe {
+        let h = GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId());
+        GetUserObjectInformationW(h, 2, name.as_mut_ptr().cast(), 128, &mut used) != 0
+            && name.iter().copied().take_while(|&c| c != 0).eq("WinDive.Isolated".encode_utf16())
+    }
+}
+
 pub(super) fn try_claim() -> windows::core::Result<Option<Instance>> {
     unsafe {
-        let guard = Instance(CreateMutexW(None, false, w!("Local\\WinDive.Live.Tray"))?);
+        let name = if isolated() { w!("Local\\WinDive.Isolated.Tray") } else { w!("Local\\WinDive.Live.Tray") };
+        let guard = Instance(CreateMutexW(None, false, name)?);
         Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(guard))
     }
 }
@@ -223,7 +247,7 @@ fn tip(mode: Mode, backup: bool) -> String {
         Mode::Idle => {
             let open = bi("Ctrl+Alt+W open", "Ctrl+Alt+W открыть");
             return match hotkey::shortcut() {
-                Some(keys) => format!("WinDive · {keys} {} · {open}", bi("choose mode", "выбор режима")),
+                Some(keys) => format!("WinDive · {keys} {} · {open}", bi("dictation", "диктовка")),
                 None => format!("WinDive · {open}"),
             };
         }

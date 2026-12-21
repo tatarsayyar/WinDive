@@ -521,7 +521,7 @@ fn plain(v: &str, max: usize) -> String {
         .collect()
 }
 mod session_browser;
-pub(super) use session_browser::{Browser, natural};
+pub(super) use session_browser::{Browser, read_request};
 fn publication(date: &str, q: &str) -> Option<String> {
     let months = [
         "january",

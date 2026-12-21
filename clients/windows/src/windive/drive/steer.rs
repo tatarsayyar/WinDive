@@ -220,7 +220,7 @@ impl Drive {
                 println!(
                     "steer held={held} history={} facts={}",
                     self.session_memory.snapshot().len(),
-                    self.work.fact_count() + self.browser.confirmed()
+                    self.session_memory.snapshot().len() + self.browser.confirmed()
                 )
             }
             if held != 0 || self.stop.load(SeqCst) || epoch != self.generation.load(SeqCst) {
