@@ -338,6 +338,20 @@ impl Registry {
     }
 }
 #[test]
+fn bundled_stream_and_local_edge_contracts() {
+    let r = Registry::bundled().unwrap();
+    assert_eq!(r.data["source"]["path"], "/GigaAM/v4_ctc.ckpt");
+    assert_eq!(r.data["profiles"]["stream"]["head"], "raw_ctc");
+    assert_eq!(r.context(), 160);
+    let edge = &r.data["gigaedge"];
+    assert_eq!(edge["tts"]["abi"], "tts.oss.1.0.0");
+    assert_eq!(edge["eou"]["abi"], "eou.oss.1.0.0");
+    assert!(valid_file(&edge["tts"]["files"]["model/models/voice.json"], "voice.json"));
+    let eou = &edge["eou"]["files"]["model/eou.onnx"];
+    assert!(valid_file(eou, "eou.onnx") && eou["size"].as_u64().unwrap() <= 4_000_000);
+}
+
+#[test]
 fn signed_policy_and_closed_dictation_set() {
     use serde_json::json;
     let signer = [7; 32];

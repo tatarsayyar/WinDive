@@ -37,8 +37,8 @@ impl Graphics {
     fn ribbon(&self, s: f32, level: f32, phase: f32) -> Option<()> {
         const N: usize = 100;
         let (x, y) = (40., 38.);
-        self.fill(&disc(x, y, 30., s)?, 0xff15080c)?;
-        for (r, c) in [(29., 0x35a7000d), (26., 0x26ff1325), (19., 0x60a90611)] {
+        self.fill(&disc(x, y, 30., s)?, 0xff151515)?;
+        for (r, c) in [(29., 0x35fa1622), (26., 0x26fa1622), (19., 0x60fa1622)] {
             self.fill(&disc(x, y, r, s)?, c)?;
         }
         // Sweep a pair of translucent ribbons around the same core. Their
@@ -63,20 +63,20 @@ impl Graphics {
                 check(gp::GdipAddPathLine2(path.0, points.as_ptr(), points.len() as i32))?;
             }
             if matches!(layer, 0 | 7 | 14) {
-                self.stroke(&path, 0x24ff0414, 5.5 * s)?;
-                self.stroke(&path, 0x45ff1525, 2.4 * s)?;
+                self.stroke(&path, 0x24fa1622, 5.5 * s)?;
+                self.stroke(&path, 0x45fa1622, 2.4 * s)?;
             }
             let color = match layer {
-                0 | 14 => 0xe5ff4142,
-                1 | 13 => 0x96ff171d,
-                7 => 0x99ff6650,
-                _ => 0x4cff1a27,
+                0 | 14 => 0xe5fa1622,
+                1 | 13 => 0x96fa1622,
+                7 => 0x99fa1622,
+                _ => 0x4cfa1622,
             };
             self.stroke(&path, color, 0.85 * s)?;
         }
-        self.fill(&disc(x, y, 17.5, s)?, 0xff240d12)?;
-        self.stroke(&disc(x, y, 17.5, s)?, 0xa4d32431, 0.8 * s)?;
-        self.waveform(x, y, s, level, phase, 0xfffff6f4)
+        self.fill(&disc(x, y, 17.5, s)?, 0xff242424)?;
+        self.stroke(&disc(x, y, 17.5, s)?, 0xa4fa1622, 0.8 * s)?;
+        self.waveform(x, y, s, level, phase, 0xfffafafa)
     }
 }
 
@@ -116,16 +116,17 @@ impl Surface {
                     255,
                 )?;
                 let (stop, close) = (STOP as f32, CLOSE as f32);
-                g.fill(&disc(stop, 38., 18., s)?, 0xff43151c)?;
-                g.stroke(&disc(stop, 38., 17.5, s)?, 0xc7f04550, s)?;
+                g.fill(&disc(stop, 38., 18., s)?, 0xff292929)?;
+                g.fill(&disc(stop, 38., 18., s)?, 0x30fa1622)?;
+                g.stroke(&disc(stop, 38., 17.5, s)?, 0xc7fa1622, s)?;
                 g.fill(
                     &Path::rounded((stop - 6.) * s, 32. * s, 12. * s, 12. * s, 2.6 * s)?,
-                    0xffff4952,
+                    0xfffa1622,
                 )?;
-                g.fill(&disc(close, 38., 17., s)?, 0xff29292c)?;
+                g.fill(&disc(close, 38., 17., s)?, 0xff292929)?;
                 g.stroke(&disc(close, 38., 17., s)?, 0x38ffffff, 0.8 * s)?;
                 for d in [-5., 5.] {
-                    g.line((close - 5., 38. - d), (close + 5., 38. + d), 0xfff6f5f6, 1.85, s)?;
+                    g.line((close - 5., 38. - d), (close + 5., 38. + d), 0xfffafafa, 1.85, s)?;
                 }
                 Some(())
             },

@@ -41,17 +41,16 @@ impl Slot {
     }
     pub fn resolved(&self, main: &Settings) -> Result<Self, String> {
         let mut s = self.clone();
-        let host = |url: &str| {
-            url.split_once("://")
-                .and_then(|(_, a)| a.split('/').next())
-                .unwrap_or("")
-                .to_ascii_lowercase()
+        // Retain legacy profiles on disk, but never send a fake Decision request.
+        if s.protocol == "openai-router-fallback" { return Err("Устаревший маршрут Decision отключён.".into()); }
+        let owner = match (s.protocol.as_str(), s.url.as_str()) {
+            ("google-decisions", REST) | ("google-live", WS) => Some(GOOGLE),
+            ("google-decisions-bearer", ROUTER) => Some(ROUTER),
+            ("openai-realtime", REALTIME) => Some(OPENAI),
+            _ => None,
         };
-        if s.key.is_empty()
-            && main.provider == Provider::Api
-            && main.endpoint.starts_with("https://")
-            && host(&s.url) == host(&main.endpoint)
-        {
+        if s.key.is_empty() && main.provider == Provider::Api
+            && owner.is_some_and(|o| main.endpoint == o || o == GOOGLE && main.endpoint == REST) {
             s.key = main.key.clone();
         }
         if s.key.is_empty() {
@@ -60,6 +59,27 @@ impl Slot {
         Ok(s)
     }
 }
+fn automatic_decision(root: &Path, cfg: &Settings) -> Slot {
+    let slot = |endpoint: &str, key: String| {
+        if endpoint == ROUTER {
+            Slot { protocol:"google-decisions-bearer".into(), url:ROUTER.into(), key, model:registry::router_decision_id(DECISION) }
+        } else {
+            Slot { protocol:"google-decisions".into(), url:REST.into(), key, model:registry::id("decision.default", DECISION) }
+        }
+    };
+    if !cfg.key.is_empty() && matches!(cfg.endpoint.as_str(), ROUTER | GOOGLE | REST) {
+        return slot(&cfg.endpoint, cfg.key.clone());
+    }
+    for endpoint in [ROUTER, GOOGLE] {
+        if cfg.endpoint == endpoint { continue; }
+        let saved = read_api(root, endpoint);
+        if saved.provider == Provider::Api && saved.endpoint == endpoint && !saved.key.is_empty() {
+            return slot(endpoint, saved.key);
+        }
+    }
+    Slot { protocol:"off".into(), ..Slot::default() }
+}
+
 #[derive(Clone)]
 pub struct Routes {
     pub router: Slot,
@@ -67,7 +87,7 @@ pub struct Routes {
     pub native: bool,
     pub level: String,
 }
-fn path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
+pub(super) fn path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
     Ok(root
         .join(r"WinDive\routes-v3")
         .join(format!("{}.dpapi", sha256(endpoint.as_bytes())?)))
@@ -75,7 +95,7 @@ fn path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
 impl Routes {
     pub fn load(cfg: &Settings) -> Result<Self, String> {
         let root = local()?;
-        let mut routes = Self::load_at(&root, cfg)?;
+        let (mut routes, explicit) = Self::load_file(&root, cfg)?;
         let path = root.join(r"WinDive\live-provider");
         let choice = match fs::read(path) {
             Ok(v) if v == b"openai" => Some(("openai-realtime", REALTIME)),
@@ -84,12 +104,8 @@ impl Routes {
             _=>return Err("Не удалось прочитать выбор сервиса разговора.".into()),
         };
         routes.resolve_auto(choice);
-        routes.live.use_saved_key(&root,cfg);
-        // With no explicit provider pinned, resolve the first usable
-        // signed live role. Never reuse the previous service's key.
-        let automatic=choice.is_none() && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?
-            .try_exists().map_err(|_|"Профиль маршрутов недоступен")?;
-        if automatic {
+        // An explicit profile or provider choice wins over the signed live chain.
+        if choice.is_none() && !explicit {
             for (host,model) in registry::chain("live"){
                 let (protocol,url)=match host {
                     REST=>("google-live",WS),OPENAI=>("openai-realtime",REALTIME),_=>continue,
@@ -99,17 +115,16 @@ impl Routes {
                 if slot.resolved(cfg).is_ok(){routes.live=slot;break;}
             }
         }
-        // A hand-configured route (including explicit "off") always wins.
-        // Only the built-in Google host may receive its own provider key.
-        if cfg.provider==Provider::Api && !matches!(cfg.endpoint.as_str(),GOOGLE|REST)
-            && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?.try_exists().map_err(|_|"Профиль маршрутов недоступен")?
-        {
-            let profile=super::for_endpoint(GOOGLE);
-            if profile.provider==Provider::Api && profile.endpoint==GOOGLE && !profile.key.is_empty(){
-                routes.router=Slot{protocol:"google-decisions".into(),url:REST.into(),key:profile.key,model:registry::id("decision.default",DECISION)};
-            }
-        }
+        routes.live.use_saved_key(&root,cfg);
+        routes.resolve_decision(&root, cfg, explicit);
         Ok(routes)
+    }
+    fn resolve_decision(&mut self, root: &Path, cfg: &Settings, explicit: bool) {
+        if !explicit && cfg.provider == Provider::Api
+            && matches!(cfg.endpoint.as_str(), GO | OPENAI | ROUTER | GOOGLE | REST | OPENROUTER | DEEPSEEK)
+        {
+            self.router = automatic_decision(root, cfg);
+        }
     }
     fn resolve_auto(&mut self, choice: Option<(&str, &str)>) {
         if let Some((protocol, url)) = choice
@@ -125,16 +140,23 @@ impl Routes {
                 _=>"auto".into(),
             };
         }
-        if self.router.model.eq_ignore_ascii_case("auto") && self.router.url==REST && self.router.protocol=="google-decisions" {
-            self.router.model=registry::id("decision.default",DECISION);
+        if self.router.model.eq_ignore_ascii_case("auto") {
+            self.router.model = match (self.router.protocol.as_str(), self.router.url.as_str()) {
+                ("google-decisions", REST) => registry::id("decision.default", DECISION),
+                ("google-decisions-bearer", ROUTER) => registry::router_decision_id(DECISION),
+                _ => self.router.model.clone(),
+            };
         }
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
+        Self::load_file(root, cfg).map(|(routes, _)| routes)
+    }
+    fn load_file(root: &Path, cfg: &Settings) -> Result<(Self, bool), String> {
         let endpoint = cfg.endpoint.trim_end_matches('/');
         let file = path(root, endpoint)?;
         let google = endpoint == GOOGLE || endpoint == REST;
         if !file.try_exists().map_err(|_| "Профиль маршрутов недоступен")? {
-            return Ok(Self {
+            return Ok((Self {
                 router: Slot {
                     protocol: if google { "google-decisions" } else { "off" }.into(),
                     url: REST.into(),
@@ -158,7 +180,7 @@ impl Routes {
                 } else {
                     "low"
                 }.into(),
-            });
+            }, false));
         }
         let invalid = "Не удалось прочитать маршруты API.";
         let bytes = fs::read(file).map_err(|_| invalid)?;
@@ -173,7 +195,7 @@ impl Routes {
             level: j["level"].as_str().ok_or(invalid)?.into(),
         };
         r.validate()?;
-        Ok(r)
+        Ok((r, true))
     }
     fn validate(&self) -> Result<(), String> {
         if !matches!(
@@ -242,6 +264,52 @@ pub fn import(profile: &Value) -> Result<(), String> {
     };
     routes.save(&cfg)?;
     save(&cfg)
+}
+
+#[test]
+fn automatic_decisions_use_only_the_own_provider_profile() {
+    let dir=std::env::temp_dir().join(format!("WinDive-decision-route-{}",std::process::id()));
+    let mut relay=empty(ROUTER); relay.key="relay-fixture".into();
+    let mut google=empty(GOOGLE); google.key="google-fixture".into();
+    let a=api_path(&dir,ROUTER).unwrap(); let b=api_path(&dir,GOOGLE).unwrap();
+    write_profile(&a,&relay).unwrap(); write_profile(&b,&google).unwrap();
+    for host in [GO, OPENROUTER, DEEPSEEK] {
+        let mut planner=empty(host); planner.key="planner-fixture".into();
+        let chosen=automatic_decision(&dir,&planner);
+        assert_eq!(chosen.url,ROUTER); assert_eq!(chosen.key,relay.key);
+        assert_ne!(chosen.key,planner.key);
+        assert_eq!(chosen.model,registry::router_decision_id(DECISION));
+    }
+    let chosen=automatic_decision(&dir,&google);
+    assert_eq!(chosen.url,REST); assert_eq!(chosen.key,google.key);
+    let cleared=automatic_decision(&dir,&empty(ROUTER));
+    assert_eq!(cleared.url,REST); assert_eq!(cleared.key,google.key);
+    fs::remove_file(&a).unwrap();
+    let chosen_saved=automatic_decision(&dir,&empty(OPENROUTER));
+    assert_eq!(chosen_saved.url,REST); assert_eq!(chosen_saved.key,google.key);
+    write_profile(&a,&relay).unwrap();
+    let mut custom=chosen.clone(); custom.url="https://other.invalid".into(); custom.key.clear();
+    assert!(custom.resolved(&google).is_err());
+    for host in [OPENROUTER, DEEPSEEK, "https://custom.invalid"] {
+        let mut planner=empty(host); planner.key="planner-fixture".into();
+        let (mut routes, explicit)=Routes::load_file(&dir,&planner).unwrap();
+        routes.resolve_decision(&dir,&planner,explicit);
+        if host=="https://custom.invalid" { assert_eq!(routes.router.protocol,"off"); }
+        else { assert_eq!(routes.router.key,relay.key); }
+        // The existence of any explicit profile, including off, blocks auto-selection.
+        let file=path(&dir,host).unwrap();
+        let data=json!({"endpoint":host,"router":{"protocol":"off","base_url":"","api_key":"","model_id":""},
+            "live":{"protocol":"google-live","base_url":WS,"api_key":"","model_id":"test"},"native":false,"level":"low"});
+        write_bytes(&file,dpapi(data.to_string().as_bytes(),true).unwrap()).unwrap();
+        let (mut routes, explicit)=Routes::load_file(&dir,&planner).unwrap();
+        routes.resolve_decision(&dir,&planner,explicit);
+        assert_eq!(routes.router.protocol,"off");
+    }
+    let mut legacy=chosen; legacy.protocol="openai-router-fallback".into(); legacy.url=ROUTER.into();
+    assert!(legacy.resolved(&relay).is_err());
+    let r=Routes {router:legacy,live:Slot {protocol:"google-live".into(),url:WS.into(),model:"test".into(),..Slot::default()},native:false,level:"low".into()};
+    assert!(r.validate().is_ok()); // Legacy remains readable; it cannot execute.
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

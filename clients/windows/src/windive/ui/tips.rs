@@ -23,10 +23,40 @@ fn description(id: i32) -> String {
         return catalog::row(id).unwrap_or_default();
     }
     if id == tour::START {
-        return bi("Take a short narrated tour", "Короткий урок с озвучкой").into();
+        return bi(
+            "Short interactive tour; Russian audio is optional.",
+            "Короткий интерактивный урок; озвучка по желанию.",
+        )
+        .into();
     }
-    if id == GUIDE_BTN {
-        return bi("How WinDive works · Open the online guide (F1)", "Как работает WinDive · Открыть инструкцию на сайте (F1)").into();
+    if id == CONNECT_PROVIDER {
+        return bi("Choose a service for your API key.", "Выберите сервис для ключа API.").into();
+    }
+    if id == CONNECT_LINK {
+        return bi("Open the selected service website.", "Открыть сайт выбранного сервиса.").into();
+    }
+    if id == CONNECT_KEY {
+        return bi(
+            "Paste your API key; Windows protects it in your profile.",
+            "Вставьте ключ API; Windows защитит его в вашем профиле.",
+        )
+        .into();
+    }
+    if id == CONNECT_SAVE {
+        return bi("Save the key and connect this provider.", "Сохранить ключ и подключить сервис.").into();
+    }
+    if id == RESET_MEMORY {
+        return bi(
+            "Delete saved memory after confirmation.",
+            "Удалить сохранённую память после подтверждения.",
+        )
+        .into();
+    }
+    if id == DIAGNOSTICS {
+        return bi("Open the local diagnostics folder.", "Открыть папку локальной диагностики.").into();
+    }
+    if matches!(id, GUIDE_BTN | CONNECT_GUIDE) {
+        return bi("WinDive 4.0 · Open the guide (F1)", "WinDive 4.0 · открыть инструкцию (F1)").into();
     }
     let lang = i18n::hints();
     if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE) && MODE.get() != Mode::Download {
@@ -89,7 +119,7 @@ fn description(id: i32) -> String {
         THEME_BTN => "Сменить светлую или тёмную тему. Выбор останется на этом компьютере.",
         TAB if catalog::open() => "Вернуться к настройкам без изменения модели.",
         TAB if PREFS.get() => "Закрыть настройки. Несохранённые изменения будут отменены.",
-        TAB => "Выбрать сервис для сложных команд, проверить модель или обновить WinDive.",
+        TAB => "Для профи: подключения ИИ, модели, клавиши, разговор и память.",
         HOME_DOWNLOAD | DOWNLOAD | VOICE if MODE.get() == Mode::Download => {
             "Отменить загрузку. Установленные модели останутся на месте."
         }
@@ -103,10 +133,10 @@ fn description(id: i32) -> String {
             "Завершить текущую операцию. Чтобы выключить микрофон, скажите «Компьютер, остановись»."
         }
         LIVE => {
-            "Быстрые команды выполняются локально. Если ИИ подключён, для сложных задач он получает команду, контекст сеанса и снимок экрана."
+            "Начать голосовое управление. Простые команды выполняются локально; сложные задачи могут отправить команду и экран подключённому ИИ."
         }
         DICTATE => {
-            "Когда окно скроется, щёлкните в поле ввода и говорите. WinDive сам напечатает ваши слова. Чтобы закончить, скажите «Компьютер, остановись». Интернет не нужен."
+            "Нажмите «Диктовать текст», выберите поле и говорите после готовности. Русская речь распознаётся локально через GigaAM."
         }
         TASK => "Введите команду без микрофона, например «Покажи номера». Для запуска нажмите Enter.",
         RUN => {

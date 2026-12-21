@@ -40,6 +40,10 @@ pub(super) fn manual() -> bool {
 pub(super) fn offline() -> bool {
     selected_mode() == LOCAL
 }
+// Honor a saved Fast/Pro choice; only infer Fast for profiles without a choice.
+pub(super) fn fast_live(cfg: &Settings) -> bool {
+    settings::audio_for(Some(&cfg.endpoint)).fast_live
+}
 fn resolve(id: i32, base: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Settings, String> {
     if id == CUSTOM {
         return Ok(base.clone());
@@ -64,7 +68,7 @@ fn resolve(id: i32, base: &Settings, mut read: impl FnMut(&str) -> Settings) -> 
         }
         cfg.model = match endpoint {
             GO => settings::GO_MODELS[0],
-            OPENAI => "gpt-6.1-terra",
+            OPENAI => settings::FAST_OPENAI[1],
             _ => settings::DEFAULT_MODEL,
         }
         .to_owned();
@@ -146,10 +150,10 @@ pub(super) fn labels(hwnd: HWND) {
         let saved = !settings::for_endpoint(url).key.is_empty();
         set(child(hwnd, id), &format!("{name}{}", if saved { " ✓" } else { "" }));
     }
-    let live = if settings::audio().fast_live { bi("Fast cascade", "Быстрый каскад") } else { Routes::load(&cfg)
+    let live = if fast_live(&cfg) { bi("Fast cascade", "Быстрый каскад") } else { Routes::load(&cfg)
         .map(|r| {
             if r.live.protocol == "google-live" {
-                "Gemini"
+                "Google Gemini Live"
             } else {
                 "OpenAI"
             }
@@ -193,24 +197,17 @@ pub(super) fn set_offline(hwnd: HWND, offline_mode: bool) -> Result<&'static str
         })
 }
 pub(super) fn conversation(hwnd: HWND) {
-    let item = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (name, url)) in [("Google Gemini", GOOGLE), ("OpenAI Realtime", OPENAI)]
-            .into_iter()
-            .enumerate()
+    let Some(item) = popup(hwnd, ROUTES, |menu| unsafe {
+        for (i, (name, url)) in [("Google Gemini Live", GOOGLE), ("OpenAI Realtime", OPENAI)]
+            .into_iter().enumerate()
         {
             let saved = !settings::for_endpoint(url).key.is_empty();
             let title = format!("{name} · {}", service(url, saved));
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(wide(&title).as_ptr()));
         }
-        let title=wide(bi("Fast cascade · GigaAM + AI + GigaEdge","Быстрый каскад · GigaAM + ИИ + GigaEdge"));
+        let title = wide(bi("Fast cascade · GigaAM + AI + GigaEdge", "Быстрый каскад · GigaAM + ИИ + GigaEdge"));
         let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(title.as_ptr()));
-        let mut r = RECT::default();
-        let _ = GetWindowRect(child(hwnd, ROUTES), &mut r);
-        let n = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
-        let _ = DestroyMenu(menu);
-        n
-    };
+    }) else { return };
     use crate::settings_cmd::Conversation::{Fast, Gemini, OpenAi};
     let route = match item { 1 => Gemini, 2 => OpenAi, 3 => Fast, _ => return };
     apply_ui_setting(hwnd, Setting::Conversation(route));
@@ -254,7 +251,7 @@ fn mode_buttons_fit_work_area_at_fractional_dpi() {
             if !visible(id, true) {
                 continue;
             }
-            let [x, y, w, h] = control_bounds(id, area);
+            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, true));
             // Secondary monitor to the left and above the primary monitor.
             let (l, t) = (px(x) - px(WIDTH), px(y) - px(HEIGHT));
             let bounds = RECT {

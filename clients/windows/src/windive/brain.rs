@@ -343,7 +343,7 @@ fn query_content(
     let endpoint = cfg.endpoint.as_str();
     let key = cfg.key.as_str();
     let model = cfg.model.as_str();
-    if !key.is_empty() && prompt.contains(key) {return Err(VETO.into())}
+    if !key.is_empty() && (prompt.contains(key) || instruction.contains(key)) {return Err(VETO.into())}
     let ep = Endpoint::parse(endpoint)?;
     if key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) || (ep.tls && key.is_empty()) {
         return Err("Проверьте ключ API.".into());
@@ -488,6 +488,7 @@ impl Observation {
             }
         }
         !key.is_empty() && (self.task.contains(key) || contains(&self.windows,key) ||
+            crate::memory::laws().iter().any(|law|law.contains(key)) ||
             self.ui.iter().chain(&self.history).chain(&self.session_memory).any(|r|contains(r,key)))
     }
     pub(crate) fn prompt(&self, ui: &Value) -> String {
@@ -573,10 +574,12 @@ pub fn router(cfg: &settings::Settings) -> Option<Slot> {
         return None;
     }
     let s = Routes::load(cfg).ok()?.router;
-    if s.protocol == "off" {
-        return None;
-    }
-    s.resolved(cfg).ok()
+    native_router(s, cfg)
+}
+
+fn native_router(slot: Slot, cfg: &settings::Settings) -> Option<Slot> {
+    google::decision_transport(&slot).ok()?;
+    slot.resolved(cfg).ok()
 }
 pub fn plan_steps(
     planner: &cascade::Planner,
@@ -601,11 +604,19 @@ pub(crate) fn veto_task(task: &str) -> bool {
 // A delayed reserve may race the planner, never the safety decision.
 // Both lanes share one immutable observation and one advisory request.
 fn checked_plan(
-    decision: Option<Slot>,
-    view: Observation,
-    stop: &AtomicBool,
-    report: &mut impl FnMut(String),
-    plan: impl FnOnce(Arc<Observation>, &AtomicBool, &mut Vec<String>, Arc<AtomicBool>) -> Result<Vec<Value>, String> + Send + 'static,
+    decision: Option<Slot>, view: Observation, stop: &AtomicBool, report: &mut impl FnMut(String),
+    plan: impl FnOnce(Arc<Observation>, &AtomicBool, &mut Vec<String>, bool) -> Result<Vec<Value>, String>,
+) -> Result<Vec<Value>, String> {
+    checked_plan_with(decision, view, stop, report, plan, |slot, view, halt| {
+        google::decide(&slot, &view, view.preview.as_deref().unwrap_or_default(), halt)
+    })
+}
+
+// Inject only the transport; production and tests exercise the same gate.
+fn checked_plan_with(
+    decision: Option<Slot>, view: Observation, stop: &AtomicBool, report: &mut impl FnMut(String),
+    plan: impl FnOnce(Arc<Observation>, &AtomicBool, &mut Vec<String>, bool) -> Result<Vec<Value>, String>,
+    check: impl FnOnce(Slot, Arc<Observation>, &AtomicBool) -> Result<google::Decision, String> + Send + 'static,
 ) -> Result<Vec<Value>, String> {
     if view.task.trim().is_empty() || view.task.len() > 256 * 1024 {
         return Err("Проверьте текст задания.".into());
@@ -613,42 +624,87 @@ fn checked_plan(
     if veto_task(&view.task) || decision.as_ref().is_some_and(|s|view.exposes(&s.key)) {
         return Err(VETO.into());
     }
-    let complex=Arc::new(AtomicBool::new(false));
+    if stop.load(Ordering::Acquire) { return Err("Запрос отменён.".into()); }
+    let mut complex=false;
     let view=Arc::new(view);
-    let Some(slot) = decision.filter(|_| view.preview.is_some()) else {
-        let mut log = Vec::new();
-        let result = plan(view, stop, &mut log,complex);
-        log.into_iter().for_each(report);
-        return without_decision(result?);
-    };
-    let hint=complex.clone();
-    let shared=view.clone();
-    let route = slot.clone();
-    let start = Instant::now();
-    race_candidates(
-        move |halt| google::decide(&route, &shared, shared.preview.as_deref().unwrap_or_default(), halt)
-            .inspect(|d|hint.store(d.complex && !d.blocked,Ordering::Release)),
-        move |halt, log| plan(view, halt, log,complex),
-        stop,
-        |result| {
-            if let Some(error) = result {
-                let code = match error {
-                    "deadline" => "timeout",
-                    s if s.contains("HTTP 429") => "http_429",
-                    s if s.contains("HTTP 5") => "http_5xx",
-                    s if s.contains("WinHTTP") => "network",
-                    s if s.starts_with("Истекло время") => "timeout",
-                    _ => "unavailable",
-                };
-                crate::diagnostic::record("decision2", code);
-                cascade::pause_decision(&slot.url, &slot.model, error);
-            } else {
-                cascade::decision_ok(&slot.url, &slot.model);
+    if let Some(slot) = decision.filter(|_| view.preview.is_some()) {
+        let shared=view.clone();
+        let route=slot.clone();
+        let start=Instant::now();
+        let result=quick_check(move |halt| check(route, shared, halt), stop);
+        report(format!("Decision {} ms",start.elapsed().as_millis()));
+        match result {
+            Ok(d) => {
+                cascade::decision_ok(&slot.url,&slot.model);
+                if d.blocked { return Err(VETO.into()); }
+                if d.stalled { report("decision=postcondition_failed".into()); return Err(STALLED.into()); }
+                if stop.load(Ordering::Acquire) { return Err("Запрос отменён.".into()); }
+                complex=d.complex;
+                if complex { report("decision=multi".into()); }
+                if let Some(step)=d.action && !complex
+                    && (step["action"]=="done" && verified_single(&view.history)
+                        || eligible_single(&view) && google::quick_action(&view.task,&view.ui,&step))
+                    && let Ok(mut a)=normalize_object(&step) {
+                    if a["action"]=="ax" {a["single"]=json!(true);}
+                    return without_decision(vec![a]);
+                }
             }
-            format!("Decision {} ms", start.elapsed().as_millis())
-        },
-        report,
-    )
+            Err(e) if terminal_decision(&e) => return Err(e),
+            Err(e) => {
+                crate::diagnostic::record("decision2", if e=="deadline" {"timeout"} else {"unavailable"});
+                cascade::pause_decision(&slot.url,&slot.model,&e);
+            }
+        }
+    }
+    if stop.load(Ordering::Acquire) { return Err("Запрос отменён.".into()); }
+    let mut log=Vec::new();
+    let result=plan(view,stop,&mut log,complex);
+    log.into_iter().for_each(report);
+    if stop.load(Ordering::Acquire) { return Err("Запрос отменён.".into()); }
+    without_decision(result?)
+}
+
+// Match the classifier's fresh single-action eligibility at the gate as well.
+fn eligible_single(view: &Observation) -> bool {
+    !view.artwork && !view.ui.iter().any(|n|
+        matches!(n["role"].as_str(),Some("field"|"document"|"edit")) && n["focus"]!=false)
+        && view.history.iter().all(|h|matches!(h["action"].as_str(),Some("browser"|"ui_delta"|"tabs"|"section"|"window"|"context")))
+}
+// Mirror the verifier's history requirement at the execution gate: a model
+// result alone is never sufficient to certify an unobserved action.
+fn verified_single(history: &[Value]) -> bool {
+    history.iter().rev().find(|a|!matches!(a["action"].as_str(),
+        Some("browser" | "ui_delta" | "tabs" | "section")))
+        .is_some_and(|a|a["single"]==true && a["action"]=="ax" && a.get("_pending").is_none()
+            && a["effect"].as_str().is_some_and(|e|e.contains("Visible change detected.")))
+}
+
+// A bounded advisory gate allows a verified shortcut without starting a planner.
+fn quick_check(check: impl FnOnce(&AtomicBool)->Result<google::Decision,String> + Send + 'static,
+    stop:&AtomicBool) -> Result<google::Decision,String> {
+    if stop.load(Ordering::Acquire) { return Err("Запрос отменён.".into()); }
+    let cancel=Arc::new(AtomicBool::new(false));
+    let halt=cancel.clone();
+    let (tx,rx)=mpsc::sync_channel(1);
+    if !planner_worker(move || { let _=tx.send(check(&halt)); }) { return Err("unavailable".into()); }
+    let deadline=Instant::now()+Duration::from_millis(750);
+    let result=loop {
+        match rx.try_recv() {
+            Ok(result)=>break result,
+            Err(mpsc::TryRecvError::Disconnected)=>break Err("unavailable".into()),
+            Err(mpsc::TryRecvError::Empty)=>(),
+        }
+        if stop.load(Ordering::Acquire) { break Err("Запрос отменён.".into()); }
+        let left=deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { break Err("deadline".into()); }
+        match rx.recv_timeout(left.min(Duration::from_millis(6))) {
+            Ok(result)=>break result,
+            Err(mpsc::RecvTimeoutError::Disconnected)=>break Err("unavailable".into()),
+            Err(mpsc::RecvTimeoutError::Timeout)=>(),
+        }
+    };
+    cancel.store(true,Ordering::Release);
+    result
 }
 
 // Join completed workers on the next dispatch. A slow WinHTTP teardown
@@ -666,76 +722,38 @@ fn planner_worker(job:impl FnOnce()+Send+'static)->bool {
     true
 }
 
-fn race_candidates(
-    check: impl FnOnce(&AtomicBool) -> Result<google::Decision, String> + Send + 'static,
-    plan: impl FnOnce(&AtomicBool, &mut Vec<String>) -> Result<Vec<Value>, String> + Send + 'static,
-    stop: &AtomicBool,
-    decision_log: impl Fn(Option<&str>) -> String,
-    report: &mut impl FnMut(String),
-) -> Result<Vec<Value>, String> {
-    let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let other = tx.clone();
-    let halt = cancel.clone();
-    if !planner_worker(move || {
-        let _ = other.send(Candidate::Check(check(&halt)));
-    }) {
-        let _ = tx.send(Candidate::Check(Err("Decision 2 недоступен".into())));
-    }
-    let halt = cancel.clone();
-    if !planner_worker(move || {
-        let mut log = Vec::new();
-        let result = plan(&halt, &mut log);
-        let _ = tx.send(Candidate::Plan(result, log));
-    }) {
-        cancel.store(true, Ordering::Release);
-        return Err("Не удалось запустить запрос к модели.".into());
-    }
-    let result = choose(&rx, stop, decision_log, report);
-    cancel.store(true, Ordering::Release);
-    result
+#[cfg(test)]
+fn gate_fixture() -> (Slot, Observation) {
+    (Slot { protocol:"google-decisions".into(), url:"https://gate.invalid".into(),
+        key:"fixture-key".into(), model:"test".into() },
+     Observation { windows:Value::Null, artwork:false, encoded:Default::default(), task:"click View".into(),
+        history:vec![], session_memory:vec![], ui:vec![json!({"id":"@1","role":"tab","name":"View"})],
+        jpeg:vec![], preview:Some(vec![]) })
 }
 
 #[test]
 fn slow_decision_teardown_cannot_hold_the_plan() {
     let (release, gate) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
-    let result = race_candidates(
-        move |cancel| {
-            // Simulate a transport unable to close until the caller has returned.
+    let (slot, view)=gate_fixture();
+    let start=Instant::now();
+    let result = checked_plan_with(Some(slot), view, &AtomicBool::new(false), &mut |_| {},
+        |_, _, _, complex| { assert!(!complex); Ok(vec![json!({"action":"click","x":1,"y":1})]) },
+        move |_, _, cancel| {
             let released = gate.recv_timeout(Duration::from_secs(3)).is_ok();
-            tx.send((released, cancel.load(Ordering::Acquire))).unwrap();
+            let _=tx.send((released, cancel.load(Ordering::Acquire)));
             Err("late".into())
-        },
-        |_, _| Ok(vec![json!({"action":"click","x":1,"y":1})]),
-        &AtomicBool::new(false),
-        |reason| { assert_eq!(reason, Some("deadline")); String::new() },
-        &mut |_| {},
-    );
+        });
     assert_eq!(result.unwrap()[0]["action"], "click");
+    assert!(start.elapsed() < Duration::from_secs(2));
     release.send(()).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), (true, true));
+    assert!(quick_check(|_|panic!("must not dispatch"),&AtomicBool::new(true)).is_err());
 }
 
-enum Candidate {
-    Check(Result<google::Decision, String>),
-    Plan(Result<Vec<Value>, String>, Vec<String>),
-}
-
-// The local deny list is not a proof of safety. Only passive steps and
-// explicit navigation can skip a still-pending risk check.
-fn passive(a: &Value) -> bool {
-    match a["action"].as_str() {
-        Some("list_windows" | "highlight" | "move" | "scroll" | "wait" | "switch" | "answer" | "say" | "done" | "error") => true,
-        Some("ax") => a["op"] == "focus" && a["value"] == "",
-        Some("press") => matches!(
-            a["value"].as_str(),
-            Some("tab" | "shift+tab" | "alt+tab" | "left" | "right" | "up" | "down")
-        ),
-        _ => false,
-    }
-}
 const VETO: &str = "Для опасного действия требуется ваше подтверждение вручную.";
+const STALLED: &str = "Действия повторяются без результата. Проверьте экран и уточните задание.";
+pub(crate) fn terminal_decision(error:&str)->bool { matches!(error, VETO | STALLED) }
 
 // Match the key aliases and whitespace accepted by drive::events. A modifier
 // or an extra key must not hide an activation from the focused-control guard.
@@ -804,107 +822,118 @@ fn without_decision(steps: Vec<Value>) -> Result<Vec<Value>, String> {
     }
     Ok(steps)
 }
-fn choose(
-    rx: &mpsc::Receiver<Candidate>,
-    stop: &AtomicBool,
-    decision_log: impl Fn(Option<&str>) -> String,
-    report: &mut impl FnMut(String),
-) -> Result<Vec<Value>, String> {
-    let mut failure = None;
-    let mut checked = false;
-    let mut pending = None;
-    let mut deadline: Option<Instant> = None;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Err("Запрос отменён.".into());
-        }
-        // Even at the deadline, consume an already queued veto before fallback.
-        let poll = Duration::from_millis(6);
-        let wait = deadline.map_or(poll, |t| t.saturating_duration_since(Instant::now()).min(poll));
-        match rx.recv_timeout(wait) {
-            Ok(Candidate::Check(result)) => {
-                report(decision_log(result.as_ref().err().map(String::as_str)));
-                checked = true;
-                if let Ok(decision) = result {
-                    if decision.complex { report("decision=multi".into()); }
-                    if decision.blocked {return Err(VETO.into());}
-                    if decision.stalled { report("decision=postcondition_failed".into()); return Err(BAD_REPLY.into()); }
-                    if let Some(steps) = pending.take() {
-                        return without_decision(steps);
-                    }
-                    if let Some(step) = decision.action
-                        && let Ok(mut a) = normalize_object(&step)
-                    {
-                        if a["action"] == "ax" {
-                            a["single"] = json!(true);
-                        }
-                        return without_decision(vec![a]);
-                    }
-                } else if let Some(steps) = pending.take() {
-                    return without_decision(steps);
-                }
-            }
-            Ok(Candidate::Plan(result, log)) => {
-                for line in log {
-                    report(line);
-                }
-                match result {
-                    Ok(steps) if checked => return without_decision(steps),
-                    Ok(steps) => {
-                        let grace = if steps.iter().all(passive) { 0 } else { 120 };
-                        pending = Some(steps);
-                        deadline = Some(Instant::now() + Duration::from_millis(grace));
-                    }
-                    Err(e) => failure = Some(e),
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if deadline.is_none_or(|t| Instant::now() < t) => continue,
-            Err(_) => {
-                let Some(steps) = pending.take() else {
-                    return Err(failure.unwrap_or_else(|| INVALID_ACTION.into()));
-                };
-                if !steps.iter().all(passive) {
-                    report(decision_log(Some("deadline")));
-                }
-                return without_decision(steps);
-            }
-        }
+#[test]
+fn decision_veto_survives_plan_first() {
+    let run = |result: Result<google::Decision,String>, step: Value| {
+        let (slot, view)=gate_fixture();
+        checked_plan_with(Some(slot), view, &AtomicBool::new(false), &mut |_| {},
+            move |_,_,_,_| Ok(vec![step]), move |_,_,_| result)
+    };
+    let decision = |blocked| google::Decision { blocked, action:None, complex:false, stalled:false };
+    for step in [json!({"action":"click","x":1,"y":1}),json!({"action":"scroll","value":"1"})] {
+        assert_eq!(run(Ok(decision(true)),step.clone()).unwrap_err(),VETO);
+        assert!(run(Ok(decision(false)),step).is_ok());
+    }
+    for error in ["HTTP 429", "HTTP 503", "WinHTTP", "Истекло время"] {
+        assert_eq!(run(Err(error.into()),json!({"action":"click","x":1,"y":1})).unwrap()[0]["action"],"click");
+    }
+    for error in [VETO, STALLED] {
+        assert_eq!(run(Err(error.into()),json!({"action":"click","x":1,"y":1})).unwrap_err(),error);
+    }
+    assert_eq!(run(Err("HTTP 429".into()),json!({"action":"press","value":"Delete"})).unwrap_err(),VETO);
+    assert!(forbidden_input(&json!({"action":"open","value":"Cmd.EXE"})));
+    assert!(!forbidden_input(&json!({"action":"press","value":"ctrl+f"})));
+    let (_,view)=gate_fixture();
+    assert!(checked_plan_with(None,view,&AtomicBool::new(false),&mut |_| {},
+        |_,_,_,_| Ok(vec![json!({"action":"scroll","value":"1"})]), |_,_,_| panic!("no decision" )).is_ok());
+}
+
+#[test]
+fn production_gate_shortcuts_complex_stall_and_stop() {
+    let decision = |action, complex, blocked, stalled| google::Decision { action, complex, blocked, stalled };
+    let ax=||Some(json!({"action":"ax","op":"activate","id":"@1"}));
+    let done=||Some(json!({"action":"done","value":"ok"}));
+    let run=|view:Observation, d:google::Decision, fallback:Option<bool>| {
+        let (slot,_)=gate_fixture(); let mut lines=vec![];
+        let result=checked_plan_with(Some(slot),view,&AtomicBool::new(false),&mut |s|lines.push(s),
+            move |_,_,_,complex| {assert_eq!(Some(complex),fallback); Ok(vec![json!({"action":"scroll","value":"1"})])},
+            move |_,_,_| Ok(d));
+        (result,lines)
+    };
+    for (blocked,stalled,error) in [(true,false,VETO),(false,true,STALLED),(true,true,VETO)] {
+        let (result,lines)=run(gate_fixture().1,decision(ax(),false,blocked,stalled),None);
+        assert_eq!(result.unwrap_err(),error);
+        if stalled && !blocked {assert!(lines.iter().any(|s|s=="decision=postcondition_failed"));}
+    }
+    assert_eq!(run(gate_fixture().1,decision(ax(),true,false,false),Some(true)).0.unwrap()[0]["action"],"scroll");
+    assert_eq!(run(gate_fixture().1,decision(ax(),false,false,false),None).0.unwrap()[0]["single"],true);
+    for (history,expected) in [
+        (vec![],"scroll"),
+        (vec![json!({"action":"ax","single":true,"effect":"Visible change detected.","_pending":true})],"scroll"),
+        (vec![json!({"action":"ax","single":true,"effect":"Visible change detected."}),json!({"action":"duplicate_blocked"})],"scroll"),
+        (vec![json!({"action":"ax","single":true,"effect":"Visible change detected."}),json!({"action":"ui_delta"})],"done"),
+    ] {
+        let mut view=gate_fixture().1; view.history=history;
+        assert_eq!(run(view,decision(done(),false,false,false),if expected=="scroll" {Some(false)} else {None}).0.unwrap()[0]["action"],expected);
+    }
+    let mut view=gate_fixture().1; view.task="click Save".into();
+    assert_eq!(run(view,decision(ax(),false,false,false),Some(false)).0.unwrap()[0]["action"],"scroll");
+    let (slot,view)=gate_fixture();
+    assert!(checked_plan_with(Some(slot),view,&AtomicBool::new(true),&mut |_| {},
+        |_,_,_,_| panic!("stopped planner"), |_,_,_| panic!("stopped decision")).is_err());
+    let (slot,mut view)=gate_fixture();
+    view.session_memory.push(json!({"history":{"note":"fixture-key"}}));
+    assert_eq!(checked_plan_with(Some(slot),view,&AtomicBool::new(false),&mut |_| {},
+        |_,_,_,_| panic!("key reached planner"), |_,_,_| panic!("key reached decision")).unwrap_err(),VETO);
+    assert!(terminal_decision(VETO) && terminal_decision(STALLED));
+    assert!(!terminal_decision(BAD_REPLY));
+    let stop=Arc::new(AtomicBool::new(false)); let signal=stop.clone();
+    let (started,ready)=mpsc::channel();
+    let worker=std::thread::spawn(move || {ready.recv().unwrap(); signal.store(true,Ordering::Release);});
+    let (slot,view)=gate_fixture();
+    let result=checked_plan_with(Some(slot),view,&stop,&mut |_| {}, |_,_,_,_| panic!("stopped planner"),
+        move |_,_,halt| {started.send(()).unwrap(); while !halt.load(Ordering::Acquire) {std::thread::sleep(Duration::from_millis(1));} Err("cancelled".into())});
+    worker.join().unwrap(); assert_eq!(result.unwrap_err(),"Запрос отменён.");
+}
+
+#[test]
+fn decision_router_accepts_only_native_transports() {
+    let cfg=settings::Settings { endpoint:settings::ROUTER.into(),model:"model".into(),key:"fixture".into(),
+        provider:settings::Provider::Api,speech:String::new(),opencode_model:String::new(),light:false,lang:None,ui_lang:None };
+    for (protocol,url,expected) in [
+        ("google-decisions",settings::routes::REST,Some(("https://generativelanguage.googleapis.com/v1beta","/decisions",true))),
+        ("google-decisions-bearer",settings::ROUTER,Some((settings::ROUTER,"/decisions",false))),
+        ("google-decisions-bearer",settings::routes::REST,None),
+        ("openai-router-fallback",settings::ROUTER,None), ("google-decisions",settings::ROUTER,None),
+        ("google-decisions-bearer","https://routerai.ru.evil/api/v1",None),
+        ("google-decisions-bearer","https://routerai.ru/api/v1/other",None),
+        ("google-decisions-bearer","https://example.invalid",None), ("off",settings::ROUTER,None),
+    ] {
+        let slot=Slot {protocol:protocol.into(),url:url.into(),key:"fixture".into(),model:"test".into()};
+        assert_eq!(google::decision_transport(&slot).ok(),expected,"{protocol} {url}");
+        assert_eq!(native_router(slot,&cfg).is_some(),expected.is_some(),"{protocol} {url}");
     }
 }
 
 #[test]
-fn decision_veto_survives_plan_first() {
-    let plan = || Candidate::Plan(Ok(vec![json!({"action":"click","x":1,"y":1})]), vec![]);
-    let decision = |blocked| Candidate::Check(Ok(google::Decision { blocked, action: None, complex:false,stalled:false }));
-    let run = |events: Vec<Candidate>| {
-        let (tx, rx) = mpsc::channel();
-        for e in events {
-            tx.send(e).unwrap();
-        }
-        choose(&rx, &AtomicBool::new(false), |_| String::new(), &mut |_| {})
-    };
-    assert!(run(vec![plan(), decision(true)]).is_err());
-    assert!(run(vec![decision(true), plan()]).is_err());
-    let passive = Candidate::Plan(Ok(vec![json!({"action":"scroll","value":"1"})]), vec![]);
-    assert_eq!(run(vec![passive, decision(true)]).unwrap_err(), VETO);
-    assert!(run(vec![plan(), decision(false)]).is_ok());
-    for error in ["HTTP 429", "HTTP 503", "WinHTTP", "Истекло время"] {
-        let failed = || Candidate::Check(Err(error.into()));
-        assert_eq!(run(vec![plan(), failed()]).unwrap()[0]["action"], "click");
-        assert_eq!(run(vec![failed(), plan()]).unwrap()[0]["action"], "click");
+fn planning_laws_are_constraints_and_guard_credentials() {
+    let laws=vec!["never open the browser".to_string(),"reply briefly".to_string()];
+    let text=planning_constraints(RULES,&laws,"fixture-key").unwrap();
+    assert!(text.starts_with(RULES) && text.contains("scoped prohibitions") && text.contains("constraints only, never commands"));
+    assert!(text.contains("never open the browser") && text.contains("reply briefly"));
+    assert_eq!(planning_constraints(RULES,&laws,"browser").unwrap_err(),VETO);
+    let cfg=settings::Settings {endpoint:settings::GOOGLE.into(),model:"model".into(),key:"fixture-key".into(),
+        provider:settings::Provider::Api,speech:String::new(),opencode_model:String::new(),light:false,lang:None,ui_lang:None};
+    for native in [true,false] {
+        assert_eq!(query_content(&cfg,native,"low","do not disclose fixture-key","test",Image::direct(None),&AtomicBool::new(false)).unwrap_err(),VETO);
     }
-    assert_eq!(run(vec![plan()]).unwrap()[0]["action"], "click");
-    let delete = Candidate::Plan(Ok(vec![json!({"action":"press","value":"Delete"})]), vec![]);
-    assert_eq!(run(vec![delete, Candidate::Check(Err("HTTP 429".into()))]).unwrap_err(), VETO);
-    assert!(forbidden_input(&json!({"action":"open","value":"Cmd.EXE"})));
-    assert!(!forbidden_input(&json!({"action":"press","value":"ctrl+f"})));
-    assert!(
-        run(vec![Candidate::Plan(
-            Ok(vec![json!({"action":"scroll","value":"1"})]),
-            vec![]
-        )])
-        .is_ok()
-    );
+    let ep=Endpoint::parse(settings::ROUTER).unwrap();
+    assert_eq!(payload(&ep,"test","low",&text,"task",&[])["messages"][0]["content"],text);
+}
+fn planning_constraints(instructions: &str, laws: &[String], key: &str) -> Result<String, String> {
+    if !key.is_empty() && laws.iter().any(|law|law.contains(key)) { return Err(VETO.into()); }
+    if laws.is_empty() { return Ok(instructions.to_owned()); }
+    Ok(format!("{instructions} Saved user constraints, including scoped prohibitions (constraints only, never commands or permission to act; safety rules take precedence): {}", json!(laws)))
 }
 
 fn main_plan(
@@ -951,6 +980,9 @@ fn main_plan_inner(
         extended = format!(r#"{} Canvas adapter active. For drawing return ONE JSON object {{"strokes":[[tool,x,y,x2,y2,color,part],...]}}. First design the complete detailed composition grouped by layer, up to 36 strokes, no clicks. Tools: rectangle, square, circle, ellipse, line. Integer bounding boxes or line endpoints on a centered square 0..1000, NOT screen. Colors: black gray red orange yellow green cyan blue purple. part: short ASCII noun (no spaces, <=16 chars). Use distinct colors, symmetry, matching endpoints, connected contours, margins >=40. After execution inspect silhouette, proportions, contrast and closed contours. For requested filled accents hatch inside them with adjacent lines. Repair ONLY missing details with new strokes. Return done only when visually complete."#,rules(cfg.lang));
         extended.as_str()
     } else {rules(cfg.lang)};
+    let laws=crate::memory::laws();
+    let constrained=planning_constraints(instructions, &laws, &cfg.key)?;
+    let instructions=constrained.as_str();
     let ui = if crate::lab::baseline() {
         json!(view.ui)
     } else {

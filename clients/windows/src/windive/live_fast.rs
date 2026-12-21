@@ -27,6 +27,21 @@ impl Drop for Session {
     }
 }
 
+// Keep credentials at their configured origin; select only a text model on that origin.
+fn fast_config(cfg: &Settings) -> Settings {
+    let mut fast = cfg.clone();
+    if fast.provider == settings::Provider::Api {
+        fast.model = match fast.endpoint.trim_end_matches('/') {
+            settings::GO => settings::GO_MODELS[0],
+            settings::ROUTER => settings::DEFAULT_MODEL,
+            settings::OPENROUTER => "deepseek/deepseek-chat",
+            settings::DEEPSEEK => "deepseek-chat",
+            _ => return fast,
+        }.into();
+    }
+    fast
+}
+
 #[derive(Default)]
 struct Answer {
     wire: String,
@@ -120,10 +135,23 @@ impl Session {
         emit: &mut impl FnMut(String),
     ) -> Result<(), String> {
         feedback::quiet();
+        // A reset can race the Drive's refresh; start only from a stable generation.
+        let memory_generation = loop {
+            if engine.stop.load(Ordering::Acquire) { return Err("Команда отменена".into()); }
+            let generation = crate::memory::generation();
+            engine.refresh_memory();
+            if engine.session_memory.generation != generation {
+                engine.session_memory = crate::memory::Memory::default();
+            }
+            if engine.session_memory.generation == generation && crate::memory::generation() == generation {
+                break generation;
+            }
+        };
         if !self.fast
             || engine.local_only
             || settings::ui_route() == 4
             || engine.clear_requested(task)
+            || crate::settings_cmd::parse(task).is_some()
             || drive::own_command(task)
             || drive::local(task).is_some()
             || drive::private_text(task)
@@ -146,13 +174,32 @@ impl Session {
             stop.load(Ordering::Acquire)
                 || generation.load(Ordering::Acquire) != epoch
                 || sequence.load(Ordering::Acquire) != current
+                || crate::memory::generation() != memory_generation
         };
         if canceled() {
             return Err("Команда отменена".into());
         }
         let start = Instant::now();
         let (tx, rx) = mpsc::sync_channel(1);
+        // WinHTTP polls this token even while no response chunks are arriving.
         let classifier = Arc::new(AtomicBool::new(false));
+        let watcher = classifier.clone();
+        let watch_stop = stop.clone();
+        let watch_generation = generation.clone();
+        let watch_sequence = sequence.clone();
+        std::thread::Builder::new().name("voice-cancel".into()).spawn(move || {
+            while !watcher.load(Ordering::Acquire) {
+                if watch_stop.load(Ordering::Acquire)
+                    || watch_generation.load(Ordering::Acquire) != epoch
+                    || watch_sequence.load(Ordering::Acquire) != current
+                    || crate::memory::generation() != memory_generation {
+                    watcher.store(true, Ordering::Release);
+                    feedback::quiet();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }).map_err(|_| "Unable to start cancellation monitor.")?;
         if let Some(slot) = brain::router(cfg) {
             let cancel = classifier.clone();
             let question = task.to_owned();
@@ -162,8 +209,12 @@ impl Session {
                 }
             });
         }
-        let facts = engine.recent_facts();
-        let prompt = serde_json::json!({"voice":task,"history":&facts[facts.len().saturating_sub(4)..]}).to_string();
+        let facts = engine.session_memory.live_snapshot(&cfg.key);
+        if canceled() {
+            classifier.store(true, Ordering::Release);
+            return Err("Прервано".into());
+        }
+        let prompt = serde_json::json!({"voice":task,"history":facts}).to_string();
         let mut answer = Answer::default();
         let queue = feedback::Sentences::new();
         let mut audio = self.audio;
@@ -174,8 +225,9 @@ impl Session {
             }
         };
         let mut desktop = false;
-        let result = brain::stream::respond(cfg, &prompt, &stop, |piece| {
-            if canceled() || queue.canceled() {
+        let fast_cfg = fast_config(cfg);
+        let result = brain::stream::respond(&fast_cfg, &prompt, &classifier, |piece| {
+            if canceled() || classifier.load(Ordering::Acquire) || queue.canceled() {
                 return Err("Прервано".into());
             }
             if first {
@@ -204,20 +256,23 @@ impl Session {
         if crate::lab::MEASURE.get().is_some() {println!("llm_total_ms={total}");}
         classifier.store(true, Ordering::Release);
         if canceled() || queue.canceled() {
+            feedback::quiet();
             return Err("Прервано".into());
         }
         if desktop || (result.is_ok() && answer.wire.trim() == "ACT") || (answer.wire.is_empty() && result.is_err()) {
             // No text from the remote answer crosses this boundary.
             return self.desktop(engine, cfg, task, emit);
         }
-        result?;
+        if let Err(e) = result { feedback::quiet(); return Err(e); }
         answer.drain(true, &mut speak);
         let reply = answer
             .content()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("Не удалось распознать вид ответа.")?;
-        engine.remember_reply(task, cfg, reply);
+        if canceled() || queue.canceled() { feedback::quiet(); return Err("Canceled".into()); }
+        engine.session_memory.remember_live(task, &cfg.key, reply);
+        if canceled() || queue.canceled() { feedback::quiet(); return Err("Canceled".into()); }
         let message = if audio {
             reply.to_owned()
         } else {
@@ -228,6 +283,41 @@ impl Session {
         Ok(())
     }
 }
+#[test]
+fn fast_models_stay_on_the_selected_origin() {
+    let mut cfg = Settings { endpoint: String::new(), model: "custom".into(), key: "fixture".into(),
+        speech: String::new(), provider: settings::Provider::Api, opencode_model: String::new(),
+        light: true, lang: None, ui_lang: None };
+    for (endpoint, model) in [(settings::GO, settings::GO_MODELS[0]),
+        (settings::ROUTER, settings::DEFAULT_MODEL),
+        (settings::OPENROUTER, "deepseek/deepseek-chat"),
+        (settings::DEEPSEEK, "deepseek-chat")] {
+        cfg.endpoint = endpoint.into();
+        let chosen = fast_config(&cfg);
+        assert_eq!(chosen.endpoint, endpoint);
+        assert_eq!(chosen.key, "fixture");
+        assert_eq!(chosen.model, model);
+        assert_eq!(cfg.model, "custom");
+    }
+    cfg.endpoint = "https://example.invalid".into();
+    assert_eq!(fast_config(&cfg).model, "custom");
+}
+
+#[test]
+fn conversation_memory_keeps_complete_safe_pairs_only() {
+    let mut memory = crate::memory::Memory::default();
+    memory.remember_live("Привет", "fixture-key", "Здравствуйте");
+    let value = &memory.snapshot()[0];
+    assert_eq!(value["user"], "Привет");
+    assert_eq!(value["result"], "Здравствуйте");
+    for text in ["пароль: пример", "fixture-key", "https://example.org/?token=abc", "первая\nвторая"] {
+        memory.remember_live(text, "fixture-key", "ответ");
+        memory.remember_live("вопрос", "fixture-key", text);
+    }
+    memory.remember_live(&"а".repeat(300), "", "ответ");
+    assert_eq!(memory.snapshot().len(), 1);
+}
+
 #[test]
 fn never_speak_executable_or_truncated_directives() {
     let mut a = Answer::default();

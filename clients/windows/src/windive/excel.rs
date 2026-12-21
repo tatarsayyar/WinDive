@@ -114,18 +114,6 @@ impl Book {
         let addr = string(&prop(&self.window, "ActiveCell")?, "Address")?;
         Ok(addr.replace('$', "").to_ascii_uppercase())
     }
-    fn select(&self, name: &str, valid: impl Fn() -> bool) -> R<()> {
-        let cell = range(&self.sheet, name)?;
-        let active = prop(&self.window, "ActiveSheet")?;
-        if string(&active, "Name")? != string(&self.sheet, "Name")? || !self.same() || !valid() {
-            return Err(CHANGED.into());
-        }
-        call(&cell, "Select", DISPATCH_METHOD, None)?;
-        if !self.same() || self.address()? != name {
-            return Err("Переход не подтверждён".into());
-        }
-        Ok(())
-    }
 }
 fn column(mut n: u32) -> Option<String> {
     if !(1..=16384).contains(&n) {
@@ -272,38 +260,6 @@ pub fn parse(s: &str) -> Option<R<Target>> {
             .map(Target::Cell)
             .ok_or("Укажите одну ячейку, например G7421".into()),
     )
-}
-pub fn navigate(target: &Target, valid: impl Fn() -> bool) -> R<String> {
-    let count = user_input_count();
-    let book = Book::bind()?;
-    let safe = || count != u64::MAX && count == user_input_count() && valid();
-    match target {
-        Target::Cell(addr) => {
-            book.select(addr, safe)?;
-            Ok(format!("Excel · выбрана ячейка {addr}"))
-        }
-        Target::Sheet(name) => {
-            let sheets = prop(&book.book, "Worksheets")?;
-            let sheet = IDispatch::try_from(
-                &call(&sheets, "Item", DISPATCH_PROPERTYGET, Some(name)).map_err(|_| "Лист не найден в этой книге")?,
-            )
-            .map_err(|_| "Нет листа")?;
-            let found = string(&sheet, "Name")?;
-            if found.to_lowercase() != *name
-                || !book.same()
-                || string(&prop(&book.window, "ActiveSheet")?, "Name")? != string(&book.sheet, "Name")?
-                || !safe()
-            {
-                return Err(CHANGED.into());
-            }
-            retry::member(&sheet, "Activate", DISPATCH_METHOD, &DISPPARAMS::default(), Some(&|| book.same() && safe()))
-                .map_err(|e| format!("Excel Activate: {:08x}", e.code().0))?;
-            if !book.same() || string(&prop(&book.window, "ActiveSheet")?, "Name")? != found {
-                return Err("Не удалось подтвердить выбор листа".into());
-            }
-            Ok(format!("Excel · выбран лист {found}"))
-        }
-    }
 }
 
 #[cfg(feature = "desktop-lab")]

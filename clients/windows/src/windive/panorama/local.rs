@@ -1,5 +1,5 @@
-//! Physical monitor binding. No D3D device, screenshot, focus change or activation
-//! is needed for local UI Automation, numbered labels or the pointer grid.
+//! Physical monitor binding. Local UI Automation needs no D3D device, screenshot,
+//! focus change or activation.
 use super::{Anchor, NO_SCREEN, anchor, select};
 use crate::platform::protocol::DisplayInfo;
 use crate::platform::win::{ax::LiveControl, probe};
@@ -129,12 +129,6 @@ impl Selection {
             id: u32::try_from(n).map_err(|_| NO_SCREEN)?,
             device,
         })))
-    }
-    pub fn description(self) -> String {
-        match self.0 {
-            None => "Автовыбор экрана по активному окну".into(),
-            Some(pin) => format!("Выбран экран {}. Управление в пределах активного окна.", pin.id),
-        }
     }
     pub fn number(self) -> Result<u32, String> {
         match self.0 {

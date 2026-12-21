@@ -1,8 +1,5 @@
 //! Guarded pointer actions and one lazy UI Automation observer per session.
-use super::{
-    feedback, hints,
-    scene::{Guard, Watcher},
-};
+use super::{feedback, scene::{Guard, Watcher}};
 use crate::platform::win::{ax::LiveControl as Node, input::WinInput};
 use crate::platform::{backend::Input, lines::Button, plan::PlannedEvent as E};
 use std::time::{Duration, Instant};
@@ -151,7 +148,7 @@ impl Navigator {
         // Disconnect the UIA worker and its cached frame at the session boundary.
         self.watcher = None;
         self.last_edit = None;
-        hints::hide();
+        // The live overlay is owned by the session, not by the UIA observer.
         feedback::quiet();
     }
     pub fn remember_edit(&mut self, confirmed: bool) {

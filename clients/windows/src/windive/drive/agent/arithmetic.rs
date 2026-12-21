@@ -180,10 +180,21 @@ pub(super) fn mismatch(task: &str, history: &[Value], steps: &[Value], ax: &Targ
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn targets(display: Option<&str>) -> Targets {
+        Targets {
+            window: 1,
+            bounds: [0.; 4],
+            nodes: display.map(|name| vec![super::super::LiveControl {
+                id: "CalculatorResults".into(),
+                name: name.into(),
+                ..Default::default()
+            }]).unwrap_or_default(),
+        }
+    }
     #[test]
     fn transfer_only_a_confirmed_display_after_equals() {
-        let ax=Targets{window:1,bounds:[0.;4],nodes:vec![super::super::LiveControl{
-            id:"CalculatorResults".into(),name:"Display is 36".into(),..Default::default()}]};
+        let ax = targets(Some("Display is 36"));
         let history=["1","2","multiply","3","enter"].map(|v| json!({"action":"press","value":v}));
         assert_eq!(carry("Calculate 12 × 3",&history,&ax).as_deref(),Some("36"));
         assert!(carry("Calculate 12 × 4",&history,&ax).is_none());
@@ -191,7 +202,7 @@ mod tests {
     }
     #[test]
     fn split_long_expression_must_be_completed_before_answer() {
-        let ax=Targets{window:1,bounds:[0.;4],nodes:vec![]};
+        let ax = targets(None);
         let step=|k:&str|json!({"action":"press","value":k});
         let mut history=vec![step("2"),step("8"),step("7"),step("add")];
         let answer=json!({"action":"answer","value":"746"});
@@ -203,15 +214,7 @@ mod tests {
     }
     #[test]
     fn calculator_rejects_duplicate_button_input_before_press() {
-        let t = Targets {
-            window: 1,
-            bounds: [0.; 4],
-            nodes: vec![super::super::LiveControl {
-                id: "CalculatorResults".into(),
-                name: "Display is 2,808".into(),
-                ..Default::default()
-            }],
-        };
+        let t = targets(Some("Display is 2,808"));
         let task = "Вычисли 17 умножить на 24. Нажми шесть клавиш одним пакетом press.";
         let ax = json!({"action":"ax","id":"@1","op":"activate"});
         let enter = json!({"action":"press","value":"enter"});
@@ -227,15 +230,7 @@ mod tests {
     }
     #[test]
     fn calculator_keys_follow_the_requested_expression_and_visible_result() {
-        let t = Targets {
-            window: 1,
-            bounds: [0.; 4],
-            nodes: vec![super::super::LiveControl {
-                id: "CalculatorResults".into(),
-                name: "Display is 72".into(),
-                ..Default::default()
-            }],
-        };
+        let t = targets(Some("Display is 72"));
         let task = "Вычисли 12 умножить на 6.";
         let plan = ["1", "2", "multiply", "6", "enter"].map(|k| json!({"action":"press","value":k}));
         assert_eq!(mismatch(task, &[], &plan, &t), None);

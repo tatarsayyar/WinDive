@@ -31,88 +31,72 @@ struct Lesson {
 fn lesson(index: usize) -> Lesson {
     let (title, body, tip, narration) = match index {
         0 => (
-            bi("Choose a mode", "Как выбрать режим"),
-            match hotkey::shortcut() {
-                Some("Ctrl+Win") => bi(
-                    "Ctrl+Win starts dictation. Press again to finish. For commands or Live, use the main window.",
-                    "Ctrl+Win сразу включает диктовку. Нажмите ещё раз для завершения. Управление и живой разговор включаются в главном окне.",
-                ),
-                Some(_) => bi(
-                    "Ctrl+Alt+D starts dictation. Press again to finish. Start voice control or Live from the main window.",
-                    "Ctrl+Alt+D сразу включает диктовку. Нажмите ещё раз для завершения. Управление и живой разговор включаются в главном окне.",
-                ),
-                None => bi(
-                    "Choose Voice control, Dictate text or Live conversation on the main screen. To enable Ctrl+Win, go to Settings → Sound and shortcuts.",
-                    "На главном экране выберите управление, диктовку или живой разговор. Включить Ctrl+Win можно в «Настройки» → «Звук и клавиши».",
-                ),
-            },
-            if setup::speech_ready() {
-                bi(
-                    "The tour does not use your mic. Press Next for examples. A shortcut ends the tour and starts listening.",
-                    "В уроке микрофон выключен. Нажмите «Далее» для примеров. Сочетание клавиш завершит урок и включит микрофон.",
-                )
-            } else {
-                bi(
-                    "For dictation, first download GigaAM under Speech recognition. The tour does not use your mic.",
-                    "Для диктовки скачайте GigaAM в разделе «Распознавание речи». В уроке микрофон выключен.",
-                )
-            },
-            match hotkey::shortcut() {
-                Some("Ctrl+Win") => "Нажмите контрол и вин для диктовки. В главном окне доступны управление и живой разговор.",
-                Some(_) => "Нажмите контрол, альт и ди для диктовки. В главном окне доступны управление и живой разговор.",
-                None => "Выберите на главном экране управление, диктовку или живой разговор. Включить сочетание клавиш можно в настройках.",
-            },
+            bi("Three ways to start", "Три способа начать"),
+            bi(
+                "Choose Dictate text, Voice control, or Live conversation. The dictation shortcut starts or stops dictation.",
+                "Выберите диктовку, управление голосом или живой разговор. Сочетание включает и останавливает диктовку.",
+            ),
+            bi(
+                "This tour never uses your mic. Set up Live conversation in For pros.",
+                "Урок не использует микрофон. Настройте живой разговор в разделе «Для профи».",
+            ),
+            "На первом экране три команды: диктовка, управление голосом и живой разговор. Выберите режим по задаче. Сочетание включает и останавливает диктовку.",
         ),
         1 => (
-            bi("Voice control", "Управление"),
+            bi("Voice control", "Управление голосом"),
             bi(
-                "Choose Voice control. Then say «Открой калькулятор». When it opens, try «Сверни окно».",
-                "Нажмите «Управлять голосом». Дождитесь готовности и скажите «Открой калькулятор». Когда он откроется, скажите «Сверни окно».",
+                "Choose Voice control. Wait for ready, say «Открой калькулятор», then try «Сверни окно».",
+                "Нажмите «Управлять голосом». Дождитесь готовности, скажите «Открой калькулятор», затем попробуйте «Сверни окно».",
             ),
             bi(
-                "Choose Voice control on the main screen. Keep speaking in the same session.",
-                "Кнопка «Управлять голосом» сразу включает этот режим. Можно давать несколько команд подряд.",
+                "Keep speaking in the same session. Say «Стоп управление» to finish.",
+                "Продолжайте говорить в том же сеансе. Для завершения скажите «Стоп управление».",
             ),
-            "Выберите управление голосом. Дождитесь готовности и скажите открой калькулятор. Когда он откроется, скажите сверни окно.",
+            "Нажмите управление голосом. Дождитесь готовности и скажите открой калькулятор, затем сверни окно.",
         ),
         2 => (
-            bi("Dictation", "Диктовка"),
+            bi("Dictate text", "Диктовка"),
             bi(
-                "Place your cursor in Notepad. Press the dictation shortcut. Wait for confirmation, then say «Завтра встреча». Press the shortcut again to finish.",
-                "Поставьте курсор в Блокнот. Включите диктовку. После подтверждения скажите «Завтра встреча». Повторите сочетание клавиш для остановки.",
+                "Choose Dictate text, click in a text field, then speak after it is ready. Press the dictation shortcut again to finish.",
+                "Нажмите «Диктовать текст», выберите поле и говорите после готовности. Для остановки нажмите сочетание ещё раз.",
             ),
             bi(
-                "You can also use Dictate text. If no field is focused, use Ctrl+V after stopping.",
-                "Кнопка «Диктовать текст» сразу включает диктовку. Если поле не выбрано, после остановки вставьте текст через Ctrl+V.",
+                "Russian dictation runs locally with GigaAM. If no field is focused, paste with Ctrl+V after stopping.",
+                "Русская диктовка работает локально через GigaAM. Если поле не выбрано, после остановки вставьте текст через Ctrl+V.",
             ),
-            "Поставьте курсор в Блокнот. Включите диктовку. После подтверждения скажите завтра встреча. Для остановки нажмите квадрат вверху.",
+            "Нажмите диктовать текст, выберите поле и говорите после готовности. Сочетание клавиш или стоп диктовка завершает диктовку.",
         ),
         3 => (
-            bi("Live conversation", "Живой разговор"),
+            bi("AI and live conversation", "ИИ и живой разговор"),
             bi(
-                "Choose Live conversation. Wait for the connection, then ask «Какая программа открыта?» You can interrupt and ask a follow-up question.",
-                "Нажмите «Живой разговор». Дождитесь подключения и спросите «Какая программа открыта?». Ответ можно прервать и задать уточняющий вопрос.",
+                "In For pros, configure AI for complex tasks or choose a Live conversation provider. Live sends microphone audio to that provider.",
+                "В разделе «Для профи» настройте ИИ для сложных задач или выберите сервис для живого разговора. Ему передаётся звук микрофона.",
             ),
             bi(
-                "Set up a live connection in Settings first. Your AI provider receives microphone audio and screen images.",
-                "Сначала подключите разговор в настройках. Провайдер ИИ получает звук микрофона и изображение экрана.",
+                "Dictation and basic commands work locally. AI and Live are optional; screen and audio are sent only when their features are used.",
+                "Диктовка и простые команды работают локально. ИИ и живой разговор необязательны; экран и звук передаются только при их использовании.",
             ),
-            "Нажмите живой разговор. Дождитесь подключения и спросите, какая программа открыта. Для ответа сервис получает звук и изображение экрана.",
+            "ИИ настраивается в разделе для профи. Режим «живой разговор» передаёт звук микрофона сервису.",
         ),
         _ => (
             bi("Stop and return", "Как остановиться и вернуться"),
             bi(
-                "Say «Стоп диктовка», «Стоп управление» or «Стоп живой» separately. The square finishes the session. The × cancels it.",
+                "Say «Стоп диктовка», «Стоп управление» or «Стоп живой» separately. The square finishes a session; × cancels it.",
                 "Скажите отдельно «Стоп диктовка», «Стоп управление» или «Стоп живой». Квадрат завершает сеанс, крестик отменяет.",
             ),
             bi(
-                "Open WinDive with Ctrl+Alt+W or its icon near the clock. If hidden, expand the arrow near the clock.",
+                "Open WinDive with Ctrl+Alt+W or its icon near the clock. If hidden, expand the arrow by the clock.",
                 "Вернитесь в WinDive через Ctrl+Alt+W или значок рядом с часами. Если значка не видно, раскройте стрелку у часов.",
             ),
-            "Скажите отдельной фразой: стоп диктовка, стоп управление или стоп живой. Квадрат завершает сеанс, крестик отменяет.",
+            "Скажите отдельно стоп диктовка, стоп управление или стоп живой. Квадрат завершает сеанс, крестик отменяет.",
         ),
     };
-    Lesson { title, body, tip, narration }
+    Lesson {
+        title,
+        body,
+        tip,
+        narration,
+    }
 }
 
 pub(super) fn paint(dc: HDC, p: Palette) {

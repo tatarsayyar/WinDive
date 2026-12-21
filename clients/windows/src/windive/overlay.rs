@@ -1,6 +1,8 @@
-//! The message and target are click-through. Only the session strip is interactive.
-//! All three layers require capture exclusion.
-use crate::i18n::{self, Key, Lang};
+//! The message and session strip are draggable without activation; targets remain click-through.
+//! All layers require capture exclusion.
+use crate::i18n::{self, Key};
+#[cfg(test)]
+use crate::i18n::Lang;
 use crate::platform::win::{monitor::user_input_count, probe};
 use std::{
     sync::{Mutex, mpsc, atomic::{AtomicU64, Ordering}},
@@ -93,6 +95,14 @@ enum Event {
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn presented() -> u64 {
     PRESENTED.load(Ordering::Relaxed)
+}
+// Lab timing records the first actual visible upload for a new message, not a queued request.
+#[cfg(feature = "desktop-lab")]
+static LAST_MESSAGE: Mutex<Option<(Instant, Instant, isize)>> = Mutex::new(None);
+#[cfg(feature = "desktop-lab")]
+pub(super) fn presented_after(start: Instant, owner: isize) -> Option<Duration> {
+    let (queued, shown, window) = (*LAST_MESSAGE.lock().ok()?)?;
+    (window == owner && queued >= start).then(|| shown.saturating_duration_since(start))
 }
 static CHANNEL: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 pub fn hide() {
@@ -187,13 +197,6 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         crate::diagnostic::record("overlay", "THREAD_START");
     }
 }
-// Screen control names may contain user data. Use a closed set of verbs instead.
-pub fn target(owner: isize, _name: &str, bounds: BoxPx, focus: bool) {
-    let [l,t,r,b]=bounds;
-    let at=Mark::Ring(l.midpoint(r), t.midpoint(b));
-    show(owner, i18n::hint(if focus { Key::Focus } else { Key::Click }), Some(at));
-}
-
 // Actions never draw boxes or labels, even when the optional click cue is on.
 // Only a requested guide goes through answer() with a full target.
 fn action_mark(mark: Mark, quiet: bool) -> Option<Mark> {
@@ -362,23 +365,6 @@ impl Press {
     }
 }
 
-fn grip(width:i32,dpi:f32)->RECT {
-    let px=|v:f32|(v*dpi).round() as i32;
-    let cx=px(34.).min(width/2);
-    RECT{left:cx-px(13.),top:px(17.),right:cx+px(13.),bottom:px(45.)}
-}
-
-fn place_grip(popup: &mut Popup, pos: POINT, width: i32, dpi: f32) {
-    let r=grip(width,dpi);
-    let p=POINT{x:pos.x+r.left,y:pos.y+r.top};
-    let (w,h)=(r.right-r.left,r.bottom-r.top);
-    if let Some((origin,image))=popup.frame.as_mut() && image.size.cx==w && image.size.cy==h {
-        *origin=p;
-    } else {
-        popup.replace(Surface::grip(w,h).map(|image|(p,image)));
-    }
-}
-
 fn cursor() -> Option<POINT> {
     let mut pt=POINT::default();
     unsafe {GetCursorPos(&mut pt).ok()?;}
@@ -403,7 +389,10 @@ fn gesture_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM,ribbon:bool)->LRESULT{
             } else { LRESULT(0) }
         },
         WM_MOUSEACTIVATE=>LRESULT(MA_NOACTIVATE as isize),
-        WM_CANCELMODE | WM_CAPTURECHANGED=>{ PRESS.set(None); LRESULT(0) }
+        // A non-foreground window can lose capture as the pointer leaves it.
+        // Poll the button until release rather than losing the drag in that case.
+        WM_CAPTURECHANGED => LRESULT(0),
+        WM_CANCELMODE => { PRESS.set(None); LRESULT(0) }
         WM_LBUTTONDOWN | WM_LBUTTONUP=>unsafe {
             let previous=PRESS.take();
             let mut rect=RECT::default();
@@ -658,28 +647,29 @@ fn avoid_caption(work: RECT, p: POINT, w: i32, h: i32, title: RECT) -> POINT {
     ].into_iter().find(|&q| q == bounded(work,w,h,q)).unwrap_or(p)
 }
 
-fn anchor_path() -> Option<std::path::PathBuf> {
-    let local=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    local.is_absolute().then(||local.join(r"WinDive\overlay-position-v1.json"))
+// The stored anchor is the horizontal center and visible top, shared by both layouts.
+fn clamp_anchor(work:RECT, point:POINT, width:i32, height:i32, inset:i32) -> POINT {
+    let p=bounded(work,width,height,POINT{x:point.x-width/2,y:point.y-inset});
+    POINT{x:p.x+width/2,y:p.y+inset}
 }
 
-fn read_anchor() -> Option<POINT> {
-    use std::io::Read;
-    let path=anchor_path()?;
-    let mut bytes=Vec::new();
-    std::fs::File::open(path).ok()?.take(64).read_to_end(&mut bytes).ok()?;
-    let (x,y)=serde_json::from_slice::<(i32,i32)>(&bytes).ok()?;
-    ((-100_000..=100_000).contains(&x) && (-100_000..=100_000).contains(&y)).then_some(POINT{x,y})
+fn memory_anchor() -> Option<POINT> {
+    crate::memory::position().map(|(x,y)| POINT{x,y})
 }
 
-fn save_anchor(anchor: POINT) {
-    let Some(path)=anchor_path() else { return; };
-    let Ok(run)=crate::runtime_tmp::Run::new() else { return; };
-    let temporary=run.path().join("overlay-position-v1.json");
-    if let Ok(bytes)=serde_json::to_vec(&(anchor.x,anchor.y))
-        && std::fs::write(&temporary,bytes).is_ok() {
-        let _=std::fs::rename(temporary,path);
+struct Anchors { generation:u64, saved:Option<POINT> }
+impl Anchors {
+    fn refresh(&mut self, generation:u64, load:impl FnOnce()->Option<POINT>) -> bool {
+        if self.generation==generation { return false; }
+        self.generation=generation;
+        self.saved=load();
+        true
     }
+    fn drop_at(&mut self, point:POINT, save:impl FnOnce(POINT)) {
+        self.saved=Some(point);
+        save(point);
+    }
+    fn position(&self, preview:Option<POINT>) -> Option<POINT> { preview.or(self.saved) }
 }
 
 fn refresh_strip(state: u32, rendered: u32, pressed: bool) -> bool {
@@ -707,44 +697,47 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
     };
     Some((pos, image))
 }
+fn pump_messages() -> Option<()> {
+    unsafe {
+        let mut msg=MSG::default();
+        while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool() {
+            if msg.message==WM_QUIT { return None; }
+            let _=DispatchMessageW(&msg);
+        }
+    }
+    Some(())
+}
+
 fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _runtime = render::Runtime::start()?;
     let mut highlight = Popup::new(w!("WinDive.TargetOverlay"))?;
-    let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
-    // A separate tiny hit region keeps the entire message and every
-    // target mark natively click-through across application threads.
-    let mut grab = Popup::message(w!("WinDive.MessageGrip"))?;
+    let mut bar = Popup::message(w!("WinDive.DraggableMessage"))?;
     let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
     let mut rendered=0;
     let mut meter = 0u8;
     let mut phase = 0f32;
     let mut sampled = Instant::now();
-    let mut pinned=read_anchor();
+    let mut anchors=Anchors{generation:crate::memory::generation(),saved:memory_anchor()};
     let mut display=None;
     let mut released=false;
+    let mut previewing=false;
     let mut active: Option<Status> = None;
     let mut indicator: Option<Indicator> = None;
     let mut since = Instant::now();
     let mut listening = false;
     let mut last_frame = None;
     loop {
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
-                    return None;
-                }
-                let _ = DispatchMessageW(&msg);
-            }
-        }
+        pump_messages()?;
         match rx.recv_timeout(Duration::from_millis(if active.is_some() || PRESS.get().is_some() { 16 } else { 80 })) {
             Ok(Event::Clear) => {
+                PRESS.set(None);
+                DROPPED.set(None);
+                unsafe { let _=windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture(); }
                 listening = false;
                 bar.clear();
-                grab.clear();
                 highlight.clear();
                 active = None;
                 indicator = None;
@@ -780,33 +773,61 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(_) => (),
         }
+        // The input hook can fire while recv_timeout is waiting. Process the
+        // queued press before deciding whether physical input dismisses the bubble.
+        pump_messages()?;
+        if anchors.refresh(crate::memory::generation(),memory_anchor) {
+            PRESS.set(None);
+            DROPPED.set(None);
+            unsafe { let _=windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture(); }
+            if let Some(panel)=controls.as_mut() { panel.clear(); }
+            crate::platform::win::monitor::dictation_panel(0);
+            rendered=0;
+            released=false;
+            previewing=false;
+            last_frame=None;
+        }
         let mut dropped=DROPPED.take();
         if let Some(press)=PRESS.take() {
             let held=unsafe {GetAsyncKeyState(VK_LBUTTON.0 as i32)<0};
             if held {
                 let press=cursor().map_or(press,|pt|press.drag(pt));
-                if let Some(pos)=press.last { pinned=Some(pos); }
                 PRESS.set(Some(press));
             } else if !released {
                 // Pump a pending button-up before treating an outside release
                 // as the end of the gesture.
                 PRESS.set(Some(press));
-            } else if press.last.is_some() {
-                dropped=press.last;
+            } else {
+                dropped=cursor().map_or(press,|pt|press.drag(pt)).last;
             }
             released=!held;
         } else {
             released=false;
         }
         if let Some(point)=dropped {
-            let (work,_)=monitor(point)?;
-            let point=bounded(work,1,1,point);
-            pinned=Some(point);
-            save_anchor(point);
+            let (work,dpi)=monitor(point)?;
+            let strip=controls.as_ref().and_then(|p|p.frame.as_ref());
+            let point=if strip.is_some() {
+                clamp_anchor(work,point,(ribbon::WIDTH as f32*dpi).ceil() as i32,
+                    (PAIR_HEIGHT*dpi).ceil() as i32,(RIBBON_INSET*dpi).round() as i32)
+            } else if let Some((_,image))=active.as_ref().and_then(|s|with_progress(s,1.,0.,"",0.,(work,dpi))) {
+                clamp_anchor(work,point,image.size.cx,image.size.cy,(render::BUBBLE_INSET*dpi).round() as i32)
+            } else { bounded(work,1,1,point) };
+            if anchors.generation == crate::memory::generation() {
+                let generation=anchors.generation;
+                anchors.drop_at(point,|p|crate::memory::set_position(p.x,p.y,generation));
+            }
         }
+        let preview=PRESS.get().and_then(|p|p.last);
+        let position=anchors.position(preview);
         let state=CONTROL_STATE.load(Ordering::Acquire);
-        let placement=monitor(pinned.unwrap_or_default())?;
+        let placement=monitor(position.unwrap_or_default())?;
         let (work,dpi)=placement;
+        if previewing && preview.is_none() && dropped.is_none() && anchors.saved.is_none()
+            && let Some(panel)=controls.as_mut() && let Some((origin,image))=panel.frame.as_mut() {
+            *origin=auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi);
+        }
+        previewing=preview.is_some();
         let moved=display != Some(placement);
         if moved {
             display=Some(placement);
@@ -823,13 +844,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 crate::platform::win::monitor::dictation_panel(0);
             } else if let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
                 let w=image.size.cx;
-                let pos=if let Some(point)=pinned {
+                let pos=if let Some(point)=position {
                     POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32}
                 } else {
                     panel.frame.as_ref().map(|(pos,_)|*pos).unwrap_or_else(||
                         auto_position(work,owner_rect(crate::scene::window()),w,image.size.cy,dpi))
                 };
-                panel.replace(Some((pair_position(work,pos,w,dpi,main_caption()),image)));
+                panel.replace(Some((pair_position(work,pos,w,dpi,if position.is_some() {None} else {main_caption()}),image)));
             }
             last_frame=None;
         }
@@ -851,10 +872,10 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let mut strip=None;
         if let Some(panel)=controls.as_mut() && let Some((origin,image))=panel.frame.as_mut() {
             let w=image.size.cx;
-            if let Some(point)=pinned {
+            if let Some(point)=position {
                 *origin=POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32};
             }
-            *origin=pair_position(work,*origin,w,dpi,main_caption());
+            *origin=pair_position(work,*origin,w,dpi,if position.is_some() {None} else {main_caption()});
             let origin=*origin;
             let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
@@ -878,7 +899,6 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
         if interrupted || age >= ttl && !listening && !pressed {
             bar.clear();
-            grab.clear();
             highlight.clear();
             active = None;
             indicator = None;
@@ -916,7 +936,6 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let alpha = (255. * ease(progress)) as u8;
         if strip.is_some() && matches!(s.kind, Kind::Idle | Kind::Listening) {
             bar.clear();
-            grab.clear();
         }
         else {
             if let Some((pos,image))=bar.frame.as_mut() {
@@ -925,20 +944,23 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     *pos=message_position(work,origin,strip_width,w,dpi);
                 } else {
                     let inset=(render::BUBBLE_INSET*dpi).round() as i32;
-                    let point=pinned.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
+                    let point=position.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
                     *pos=bounded(work,w,h,POINT{x:point.x-w/2,y:point.y-inset});
-                    if let Some(title)=main_caption() { *pos=avoid_caption(work,*pos,w,h,title); }
+                    if position.is_none() && let Some(title)=main_caption() { *pos=avoid_caption(work,*pos,w,h,title); }
                     VISIBLE_ANCHOR.set(POINT{x:pos.x+w/2,y:pos.y+inset});
                 }
             }
+            #[cfg(feature = "desktop-lab")]
+            let uploads = PRESENTED.load(Ordering::Relaxed);
             bar.present(0,0,alpha)?;
-            if alpha>=64 && let Some((pos,image))=bar.frame.as_ref() {
-                place_grip(&mut grab,*pos,image.size.cx,dpi);
-                grab.present(0,0,255)?;
-                crate::platform::win::monitor::dictation_grip(grab.h.0 as isize);
-            } else {
-                grab.clear();
+            #[cfg(feature = "desktop-lab")]
+            if alpha >= 64 && PRESENTED.load(Ordering::Relaxed) != uploads
+                && unsafe { IsWindowVisible(bar.h).as_bool() }
+                && let Ok(mut last) = LAST_MESSAGE.try_lock()
+                && last.as_ref().is_none_or(|(queued, _, _)| *queued != s.at) {
+                *last = Some((s.at, Instant::now(), s.owner));
             }
+            if alpha>=64 { crate::platform::win::monitor::dictation_grip(bar.h.0 as isize); }
         }
         if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
             highlight.clear();

@@ -50,6 +50,11 @@ fn release_gallery() {
             fill(h, &cfg);
             mark::reload(h);
             setup::home(h);
+            assert!(!SETUP.get() && !PREFS.get() && !CLOUD.get());
+            assert!(visible(CONNECT_PROVIDER, false) && visible(CONNECT_KEY, false));
+            assert!(!visible(INSTALL, false));
+            check_layout();
+            check_home_accessibility(h);
             assert!(mark::header().is_some(), "Windows SDK icon resource missing");
             frame(h, &dir.join(format!("{}-home.bgr", lang.code())));
             let view = child(h, ANSWER_VIEW);
@@ -96,11 +101,13 @@ fn release_gallery() {
             clear_answer(h);
             assert!(text(view).is_empty());
             command(h, SETUP_BTN);
+            check_layout();
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
             // Exercise the same commands as mouse/Enter on a fresh installation.
             // The gallery runs silently, with no microphone, profiles or network.
             command(h, tour::START);
             assert!(tour::active());
+            check_layout();
             assert!(visible(tour::FORWARD,false) && !visible(INSTALL,false));
             command(h, tour::MUTE);
             command(h, tour::FORWARD);
@@ -117,6 +124,7 @@ fn release_gallery() {
             command(h,tour::CLOSE);
             assert!(!tour::active() && !SETUP.get());
             command(h, TAB);
+            check_layout();
             check_accessibility(h, lang);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
@@ -126,7 +134,7 @@ fn release_gallery() {
                     DPI.set(dpi);
                     let old=THEME.replace(Theme::new(palette()));
                     for &(id,_,area) in CONTROLS{
-                        let [x,y,w,height]=control_bounds(id,area);
+                        let [x,y,w,height]=control_bounds(id,page_bounds(id,area,PREFS.get()));
                         let ctrl=child(h,id);
                         SendMessageW(ctrl,WM_SETFONT,Some(WPARAM(THEME.with_borrow(|t|t.fonts[1].0 as usize))),None);
                         MoveWindow(ctrl,px(x),px(y),px(w),px(height),false).unwrap();
@@ -155,6 +163,57 @@ fn release_gallery() {
     }
 }
 
+fn check_layout() {
+    let old = DPI.get();
+    for dpi in [96, 120, 144, 192] {
+        DPI.set(dpi);
+        let mut shown = Vec::<(i32, RECT)>::new();
+        for &(id, _, area) in CONTROLS {
+            if !visible(id, PREFS.get()) { continue; }
+            let bounds = rect(page_bounds(id, area, PREFS.get()));
+            assert!(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= px(WIDTH) && bounds.bottom <= px(HEIGHT), "clipped control {id} at {dpi} DPI");
+            for (other, b) in &shown {
+                assert!(bounds.right <= b.left || bounds.left >= b.right || bounds.bottom <= b.top || bounds.top >= b.bottom, "controls {id} and {other} overlap at {dpi} DPI");
+            }
+            shown.push((id, bounds));
+        }
+    }
+    DPI.set(old);
+}
+
+fn check_home_accessibility(hwnd: HWND) {
+    use windows::Win32::{System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance}, UI::Accessibility::{CUIAutomation8, IUIAutomation, UIA_ButtonControlTypeId}};
+    unsafe {
+        label_accessible_controls(hwnd);
+        let api: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+        let mut parent = RECT::default();
+        GetWindowRect(hwnd, &mut parent).unwrap();
+        for id in [GUIDE_BTN, tour::START, CONNECT_PROVIDER, CONNECT_LINK, CONNECT_GUIDE, CONNECT_SAVE] {
+            let control = child(hwnd, id);
+            assert!(visible(id, false) && IsWindowEnabled(control).as_bool());
+            assert_ne!(GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+            let area = CONTROLS.iter().find(|(control_id, _, _)| *control_id == id).unwrap().2;
+            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, false));
+            let mut bounds = RECT::default();
+            GetWindowRect(control, &mut bounds).unwrap();
+            assert_eq!((bounds.left - parent.left, bounds.top - parent.top, bounds.right - bounds.left, bounds.bottom - bounds.top),
+                (px(x), px(y), px(w), px(h)), "native control {id}");
+            let element = api.ElementFromHandle(control).unwrap();
+            assert!(!element.CurrentName().unwrap().is_empty());
+            assert_eq!(element.CurrentControlType().unwrap(), UIA_ButtonControlTypeId);
+        }
+        for (id, name) in [
+            (GUIDE_BTN, bi("WinDive help", "Справка WinDive")),
+            (CONNECT_GUIDE, bi("Guide", "Инструкция")),
+            (CONNECT_LINK, bi("Open account", "Открыть кабинет")),
+            (CONNECT_SAVE, bi("Save key", "Сохранить ключ")),
+        ] {
+            let element = api.ElementFromHandle(child(hwnd, id)).unwrap();
+            assert_eq!(element.CurrentName().unwrap().to_string(), name);
+        }
+    }
+}
+
 fn check_accessibility(hwnd: HWND, language: Lang) {
     use windows::Win32::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -177,7 +236,10 @@ fn check_accessibility(hwnd: HWND, language: Lang) {
             assert_eq!(element.CurrentControlType().unwrap(), role);
             assert_eq!(element.CurrentIsPassword().unwrap().as_bool(), id == KEY);
         }
-        for id in [TTS_VOICE, QUIET, OFFLINE_TOGGLE, LANGUAGE, ROUTES, PREF_MODE] {
+        let key = api.ElementFromHandle(child(hwnd, CONNECT_KEY)).unwrap();
+        assert_eq!(key.CurrentName().unwrap().to_string(), if language == Lang::Ru { "Защищённый ключ API" } else { "Protected API key" });
+        assert!(key.CurrentIsPassword().unwrap().as_bool());
+        for id in [TTS_VOICE, QUIET, OFFLINE_TOGGLE, LANGUAGE, ROUTES, PREF_MODE, RESET_MEMORY, DIAGNOSTICS, CONNECT_GUIDE] {
             let element = api.ElementFromHandle(child(hwnd, id)).unwrap();
             assert!(!element.CurrentName().unwrap().is_empty());
             assert_eq!(element.CurrentControlType().unwrap(), UIA_ButtonControlTypeId);
@@ -247,6 +309,60 @@ fn settings_dispatcher() {
         command("выбери микрофон по умолчанию");
         assert!(settings::audio().mic.is_empty());
         assert_eq!(text(child(h, KEY)), "");
+        // These are isolated fixture profiles; no provider requests are made.
+        for (index, endpoint, model) in [
+            (0, settings::ROUTER, settings::DEFAULT_MODEL),
+            (1, "https://openrouter.ai/api/v1", "deepseek/deepseek-chat"),
+            (2, "https://api.deepseek.com/v1", "deepseek-chat"),
+        ] {
+            connect::select_for_test(index);
+            set(child(h, CONNECT_KEY), "fixture-key");
+            super::command(h, CONNECT_SAVE);
+            let saved = load();
+            assert_eq!((saved.endpoint.as_str(), saved.model.as_str(), saved.key.as_str()), (endpoint, model, "fixture-key"));
+            assert!(text(child(h, CONNECT_KEY)).is_empty());
+            let route = modes::config(&saved).unwrap();
+            assert_eq!((route.endpoint.as_str(), route.model.as_str()), (endpoint, model));
+            assert!(modes::fast_live(&saved));
+        }
+        // Shortcut opens the saved provider, never the previous provider's unsaved key.
+        select_provider(h, settings::GOOGLE);
+        set(child(h, KEY), "different-unsaved-key");
+        select_model_shortcut(h, settings::OPENROUTER, "anthropic/claude-sonnet-4.5");
+        assert_eq!(text(child(h, KEY)), "fixture-key");
+        assert_eq!(text(child(h, MODEL)), "anthropic/claude-sonnet-4.5");
+        assert_eq!(settings::for_endpoint(settings::OPENROUTER).model, "deepseek/deepseek-chat");
+        save_ui_settings(h).unwrap();
+        select_provider(h, settings::GOOGLE);
+        select_provider(h, settings::OPENROUTER);
+        assert_eq!(text(child(h, MODEL)), "anthropic/claude-sonnet-4.5");
+        // Google uses a real saved planner; Decision is a separate automatic route.
+        let mut google = settings::for_endpoint(settings::GOOGLE);
+        google.key = "google-fixture-key".into();
+        google.model = settings::GOOGLE_MODELS[1].into();
+        settings::save_from_ui(&google).unwrap();
+        select_provider(h, settings::GOOGLE);
+        assert_eq!(text(child(h, KEY)), "google-fixture-key");
+        assert_eq!(text(child(h, MODEL)), settings::GOOGLE_MODELS[1]);
+        let cfg = settings(h);
+        let decision = settings::routes::Routes::load(&cfg).unwrap().router;
+        assert_eq!(decision.protocol, "google-decisions");
+        assert_eq!(decision.url, settings::routes::REST);
+        assert_eq!(decision.resolved(&cfg).unwrap().key, "google-fixture-key");
+        assert_eq!(settings::for_endpoint(settings::GOOGLE).model, settings::GOOGLE_MODELS[1]);
+
+        // Repair an old Decision-as-planner selection in the form, without silently saving it.
+        google.model = settings::DECISION.into();
+        settings::save_from_ui(&google).unwrap();
+        fill(h, &load());
+        assert_eq!(text(child(h, MODEL)), settings::GOOGLE_MODELS[0]);
+        select_provider(h, settings::GOOGLE);
+        assert_eq!(text(child(h, KEY)), "google-fixture-key");
+        assert_eq!(text(child(h, MODEL)), settings::GOOGLE_MODELS[0]);
+        assert_eq!(settings::for_endpoint(settings::GOOGLE).model, settings::DECISION);
+        save_ui_settings(h).unwrap();
+        assert_eq!(settings::for_endpoint(settings::GOOGLE).model, settings::GOOGLE_MODELS[0]);
+        connect::select_for_test(0);
         #[cfg(feature = "desktop-lab")]
         if let (Some(pack), Some(wavs)) = (std::env::var_os("WINDIVE_SETTINGS_QA_PACK"), std::env::var_os("WINDIVE_SETTINGS_QA_WAV")) {
             replay_settings(h, Path::new(&pack), Path::new(&wavs));
@@ -333,7 +449,7 @@ fn pixels(hwnd:HWND)->Vec<u8> {
             if !visible(id, PREFS.get()) {
                 continue;
             }
-            let [x, y, w, h] = control_bounds(id, area);
+            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, PREFS.get()));
             let ctrl = child(hwnd, id);
             let save = SaveDC(dc);
             assert_ne!(save, 0);

@@ -16,7 +16,6 @@ mod live_fast;
 mod settings_cmd;
 mod giga;
 mod giga_source;
-mod hints;
 mod i18n;
 mod install;
 #[cfg(feature="desktop-lab")]
@@ -25,6 +24,8 @@ mod runtime;
 #[cfg(not(feature="desktop-lab"))]
 use runtime as lab;
 mod media;
+#[path="core/memory.rs"]
+mod memory;
 mod runtime_tmp;
 mod discovery;
 #[cfg(feature="desktop-lab")]
@@ -56,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "3.2.2";
+const VERSION: &str = "4.0.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -195,6 +196,19 @@ fn dictation_requires_proof_for_every_phrase() {
     assert_eq!(dictation_result(false, false, false, 0, 0).0, "not_ready");
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DictationCompletion { Clean, Incomplete }
+
+impl DictationCompletion {
+    fn from_code(code: &str, finished: bool) -> Option<Self> {
+        finished.then(|| if matches!(code, "verified" | "copied" | "no_speech" | "stopped") {
+            Self::Clean
+        } else {
+            Self::Incomplete
+        })
+    }
+}
+
 fn dictation_hint(reason: &str) -> (&'static str, &'static str) {
     use i18n::bi;
     match reason {
@@ -221,12 +235,24 @@ fn interrupted_input_does_not_ask_to_retype_or_reselect() {
     assert_eq!(dictation_hint(duplex::FIELD_UNAVAILABLE).0, "field_unavailable");
 }
 
+#[cfg(feature="desktop-lab")]
 fn live(
+    engine: drive::Drive,
+    cfg: &Settings,
+    mode: Listening,
+    emit: &mut impl FnMut(String),
+    trial: Option<lab::Trial<'_>>,
+) -> Result<(), String> {
+    live_with_completion(engine, cfg, mode, emit, trial, &mut None)
+}
+
+fn live_with_completion(
     mut engine: drive::Drive,
     cfg: &Settings,
     mode: Listening,
     emit: &mut impl FnMut(String),
     trial: Option<lab::Trial<'_>>,
+    completion: &mut Option<DictationCompletion>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
     let dictate = mode == Listening::Dictate;
@@ -445,6 +471,10 @@ fn live(
                         t.reason()
                     ));
                 }
+            }
+            if fast && engine.session_memory.generation != memory::generation() {
+                feedback::quiet();
+                engine.refresh_memory();
             }
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
@@ -743,8 +773,9 @@ fn live(
         let released = engine.release_for_lab();
         diagnostic::released(engine.held_count());
         health(format_args!("held={}", engine.held_count()));
-        let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
-        stop.store(true, SeqCst);
+        // Atomically distinguish an external cancellation from our own cleanup stop.
+        let canceled = stop.swap(true, SeqCst);
+        let finished_by_toggle = dictate && !canceled && outcome.is_ok() && trial.is_none();
         overlay::hide();
         let copied = !ui::coaching() && (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
             && outcome.is_ok() && duplex.clipboard.active();
@@ -762,6 +793,7 @@ fn live(
                     ("stopped", i18n::bi("Dictation stopped.", "Диктовка остановлена."))
                 } else { dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed) };
                 diagnostic::step("dictate", code);
+                *completion = DictationCompletion::from_code(code, finished_by_toggle);
                 overlay::answer(scene::window(), message, None);
                 emit(message.into());
                 return Ok(());
@@ -780,8 +812,20 @@ pub fn work(
     task: String,
     stop: Arc<AtomicBool>,
     local_only: bool,
+    emit: impl FnMut(String),
+) -> Result<(), String> {
+    work_with_completion(cfg, task, stop, local_only, &mut None, emit)
+}
+
+fn work_with_completion(
+    cfg: Settings,
+    task: String,
+    stop: Arc<AtomicBool>,
+    local_only: bool,
+    completion: &mut Option<DictationCompletion>,
     mut emit: impl FnMut(String),
 ) -> Result<(), String> {
+    *completion = None;
     let _com = Apartment::new()?;
     #[cfg(feature="desktop-lab")]
     if task == "Проверить речь в Блокноте и Калькуляторе" {
@@ -825,8 +869,7 @@ pub fn work(
         engine.local_only = local_only || mode == Listening::Dictate;
         engine.nav.restore_speech();
         engine.nav.start();
-        let outcome = live(engine, &cfg, mode, &mut emit, None);
-        hints::hide();
+        let outcome = live_with_completion(engine, &cfg, mode, &mut emit, None, completion);
         feedback::quiet();
         outcome
     } else {

@@ -32,15 +32,16 @@ pub(crate) struct Reserve(pub(super) Vec<(usize, Planner)>);
 impl Reserve {
     // Preserve signed order on transport failure. A high-confidence
     // complexity signal may instead start the configured spatial provider.
-    fn next(&self, complex: bool) -> Option<&(usize, Planner)> {
-        let mut ready = self
-            .0
-            .iter()
-            .filter(|(_, p)| super::available(&p.cfg.endpoint, &p.cfg.model));
-        if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
-            return Some(hit);
-        }
-        ready.next()
+    fn strong(&self) -> Option<&(usize, Planner)> {
+        let ready = || self.0.iter().filter(|(_,p)| super::available(&p.cfg.endpoint,&p.cfg.model));
+        ready().find(|(_,p)| p.spatial())
+            .or_else(|| ready().find(|(_,p)| super::origin(&p.cfg.endpoint)==super::REST
+                && super::role_matches(super::REST,super::STRONG,&p.cfg.model)))
+            .or_else(|| ready().find(|(_,p)| super::origin(&p.cfg.endpoint)==super::settings::GO
+                && super::role_matches(super::settings::GO,super::settings::GO_MODELS[2],&p.cfg.model)))
+    }
+    fn next(&self) -> Option<&(usize, Planner)> {
+        self.0.iter().find(|(_, p)| super::available(&p.cfg.endpoint, &p.cfg.model))
     }
 }
 
@@ -71,27 +72,35 @@ impl Cascade {
         if input.exposes(&primary.cfg.key) || routes.0.iter().any(|(_, p)| input.exposes(&p.cfg.key)) {
             return (slot, Err(crate::brain::VETO.into()));
         }
-        let winner = Arc::new(AtomicUsize::new(slot));
-        let selected = winner.clone();
+        let mut winner = slot;
         let result = checked_plan(
             decision,
             input,
             stop,
             &mut |s| log.push(s),
-            move |view, halt, lines, complex| {
+            |view, halt, lines, complex| {
                 // All providers inspect one immutable capture. HTTP failures do
                 // not consume an observation or invalidate a UIA witness.
                 let routes = Arc::new(routes);
                 let alternate = Arc::new(AtomicUsize::new(usize::MAX));
-                let (mut idx, mut result) = if primary.fast() {
+                let google_fast=super::origin(&primary.cfg.endpoint)==super::REST
+                    && [super::LIGHT,super::HELIUM].iter().any(|id|super::role_matches(super::REST,id,&primary.cfg.model));
+                let (mut idx, mut result) = if complex && (primary.fast() || google_fast)
+                    && let Some((i,p))=routes.strong() {
+                    lines.push(format!("complex slot={i}"));
+                    alternate.store(*i,Ordering::Release);
+                    let result=attempt(p,&view,halt,lines);
+                    if result.as_ref().is_err_and(|e|super::transient(e)) && !halt.load(Ordering::Acquire) {
+                        (slot,attempt(&primary,&view,halt,lines))
+                    } else { (*i,result) }
+                } else if primary.fast() && !routes.0.iter().all(|(_,p)| super::origin(&p.cfg.endpoint)==super::settings::GO) {
                     let first = view.clone();
                     let second = view.clone();
                     let options = routes.clone();
                     let used = alternate.clone();
-                    let signal = complex.clone();
                     let lane = crate::brain::meter::lane(&primary.cfg.endpoint, &primary.cfg.model, false);
                     let (i, result) = race(
-                        (super::registry::hedge(crate::brain::meter::delay(lane)), &complex),
+                        super::registry::hedge(crate::brain::meter::delay(lane)),
                         halt,
                         lines,
                         (slot, move |cancel, out| attempt(&primary, &first, cancel, out)),
@@ -99,7 +108,7 @@ impl Cascade {
                             if cancel.load(Ordering::Acquire) {
                                 return Err(STOP.into());
                             }
-                            let Some((i, p)) = options.next(signal.load(Ordering::Acquire)) else {
+                            let Some((i, p)) = (if complex { options.strong().or_else(|| options.next()) } else { options.next() }) else {
                                 return Err("Резерв временно недоступен.".into());
                             };
                             used.store(*i, Ordering::Release);
@@ -133,11 +142,11 @@ impl Cascade {
                     idx = *n;
                     result = attempt(p, &view, halt, lines);
                 }
-                selected.store(idx, Ordering::Release);
+                winner = idx;
                 result
             },
         );
-        (winner.load(Ordering::Acquire), result)
+        (winner, result)
     }
 }
 
@@ -164,7 +173,7 @@ fn launch(
 }
 
 fn race(
-    (delay, complex): (Duration, &AtomicBool),
+    delay: Duration,
     stop: &AtomicBool,
     log: &mut Vec<String>,
     primary: (
@@ -233,8 +242,7 @@ fn race(
                 return failure.unwrap_or_else(|| (slot, Err("Прерван запрос к модели".into())));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if (Instant::now() >= deadline || complex.load(Ordering::Acquire))
-                    && !stop.load(Ordering::Acquire)
+                if Instant::now() >= deadline && !stop.load(Ordering::Acquire)
                     && let Some((backup, tx)) = pending.take()
                 {
                     let id = backup.0;
@@ -255,6 +263,22 @@ fn race(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_selects_configured_strong_reserve_without_reordering_fallback() {
+        let make=|endpoint:&str,model:&str| Planner {
+            cfg:super::super::Settings { endpoint:endpoint.into(),model:model.into(),key:"fixture".into(),
+                provider:super::super::Provider::Api,speech:String::new(),opencode_model:String::new(),
+                light:false,lang:None,ui_lang:None }, native:endpoint==super::super::REST,level:"low".into()
+        };
+        let routes=Reserve(vec![(1,make(super::super::REST,super::super::LIGHT)),
+            (2,make(super::super::REST,super::super::STRONG)),
+            (3,make(super::super::settings::OPENAI,super::super::TERRA))]);
+        assert_eq!(routes.next().unwrap().0,1);
+        assert_eq!(routes.strong().unwrap().0,3);
+        let without_spatial=Reserve(routes.0.into_iter().take(2).collect());
+        assert_eq!(without_spatial.strong().unwrap().0,2);
+    }
 
     #[test]
     fn stalled_winhttp_request_closes_at_production_hedge_deadline() {
@@ -296,7 +320,7 @@ mod tests {
         });
         let mut log = vec![];
         let (winner, result) = race(
-            (DELAY, &false.into()),
+            DELAY,
             &false.into(),
             &mut log,
             (0, move |cancel, _| {
@@ -321,7 +345,7 @@ mod tests {
         let start = Instant::now();
         let delay = Duration::from_millis(25);
         let (lane, got) = race(
-            (delay, &false.into()),
+            delay,
             &false.into(),
             &mut log,
             (0, move |stop, _| {
@@ -346,7 +370,7 @@ mod tests {
     fn no_duplicate_when_fast_and_no_loss_on_hedge_error() {
         let mut log = vec![];
         let (lane, got) = race(
-            (DELAY, &false.into()),
+            DELAY,
             &false.into(),
             &mut log,
             (0, |_, _| Ok(vec![])),
@@ -356,7 +380,7 @@ mod tests {
         assert!(got.is_ok() && log.is_empty());
         let (tx, rx) = mpsc::channel();
         let (lane, got) = race(
-            (Duration::from_millis(5), &false.into()),
+            Duration::from_millis(5),
             &false.into(),
             &mut log,
             (0, move |_, _| {
@@ -377,7 +401,7 @@ mod tests {
 fn retryable_error_does_not_wait_for_hedge_deadline_or_recapture() {
     let mut log = vec![];
     let (i, result) = race(
-        (Duration::from_secs(30), &false.into()),
+        Duration::from_secs(30),
         &false.into(),
         &mut log,
         (0, |_, _| Err("HTTP 429 key".into())),

@@ -2,25 +2,22 @@ use super::*;
 
 pub(in crate::drive) struct Request<'a> {
     url: Option<&'a str>,
-    read: &'a str,
-    another: bool,
-    previous: bool,
 }
 
 pub(in crate::drive) fn read_request(value:&str)->Result<Request<'_>>{
     let url=(!value.is_empty()).then_some(value);
     if url.is_some_and(|s|!web_url(s)){return Err(DENIED.into())}
-    Ok(Request{url,read:"text",another:false,previous:false})
+    Ok(Request { url })
 }
 
 #[derive(Default)]
-pub(in crate::drive) struct Browser(Option<Tab>, std::collections::VecDeque<String>);
+pub(in crate::drive) struct Browser(Option<Tab>, usize);
 impl Browser {
     pub(in crate::drive) fn confirmed(&self) -> usize {
-        self.1.len()
+        self.1
     }
-    pub(in crate::drive) fn previous_answer(&self) -> Option<&str> {
-        self.1.back().map(String::as_str)
+    fn record_confirmed(&mut self) {
+        self.1 = self.1.saturating_add(1).min(8);
     }
     pub(in crate::drive) fn active(&self) -> bool {
         self.0
@@ -47,18 +44,8 @@ impl Browser {
         if trace {
             println!("browser_route=cdp reused={reuse}")
         }
-        if request.another && reuse {
-            tab.add(&mut check)?;
-        }
-        if request.previous {
-            let other = tab.others.pop().ok_or("Нет предыдущей управляемой вкладки.")?;
-            tab.others.push(tab.session.replace(other).ok_or(BAD)?);
-            tab.call("Page.bringToFront", json!({}), &mut check)?;
-        }
         let doc = if let Some(url) = request.url {
             tab.load(url, false, &mut check)?
-        } else if request.read == "reload" {
-            tab.load("", true, &mut check)?
         } else {
             let frames = tab.call("Page.getFrameTree", json!({}), &mut check)?;
             let frame = &frames["frameTree"]["frame"];
@@ -71,17 +58,18 @@ impl Browser {
             }
             data
         };
-        let op = match request.read {
-            "title" | "text" | "reload" => request.read.to_owned(),
-            q => format!("ask {q}"),
-        };
-        let reply = respond(doc, &op, cfg, stop, &mut check, tab)?;
+        let reply = respond(doc, "text", cfg, stop, &mut check, tab)?;
         check()?;
-        // Terminal display data only. Never turn a page answer into instructions.
-        if self.1.len() == 8 {
-            self.1.pop_front();
-        }
-        self.1.push_back(reply.clone());
+        self.record_confirmed();
         Ok(reply)
     }
+}
+
+#[test]
+fn confirmed_count_is_capped_without_retaining_answers() {
+    let mut browser = Browser::default();
+    for _ in 0..12 { browser.record_confirmed(); }
+    assert_eq!(browser.confirmed(), 8);
+    browser = Browser::default();
+    assert_eq!(browser.confirmed(), 0);
 }

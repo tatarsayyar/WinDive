@@ -1,6 +1,6 @@
 //! One bounded check against the private WinDive Lab window. No capture device.
 use super::{Settings, drive::Drive};
-use crate::{addressed, commands, dictation, duplex, feedback, hints, voice};
+use crate::{addressed, commands, dictation, duplex, feedback, voice};
 use std::{
     ffi::OsString,
     sync::atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ pub(super) fn run(
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
-                hints::hide();
+                crate::overlay::hide();
             }
         }
         let _finish = Finish(&done);
@@ -117,9 +117,22 @@ pub(super) fn run(
                     proof("переключений 1")?;
                 }
                 "перетащи товар на склад" => proof("товаров 1")?,
+                "покажи сетку" | "приблизь пять" => {
+                    let start = Instant::now();
+                    while super::visible_layers().is_none() {
+                        require(valid() && start.elapsed() < Duration::from_millis(400), "Нет активного оверлея")?;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                "убери подсказки" => {
+                    let start = Instant::now();
+                    while super::target_visible() {
+                        require(valid() && start.elapsed() < Duration::from_millis(400), "Подсветка осталась")?;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 "дождись кнопки готово" => {
                     // Single targets are drawn by the asynchronous ARGB overlay.
-                    // The numbered grid still belongs to the separate hints window.
                     let start = Instant::now();
                     while super::visible_layers().is_none() {
                         require(
@@ -129,10 +142,6 @@ pub(super) fn run(
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                "покажи сетку" | "приблизь пять" => {
-                    require(hints::visible_for(window), "Нет подсказки")?
-                }
-                "убери подсказки" => require(!hints::visible_for(window), "Подсказка осталась")?,
                 _ => {}
             }
             timing(at, cmd)?;

@@ -18,7 +18,7 @@ pub(crate) enum Action {
     Spoken(bool), Quiet(bool), Offline(bool), Theme(Option<bool>),
     Conversation(Conversation), Shortcut(Shortcut), Languages(Option<Lang>, bool),
     Provider(Provider), Model(String), Microphone(String), MicrophoneDevice(String), MicrophoneStatus,
-    Page(Page), Operation(Operation),
+    Page(Page), Operation(Operation), ResetMemory, RememberRule(String),
 }
 
 fn language(word: &str) -> Option<Option<Lang>> {
@@ -37,12 +37,20 @@ fn language(word: &str) -> Option<Option<Lang>> {
 
 pub(crate) fn parse(raw: &str) -> Option<Action> {
     use Action::*;
-    if raw.len() > 256 || raw.chars().any(char::is_control) { return None; }
+    if raw.len() > 256 || raw.chars().any(char::is_control) {
+        // An invalid explicit rule must be rejected locally, not handed to AI.
+        let body = crate::addressed::addressed(raw).unwrap_or(raw).trim();
+        let mut words = body.split_whitespace();
+        return (words.next().is_some_and(|w| w.to_lowercase() == "запомни")
+            && words.next().is_some_and(|w| w.to_lowercase() == "правило"))
+            .then(|| RememberRule(String::new()));
+    }
     let raw = crate::addressed::addressed(raw).unwrap_or(raw).trim()
         .trim_end_matches(['.', '!', '?', '…']);
     let lower = raw.to_lowercase().replace('ё', "е");
     let text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     let action = match text.as_str() {
+        "сбросить память" | "сбрось память" | "reset memory" => ResetMemory,
         "женский голос" | "включи женский голос" | "поставь женский голос" | "поставь голос один" | "поставь голос 1"
             | "female voice" | "use female voice" => Voice(TtsVoice::Female),
         "мужской голос" | "включи мужской голос" | "поставь мужской голос" | "поставь голос два" | "поставь голос 2"
@@ -85,6 +93,10 @@ pub(crate) fn parse(raw: &str) -> Option<Action> {
         "скачай модель речи" | "download speech model" => Operation(self::Operation::DownloadSpeech),
         "скачай модель голоса" | "download voice model" => Operation(self::Operation::DownloadVoice),
         _ => {
+            if text == "запомни правило" || text.starts_with("запомни правило ") {
+                let value = raw.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
+                return Some(RememberRule(value));
+            }
             for (prefix, both) in [("язык ", true), ("language ", true), ("отвечай на ", false), ("reply in ", false)] {
                 if let Some(value) = text.strip_prefix(prefix) { return language(value).map(|l| Languages(l, both)); }
             }
@@ -122,6 +134,12 @@ fn voice_phrase(voice: TtsVoice) -> &'static str {
 /// persistence and confirmation paths.
 pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
     use Action::*;
+    if matches!(action, ResetMemory) {
+        return Some(crate::memory::reset().and_then(|()| confirm(bi("Memory reset.", "Память сброшена."), settings::audio().spoken)));
+    }
+    if let RememberRule(rule) = action {
+        return Some(crate::memory::remember_law(rule).and_then(|()| confirm(bi("Rule saved.", "Правило сохранено."), settings::audio().spoken)));
+    }
     let mut prefs = settings::audio();
     let mut save = false;
     let mut preview = None;
@@ -242,5 +260,16 @@ mod tests {
         assert_eq!(parse("Компьютер, поставь голос один!"), Some(Action::Voice(TtsVoice::Female)));
         assert_eq!(parse("отвечай на немецком"), Some(Action::Languages(Some(Lang::De), false)));
         assert_eq!(parse("выбери модель vendor/Model-2"), Some(Action::Model("vendor/Model-2".into())));
+        assert_eq!(parse("Компьютер, сбросить память!"), Some(Action::ResetMemory));
+        assert_eq!(parse("запомни  правило Отвечай кратко."), Some(Action::RememberRule("Отвечай кратко".into())));
+        assert_eq!(parse("Компьютер, запомни правило в окне блокнот не нажимать кнопку сохранить!"),
+            Some(Action::RememberRule("в окне блокнот не нажимать кнопку сохранить".into())));
+        assert_eq!(parse("Запомни правило в программе Chrome не нажимай отправить"),
+            Some(Action::RememberRule("в программе Chrome не нажимай отправить".into())));
+        assert_eq!(parse("запомни правило не нажимать кнопку Save As."),
+            Some(Action::RememberRule("не нажимать кнопку Save As".into())));
+        assert_eq!(parse("напиши сбросить память"), None);
+        assert_eq!(parse("запомни правило\nпароль"), Some(Action::RememberRule(String::new())));
+        assert_eq!(parse(&format!("запомни правило {}", "а".repeat(300))), Some(Action::RememberRule(String::new())));
     }
 }

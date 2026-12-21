@@ -209,7 +209,6 @@ struct Tab {
     serial: u64,
     context: Option<String>,
     owned: Option<OwnedBrowser>,
-    others: Vec<String>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
@@ -265,7 +264,6 @@ impl Tab {
             serial: 0,
             context: None,
             owned,
-            others: Vec::new(),
         };
         let id = t.call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
             .as_str()
@@ -281,12 +279,6 @@ impl Tab {
         Ok(t)
     }
     fn add(&mut self, check: &mut Check) -> Result<()> {
-        if self.others.len() >= 7 {
-            return Err("Закройте лишние вкладки сеанса.".into());
-        }
-        if let Some(s) = self.session.take() {
-            self.others.push(s)
-        }
         let t = self;
         let target = t.call(
             "Target.createTarget",
@@ -438,11 +430,9 @@ const READ: &str = r#"(()=>{
  const text=(root)=>{if(!root)return '';let a=[],n=0,i=0,w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);while(w.nextNode()&&++i<5000&&n<6500){let e=w.currentNode.parentElement;if(!e||e.closest('script,style,noscript,template,input,select,textarea,form,[contenteditable],[hidden],[aria-hidden=true]')||!visible(e))continue;let s=w.currentNode.textContent.slice(0,6500-n).trim();if(s){a.push(s);n+=s.length}}return a.join('\n')};
  const heading=[...document.querySelectorAll('h1,[role=heading][aria-level="1"],pre .h1')].find(visible);
  const title=document.title.trim()||text(heading);
- const authors=[...document.querySelectorAll('.authors .author')].filter(visible);
- const editors=authors.filter(e=>e.querySelector('.editor')&&visible(e.querySelector('.editor')));
- const pub=document.querySelector('dd.published time, .published time, time[itemprop="datePublished"], dd.published');
- const date=pub&&visible(pub)?text(pub):'';
- return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre),authors:authors.length,editors:editors.length};
+ const dates=[...document.querySelectorAll('time[itemprop="datePublished"]')].filter(visible);
+ const date=dates.length===1?text(dates[0]):'';
+ return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre)};
 })()"#;
 const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
 const SEARCH: &str = r#"(()=>{
@@ -523,33 +513,16 @@ fn plain(v: &str, max: usize) -> String {
 mod session_browser;
 pub(super) use session_browser::{Browser, read_request};
 fn publication(date: &str, q: &str) -> Option<String> {
-    let months = [
-        "january",
-        "february",
-        "march",
-        "april",
-        "may",
-        "june",
-        "july",
-        "august",
-        "september",
-        "october",
-        "november",
-        "december",
-    ];
+    let months = ["january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december"];
     let month = q.contains("месяц") || q.contains("month");
-    if !month && !q.contains("год") && !q.contains("year") {
-        return None;
-    }
+    if !month && !q.contains("год") && !q.contains("year") { return None; }
     let mut parts = date.split(|c: char| !c.is_alphanumeric()).filter(|t| {
-        if month {
-            months.iter().any(|m| m.eq_ignore_ascii_case(t))
-        } else {
-            t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n))
-        }
+        if month { months.iter().any(|m| m.eq_ignore_ascii_case(t)) }
+        else { t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n)) }
     });
-    let v = parts.next()?;
-    parts.next().is_none().then(|| v.to_owned())
+    let value = parts.next()?;
+    parts.next().is_none().then(|| value.to_owned())
 }
 fn public_heading(raw: &str) -> String {
     let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -620,27 +593,14 @@ fn respond(
             }
             let q = question.to_lowercase();
             let date = text("date", 60);
-            if !date.is_empty()
-                && (q.contains("публикац") || q.contains("опублик") || q.contains("выпуска") || q.contains("published"))
+            if (q.contains("публикац") || q.contains("опублик") || q.contains("выпуска") || q.contains("published"))
+                && let Some(value) = publication(&date, &q)
             {
-                let tokens = crate::drive::cdp::publication(&date, &q);
-                if let Some(value) = tokens {
-                    check()?;
-                    return Ok(value);
+                check()?;
+                if stop.load(Ordering::SeqCst) || (!cfg.key.is_empty() && value.contains(&cfg.key)) {
+                    return Err(DENIED.into());
                 }
-            }
-            if q.starts_with("сколько ") || q.starts_with("how many ") {
-                let role = if q.contains("редактор") || q.contains("editor") {
-                    "editors"
-                } else if q.contains("автор") || q.contains("author") {
-                    "authors"
-                } else {
-                    ""
-                };
-                if let Some(n) = document[role].as_u64().filter(|v| *v > 0 && *v < 1000) {
-                    check()?;
-                    return Ok(n.to_string());
-                }
+                return Ok(value);
             }
             let body = text("body", 3800);
             if body.is_empty() || (!cfg.key.is_empty() && [&body, &title].iter().any(|s| s.contains(&cfg.key))) {
@@ -756,6 +716,10 @@ mod tests {
         assert_eq!(publication("March 2023", "which month").as_deref(), Some("March"));
         assert!(publication("2014 2015", "what year").is_none());
         assert!(publication("2020", "which author").is_none());
+        assert!(publication("March April 2023", "which month").is_none());
+        assert!(READ.contains("time[itemprop=\"datePublished\"]"));
+        assert!(!READ.contains(".published"));
+        assert!(!READ.contains(".authors"));
     }
     #[test]
     fn only_local_browser_endpoint() {

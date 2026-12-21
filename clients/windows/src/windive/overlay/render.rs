@@ -174,8 +174,8 @@ impl Graphics {
             self.fill(&shadow, opacity << 24)?;
         }
         let body = Path::rounded(x,y,w,h,radius)?;
-        self.fill(&body, ((253.*alpha).round() as u32)<<24 | 0x171619)?;
-        self.stroke(&body, ((77.*alpha).round() as u32)<<24 | 0xdfd9da, (0.85*scale).max(1.))
+        self.fill(&body, ((253.*alpha).round() as u32)<<24 | 0x171717)?;
+        self.stroke(&body, ((77.*alpha).round() as u32)<<24 | 0xdddddd, (0.85*scale).max(1.))
     }
     fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32, alpha: u32) -> Option<()> {
         self.typeset(lang,text,area,size,Some(alpha),false).map(|_|())
@@ -314,15 +314,6 @@ impl Surface {
             Some(surface)
         }
     }
-    // The body is 38 logical pixels across at rest. Padding belongs to the
-    // shadow, not the visible bubble. Keep its center on the same pixel grid.
-    pub(super) fn grip(width:i32,height:i32)->Option<Self> {
-        // A nonzero alpha activates native layered hit testing without
-        // putting a visible block in front of the primary label.
-        Self::draw(width,height,|g|
-            g.fill(&Path::rounded(0.,0.,width as f32,height as f32,0.5)?,0x01000000))
-    }
-
     #[cfg(test)]
     pub(super) fn bubble(text:&str,kind:Kind,lang:Lang,s:f32,max_width:i32,reveal:f32,pulse:f32)->Option<Self>{
         Self::progress_bubble(text,kind,lang,s,max_width,reveal,pulse,"",0.)
@@ -343,11 +334,10 @@ impl Surface {
         #[cfg(not(test))]
         let topic = false;
         let compact = kind.compact();
-        let decorated = answer || topic;
         let font = if topic { 14. } else { 15.5 } * s;
         let inset = BUBBLE_INSET * s;
-        let side = 14. * s;
-        let text_left = if decorated { 43. * s } else { side };
+        let side = if answer { 18. } else { 14. } * s;
+        let text_left = if topic { 43. * s } else { side };
         let extent = if compact { 0. } else { measure(lang, text, font, 16384.)?.0 };
         let cap = if answer { MAX_MESSAGE_WIDTH } else { 380. } * s;
         let body_width = if compact {
@@ -392,12 +382,12 @@ impl Surface {
             let (cx,cy) = (x+w/2.,y+h/2.);
             let dots = |cx,cy| {
                 dot(cx-7.*s,cy,1.8,0xffc3c4c8)?;
-                dot(cx,cy,1.9+pulse,0xffff3540)?;
+                dot(cx,cy,1.9+pulse,0xfffa1622)?;
                 dot(cx+7.*s,cy,1.8,0xffc3c4c8)
             };
             match kind {
                 Kind::Listening => {
-                    dot(cx,cy,16.,0x66a6262b)?;
+                    dot(cx,cy,16.,0x66fa1622)?;
                     return g.waveform(cx/s,cy/s,s,pulse,0.,0xfffffafa);
                 }
                 Kind::Thinking => return dots(cx,cy),
@@ -409,12 +399,7 @@ impl Surface {
             }
             let alpha = (((reveal - 0.70) / 0.30).clamp(0.,1.) * 255.).round() as u32;
             let text_width = (w - text_left - side).max(s);
-            if decorated && w > text_left + side {
-                let at = x + 22. * s;
-                if topic { dots(at,cy)?; }
-                else { let icon_scale = 0.78*s;
-                    g.waveform(at/icon_scale,(y+22.*s)/icon_scale,icon_scale,0.55,0.6,0xffff4149)?; }
-            }
+            if topic && w > text_left + side { dots(x + 22. * s,cy)?; }
             let text_y = if answer { y + 10.*s } else { y };
             let text_h = (y+h-text_y - if has_more {23.*s} else {0.} - if answer {7.*s} else {0.}).max(s);
             g.typeset(lang,text,gp::RectF{X:x+text_left,Y:text_y,Width:text_width,Height:text_h},

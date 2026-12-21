@@ -49,6 +49,16 @@ const PROOFS: &[&str] = &[
 const ROLES: &[&str] = &[
     "field", "cell", "row", "image", "button", "menuitem", "tab", "slider", "link", "document", "combobox",
 ];
+const UI_ZONES: &[(&[&str], &str)] = &[
+    (&["palette", "command palette", "палитра команд", "search commands", "поиск команд"], "palette"),
+    (&["command line", "командная строка", "command input"], "command"),
+    (&["timeline", "монтажная линейка", "таймлайн", "шкала времени"], "timeline"),
+    (&["tracks", "дорожки", "track controls"], "tracks"),
+    (&["layers", "слои"], "layers"),
+    (&["tools", "toolbox", "инструменты", "панель инструментов"], "tools"),
+    (&["properties", "inspector", "инспектор", "свойства"], "inspector"),
+    (&["status", "строка состояния"], "status"),
+];
 // Exclude external launchers, deletion, submission and clipboard operations.
 // These are capabilities to verify via the host UI, not global key bindings.
 const KEYS: &[(&str, &[&str])] = &[
@@ -165,23 +175,14 @@ impl Layout {
             }
             // Emit only a fixed vocabulary. A document label cannot
             // supply a command or arbitrary text to either cache or prompt.
-            let zone = match name.as_str() {
-                "palette" | "command palette" | "палитра команд" | "search commands" | "поиск команд" => {
-                    "palette"
-                }
-                "command line" | "командная строка" | "command input" => "command",
-                "timeline" | "монтажная линейка" | "таймлайн" | "шкала времени" => {
-                    "timeline"
-                }
-                "tracks" | "дорожки" | "track controls" => "tracks",
-                "layers" | "слои" => "layers",
-                "tools" | "toolbox" | "инструменты" | "панель инструментов" => "tools",
-                "properties" | "inspector" | "инспектор" | "свойства" => "inspector",
-                "status" | "строка состояния" => "status",
-                _ if n["role"] == "menuitem" => "menu",
-                _ if n["role"] == "document" => "document",
-                _ => continue,
-            };
+            let zone = UI_ZONES.iter()
+                .find_map(|(labels, zone)| labels.contains(&name.as_str()).then_some(*zone))
+                .or_else(|| match n["role"].as_str() {
+                    Some("menuitem") => Some("menu"),
+                    Some("document") => Some("document"),
+                    _ => None,
+                });
+            let Some(zone) = zone else { continue };
             if !s.zones.contains(&zone) {
                 s.zones.push(zone);
             }

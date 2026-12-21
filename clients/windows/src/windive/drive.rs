@@ -336,7 +336,8 @@ pub struct Drive {
     pub sent_text: bool,
     pub(super) origin: Option<super::voice::Origin>,
     pub local_only: bool,
-    session_memory: session::Memory,
+    pub(crate) session_memory: crate::memory::Memory,
+    memory_generation: u64,
     pub(crate) redirected:bool,
     edit_risk: Option<isize>,
     browser:cdp::Browser,
@@ -374,7 +375,8 @@ impl Drive {
             sent_text: false,
             origin: None,
             local_only: false,
-            session_memory: session::Memory::default(),
+            session_memory: crate::memory::Memory::default(),
+            memory_generation: crate::memory::generation(),
             redirected:false,
             edit_risk:None,
             browser:Default::default(),
@@ -399,6 +401,9 @@ impl Drive {
         Ok(self.input.held().len())
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
+        if busy && self.memory_generation != crate::memory::generation() {
+            return Err("Память сброшена. Повторите команду.".into());
+        }
         let (interrupted, stop) = self.monitor.poll();
         if stop { self.stop.store(true,SeqCst); }
         // A steering interrupt also changes the counter. Hook events and Esc
@@ -448,17 +453,21 @@ impl Drive {
         if a["action"]!="press" || !a["value"].as_str().is_some_and(brain::activation_key) {return Ok(())}
         self.check(true)?;
         let owner=super::scene::window();
-        let denied=if let Some(n)=crate::duplex::focused_edit(owner) {
-            session::denied(&n.name,task) || private_text(&n.name)
+        let label=if let Some(n)=crate::duplex::focused_edit(owner) {
+            Some(n.name)
         } else if let Some(label)=crate::duplex::focused_label(owner) {
-            session::denied(&label,task) || private_text(&label)
+            Some(label)
         } else {
             let frame=self.nav.observer().read(650)?;
             let mut focused=frame.nodes.iter().filter(|n|n.focus);
-            !frame.valid() || frame.window!=owner ||
-                focused.next().is_none_or(|n|!n.enabled || session::denied(&n.name,task) || private_text(&n.name))
-                || focused.next().is_some()
+            let first=focused.next();
+            if !frame.valid() || frame.window!=owner || focused.next().is_some() || first.is_none_or(|n|!n.enabled) {
+                return Err("Проверьте активную кнопку. Подтверждение отменено.".into());
+            }
+            first.map(|n|n.name.clone())
         };
+        let denied=label.as_deref().is_none_or(|s| session::denied(s,task) || private_text(s));
+        agent::check_button_law(owner, label.as_deref())?;
         self.check(true)?;
         if denied || owner!=super::scene::window() {
             return Err("Проверьте активную кнопку. Подтверждение отменено.".into());
@@ -524,8 +533,25 @@ impl Drive {
         }
         self.execute(&action("type", text), [0.; 4])
     }
+    fn clear_session(&mut self) {
+        self.session_memory = crate::memory::Memory::default();
+        self.browser = Default::default();
+        self.preview = None;
+        crate::brain::new_go_session();
+        crate::duplex::clear_focus_cache();
+        crate::panorama::clear_jpeg();
+        self.nav.cancel();
+    }
+    pub(crate) fn refresh_memory(&mut self) {
+        let generation = crate::memory::generation();
+        if self.memory_generation != generation {
+            self.memory_generation = generation;
+            self.clear_session();
+        }
+    }
     fn run_once(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
         let start = std::time::Instant::now();
+        self.refresh_memory();
         self.caption = None;
         self.annotation = None;
         self.planned = false;
@@ -565,13 +591,7 @@ impl Drive {
             return Ok(());
         }
         if session::reset(task) {
-            self.browser=Default::default();
-            crate::brain::new_go_session();
-            self.session_memory = session::Memory::default();
-            self.preview = None;
-            crate::duplex::clear_focus_cache();
-            crate::panorama::clear_jpeg();
-            self.nav.cancel();
+            self.clear_session();
             self.result = Some("Память сеанса очищена.".into());
             self.sent_text = false;
             self.verified_note = false;
@@ -579,7 +599,8 @@ impl Drive {
             return Ok(());
         }
         let result = self.execute_inner(cfg, task, emit);
-        if self.epoch==self.generation.load(SeqCst) && password::request(task).is_none() {
+        if self.epoch==self.generation.load(SeqCst) && self.memory_generation == crate::memory::generation()
+            && password::request(task).is_none() {
             let summary = if result.is_err() {"not completed"} else if self.planned {
                 "AI task completed"
             }
@@ -689,6 +710,12 @@ impl Drive {
             }
             return Ok(());
         }
+        if self.local_only || settings::ui_route() == 4 || cfg.key.trim().is_empty() || !ai_configured(cfg) {
+            if self.local_uia(task)? {
+                if let Some(label) = &self.result { emit(label.clone()); }
+                return Ok(());
+            }
+        }
         if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ в настройках.".into()); }
         self.check(true)?;
         validate_planner(cfg)?;
@@ -755,10 +782,4 @@ impl Drive {
 
 impl Drive {
     pub(crate) fn clear_requested(&self, task: &str) -> bool { session::reset(task) }
-    pub(crate) fn recent_facts(&self) -> Vec<serde_json::Value> {
-        self.session_memory.snapshot()
-    }
-    pub(crate) fn remember_reply(&mut self, task: &str, cfg: &Settings, answer: &str) {
-        self.session_memory.remember(task, &cfg.key, answer);
-    }
 }

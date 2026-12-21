@@ -275,7 +275,7 @@ fn visible_layers() -> Option<[windows::Win32::Foundation::HWND; 2]> {
     // SAFETY: query only our own overlay windows; never accept another instance.
     unsafe {
         let layers = [
-            FindWindowW(w!("WinDive.ActionOverlay"), None).ok()?,
+            FindWindowW(w!("WinDive.DraggableMessage"), None).ok()?,
             FindWindowW(w!("WinDive.TargetOverlay"), None).ok()?,
         ];
         layers
@@ -287,6 +287,12 @@ fn visible_layers() -> Option<[windows::Win32::Foundation::HWND; 2]> {
             })
             .then_some(layers)
     }
+}
+
+fn target_visible() -> bool {
+    use windows::{Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible}, core::w};
+    unsafe { FindWindowW(w!("WinDive.TargetOverlay"), None).ok().is_some_and(|h|
+        crate::platform::win::probe::pid_of(h) == std::process::id() && IsWindowVisible(h).as_bool()) }
 }
 
 fn overlay_check() -> Result<(), String> {
@@ -312,7 +318,7 @@ fn overlay_check() -> Result<(), String> {
         GetWindowRect(front, &mut r).map_err(|_| "Нет границ окна")?;
         let x = (r.left + r.right) / 2;
         let y = (r.top + r.bottom) / 2;
-        let point = POINT { x, y: r.top + 25 };
+        let point = POINT { x, y };
         let under = WindowFromPoint(point);
         overlay::answer(
             front.0 as isize,
@@ -335,10 +341,10 @@ fn overlay_check() -> Result<(), String> {
         let _ = DwmFlush();
         let (_, during) = Scene::capture(&mut cap, 0)?;
         let wda = layers.into_iter().all(overlay::excluded);
-        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-        let styles = layers
-            .into_iter()
-            .all(|h| GetWindowLongW(h, GWL_EXSTYLE) as u32 & flags.0 == flags.0);
+        let flags = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let styles = layers.into_iter().all(|h| GetWindowLongW(h, GWL_EXSTYLE) as u32 & flags.0 == flags.0)
+            && GetWindowLongW(layers[0], GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 == 0
+            && GetWindowLongW(layers[1], GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
         let focus = GetForegroundWindow() == front;
         let through = WindowFromPoint(point) == under && !layers.contains(&under);
         let visible = layers.into_iter().all(|h| IsWindowVisible(h).as_bool());
@@ -821,8 +827,8 @@ impl Trial<'_> {
             }
         }
         let observed = start.elapsed().as_millis();
-        if let Some(d) = super::hints::presented_after(start) {
-            println!("overlay_ms={}", d.as_millis());
+        if let Some(delay) = super::overlay::presented_after(start, self.target) {
+            println!("overlay_ms={}", delay.as_millis());
         }
         if !self.paths.is_empty()
             && let Some(playback) = super::feedback::started_since(start)
@@ -1114,7 +1120,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
             },
             Some(trial),
         );
-        super::hints::hide();
+        crate::overlay::hide();
         super::feedback::quiet();
         #[cfg(feature = "desktop-lab")]
         signal("done");

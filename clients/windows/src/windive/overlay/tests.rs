@@ -1,6 +1,12 @@
 use super::*;
 use windows::Win32::{Graphics::Dwm::DwmFlush, System::Threading::*};
 
+const ANSWER_SCALES: [f32; 2] = [1., 1.5];
+
+fn answer_frame(text: &str, lang: Lang, scale: f32, width: i32) -> Surface {
+    Surface::bubble(text, Kind::Answer, lang, scale, width, 1., 0.).unwrap()
+}
+
 #[test]
 fn drag_shares_the_anchor_without_restore_stop_or_quit() {
     let origin=POINT{x:300,y:20};
@@ -30,11 +36,91 @@ fn drag_shares_the_anchor_without_restore_stop_or_quit() {
 
 #[test]
 fn message_grip_stays_small_at_fractional_dpi() {
+    let _runtime=render::Runtime::start().unwrap();
     for scale in [1.,1.25,1.5,2.] {
-        let area=grip((262.*scale) as i32,scale);
-        assert!((area.left..area.right).contains(&((34.*scale) as i32)));
-        assert!((area.top..area.bottom).contains(&((31.*scale) as i32)));
-        assert!(area.right < (60.*scale) as i32 && area.top > (5.*scale) as i32);
+        let frame=Surface::bubble("A readable answer",Kind::Answer,Lang::En,scale,1000,1.,0.).unwrap();
+        let alpha=|x:i32,y:i32| frame.bytes()[((y*frame.size.cx+x)*4+3) as usize];
+        // Layered hit testing uses alpha: the former grip point is still on the
+        // draggable body, while the transparent corner passes through.
+        assert!(alpha((34.*scale).round() as i32,(31.*scale).round() as i32)>0);
+        assert_eq!(alpha(0,0),0);
+        let anchor=POINT{x:-500,y:100};
+        let start=POINT{x:-480,y:120};
+        let press=Press{cursor:start,anchor,dpi:scale,action:0,dragged:false,last:None};
+        let delta=(5.*scale).ceil() as i32;
+        assert_eq!(press.drag(POINT{x:start.x+delta,y:start.y}).last,Some(POINT{x:anchor.x+delta,y:anchor.y}));
+    }
+}
+
+#[test]
+fn saved_anchor_clamps_and_survives_layout_changes() {
+    let work=RECT{left:-1400,top:-900,right:0,bottom:0};
+    for scale in [1.,1.5,2.] {
+        let inset=(RIBBON_INSET*scale).round() as i32;
+        let width=(ribbon::WIDTH as f32*scale).ceil() as i32;
+        let height=(PAIR_HEIGHT*scale).ceil() as i32;
+        let point=clamp_anchor(work,POINT{x:200,y:500},width,height,inset);
+        let origin=POINT{x:point.x-width/2,y:point.y-inset};
+        assert_eq!(origin,bounded(work,width,height,origin));
+        assert_eq!(clamp_anchor(work,point,width,height,inset),point);
+        assert_eq!(pair_position(work,origin,width,scale,None),origin);
+        let message=message_position(work,origin,width,(500.*scale) as i32,scale);
+        assert!(message.y+(180.*scale) as i32<=work.bottom);
+    }
+}
+
+#[test]
+fn preview_cancel_drop_and_reset_do_not_write_the_profile() {
+    let saved=POINT{x:-500,y:80};
+    let preview=POINT{x:-1200,y:400};
+    let mut anchors=Anchors{generation:4,saved:Some(saved)};
+    let mut writes=Vec::new();
+    assert_eq!(anchors.position(Some(preview)),Some(preview));
+    assert_eq!(anchors.position(None),Some(saved)); // cancel
+    assert!(!anchors.refresh(4,||panic!("unchanged generation must not load")));
+    anchors.drop_at(preview,|p|writes.push(p));
+    assert_eq!(writes,vec![preview]);
+    assert_eq!(anchors.position(None),Some(preview));
+    assert!(anchors.refresh(5,||None)); // reset during a drag invalidates its preview
+    assert_eq!(anchors.position(None),None);
+    assert_eq!(writes,vec![preview]);
+}
+
+#[test]
+fn multiline_answers_have_no_corner_wave_at_100_and_150_percent() {
+    let _runtime=render::Runtime::start().unwrap();
+    for scale in ANSWER_SCALES {
+        let mut previous=0;
+        for lines in 3..=5 {
+            let text=(0..lines).map(|_|"A short readable line.").collect::<Vec<_>>().join("\n");
+            let frame=answer_frame(&text, Lang::En, scale, 1000);
+            assert!(frame.size.cy>previous);
+            previous=frame.size.cy;
+            let mut rows=0;
+            let mut last=false;
+            for row in frame.bytes().chunks_exact(frame.size.cx as usize*4) {
+                let ink=row.chunks_exact(4).any(|p|p[0]>180 && p[1]>180 && p[2]>180 && p[3]>230);
+                if ink && !last { rows+=1; }
+                last=ink;
+                assert!(!row.chunks_exact(4).any(|p|p[2]>100 && p[2]>p[1].saturating_mul(2) && p[2]>p[0].saturating_mul(2)));
+            }
+            assert!(rows>=lines,"missing text lines at scale {scale}: {rows}/{lines}");
+        }
+    }
+}
+
+#[test]
+fn showcase_answers_use_real_wrapping() {
+    let _runtime=render::Runtime::start().unwrap();
+    for (lang,answers) in [(Lang::En,&render::showcase::ANSWERS_EN),(Lang::Ru,&render::showcase::ANSWERS_RU)] {
+        for (index,text) in answers.iter().enumerate() {
+            assert_eq!(*text,text.split_whitespace().collect::<Vec<_>>().join(" "));
+            for scale in ANSWER_SCALES {
+                let frame=answer_frame(text, lang, scale, (540. * scale) as i32);
+                let expected=((66.+(index as f32+2.)*21.)*scale).round() as i32;
+                assert_eq!(frame.size.cy,expected,"{lang:?} at {scale}: {text}");
+            }
+        }
     }
 }
 
@@ -294,16 +380,28 @@ fn two_layers_on_desktop() {
         bar.clear();
         check(&mark, POINT { x: x + 15, y });
         mark.clear();
-        let mut grab=Popup::message(w!("WinDive.MessageGrip")).unwrap();
-        place_grip(&mut grab,start,width,dpi);
-        grab.present(0,0,255).unwrap();
-        let hit=grip(width,dpi);
-        let point=POINT{x:start.x+(hit.left+hit.right)/2,y:start.y+(hit.top+hit.bottom)/2};
-        assert!(excluded(grab.h));
-        assert_eq!(WindowFromPoint(point),grab.h);
+        let mut message=Popup::message(w!("WinDive.TestDraggableMessage")).unwrap();
+        message.replace(capsule(&status,1.,0.));
+        message.present(0,0,255).unwrap();
+        let point=POINT{x:start.x+width/2,y:start.y+(31.*dpi) as i32};
+        assert!(excluded(message.h));
+        assert_eq!(WindowFromPoint(point),message.h);
         assert_eq!(GetForegroundWindow(),front);
+        assert_eq!(gesture_proc(message.h,WM_MOUSEACTIVATE,WPARAM(0),LPARAM(0),false).0,MA_NOACTIVATE as isize);
         assert!(before == capture());
-        grab.clear();
+        let original=cursor().unwrap();
+        VISIBLE_ANCHOR.set(POINT{x:400,y:200});
+        SetCursorPos(point.x,point.y).unwrap();
+        gesture_proc(message.h,WM_LBUTTONDOWN,WPARAM(0),LPARAM(0),false);
+        assert!(PRESS.get().is_some());
+        gesture_proc(message.h,WM_CAPTURECHANGED,WPARAM(0),LPARAM(0),false);
+        assert!(PRESS.get().is_some());
+        SetCursorPos(point.x+60,point.y+45).unwrap();
+        gesture_proc(message.h,WM_LBUTTONUP,WPARAM(0),LPARAM(0),false);
+        assert_eq!(DROPPED.take(),Some(POINT{x:460,y:245}));
+        SetCursorPos(original.x,original.y).unwrap();
+        assert_eq!(GetForegroundWindow(),front);
+        message.clear();
         assert_eq!(WindowFromPoint(point),test.0);
     }
 }
@@ -320,6 +418,16 @@ fn localized_capsules() {
                 std::path::PathBuf::from(dir).join(format!("{}-{}-{}.bgra", lang.code(), frame.size.cx, frame.size.cy));
             std::fs::write(path, frame.bytes()).unwrap();
         }
+    }
+}
+
+#[test]
+#[ignore = "writes representative PNGs to clients/target/v4-clean"]
+fn render_pngs() {
+    let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/v4-clean");
+    std::fs::create_dir_all(&dir).unwrap();
+    for percent in [100,150] {
+        render::showcase::live(&dir.join(format!("overlay-{percent}.png")),percent).expect("GDI+ overlay PNG");
     }
 }
 

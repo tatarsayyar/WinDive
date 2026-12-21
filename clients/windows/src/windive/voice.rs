@@ -381,12 +381,33 @@ pub(crate) fn finishing(at: Instant) -> bool {
         .and_then(|request|request.get().copied()).is_some_and(|end|at<=end)
 }
 static DICTATION_END_REQUEST: Mutex<Weak<Cutoff>> = Mutex::new(Weak::new());
-pub(crate) fn finish_dictation() -> bool {
-    let Some(request) = DICTATION_END_REQUEST.lock().ok().and_then(|active| active.upgrade()) else {
-        return false;
-    };
+struct CutoffRegistration<'a> {
+    registry: &'a Mutex<Weak<Cutoff>>,
+    cutoff: Arc<Cutoff>,
+}
+impl<'a> CutoffRegistration<'a> {
+    fn new(registry: &'a Mutex<Weak<Cutoff>>, cutoff: &Arc<Cutoff>) -> Result<Self, String> {
+        *registry.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(cutoff);
+        Ok(Self { registry, cutoff: cutoff.clone() })
+    }
+}
+impl Drop for CutoffRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.registry.lock()
+            && Weak::ptr_eq(&active, &Arc::downgrade(&self.cutoff))
+        {
+            *active = Weak::new();
+        }
+    }
+}
+fn request_finish(registry: &Mutex<Weak<Cutoff>>) -> bool {
+    let Ok(active) = registry.lock() else { return false };
+    let Some(request) = active.upgrade() else { return false };
     request.get_or_init(Instant::now);
     true
+}
+pub(crate) fn finish_dictation() -> bool {
+    request_finish(&DICTATION_END_REQUEST)
 }
 
 type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool, Option<Arc<()>>), String>;
@@ -827,9 +848,10 @@ pub fn timed_with_wake(
     let cutoff = dictate.then(|| Arc::new(Cutoff::new()));
     // Register before submitting. The second chord may arrive while the first
     // PCM event is still queued behind a cold decoder or an RDP handoff.
-    if let Some(end) = &cutoff {
-        *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(end);
-    }
+    // Unregister on every exit, even if the queued audio owner still holds
+    // this cutoff. A new session must never stop that stale capture instead.
+    let _registration = cutoff.as_ref()
+        .map(|end| CutoffRegistration::new(&DICTATION_END_REQUEST, end)).transpose()?;
     submit(Request {
         pack: pack.to_owned(),
         job: Job::Listen(Listening {
@@ -1046,6 +1068,36 @@ fn stream(
 
 fn can_flush(stop: &AtomicBool, epoch: &AtomicU64, generation: u64) -> bool {
     !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation
+}
+
+#[test]
+fn cutoff_registration_is_per_session_even_when_old_owner_is_still_alive() {
+    let registry = Mutex::new(Weak::new());
+    let old = Arc::new(Cutoff::new());
+    let old_guard = CutoffRegistration::new(&registry, &old).unwrap();
+    assert!(request_finish(&registry));
+    assert!(old.get().is_some());
+    drop(old_guard);
+    // The speech owner can still own the old cutoff after cancellation.
+    assert!(!request_finish(&registry));
+    let next = Arc::new(Cutoff::new());
+    let next_guard = CutoffRegistration::new(&registry, &next).unwrap();
+    assert!(next.get().is_none());
+    assert!(request_finish(&registry));
+    assert!(next.get().is_some());
+    drop(next_guard);
+    assert!(!request_finish(&registry));
+
+    let first = Arc::new(Cutoff::new());
+    let second = Arc::new(Cutoff::new());
+    let first_guard = CutoffRegistration::new(&registry, &first).unwrap();
+    let second_guard = CutoffRegistration::new(&registry, &second).unwrap();
+    drop(first_guard); // Late teardown must not unregister the newer session.
+    assert!(request_finish(&registry));
+    assert!(first.get().is_none());
+    assert!(second.get().is_some());
+    drop(second_guard);
+    assert!(!request_finish(&registry));
 }
 
 #[test]

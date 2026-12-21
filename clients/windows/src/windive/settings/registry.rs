@@ -11,7 +11,7 @@ const BASE: &[u8] = include_bytes!("models-routes.json");
 const PATH: &str = "/tatarsayyar/WinDive/releases/latest/download/models-routes.json";
 const CAP: usize = 65536;
 const REQUIRED: usize = 7;
-const ROLES: [(&str, &str, &str); 17] = [
+const ROLES: [(&str, &str, &str); 18] = [
     ("planner.fast", GO, "chat"),
     ("planner.fast_fallback", ROUTER, "chat"),
     ("planner.escalate", GO, "chat"),
@@ -30,6 +30,7 @@ const ROLES: [(&str, &str, &str); 17] = [
     ("planner.strong", REST, "google-native"),
     ("planner.google_alt", REST, "google-native"),
     ("live.google_fallback", REST, "google-live"),
+    ("decision.router", ROUTER, "google-decisions-bearer"),
 ];
 fn origin(endpoint: &str) -> &str {
     let url = endpoint.trim_end_matches('/');
@@ -167,6 +168,21 @@ impl State {
         // the signed offline bundle. Keep its own expiry check.
         if live(bundled()) { &bundled()["roles"][role] } else { &Value::Null }
     }
+    fn router_decision_id(&self, default: &str) -> String {
+        let role = "decision.router";
+        // A live revision that removes the optional role must not resurrect it.
+        if self.active["not_after"].as_u64().is_none_or(|t| t <= now())
+            || self.active["roles"][role].is_object()
+        {
+            let i = ROLES.iter().position(|r| r.0 == role).expect("router role");
+            let entry = self.current(i);
+            if entry["deprecated"] != true && let Some(id) = entry["model_id"].as_str() {
+                return id.to_owned();
+            }
+        }
+        let i = ROLES.iter().position(|r| r.0 == "decision.default").expect("required role");
+        self.current(i)["model_id"].as_str().unwrap_or(default).to_owned()
+    }
     fn update(&mut self, doc: Value) {
         self.previous = std::mem::replace(&mut self.active, doc);
         self.failures = [0; ROLES.len()];
@@ -286,6 +302,9 @@ pub(crate) fn id(role: &str, default: &str) -> String {
     };
     state().current(i)["model_id"].as_str().unwrap_or(default).to_owned()
 }
+pub(crate) fn router_decision_id(default: &str) -> String {
+    state().router_decision_id(default)
+}
 fn policy(s:&State)->&Value {
     if s.active["schema"]=="WinDive-Routes-v2" && s.active["not_after"].as_u64().unwrap_or(0)>now() {
         &s.active
@@ -389,6 +408,31 @@ pub(super) fn deprecated(endpoint: &str, model: &str) -> bool {
         || s.active["deprecated"].as_array()
             .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|id| id.eq_ignore_ascii_case(model))))
 }
+#[test]
+fn signed_router_decision_role_is_origin_and_protocol_bound() {
+    let mut d=parse(BASE).unwrap();
+    let mut role=d["roles"]["decision.default"].clone();
+    role["endpoint"]=Value::from(ROUTER);
+    role["protocol"]=Value::from("google-decisions-bearer");
+    role["model_id"]=Value::from("google/gemini-decision-2-new");
+    d["roles"]["decision.router"]=role;
+    assert!(valid(&d,0,now()));
+    let mut s=State::default();
+    s.update(d.clone());
+    assert_eq!(s.router_decision_id(super::DECISION),"google/gemini-decision-2-new");
+    let mut newer=d.clone();
+    newer["roles"].as_object_mut().unwrap().remove("decision.router");
+    newer["roles"]["decision.default"]["model_id"]=Value::from("new-default");
+    assert!(valid(&newer,0,now()));
+    s.update(newer);
+    assert_eq!(s.current(4)["model_id"],"new-default");
+    assert_eq!(s.router_decision_id(super::DECISION),"new-default");
+    for (key,value) in [("endpoint","https://example.invalid"),("protocol","google-decisions")] {
+        let mut invalid=d.clone(); invalid["roles"]["decision.router"][key]=Value::from(value);
+        assert!(!valid(&invalid,0,now()));
+    }
+}
+
 #[test]
 fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
     assert!(parse(include_bytes!("../giga/models.json")).is_none());

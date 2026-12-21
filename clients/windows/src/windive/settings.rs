@@ -139,21 +139,66 @@ pub(crate) struct AudioPrefs {
     pub fast_live: bool,
     pub mic: String,
     pub tts_voice: TtsVoice,
+    memory_generation: u64,
 }
 
-pub(crate) fn audio() -> AudioPrefs {
+static AUDIO_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn audio() -> AudioPrefs { audio_for(None) }
+pub(crate) fn audio_for(endpoint: Option<&str>) -> AudioPrefs {
+    let _guard = AUDIO_IO.lock().unwrap_or_else(|e| e.into_inner());
     let parsed = local().ok()
         .and_then(|root| fs::read(root.join(r"WinDive\audio-v1.json")).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .unwrap_or_default();
-    audio_from_json(&parsed)
+    let mut prefs = audio_from_json(&parsed);
+    prefs.fast_live = fast_live_choice(&parsed, || local().ok().is_some_and(|root| {
+        let endpoint = endpoint.map(str::to_owned).unwrap_or_else(|| load().endpoint);
+        !explicit_live_route_at(&root, &endpoint)
+    }));
+    let legacy = parsed.get("tts_voice").map(|_| prefs.tts_voice);
+    let (voice, saved) = crate::memory::voice(legacy);
+    prefs.tts_voice = voice;
+    if legacy.is_some() && saved { let _ = retire_audio_voice_unlocked(); }
+    prefs
 }
 
+// Older profiles may have an explicit Live WS route without an audio choice.
+// Treat unreadable markers conservatively rather than switching providers.
+fn explicit_live_route_at(root: &Path, endpoint: &str) -> bool {
+    if !matches!(root.join(r"WinDive\live-provider").try_exists(), Ok(false)) { return true; }
+    !matches!(routes::path(root, endpoint.trim_end_matches('/')).and_then(|p|
+        p.try_exists().map_err(|e| e.to_string())), Ok(false))
+}
+
+// Retire only the legacy voice, preserving unrelated audio preferences.
+pub(crate) fn retire_audio_voice() -> Result<(), String> {
+    let _guard = AUDIO_IO.lock().unwrap_or_else(|e| e.into_inner());
+    retire_audio_voice_unlocked()
+}
+fn retire_audio_voice_unlocked() -> Result<(), String> {
+    retire_audio_voice_at(&local()?.join(r"WinDive\audio-v1.json"))
+}
+fn retire_audio_voice_at(path: &Path) -> Result<(), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Не удалось обновить настройки голоса.".into()),
+    };
+    let mut parsed: Value = serde_json::from_slice(&bytes).map_err(|_| "Не удалось обновить настройки голоса.")?;
+    let obj = parsed.as_object_mut().ok_or("Не удалось обновить настройки голоса.")?;
+    if obj.remove("tts_voice").is_some() { write_bytes(path, parsed.to_string().into_bytes())?; }
+    Ok(())
+}
+
+fn fast_live_choice(parsed: &Value, default: impl FnOnce() -> bool) -> bool {
+    match parsed.get("fast_live") { None | Some(Value::Null) => default(), Some(Value::Bool(v)) => *v, _ => false }
+}
 fn audio_from_json(parsed: &Value) -> AudioPrefs {
     AudioPrefs {
+        memory_generation: crate::memory::generation(),
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
-        fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
+        fast_live: fast_live_choice(parsed, || true),
         spoken: parsed["spoken"].as_bool().unwrap_or_default(),
         mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
     }
@@ -167,8 +212,13 @@ pub(crate) fn quiet() -> bool {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
-    let bytes = audio_json(p).to_string().into_bytes();
-    write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)?;
+    let _guard = AUDIO_IO.lock().unwrap_or_else(|e| e.into_inner());
+    // Do not restore a stale AudioPrefs voice after a concurrent memory reset.
+    crate::memory::set_voice_if_current(p.tts_voice, p.memory_generation)?;
+    let bytes = audio_disk_json(p).to_string().into_bytes();
+    let path = local()?.join(r"WinDive\audio-v1.json");
+    if !fs::read(&path).is_ok_and(|old| old == bytes) { write_bytes(&path, bytes)?; }
+    drop(_guard);
     QUIET.get_or_init(Default::default).store(!p.hints, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
@@ -181,6 +231,12 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "fast_live": p.fast_live,
         "tts_voice": p.tts_voice.id(),
     })
+}
+
+fn audio_disk_json(p: &AudioPrefs) -> Value {
+    let mut disk = audio_json(p);
+    disk.as_object_mut().unwrap().remove("tts_voice");
+    disk
 }
 
 #[test]
@@ -258,7 +314,8 @@ pub fn go_effort(model: &str) -> Option<&'static str> {
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";
-const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub(crate) const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub(crate) const DEEPSEEK: &str = "https://api.deepseek.com/v1";
 pub const GOOGLE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const GOOGLE_MODELS: [&str; 4] = [
     "gemini-3.5-flash-lite",
@@ -272,9 +329,9 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("RouterAPI · routerapi.ru", ROUTER_API, ""),
     ("OpenAI", OPENAI, FAST_OPENAI[0]),
     ("OpenCode Go · API", GO, GO_MODELS[0]),
-    ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
+    ("OpenRouter", OPENROUTER, "deepseek/deepseek-chat"),
     ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
-    ("DeepSeek", "https://api.deepseek.com/v1", ""),
+    ("DeepSeek", DEEPSEEK, "deepseek-chat"),
     ("LM Studio", "http://127.0.0.1:1234/v1", ""),
 ];
 
@@ -367,13 +424,13 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
         // A damaged or swapped file must not reactivate a legacy credential.
         if let Some(saved) = read(&path).filter(|s| s.endpoint == endpoint && s.provider == Provider::Api) {
             out.key = saved.key;
-            out.model = saved.model;
+            if !saved.model.is_empty() { out.model = saved.model; }
         }
         return out;
     }
     if let Some(old) = read(&root.join(r"WinDive\profile-v1.dpapi")).filter(|s| s.endpoint == endpoint) {
         out.key = old.key;
-        out.model = old.model;
+        if !old.model.is_empty() { out.model = old.model; }
         return out;
     }
     out
@@ -600,7 +657,7 @@ fn save_theme_at(root: &Path, light: bool) -> Result<(), String> {
 fn write_profile(path: &Path, s: &Settings) -> Result<(), String> {
     write_bytes(path, encode(s)?)
 }
-fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+pub(crate) fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
     let run = crate::runtime_tmp::Run::new()?;
     let tmp = run.path().join("settings.tmp");
     fs::create_dir_all(path.parent().unwrap()).map_err(|_| "Не удалось создать каталог настроек")?;

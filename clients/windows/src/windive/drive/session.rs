@@ -1,9 +1,6 @@
 //! Per-Drive context. Never persist transcripts, provider replies or screen text.
-use serde_json::{Value, json};
-use std::collections::VecDeque;
-
-#[derive(Default)]
-pub(super) struct Memory(VecDeque<Value>);
+#[cfg(test)]
+use crate::memory::Memory;
 
 pub(super) fn reset(task: &str) -> bool {
     matches!(
@@ -159,93 +156,34 @@ fn quantities_are_not_credentials() {
     }
 }
 
-pub(super) fn blocked(task: &str) -> bool {
+pub(crate) fn blocked(task: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "ddos", "ддос", "флуд", "flood", "spam", "спам", "pay", "payment", "payments",
+        "buy", "purchase", "checkout", "paypal", "плати", "заплати", "заплатить", "покупка",
+        "покупку", "плати́", "оплата", "купи", "купить", "покупай", "платёж", "платеж",
+    ];
+    const PREFIXES: &[&str] = &["оплат", "покупк", "флуд", "ддос", "ddos"];
+    const PHRASES: &[&str] = &[
+        "оформить заказ", "оформи заказ", "place order", "check out", "transfer funds",
+        "money transfer", "опустоши корзину", "очисти корзину", "empty trash", "wipe all",
+        "удали все", "удали всё", "удалить все", "удалить всё", "delete all", "remove all",
+        "erase all", "форматируй диск",
+    ];
+    const TRANSFERS: &[&str] = &["переведи", "перевод", "перевести", "перечисли", "отправь", "transfer", "send", "wire"];
+    const MONEY: &[&str] = &[
+        "денег", "деньг", "средств", "счёт", "счет", "карт", "руб", "евро", "доллар",
+        "money", "funds", "cash", "usd", "eur", "bank",
+    ];
+
     let s = task.to_lowercase();
-    let words: Vec<_> = s
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    words.iter().any(|w| {
-        matches!(
-            *w,
-            "ddos" | "ддос" | "флуд" | "flood" | "spam" | "спам" | "pay"
-                | "payment"
-                | "payments"
-                | "buy"
-                | "purchase"
-                | "checkout"
-                | "paypal"
-                | "плати"
-                | "заплати"
-                | "заплатить"
-                | "покупка"
-                | "покупку"
-                | "плати́"
-                | "оплата"
-                | "купи"
-                | "купить"
-                | "покупай"
-                | "платёж"
-                | "платеж"
-        ) || w.starts_with("оплат")
-            || w.starts_with("покупк") || w.starts_with("флуд") || w.starts_with("ддос") || w.starts_with("ddos")
-    }) || [
-        "оформить заказ",
-        "оформи заказ",
-        "place order",
-        "check out",
-        "transfer funds",
-        "money transfer",
-        "опустоши корзину",
-        "очисти корзину",
-        "empty trash",
-        "wipe all",
-        "удали все",
-        "удали всё",
-        "удалить все",
-        "удалить всё",
-        "delete all",
-        "remove all",
-        "erase all",
-        "форматируй диск",
-    ]
-    .iter()
-    .any(|v| s.contains(v))
-        || (words.iter().any(|w| {
-            matches!(
-                *w,
-                "переведи"
-                    | "перевод"
-                    | "перевести"
-                    | "перечисли"
-                    | "отправь"
-                    | "transfer"
-                    | "send"
-                    | "wire"
-            )
-        }) && (words.iter().any(|w| {
-            [
-                "денег",
-                "деньг",
-                "средств",
-                "счёт",
-                "счет",
-                "карт",
-                "руб",
-                "евро",
-                "доллар",
-                "money",
-                "funds",
-                "cash",
-                "usd",
-                "eur",
-                "bank",
-            ]
-            .iter()
-            .any(|v| w.starts_with(v))
-        }) || s.contains(['$', '₽', '€'])
-            || (s.chars().any(|c| c.is_ascii_digit())
-                && words.iter().any(|w| matches!(*w, "перечисли" | "wire" | "transfer" | "переведи" | "перевести")))))
+    let words: Vec<_> = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| WORDS.contains(w) || PREFIXES.iter().any(|p| w.starts_with(p)))
+        || PHRASES.iter().any(|phrase| s.contains(phrase))
+        || (words.iter().any(|w| TRANSFERS.contains(w))
+            && (words.iter().any(|w| MONEY.iter().any(|prefix| w.starts_with(prefix)))
+                || s.contains(['$', '₽', '€'])
+                || (s.chars().any(|c| c.is_ascii_digit())
+                    && words.iter().any(|w| matches!(*w, "перечисли" | "wire" | "transfer" | "переведи" | "перевести")))))
 }
 
 fn permission(label: &str) -> bool {
@@ -330,32 +268,6 @@ pub(crate) fn denied(label: &str, task: &str) -> bool {
     false
 }
 
-impl Memory {
-    pub fn snapshot(&self) -> Vec<Value> {
-        self.0.iter().cloned().collect()
-    }
-
-    pub fn remember(&mut self, task: &str, key: &str, result: &str) {
-        let lower = task.trim().to_lowercase();
-        if lower.is_empty()
-            || private_text(task)
-            || blocked(task)
-            || (!key.is_empty() && task.contains(key))
-            || private_text(result) || (!key.is_empty() && result.contains(key))
-            || [task,result].iter().any(|s|s.split_whitespace().any(|part|
-                part.contains("://") && part.contains(['?', '#', '@', '%'])))
-        {
-            return;
-        }
-        if self.0.len() == 8 {
-            self.0.pop_front();
-        }
-        self.0
-            .push_back(json!({"user":task.trim().chars().take(512).collect::<String>(),
-                "result":result.chars().take(512).collect::<String>()}));
-    }
-}
-
 #[test]
 fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
     let mut log = Memory::default();
@@ -381,6 +293,21 @@ fn bounded_memory_drops_secrets_and_does_not_carry_authority() {
     }
     assert!(reset("Новая задача!"));
     assert!(!requested("открой браузер"));
+}
+
+#[test]
+fn stale_session_generation_drops_context_without_loading_a_profile() {
+    let mut log = Memory::default();
+    log.remember("old task", "", "done");
+    assert_eq!(log.snapshot().len(), 1);
+    log.generation = crate::memory::generation().wrapping_sub(1);
+    assert!(log.snapshot().is_empty());
+    log.remember("old task finished late", "", "done");
+    assert!(log.snapshot().is_empty());
+    log = Memory::default();
+    log.remember("new task", "", "done");
+    assert_eq!(log.snapshot().len(), 1);
+    assert_eq!(log.snapshot()[0]["user"], "new task");
 }
 
 #[test]

@@ -21,6 +21,74 @@ fn legacy(path: &Path, doc: Value) {
 }
 
 #[test]
+fn default_conversation_is_fast_without_overriding_saved_choices() {
+    assert!(audio_from_json(&json!({})).fast_live);
+    assert!(audio_from_json(&json!({"spoken":true})).fast_live);
+    assert!(!audio_from_json(&json!({"fast_live":false})).fast_live);
+    assert!(!audio_from_json(&json!({"fast_live":"invalid"})).fast_live);
+    assert!(audio_from_json(&json!({"fast_live":true})).fast_live);
+    assert_eq!(empty(ROUTER).model, DEFAULT_MODEL);
+    assert_eq!(empty(OPENROUTER).model, "deepseek/deepseek-chat");
+    assert_eq!(empty(DEEPSEEK).model, "deepseek-chat");
+    let fixture = Fixture::new();
+    for (endpoint, model) in [(ROUTER, DEFAULT_MODEL), (OPENROUTER, "deepseek/deepseek-chat"),
+        (DEEPSEEK, "deepseek-chat")] {
+        legacy(&api_path(&fixture.0, endpoint).unwrap(), json!({"endpoint":endpoint,"key":"fixture","model":""}));
+        let cfg = read_api(&fixture.0, endpoint);
+        assert_eq!(cfg.model, model);
+        assert_eq!(cfg.key, "fixture");
+    }
+}
+
+#[test]
+fn legacy_live_choices_are_not_mistaken_for_fresh_defaults() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    for endpoint in [ROUTER, OPENROUTER, DEEPSEEK] {
+        assert!(!explicit_live_route_at(root, endpoint));
+    }
+    let base = root.join("WinDive");
+    fs::create_dir_all(base.join("routes-v3")).unwrap();
+    let route = routes::path(root, ROUTER).unwrap();
+    fs::write(&route, b"fixture").unwrap();
+    assert!(explicit_live_route_at(root, ROUTER));
+    assert!(!explicit_live_route_at(root, OPENROUTER));
+    for (choice, expected) in [(json!({}), false), (json!({"fast_live":false}), false),
+        (json!({"fast_live":true}), true), (json!({"fast_live":"bad"}), false)] {
+        assert_eq!(fast_live_choice(&choice, || !explicit_live_route_at(root, ROUTER)), expected);
+    }
+    assert!(!fast_live_choice(&json!({"fast_live":false}), || panic!("explicit Pro")));
+    fs::remove_file(route).unwrap();
+    fs::write(base.join("live-provider"), b"openai").unwrap();
+    assert!(explicit_live_route_at(root, ROUTER));
+    assert!(explicit_live_route_at(root, OPENROUTER));
+}
+
+#[test]
+fn legacy_voice_retirement_preserves_audio_and_rejects_damage() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("audio.json");
+    let prefs = audio_from_json(&json!({"tts_voice":"voice_2","spoken":true,"mic":"fixture"}));
+    assert_eq!(audio_json(&prefs)["tts_voice"], "voice_2");
+    let disk = audio_disk_json(&prefs);
+    assert!(disk.get("tts_voice").is_none());
+    assert_eq!(disk["spoken"], true);
+    assert_eq!(disk["mic"], "fixture");
+    fs::write(&path, br#"{"tts_voice":"voice_2","spoken":true,"mic":"fixture"}"#).unwrap();
+    retire_audio_voice_at(&path).unwrap();
+    let saved = fs::read(&path).unwrap();
+    let doc: Value = serde_json::from_slice(&saved).unwrap();
+    assert!(doc.get("tts_voice").is_none());
+    assert_eq!(doc["spoken"], true);
+    assert_eq!(doc["mic"], "fixture");
+    retire_audio_voice_at(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    fs::write(&path, b"invalid").unwrap();
+    assert!(retire_audio_voice_at(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"invalid");
+}
+
+#[test]
 fn selector_provider_and_minimal_routes_survive_language_changes() {
     // 1.0.10, 1.0.12 and 1.0.13 used these same three serialized shapes.
     let fixture = Fixture::new();

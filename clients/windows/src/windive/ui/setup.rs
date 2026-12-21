@@ -133,12 +133,12 @@ fn refresh_asr() {
     });
 }
 fn refresh_voice() {
-    if !crate::giga::edge::present() {
-        let partial = std::env::var_os("LOCALAPPDATA").is_some_and(|p| {
-            PathBuf::from(p).join(r"WinDive\Models\gigaedge-tts\model").exists()
-        });
+    if crate::giga::edge::present() {
+        TTS_STATE.set(ModelState::Current);
+    } else {
+        let partial = std::env::var_os("LOCALAPPDATA")
+            .is_some_and(|p| PathBuf::from(p).join(r"WinDive\Models\gigaedge-tts\model").exists());
         TTS_STATE.set(if partial { ModelState::Repair } else { ModelState::Missing });
-    } else { TTS_STATE.set(ModelState::Current);
     }
 }
 
@@ -199,15 +199,27 @@ fn open_system(hwnd: HWND, target: PCWSTR) {
 
 pub(super) fn guide(hwnd: HWND) {
     // Do not include the selected endpoint, model, key or any user text.
-    let target = match (i18n::ui() == Lang::Ru, SETUP.get(), PREFS.get()) {
-        (true, true, _) => w!("https://windive.sayyar.space/ru/#guide-install"),
-        (true, _, true) => w!("https://windive.sayyar.space/ru/#guide-api"),
-        (true, _, _) => w!("https://windive.sayyar.space/ru/#guide"),
-        (false, true, _) => w!("https://windive.sayyar.space/en/#guide-install"),
-        (false, _, true) => w!("https://windive.sayyar.space/en/#guide-api"),
-        (false, _, _) => w!("https://windive.sayyar.space/en/#guide"),
+    let lang = if i18n::ui() == Lang::Ru { "ru" } else { "en" };
+    let section = if SETUP.get() {
+        "-install"
+    } else if PREFS.get() {
+        "-api"
+    } else {
+        ""
     };
-    open_system(hwnd, target);
+    let url = wide(&format!("https://windive.sayyar.space/{lang}/#guide{section}"));
+    open_system(hwnd, PCWSTR(url.as_ptr()));
+}
+
+pub(super) fn diagnostics(hwnd: HWND) {
+    let Some(path) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|p| p.is_absolute()).map(|p| p.join("WinDive")) else {
+        return status(hwnd, bi("Windows profile folder not found.", "Папка профиля Windows не найдена."), true);
+    };
+    if !path.is_dir() {
+        return status(hwnd, bi("No local diagnostics yet.", "Локальной диагностики пока нет."), false);
+    }
+    open_system(hwnd, PCWSTR(wide(&path.to_string_lossy()).as_ptr()));
 }
 
 pub(super) fn privacy(hwnd: HWND) {
@@ -280,13 +292,16 @@ pub(super) fn home(hwnd: HWND) {
     }
     page(hwnd, false);
     let state = if !speech_ready() && needs_giga() {
-        bi("Local Russian speech needs 2 GB. Spoken replies are optional. For other languages use Live WS.", "Начните с распознавания речи. Для установки нужно 2 ГБ. Голосовые ответы можно скачать отдельно.")
+        bi(
+            "Three commands: Dictate text, Voice control, Live conversation. Install GigaAM for Russian speech.",
+            "Три команды: диктовка, управление голосом, живой разговор. Для русской речи установите GigaAM.",
+        )
     } else if !speech_ready() {
         bi("Choose the existing GigaAM model to avoid downloading it again.", "Выберите скачанную модель GigaAM. Загружать её повторно не нужно.")
     } else if !tray::available() {
         bi("Tray icon unavailable. The window will stay on the taskbar.", "Значок пока недоступен. Окно останется на панели задач.")
     } else {
-        bi("Click W near the clock to open WinDive. Press Ctrl + Q to quit.", "Значок W рядом с часами открывает WinDive. Чтобы выйти из программы, нажмите Ctrl + Q.")
+        bi("W by the clock opens WinDive. Ctrl + Q quits.", "Значок W у часов открывает WinDive. Ctrl + Q закрывает программу.")
     };
     status(hwnd, state, false);
 }
@@ -447,12 +462,13 @@ fn ready(available: bool) -> &'static str {
 }
 
 pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32)) {
-    let heading = |y, title: &str| {
+    let heading = |y, width, title: &str| {
         rounded(dc, rect([32, y + 7, 4, 17]), 2, p.red);
-        line([48, y, 518, 31], title, 2, p.ink);
+        line([48, y, width, 31], title, 2, p.ink);
     };
     heading(
         82,
+        352,
         if installed() {
             bi("WinDive installed", "WinDive установлен")
         } else {
@@ -472,7 +488,7 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         p.muted,
     );
     rounded(dc, rect([32, 211, 534, 1]), 0, p.edge);
-    heading(224, speech_label());
+    heading(224, 518, speech_label());
     line(
         [32, 256, 534, 26],
         &format!("GigaAM {}   GigaEdge {}   {} {}   {} {}   {} {}",
@@ -484,7 +500,7 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         p.muted,
     );
     rounded(dc, rect([32, 354, 534, 1]), 0, p.edge);
-    heading(368, bi("System tray icon", "Значок рядом с часами"));
+    heading(368, 518, bi("System tray icon", "Значок рядом с часами"));
     line(
         [32, 401, 534, 26],
         if !tray::enabled() {

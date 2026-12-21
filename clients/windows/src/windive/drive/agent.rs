@@ -71,6 +71,93 @@ const BLOCKED: &str = "Опасное действие остановлено. �
 type ResultOf<T> = Result<T, String>;
 type Point = (i32, i32);
 
+fn law_context(window: isize) -> (String, String) {
+    (String::from_utf16_lossy(&browsing::caption(window)), exe_of(window))
+}
+pub(super) fn check_button_law(window: isize, target: Option<&str>) -> ResultOf<()> {
+    let laws = crate::memory::laws();
+    if laws.is_empty() { return Ok(()); }
+    let (title, exe) = law_context(window);
+    if crate::memory::button_denied(&laws, &title, &exe, target) {
+        return Err("Действие заблокировано сохранённым правилом.".into());
+    }
+    Ok(())
+}
+
+// Exact, named UIA actions only; never infer text entry or target an edit.
+fn local_uia_target(nodes: &[LiveControl], query: &str) -> Option<usize> {
+    use crate::platform::uia::control::{BUTTON, HYPERLINK, MENU_ITEM, SPLIT_BUTTON, TAB_ITEM};
+    let mut matches = nodes.iter().enumerate().filter(|(_, n)| {
+        matches!(n.kind, BUTTON | SPLIT_BUTTON | HYPERLINK | MENU_ITEM | TAB_ITEM)
+            && n.actionable() && !n.name.trim().is_empty()
+            && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]
+            && crate::commands::score(n, query) == 9
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn local_uia_label_safe(label: &str, task: &str) -> bool {
+    !private_text(label) && !session::denied(label, task)
+}
+
+impl Drive {
+    pub(super) fn local_uia(&mut self, task: &str) -> ResultOf<bool> {
+        let Some(crate::commands::Intent::Press(query)) = crate::commands::parse(task) else { return Ok(false) };
+        let owner = scene::window();
+        let _motion = crate::platform::win::monitor::watch_motion();
+        let view = self.nav.screen.bind(owner)?;
+        let guard = scene::Guard { window: owner, view: Some(view), physical: self.physical,
+            stop: self.stop.clone(), generation: self.generation.clone(), epoch: self.epoch };
+        self.check(true)?;
+        if !guard.valid() { return Err(STALE.into()); }
+        // A missing or protected focus is not authorization to move it.
+        let focus = crate::duplex::focused_label(owner).ok_or(STALE)?;
+        if !local_uia_label_safe(&focus, task) { return Err(BLOCKED.into()); }
+        let frame = self.nav.observer().read(650)?;
+        if !frame.valid() || frame.window != owner || !guard.valid() { return Err(STALE.into()); }
+        let index = local_uia_target(&frame.nodes, &query).ok_or(STALE)?;
+        let node = frame.nodes[index].clone();
+        if !view.contains(node.center()) { return Err(STALE.into()); }
+        if !local_uia_label_safe(&node.name, task) { return Err(BLOCKED.into()); }
+        let (x, y) = node.center();
+        if frame.nodes.iter().any(|n| {
+            let [l, t, r, b] = n.rect;
+            (l..r).contains(&x) && (t..b).contains(&y) && private_text(&n.name)
+        }) { return Err(BLOCKED.into()); }
+        let mut nodes = frame.nodes.clone();
+        nodes.swap(0, index);
+        let targets = Targets { window: owner, nodes, bounds: [0.; 4] };
+        let step = json!({"action":"ax", "id":"@1", "op":"activate"});
+        targets.check_request(&step, task)?;
+        check_button_law(owner, Some(&node.name))?;
+        self.check(true)?;
+        if !guard.valid() || !frame.valid() || !frame_valid_owner(owner, &focus) { return Err(STALE.into()); }
+        if !self.nav.observer().act(node, false, guard)? { return Err(STALE.into()); }
+        self.result = Some(crate::i18n::bi("Action performed.", "Действие выполнено.").into());
+        Ok(true)
+    }
+}
+
+fn frame_valid_owner(owner: isize, focus: &str) -> bool {
+    scene::window() == owner && crate::duplex::focused_label(owner).as_deref() == Some(focus)
+}
+
+#[test]
+fn local_uia_requires_one_exact_actionable_non_field() {
+    use crate::platform::uia::control::{BUTTON, EDIT};
+    let button = LiveControl { name: "Settings".into(), kind: BUTTON, enabled: true,
+        rect: [1, 1, 20, 20], ..Default::default() };
+    assert_eq!(local_uia_target(&[button.clone()], "settings"), Some(0));
+    assert_eq!(local_uia_target(&[button.clone(), button.clone()], "settings"), None);
+    assert_eq!(local_uia_target(&[button.clone()], "setting"), None);
+    assert_eq!(local_uia_target(&[LiveControl { kind: EDIT, ..button }], "settings"), None);
+    assert!(local_uia_label_safe("Settings", "нажми settings"));
+    assert!(!local_uia_label_safe("Password", "нажми settings"));
+    assert!(!local_uia_label_safe("Pay now", "нажми pay now"));
+    assert!(!local_uia_label_safe("Продолжить", "нажми settings"));
+}
+
 struct Transition {
     window:isize,
     hash:[u8;32],
@@ -530,6 +617,32 @@ fn confirmed_focus_and_annotation_coordinates() {
 }
 
 #[test]
+fn saved_denials_cover_uia_and_coordinate_paths_without_global_veto() {
+    let t = Targets { window: 1, bounds: [0., 0., 100., 100.], nodes: vec![
+        LiveControl { name:"Сохранить".into(), enabled:true, kind:crate::platform::uia::control::BUTTON,
+            rect:[10,10,40,40], ..Default::default() },
+        LiveControl { name:"Открыть".into(), enabled:true, kind:crate::platform::uia::control::BUTTON,
+            rect:[50,10,80,40], ..Default::default() },
+    ] };
+    let laws = vec!["в программе блокнот не нажимать кнопку сохранить".into()];
+    let check = |a: Value, title, exe| t.check_laws(&a, &laws, title, exe).is_ok();
+    for a in [json!({"action":"ax","id":"@1","op":"activate"}),
+        json!({"action":"ax","id":"@1","op":"focus"}),
+        json!({"action":"click","x":250,"y":250}),
+        json!({"action":"double_click","x":250,"y":250})] {
+        assert!(!check(a.clone(), "Блокнот", "notepad.exe"));
+        assert!(check(a, "Калькулятор", "calc.exe"));
+    }
+    assert!(check(json!({"action":"ax","id":"@2","op":"activate"}), "Блокнот", "notepad.exe"));
+    assert!(check(json!({"action":"click","x":650,"y":250}), "Блокнот", "notepad.exe"));
+    assert!(!check(json!({"action":"click","x":900,"y":900}), "Блокнот", "notepad.exe"));
+    assert!(!check(json!({"action":"drag","x":250,"y":250,"x2":500,"y2":500}), "Блокнот", "notepad.exe"));
+    assert!(!check(json!({"action":"drag","x":900,"y":900,"x2":900,"y2":900}), "Блокнот", "notepad.exe"));
+    assert!(check(json!({"action":"click","x":900,"y":900}), "Paint", "paint.exe"));
+    assert!(check(action("press", "ctrl+f"), "Блокнот", "notepad.exe"));
+}
+
+#[test]
 fn scoped_clicks() {
     for (label, grant, ok) in [
         ("Войти", true, true), ("Войти", false, false), ("Профиль 1", true, true),
@@ -862,6 +975,41 @@ impl Targets {
             }
         }
         settings::digest(stable.to_string().as_bytes())
+    }
+    fn check_saved_laws(&self, a: &Value) -> ResultOf<()> {
+        let laws = crate::memory::laws();
+        if laws.is_empty() { return Ok(()); }
+        let (title, exe) = law_context(self.window);
+        self.check_laws(a, &laws, &title, &exe)
+    }
+    fn check_laws(&self, a: &Value, laws: &[String], title: &str, exe: &str) -> ResultOf<()> {
+        let denied = |label: Option<&str>| crate::memory::button_denied(laws, title, exe, label);
+        let blocked = || "Действие заблокировано сохранённым правилом.".to_string();
+        match a["action"].as_str() {
+            Some("ax") => {
+                let n = self.get(&a["id"])?;
+                // Focus can fall back to a physical click, regardless of UIA role.
+                if denied(Some(&n.name)) { return Err(blocked()); }
+            }
+            Some("click" | "double_click" | "right_click" | "drag") => {
+                let start = self.point(a, false)?;
+                let drag = a["action"] == "drag";
+                let end = if drag { self.point(a, true)? } else { start };
+                let mut resolved = false;
+                for n in &self.nodes {
+                    let [l, t, r, b] = n.rect;
+                    if n.actionable() && [start, end].iter().any(|(x,y)| (l..r).contains(x) && (t..b).contains(y))
+                        && !n.name.trim().is_empty() {
+                        resolved = true;
+                        if denied(Some(&n.name)) { return Err(blocked()); }
+                    }
+                }
+                let click_like = !drag || start.0.abs_diff(end.0) <= 3 && start.1.abs_diff(end.1) <= 3;
+                if click_like && !resolved && denied(None) { return Err(blocked()); }
+            }
+            _ => {}
+        }
+        Ok(())
     }
     fn check(&self, a: &Value) -> ResultOf<()> {
         self.check_request(a, "")
@@ -1377,6 +1525,7 @@ impl Drive {
             );
             return Ok(());
         }
+        targets.check_saved_laws(a)?;
         if let Err(e)=live::check_switch(a,g.window) {
             if self.trace {println!("switch_rejected=unconfirmed_target");}
             return Err(e);
@@ -1585,20 +1734,6 @@ impl Drive {
         let mut last_wheel = None;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
-        let search_origin = (browser(origin_window) && browsing::site_search(&request))
-            .then(|| browsing::caption(origin_window));
-        let search = if search_origin.is_some() { self.fill_site_search(task, origin_window)? } else { None };
-        let search_filled = search.is_some();
-        let search_submitted = matches!(search, Some(browsing::PageSearch::Submitted));
-        let mut search_landed = false;
-        let mut search_result_title = None;
-        if search_submitted {
-            navigation.navigated = browsing::Landing::new(search_origin.clone().unwrap_or_default())
-                .wait(self, origin_window)?;
-            history.push(json!({"action":"site_search_submitted","effect":"The page search field received the exact query and Enter once. Inspect the search results. Do not press Enter again, retype the search, or select a person or category instead of an article."}));
-        } else if search_filled {
-            history.push(json!({"action":"site_search_filled","effect":"The intended page search field already contains the exact requested text. If article results are requested, prefer a full news headline over autocomplete entries for a person or category. Do not retype, use browser shortcuts or leave this site."}));
-        }
         'observe: loop {
             self.active()?;
             if let (Some(t),Some(probe))=(transition.take(),signal) {
@@ -1691,7 +1826,8 @@ impl Drive {
             });
             let limit=if cascade.detailed(){1440}else{1024};
             let original=crate::lab::baseline();
-            let location_only=is_browser && turns==1 && require_navigation && !guide_only && !transfer && !original && browsing::current_tab(task);
+            let location_only=is_browser && turns==1 && require_navigation && !guide_only && !transfer && !original
+                && browsing::current_tab(task) && !browsing::site_search(&request);
             let observe=|nav:&mut navigator::Navigator| Targets::read(nav,&scene,&view,&guard,opening,task);
             let (ax,scaled,uia_ms,scale_ms)=match prepared {
                 Some((_,scaled)) if is_browser=>{
@@ -1722,15 +1858,6 @@ impl Drive {
                 || tab_cycle.observed(|| browsing::TabState::read(window,&ax.nodes,hash)) {
                 if self.trace {println!("selection_cycle_stopped");}
                 return Err(crate::i18n::bi("Choose the tab or window by name.", "Укажите нужную вкладку или окно по имени.").into());
-            }
-            if search_filled && !search_landed && window == origin_window && let Some(before) = search_origin.as_ref()
-                && (search_submitted || history.iter().skip(1).any(browsing::transition)) {
-                let now = browsing::caption(window);
-                search_landed = !now.is_empty() && &now != before;
-                if search_landed {
-                    search_result_title = Some(now);
-                    if self.trace { println!("site_search_landing_confirmed"); }
-                }
             }
             // No intervening action, no crossing owners. Check the gesture before
             // crediting it to Canvas or letting a queued gesture cover the damage.
@@ -1817,7 +1944,7 @@ impl Drive {
             let decision = if guide_only || required_drags > 0 || !strokes.is_empty() {
                 None
             } else {
-                cascade.decision(&history, !ax.nodes.is_empty())
+                cascade.decision()
             };
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let ui=ax.map();
@@ -1885,12 +2012,8 @@ impl Drive {
                 feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
             }
             let saved_edit=saved_in==Some(window) && written_to==Some(window);
-            let showing_results = search_result_title.as_ref().is_some_and(|title|
-                window == origin_window && &browsing::caption(window) == title);
-            if is_browser && showing_results {
-                feedback::note(&mut context, "site_search_landed", "Site search results are open. If the top results are people, teams, or categories, use the results' News/Articles filter if available. Open a full news headline before answering. Do not repeat the query, use the browser address bar, or scroll when the results filter is visible.");
-            } else if is_browser && browsing::site_search(&request) && !search_filled {
-                feedback::note(&mut context, "site_search", "Activate the page search control identified by its accessible name. Once the page field appears, enter the exact requested query. Do not use Ctrl+L or Ctrl+F. After opening the result, verify the article.");
+            if is_browser && browsing::site_search(&request) {
+                feedback::note(&mut context, "site_search", "Use the page search control, enter the requested query and inspect the result. Do not substitute the address bar or browser Find.");
             }
             if is_browser && !require_navigation {
                 feedback::note(&mut context,"page","Use the actual page controls. Never substitute browser address bar or Find for an in-page field. Preserve literal words exactly. If opening a search field, activate the page search control alone, then reobserve.");
@@ -1947,7 +2070,8 @@ impl Drive {
                 } else {
                     feedback::note(&mut context,"browser",&format!("Browser history. Use one press with value {key} only. Inspect the new page before answering."));
                 }
-            } else if is_browser && browsing::current_tab(task) && require_navigation && !navigation.navigated {
+            } else if is_browser && browsing::current_tab(task) && require_navigation && !navigation.navigated
+                && !browsing::site_search(&request) {
                 feedback::note(&mut context, "browser", "Stay in this tab. Never use open_url or create a tab. Use one 3-step batch: press ctrl+l, type URL or search query, press enter. Inspect the next page before answering.");
             } else if is_browser && (ax.nodes.is_empty() || task.contains("https://") || task.contains("http://")) {
                 feedback::note(&mut context,"browser","For URL navigation use ONE batch of three steps without @id: press ctrl+l, type the full requested URL, press enter. Focus is checked automatically.");
@@ -1993,17 +2117,6 @@ impl Drive {
                 }
             }
             let mut ui=ui;
-            if showing_results {
-                // The search results have a document of their own. Prioritize
-                // visible links and filter controls below the browser chrome.
-                // A plan still uses the same target validation and snapshot.
-                let filtered = ui.iter().filter(|item| {
-                    matches!(item["role"].as_str(), Some("link" | "tab" | "button" | "radio" | "checkbox"))
-                        && item["name"].as_str().is_some_and(|name| !name.trim().is_empty())
-                        && item["bounds"][1].as_i64().is_some_and(|top| (160..970).contains(&top))
-                }).take(26).cloned().collect::<Vec<_>>();
-                if !filtered.is_empty() {ui=filtered;}
-            }
             let visible_ids=if is_browser && require_navigation && !guide_only && !marks && !original && !transfer {
                 base.update(window,&mut ui,navigation.navigated)
             } else {None};
@@ -2093,9 +2206,7 @@ impl Drive {
             // Carry a continuation across observations only after a successful drag.
             let mut continuation=strokes.iter().skip(1).cloned().collect::<std::collections::VecDeque<_>>();
             if queued.is_none() && cascade.go_only() && !input.artwork {
-                // Only a witnessed navigation after confirmed page search
-                // earns the two calls needed to open and read the result.
-                if planner_requests >= if search_landed { 7 } else { 5 } {
+                if planner_requests >= 5 {
                     return Err("Достигнут лимит запросов OpenCode Go для задачи. Проверьте результат и уточните следующий шаг.".into());
                 }
                 planner_requests += 1;
@@ -2111,10 +2222,14 @@ impl Drive {
                 let _ = tx.send((slot, plan, log));
             });
             let (slot, result, log) = loop {
-                self.active()?;
-                if !scene.current() {
-                    continue 'observe;
+                // A completed safety verdict takes priority over a stale scene.
+                match rx.try_recv() {
+                    Ok(reply) => break reply,
+                    Err(mpsc::TryRecvError::Disconnected) => return Err("Прерван запрос к модели".into()),
+                    Err(mpsc::TryRecvError::Empty) => (),
                 }
+                self.active()?;
+                if !scene.current() { continue 'observe; }
                 match rx.recv_timeout(Duration::from_millis(10)) {
                     Ok(reply) => break reply,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -2122,6 +2237,7 @@ impl Drive {
                 }
             };
             drop(cancel);
+            if let Err(e) = &result && brain::terminal_decision(e) { return Err(e.clone()); }
             if self.trace && !log.iter().any(|s|s=="canvas_continuation") { println!("planner slot={slot}"); }
             let reason=log.iter().find_map(|s|s.strip_prefix("invalid_plan:")).unwrap_or("invalid_json");
             for line in &log {
@@ -2154,6 +2270,11 @@ impl Drive {
             if folder_only && (steps.len()!=1 || steps[0]["action"]!="open_path" ||
                 !steps[0]["value"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("Downloads"))) {
                 return Err("Ожидалось открытие папки без других действий".into());
+            }
+            // A truncated model context must never make a re-observation look
+            // like the first action of this task.
+            if completed_steps>0 && steps.iter().any(|step|step["single"]==true) {
+                return Err("Повторное действие остановлено. Проверьте экран.".into());
             }
             let mut steps=steps;
             for step in &mut steps {
@@ -2423,12 +2544,6 @@ impl Drive {
                 cascade.rejected(slot);
                 continue 'observe;
             }
-            if showing_results && search_submitted && browsing::open_article(&request)
-                && steps.iter().any(browsing::final_reply) {
-                feedback::note(&mut notes, "article_required", "The results are still open. Open a matching article and read it before answering.");
-                cascade.rejected(slot);
-                continue 'observe;
-            }
             if tabs && switch_requested && history.iter().any(browsing::tab_selection)
                 && steps.iter().any(browsing::tab_selection)
                 && browsing::one_relative_move(&request) {
@@ -2649,7 +2764,7 @@ impl Drive {
                                 if self.trace { println!("omnibox_focus_timeout"); }
                                 if !guard.valid() {return Err(STALE.into());}
                                 cascade.rejected(slot);
-                                feedback::note(&mut notes, "unavailable", "Edit focus was not confirmed. No text typed. If searching a public site, use its search URL in the address bar via ctrl+l, type, enter instead of retrying the same field. Never include sensitive text.");
+                                feedback::note(&mut notes, "unavailable", "Edit focus was not confirmed. No text typed. Reobserve the requested field before continuing.");
                             }
                             if transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                             self.wait(85)?;
@@ -2778,7 +2893,7 @@ impl Drive {
                 let history_move=is_browser && kind=="press" && matches!(v,"alt+left"|"alt+right");
                 let requested_history_move=history_move && history_key==Some(v);
                 let landing = (is_browser && (history_move || kind == "open_url"
-                    || browsing::enter(&a) && (navigation.typed.is_some() || search_filled && !search_landed)))
+                    || browsing::enter(&a) && navigation.typed.is_some()))
                     .then(|| browsing::Landing::new(browsing::caption(window)));
                 let path=if paper_drag && kind=="drag" && a["value"]=="pencil" {
                     Some(tools.and_then(|t|t.trajectory(&a)).ok_or(STALE)?)
@@ -2840,6 +2955,7 @@ impl Drive {
                             self.active()?;
                             self.check_activation(&a,task)?;
                             if !guard.valid() || !scene.current(){return Err(STALE.into());}
+                            ax.check_saved_laws(&a)?;
                             if self.trace {println!("pencil_points={}",p.len());}
                             navigator::pencil(&mut self.input,&guard,p).inspect_err(|e| {
                                 if self.trace {println!("stroke_qa={}",qa::input_failure(e,guard.valid()));}

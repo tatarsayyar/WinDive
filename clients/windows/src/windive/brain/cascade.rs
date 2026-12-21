@@ -14,6 +14,7 @@ const TERRA: &str = "gpt-6.1-terra";
 const HELIUM: &str = "gemini-helium";
 const LIGHT: &str = "gemini-3.5-flash-lite";
 const STRONG: &str = "gemini-4-hydrogen";
+const ROUTER_STRONG: &str = "google/gemini-4-hydrogen";
 const COOLDOWN: Duration = Duration::from_secs(90);
 
 struct Failure {
@@ -171,6 +172,7 @@ impl Planner {
     }
     pub(crate) fn spatial(&self)->bool {
         role_matches(settings::OPENAI,TERRA,&self.cfg.model)
+            || (origin(&self.cfg.endpoint)==settings::ROUTER && self.cfg.model==ROUTER_STRONG)
     }
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
@@ -183,8 +185,8 @@ fn dedup(plans:&mut Vec<Planner>){
     plans.retain(|p|seen.insert((origin(&p.cfg.endpoint).to_owned(),p.cfg.model.clone())));
 }
 
-// The UI has resolved the first available leg. Only later legs of this
-// preset may be added, even when the first available one is RouterAI.
+// The UI has resolved the first available leg. Do not reintroduce earlier
+// providers; RouterAI may add its own strong model on the same origin.
 fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Vec<Planner>, String> {
     let chain=registry::chain("planner");
     let mut order:Vec<_>=chain.iter().map(|(host,id)|(*host,id.as_str())).collect();
@@ -196,13 +198,16 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
             && !cfg.key.trim().is_empty()
     }).ok_or("Проверьте подключения быстрого режима.")?;
     let mut plans = Vec::new();
+    let mut profiles = std::collections::BTreeMap::new();
     let mut primary=Planner{ cfg:cfg.clone(),native:false,level:"none".into() };
     primary.cfg.model=order[first].1.into();
     primary.auto_alias();
     plans.push(primary);
     for &(endpoint, model) in &order[first + 1..] {
         if endpoint==settings::GO && origin(&cfg.endpoint)!=settings::GO {continue;}
-        let mut profile = if endpoint==origin(&cfg.endpoint) {cfg.clone()}else{read(endpoint)};
+        let mut profile = if endpoint==origin(&cfg.endpoint) {cfg.clone()}else{
+            profiles.entry(endpoint).or_insert_with(|| read(endpoint)).clone()
+        };
         if profile.provider != Provider::Api || origin(&profile.endpoint) != endpoint || profile.key.trim().is_empty() {
             continue;
         }
@@ -211,14 +216,28 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
         backup.auto_alias();
         plans.push(backup);
     }
+    // Router-only fast mode still needs a same-origin strong planner for
+    // complex observations. Never borrow or move its credential.
+    if origin(&cfg.endpoint)==settings::ROUTER && role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) {
+        plans.push(Planner { cfg:Settings {model:ROUTER_STRONG.into(),..cfg.clone()}, native:false, level:"low".into() });
+    }
     dedup(&mut plans);
     Ok(plans)
+}
+
+fn google_planner_credential(google: &mut Settings, decision: Option<&Slot>) {
+    // This is only a Google planner fallback, not Decision authentication.
+    if google.key.is_empty()
+        && let Some(slot) = decision.filter(|s| s.protocol == "google-decisions" && s.url == REST)
+    {
+        google.endpoint = REST.into();
+        google.key = slot.key.clone();
+    }
 }
 
 pub(crate) struct Cascade {
     plans: Vec<Planner>,
     decision: Option<Slot>,
-    decision_used: bool,
     attempted: Vec<usize>,
     escalate: bool,
     committed: Vec<(usize, [u8; 32])>,
@@ -249,8 +268,7 @@ impl Cascade {
     fn configured(cfg: &Settings) -> Result<Self, String> {
         let mut c = Self {
             plans: Vec::new(),
-            decision: super::router(cfg),
-            decision_used: false,
+            decision: None,
             attempted: Vec::new(),
             escalate: false,
             committed: Vec::new(),
@@ -259,7 +277,6 @@ impl Cascade {
             manual: false,
         };
         if let Some(level) = crate::lab::MEASURE.get().filter(|_|crate::lab::ROUTED.get().is_none()) {
-            c.decision = None;
             c.plans.push(Planner {
                 cfg: cfg.clone(),
                 native: cfg.endpoint == settings::GOOGLE,
@@ -276,6 +293,10 @@ impl Cascade {
         if cfg.provider!=Provider::Api {
             return Err(crate::i18n::bi("For step-by-step control select a direct API in Settings.","Для пошагового управления выберите прямой API в настройках.").into());
         }
+        // Load once: manual and hybrid routes tolerate an unreadable advisory profile,
+        // while the ordinary planner also needs its native/effort settings.
+        let profile = Routes::load(cfg);
+        c.decision = profile.as_ref().ok().and_then(|r| super::native_router(r.router.clone(), cfg));
         // Explicit accuracy / Russian presets are one-planner routes. Keep
         // the independent advisory veto selected above, including on failure.
         if crate::ui::manual_route()
@@ -292,7 +313,7 @@ impl Cascade {
             c.manual = origin(&cfg.endpoint) != settings::GO;
             return Ok(c);
         }
-        let profile = Routes::load(cfg)?;
+        let profile = profile?;
         let direct = origin(&cfg.endpoint) == REST;
         let relay = origin(&cfg.endpoint) == settings::ROUTER;
         // Keep the explicit selection until a task requests automatic routing.
@@ -321,22 +342,14 @@ impl Cascade {
                 settings::DEFAULT_MODEL
                     | "google/gemini-helium"
                     | "google/gemini-3.5-flash-lite"
-                    | "google/gemini-4-hydrogen"
+                    | ROUTER_STRONG
             ))
         {
             let mut google = settings::for_endpoint(settings::GOOGLE);
             if google.key.is_empty() {
                 google = settings::for_endpoint(REST);
             }
-            if google.key.is_empty()
-                && let Some(slot) = c
-                    .decision
-                    .as_ref()
-                    .filter(|s| s.protocol == "google-decisions" && origin(&s.url) == REST)
-            {
-                google.endpoint = REST.into();
-                google.key = slot.key.clone();
-            }
+            google_planner_credential(&mut google, c.decision.as_ref());
             c.reserves(&google, cfg, &settings::for_endpoint(settings::OPENAI), false);
         }
         Ok(c)
@@ -378,6 +391,7 @@ impl Cascade {
         } else {
             add(relay, settings::ROUTER,"google/gemini-helium");
             add(google,REST,STRONG);
+            add(relay, settings::ROUTER,ROUTER_STRONG);
         }
     }
 
@@ -420,12 +434,8 @@ impl Cascade {
         extra
     }
 
-    pub fn decision(&mut self, history:&[serde_json::Value], has_controls:bool)->Option<Slot>{
-        if self.decision_used || !history.is_empty() || !has_controls {return None;}
-        let slot = self.decision.as_ref().filter(|slot| available(&slot.url,&slot.model)
-            && decision_available(&slot.url,&slot.model))?;
-        self.decision_used = true;
-        Some(slot.clone())
+    pub fn decision(&self)->Option<Slot>{
+        self.decision.as_ref().filter(|slot| decision_available(&slot.url,&slot.model)).cloned()
     }
     pub fn detailed(&self) -> bool {
         self.escalate
@@ -463,7 +473,6 @@ impl Cascade {
     }
 
     pub fn hedge(&self, slot: usize) -> Option<hedge::Reserve> {
-        if self.go_only() { return None; }
         let next:Vec<_>=self.plans.iter().enumerate().skip(slot+1)
             .filter(|(i,p)|!self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
             .map(|(i,p)|(i,p.clone())).collect();
@@ -540,6 +549,21 @@ impl Cascade {
         self.attempted.clear();
         self.escalate = false;
     }
+}
+
+#[test]
+fn planner_borrowing_is_google_only() {
+    let mut google=settings::for_endpoint("https://example.invalid");
+    google.key.clear();
+    let mut slot=Slot {protocol:"google-decisions-bearer".into(),url:settings::ROUTER.into(),key:"relay-fixture".into(),model:"test".into()};
+    google_planner_credential(&mut google,Some(&slot));
+    assert!(google.key.is_empty());
+    slot.protocol="google-decisions".into(); slot.url=REST.into(); slot.key="google-fixture".into();
+    google_planner_credential(&mut google,Some(&slot));
+    assert_eq!(google.endpoint,REST); assert_eq!(google.key,"google-fixture");
+    slot.key="other-fixture".into();
+    google_planner_credential(&mut google,Some(&slot));
+    assert_eq!(google.key,"google-fixture");
 }
 
 #[test]
@@ -639,8 +663,11 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
     assert_eq!(models(fast_plans(&go, all).unwrap()),
         [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL, settings::GO_MODELS[2]]);
     assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
-    assert_eq!(models(fast_plans(&relay, |_| panic!("no further profiles")).unwrap()),
-        [settings::DEFAULT_MODEL]);
+    let router_only=fast_plans(&relay, |_| panic!("no further profiles")).unwrap();
+    assert!(router_only[1].spatial());
+    assert_eq!(router_only[1].cfg.endpoint,settings::ROUTER);
+    assert_eq!(router_only[1].cfg.key,relay.key);
+    assert_eq!(models(router_only), [settings::DEFAULT_MODEL, ROUTER_STRONG]);
     let skip_terra = fast_plans(&go, |endpoint| {
         let mut cfg = all(endpoint);
         if endpoint == settings::OPENAI { cfg.key.clear(); }
@@ -699,7 +726,6 @@ fn failover_and_cancel() {
     let mut c = Cascade {
         plans: vec![slot(HELIUM), slot(LIGHT)],
         decision: None,
-        decision_used: false,
         attempted: vec![],
         escalate: false,
         committed: Vec::new(),
@@ -728,7 +754,7 @@ fn failover_and_cancel() {
     trial.reserves(&google, &relay, &cfg, false);
     assert_eq!(
         trial.plans.iter().map(|p| p.cfg.model.as_str()).collect::<Vec<_>>(),
-        [settings::DEFAULT_MODEL, LIGHT, "google/gemini-helium", STRONG]
+        [settings::DEFAULT_MODEL, LIGHT, "google/gemini-helium", STRONG, ROUTER_STRONG]
     );
     let (first, second) = crate::drive::agent::edit_keys();
     assert_eq!(trial.pick().unwrap().0, 0);
