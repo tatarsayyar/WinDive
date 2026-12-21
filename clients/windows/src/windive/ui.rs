@@ -45,6 +45,7 @@ const WIDTH: i32 = 598;
 const HEIGHT: i32 = 590;
 const CHOOSE: i32 = 117;
 const THEME_BTN: i32 = 119;
+const GUIDE_BTN: i32 = 165;
 const LIVE: i32 = 101;
 const SETUP_BTN: i32 = 121;
 const INSTALL: i32 = 122;
@@ -92,7 +93,8 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (PREF_MODE,"Dictation",[334,432,232,27]),
     (OFFLINE_TOGGLE,"Offline",[161,432,165,27]),
     (LANGUAGE, "Language", [32, 432, 121, 27]),
-    (SETUP_BTN, "Установка и значок", [238, 19, 170, 38]),
+    (SETUP_BTN, "Установка и значок", [231, 19, 141, 38]),
+    (GUIDE_BTN, "?", [378, 19, 32, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
     (TAB, "Настройки", [465, 19, 101, 38]),
     (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 113, 200, 42]),
@@ -267,7 +269,7 @@ fn visible(id: i32, settings: bool) -> bool {
         return matches!(id, THEME_BTN | TAB | SEARCH | NEXT | PREVIOUS)
             || ((FIRST..=LAST).contains(&id) && catalog::row(id).is_some());
     }
-    if matches!(id, SETUP_BTN | TAB | THEME_BTN) {
+    if matches!(id, SETUP_BTN | TAB | THEME_BTN | GUIDE_BTN) {
         return true;
     }
     if SETUP.get() {
@@ -576,7 +578,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
         }
         line([80, 14, 109, 44], "windive", 3, p.ink);
         line(
-            [194, 20, 43, 36],
+            [191, 20, 39, 36],
             super::VERSION.split_once('-').map_or(super::VERSION, |v| v.1),
             0,
             p.muted,
@@ -1620,6 +1622,7 @@ fn command(hwnd: HWND, id: i32) {
         HOME_MODE | UPDATE => start(hwnd, Mode::Update, "::update".into()),
         PREF_MODE => hotkey::choose(hwnd),
         OFFLINE_TOGGLE => modes::toggle_offline(hwnd),
+        GUIDE_BTN => setup::guide(hwnd),
         SETUP_BTN => {
             if SETUP.get() {
                 setup::home(hwnd)
@@ -2055,6 +2058,12 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                 _ => {}
             }
             if msg.message == WM_KEYDOWN {
+                if msg.wParam.0 == VK_F1.0 as usize && !catalog::open() {
+                    if msg.lParam.0 & (1 << 30) == 0 {
+                        command(hwnd, GUIDE_BTN);
+                    }
+                    continue;
+                }
                 if msg.wParam.0 == VK_A.0 as usize
                     && is_edit(GetDlgCtrlID(msg.hwnd))
                     && GetKeyState(VK_CONTROL.0 as i32) < 0
@@ -2154,7 +2163,7 @@ mod response_tests {
 
     #[test]
     fn commands_remain_clickable_without_a_speech_pack() {
-        for id in [RUN, LIVE, DICTATE, CONVERSE, SAVE, PROBE, LANGUAGE] {
+        for id in [RUN, LIVE, DICTATE, CONVERSE, SAVE, PROBE, LANGUAGE, GUIDE_BTN] {
             assert!(enabled(id, Mode::Idle));
         }
         for (input, expected) in [

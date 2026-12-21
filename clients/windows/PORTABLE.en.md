@@ -2,48 +2,58 @@
 
 # WinDive for Windows x64
 
-**[Download WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Release history](https://github.com/tatarsayyar/WinDive/releases) · [Checksums](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt)
+**[Download WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Release history](https://github.com/tatarsayyar/WinDive/releases) · [Checksums](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Walk through the screens](https://windive.sayyar.space/en/#guide)
 
-WinDive controls Windows apps by voice or text. The interface is available in English and Russian. **Built-in local speech recognition and local command examples use Russian.** For speech in English or another language, use a compatible Live WS service.
+## First launch
 
-## Start with one command
+1. Open **WinDive.exe** from Downloads. It is the only file you need from the release. Skip the JSON files, checksums and source archives.
+2. Choose **Setup and tray → Open without installing**. For a Start menu shortcut choose **Install in Program Files** and approve the Windows prompt.
+3. Try the built-in Russian command **Открой браузер** (open the browser) under **Text command → Run**. No microphone or API key needed.
 
-1. Download the EXE to a writable folder. Compare its SHA-256 with the checksum for the same release. The update manifest is signed separately. The EXE does not have a Windows Authenticode signature.
-2. Run the file directly or choose **Setup and tray → Install in Program Files** and approve the Windows prompt. An installation adds **WinDive Live** to Start. Speech packs and preferences belong to the Windows user.
-3. Paste `Открой Калькулятор` (open Calculator) into **Text command** and press **Run**. This local test needs no microphone, model or API key. Check that Calculator opened.
+## Which button do I use?
 
-## Set your language
-
-Open **Settings → Language**. Auto uses Russian on a Russian Windows interface and English elsewhere. Choose a separate language for tips, the status bubble and replies. Options are English, Русский, 简体中文, हिन्दी, Español, Português, Français, Deutsch, 日本語 and 한국어. Tips work offline. In Auto, the cloud model is asked to reply in the language of the task.
-
-## Choose a mode
-
-| Mode | How to use it | Required |
+| Goal | In WinDive | Requires |
 | --- | --- | --- |
-| Text command | Enter a command and press Enter. Check the target window first. | Local commands work immediately. Complex tasks can use a configured AI service. |
-| Voice control | Wait for listening status and say one Russian command at a time. | Microphone and GigaAM v4 |
-| Dictate text | Focus a normal editable field. Spoken phrases become text, including ordinary commands. | Microphone and GigaAM v4 |
-| AI commands | Ask about the visible screen or request a sequence of actions. | Configured model with the necessary capabilities |
-| Live WS conversation | Speak with the connected realtime model. Try “Show me the search box without clicking.” | Compatible realtime service and microphone |
+| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | GigaAM v4 |
+| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | GigaAM v4 for Russian |
+| [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | GigaEdge TTS |
+| [Get a visual hint](https://windive.sayyar.space/en/#guide-key) | Under **Text command**, enter “Show me where to search without clicking” and click **Run**. | A vision model |
+| [Discuss your screen in English](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
 
-### Install local speech
+**To stop a task**, press **Esc** twice. Minimizing can leave the microphone active. Press **Ctrl + Q** inside WinDive to quit.
 
-Select **Download** next to speech recognition. Reserve about 2 GB for setup. WinDive downloads about 486 MB of [GigaAM v4 weights](https://github.com/salute-developers/GigaAM) and [ONNX Runtime](https://pypi.org/project/onnxruntime/1.23.2/) components, verifies hashes and prepares local streaming recognition. It works without Python, an account or a subscription. [Component hashes and file details](PORTABLE.ru.md#что-устанавливает-windive) are shared across both interface languages.
+## Offline Russian speech from Sber
 
-For spoken replies, download [GigaEdge TTS](https://huggingface.co/ai-sage/GigaEdge-Models) separately. Say “Компьютер, включи озвучку” to enable voice feedback. The first model load can take several seconds.
+Download these optional packs inside WinDive. The links below are model descriptions.
 
-### Connect a service
+- **Speech recognition → Download · 486 MB** — [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) turns Russian speech into text and commands on your computer. Allow about 2 GB for setup.
+- **Spoken replies → Download · 201 MB** — [GigaEdge TTS](https://huggingface.co/ai-sage/GigaEdge-Models) reads replies aloud in Russian. Skip this if you only need dictation.
 
-Before sharing a screen, close sensitive windows. AI tasks can send commands, screen images and accessible UI labels to your chosen service. Live WS can also send microphone audio. Check the provider’s privacy policy, supported languages, model limits and pricing.
+If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) from [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) and reopen WinDive.
 
-* **Live WS**. Open **Settings → API key → Connections**. In the Live WS row, choose a compatible realtime protocol, model and service endpoint. Enter the provider’s key, save and choose **Live WS conversation**. A text-only API key alone does not enable realtime audio.
-* **API key**. Select the correct provider or enter its exact base URL, key and model ID. Check the host before testing. The model test sends a sample image and may incur a charge. Save after testing. WinDive protects one key per address with Windows DPAPI for the current user. Select the matching address to reuse it. Configure each computer separately.
-* **ChatGPT via Codex CLI**. Install Codex CLI separately and use a Codex-enabled account. In Settings choose ChatGPT (Codex CLI), sign in through Codex if needed, test and save. Account limits apply.
-* **OpenCode**. Install [OpenCode CLI](https://opencode.ai/docs/cli/) and configure your provider there. Select OpenCode in WinDive, test and save. OpenCode uses its own credentials and can retain requests and images in its history.
+## Connect an API key
+
+An API key is a private code a provider uses to grant access and track usage. Offline dictation needs no key.
+
+1. Choose one provider below. Open **API Keys** in its console, create a key and copy it. Check usage limits and pricing.
+2. In **Settings**, pick the matching provider tab. Keep its preset address and paste into **API key**. Keep your key out of chats and GitHub.
+3. Click **Browse models**, choose a vision model, then **Test model → Save**. Check that **AI enabled** is displayed.
+
+[Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [Show the steps](https://windive.sayyar.space/en/#guide-api)
+
+## Language and live conversation
+
+**Settings → Language** changes the interface between English and Russian. Built-in hints are available offline in ten languages.
+
+For a live discussion, choose **Settings → Conversation → Google Gemini** or **OpenAI Realtime**. Save a key with realtime access in the matching provider tab. On the main screen select **Live WS conversation**. The provider receives microphone audio, screen images and control labels. Close private windows first. Say “Stop” to end the session.
+
+## Files and audio
+
+Enter a command and a full path to a local file in **Text command**, for example `/trim "D:\Audio\Interview.wav"`. WinDive detects long pauses and saves a separate result next to the original. Use `/transcribe` with GigaAM for Russian transcription.
 
 ## Use the keyboard and tray
 
-Select the EXE and press Enter. Use Tab or Shift + Tab to reach a button and Enter to activate it. After starting voice control, wait for the listening indicator. Try “Открой Калькулятор”, then “Умножь шесть на семь”. Look for **42**.
+Launch WinDive. Use Tab and Shift + Tab to move between controls. Press Enter to select. Under **Settings → Sound and shortcuts**, choose your microphone, check Windows microphone permissions or change the dictation shortcut to Ctrl + Alt + D.
 
 | Intent | Action |
 | --- | --- |
@@ -70,7 +80,7 @@ Use a blank draft to practice editing. The examples below are spoken in Russian.
 | Choose a monitor | “Экран два” or “Экран авто” | The active window stays in place. Auto uses the display containing most of it. |
 | Edit a draft | “Напечатай слово маяк”, “Выдели всё”, “Замени на слово ветер” | Only “ветер” remains. Select all affects the whole field. |
 | Search | “Найти”, “Напечатай слово доставка”, “Нажми ввод” | The browser finds a match if present. |
-| Navigate | “Прокрути вниз”, “В начало документа”, “Переключись на Калькулятор” | Check the foreground app and scroll position. |
+| Navigate | “Прокрути вниз”, “В начало документа”, “Переключись на Excel” | Check the foreground window after each command. |
 | Recall feedback | “Проверь результат” | Repeats the last control feedback without checking the window again. |
 
 ### Offline dictation

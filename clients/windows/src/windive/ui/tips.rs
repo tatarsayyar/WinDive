@@ -7,6 +7,9 @@ fn description(id: i32) -> String {
     if (FIRST..=LAST).contains(&id) {
         return catalog::row(id).unwrap_or_default();
     }
+    if id == GUIDE_BTN {
+        return bi("How WinDive works · Open the online guide (F1)", "Как работает WinDive · Открыть инструкцию на сайте (F1)").into();
+    }
     let lang = i18n::hints();
     if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE) && MODE.get() != Mode::Download {
         return setup::model_status(id).into();

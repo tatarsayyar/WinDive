@@ -218,6 +218,19 @@ fn open_system(hwnd: HWND, target: PCWSTR) {
     }
 }
 
+pub(super) fn guide(hwnd: HWND) {
+    // Do not include the selected endpoint, model, key or any user text.
+    let target = match (i18n::ui() == Lang::Ru, SETUP.get(), PREFS.get()) {
+        (true, true, _) => w!("https://windive.sayyar.space/ru/#guide-install"),
+        (true, _, true) => w!("https://windive.sayyar.space/ru/#guide-api"),
+        (true, _, _) => w!("https://windive.sayyar.space/ru/#guide"),
+        (false, true, _) => w!("https://windive.sayyar.space/en/#guide-install"),
+        (false, _, true) => w!("https://windive.sayyar.space/en/#guide-api"),
+        (false, _, _) => w!("https://windive.sayyar.space/en/#guide"),
+    };
+    open_system(hwnd, target);
+}
+
 pub(super) fn privacy(hwnd: HWND) {
     open_system(hwnd, w!("ms-settings:privacy-microphone"));
 }
