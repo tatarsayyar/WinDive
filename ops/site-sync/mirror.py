@@ -24,8 +24,12 @@ PUBLISHER = "2a8620eabd5b1c6944c3c29423850a6c84775e1283ae88434e3acb38ee04ff1d"
 REPO = "tatarsayyar/WinDive"
 GH = "https://github.com/" + REPO
 API = "https://api.github.com/repos/" + REPO + "/releases/latest"
-# The bilingual guide was published just after v2.0.1. Subsequent tags contain it.
-BOOTSTRAP = "a201ff1cafbf44fa09cc40615c9c0d526fadec33"
+# These site-only changes landed after their corresponding Windows tags.
+# Use the tagged docs for every subsequent release.
+SITE_REVISIONS = {
+    "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
+    "v2.0.2": "37ba069ac5b3502e9e4507f14f3e3a6caf27c8cc",
+}
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
 STATIC = ("ru/share.png", "en/share.png", "fonts/onest-cyrillic.woff2",
@@ -107,30 +111,47 @@ def download(tag, assets, name):
 
 
 def release_help(body, tag, ru):
-    # Only plain text from the localized first-launch section. No remote HTML or links.
-    heading = r"Первый запуск|Как начать|Установка" if ru else r"First launch|Getting started|Installation"
-    block = re.search(r"^#{1,4} +(?:" + heading + r")[ \t]*\r?\n(.*?)(?=^#|\Z)", body, re.M | re.S | re.I)
+    # Accept both localized headings and unstructured bilingual release notes.
+    # Only plain text reaches the page. The link always points to the verified tag.
+    groups = (
+        (r"Что нового|Изменения|Примечания к (?:релизу|выпуску)", r"Первый запуск|Как начать|Установка"),
+        (r"What['’]s new|Changes|Release notes", r"First launch|Getting started|Installation"),
+    )
+    news, setup = groups[0 if ru else 1]
     items = []
-    if block:
-        for line in block[1].splitlines():
-            line = line.strip()
-            if not line or line.startswith(("[", "<", "!", "|")):
+    active = False
+    has_news = False
+    structured = any(re.search(r"^#{1,4} +(?:" + pattern + r")\s*$", body, re.M | re.I)
+                     for pair in groups for pattern in pair)
+    for line in body.splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            heading = line.lstrip("# ").strip()
+            is_news = bool(re.fullmatch(news, heading, re.I))
+            active = is_news or bool(re.fullmatch(setup, heading, re.I))
+            has_news |= is_news
+            continue
+        if not line or line.startswith(("[", "<", "!", "|")) or (structured and not active):
+            continue
+        line = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"^(?:\d+[.)]|[-*])\s+", "", line).replace("**", "").replace("`", "")
+        if not structured:
+            if bool(re.search(r"[А-Яа-яЁё]", line)) != ru or not re.search(r"[a-zа-яё]{2}", line, re.I):
                 continue
-            line = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", line)
-            line = re.sub(r"^(?:\d+[.)]|[-*])\s+", "", line).replace("**", "").replace("`", "")
-            if len(line) <= 600 and "://" not in line and "<" not in line:
-                items.append("<p>" + html.escape(line) + "</p>")
+            has_news = True
+        if 0 < len(line) <= 600 and "://" not in line and "<" not in line:
+            items.append("<p>" + html.escape(line) + "</p>")
     caption = "Первый запуск" if ru else "First launch"
-    more = "Описание выпуска на GitHub" if ru else "Release notes on GitHub"
+    if has_news or not items:
+        caption = "Что нового" if ru else "What's new"
+    more = "Открыть выпуск на GitHub" if ru else "Open release on GitHub"
     url = GH + "/releases/tag/" + tag
     link = f'<a href="{url}" rel="noopener noreferrer" target="_blank">{more} ↗</a>'
-    if not items:
-        return f'<p class="mirror">{link}</p>'
-    return (f'<details class="release-help"><summary>{caption} · {tag[1:]}<span aria-hidden="true"></span>'
-            f'</summary>{"".join(items[:6])}{link}</details>')
+    return (f'<details id="release" class="release-help"><summary>{caption} · {tag[1:]}<span aria-hidden="true"></span>'
+            f'</summary>{"".join(items[:12])}{link}</details>')
 
 
-def page(text, tag, size, digest, body, ru):
+def page(text, tag, size, revision, body, ru):
     v = tag[1:]
     label = f"{size/1_000_000:.1f}"
     label = label.replace(".", ",") + " МБ" if ru else label + " MB"
@@ -141,7 +162,7 @@ def page(text, tag, size, digest, body, ru):
     text, mirrors = re.subn(r'(<div class="mirror">WinDive [\d.]+ · )[\d.,]+ (?:MB|МБ)',
                             lambda m: m[1]+label, text)
     check(mirrors >= 1 and text.count(direct) >= 4, "missing download links")
-    text = text.replace("blob/main/clients/windows/PORTABLE.", f"blob/{tag}/clients/windows/PORTABLE.")
+    text = re.sub(r"blob/(?:main|v[\d.]+)/clients/windows/PORTABLE\.", f"blob/{tag}/clients/windows/PORTABLE.", text)
     def metadata(match):
         data = json.loads(match[1])
         data.update(softwareVersion=v, fileSize=str(size), downloadUrl=direct)
@@ -150,9 +171,12 @@ def page(text, tag, size, digest, body, ru):
     text, count = re.subn(r'<script type="application/ld\+json">(\{"@context".*?"@type":"SoftwareApplication".*?\})</script>',
                           metadata, text)
     check(count == 1 and 'id="guide-install"' in text and 'class="steps"' in text, "missing guide")
+    # Replace the static Pages snapshot, including stale links from the previous release.
+    text = re.sub(r'<details id="release" class="release-help">.*?</details>\s*', '', text, flags=re.S)
+    text = text.replace('/screens/', '/walkthrough/')
     text = text.replace('<div class="steps">',release_help(body, tag, ru)+'\n<div class="steps">',1)
     text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|site\.(?:css|js))(?:\?[^"]*)?"',
-                  lambda m: m[1]+'?v='+digest[:12]+'"', text)
+                  lambda m: m[1]+'?v='+revision[:12]+'"', text)
     return text
 
 
@@ -162,7 +186,7 @@ def put(directory, name, data):
     p.write_bytes(data)
 
 
-def render(stage, tag, size, digest, body, source):
+def render(stage, tag, size, revision, body, source):
     # Only copy explicitly named website files. Never extract or run a release archive.
     with zipfile.ZipFile(io.BytesIO(source)) as bundle:
         def asset(name):
@@ -172,7 +196,7 @@ def render(stage, tag, size, digest, body, source):
 
         for name in STATIC:
             data = asset(name)
-            if name == "site.css":
+            if name == "site.css" and b".release-help" not in data:
                 data += b"""
 .release-help{font-size:16px;margin:26px 0 0;line-height:1.6;max-width:760px}
 .release-help summary{color:#ff6371;cursor:pointer}
@@ -182,7 +206,7 @@ def render(stage, tag, size, digest, body, source):
 """
             put(stage, name, data)
         for name in PAGES:
-            page_html = page(asset(name).decode("utf-8"), tag, size, digest, body, name.startswith("ru/"))
+            page_html = page(asset(name).decode("utf-8"), tag, size, revision, body, name.startswith("ru/"))
             put(stage, name, page_html.encode())
         images = "walkthrough" if tag == "v2.0.1" else "screens"
         if images == "screens":
@@ -234,11 +258,11 @@ def publish():
     sums = download(tag, assets, "SHA256SUMS.txt")
     exe = download(tag, assets, "WinDive.exe")
     authenticate(tag, exe, feed, sums, PUB.read_bytes())
-    ref = BOOTSTRAP if tag == "v2.0.1" else "refs/tags/"+tag
+    ref = SITE_REVISIONS.get(tag, "refs/tags/"+tag)
     source = get(f"https://codeload.github.com/{REPO}/zip/{ref}", 48*MIB)
     with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
         stage = Path(tmp)
-        render(stage, tag, len(exe), sha(exe), body, source)
+        render(stage, tag, len(exe), rev, body, source)
         put(stage, f"downloads/{tag}/WinDive.exe", exe)
         os.link(stage / "downloads" / tag / "WinDive.exe", stage / "downloads/WinDive.exe")
         if previous and tag != old_tag:

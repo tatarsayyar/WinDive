@@ -33,6 +33,41 @@ class MirrorTests(unittest.TestCase):
         self.assertIn("Use setup.", e)
         self.assertNotIn("invalid.example", e)
 
+    def test_unstructured_bilingual_notes(self):
+        body = ("WinDive для Windows x64. Обновление.\n- Панель сеанса.\n"
+                "Windows x64 · Move the controls.\n<script>ignored</script>")
+        ru = m.release_help(body, "v2.0.2", True)
+        en = m.release_help(body, "v2.0.2", False)
+        self.assertIn("Панель сеанса", ru)
+        self.assertNotIn("Move the controls", ru)
+        self.assertIn("Move the controls", en)
+        self.assertNotIn("Панель", en)
+        self.assertNotIn("script", en)
+
+    def test_orbit_and_localized_notes_survive_refresh(self):
+        raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+m.SITE_REVISIONS["v2.0.2"], 48*m.MIB)
+        body = ("### Что нового\n- Наша версия\n### Первый запуск\nОткройте программу.\n"
+                "### What's new\n- Our version\n### First launch\nOpen the app.")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m.render(root, "v2.0.2", 11785728, "5"*16, body, raw)
+            for name in m.PAGES:
+                text = (root/name).read_text(encoding="utf-8")
+                self.assertEqual(text.count('id="release"'), 1)
+                self.assertEqual(text.count("data-orbit"), 2)
+                self.assertIn('class="maker" href="https://sayyar.space/"', text)
+                self.assertIn("Наша версия" if name.startswith("ru/") else "Our version", text)
+                self.assertNotIn("Our version" if name.startswith("ru/") else "Наша версия", text)
+                self.assertIn("walkthrough/", text)
+                self.assertIn("site.js?v=555555555555", text)
+                refreshed = m.page(text, "v2.0.3", 11800000, "6"*16,
+                                   "### Что нового\nДругой выпуск\n### Changes\nNext update", name.startswith("ru/"))
+                self.assertNotIn("2.0.2", refreshed)
+                self.assertNotIn("Our version", refreshed)
+                self.assertNotIn("Наша версия", refreshed)
+                self.assertEqual(refreshed.count('id="release"'), 1)
+                self.assertIn("site.js?v=666666666666", refreshed)
+
     def test_new_tag(self):
         # Render only. No synthetic update or test feed is ever published.
         with tempfile.TemporaryDirectory() as tmp:
