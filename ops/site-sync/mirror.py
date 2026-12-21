@@ -28,7 +28,7 @@ API = "https://api.github.com/repos/" + REPO + "/releases/latest"
 # Use the tagged docs for every subsequent release.
 SITE_REVISIONS = {
     "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
-    "v2.0.2": "9b7234802aa5a1aab1214ad4f60a18d12a933ad0",
+    "v2.0.2": "bb1952138bd04b91f62b9dc7d9a1f9ef0c25545a",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
