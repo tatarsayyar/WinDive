@@ -1,7 +1,7 @@
 {
   "schema": "WinDive-Routes-v2",
-  "revision": 4,
-  "min_app_version": "3.1.0",
+  "revision": 5,
+  "min_app_version": "3.2.0",
   "not_after": 1893456000,
   "roles": {
     "planner.fast": {
@@ -216,8 +216,7 @@
       "planner.fast",
       "planner.spatial",
       "planner.fast_fallback",
-      "planner.escalate",
-      "planner.escalate_alt"
+      "planner.escalate"
     ],
     "live": [
       "live.google",

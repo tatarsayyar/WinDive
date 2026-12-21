@@ -165,7 +165,9 @@ impl Drive {
             }
             self.input.wheel_frame(guard.window, guard.physical, lines.signum())?;
             sent += 1;
-            deadline = Instant::now() + period;
+            // Pay for validation and capture within the frame period.
+            // A delayed frame is never followed by a burst.
+            deadline = (deadline + period).max(Instant::now() + Duration::from_millis(24));
         }
         if self.trace {
             println!(

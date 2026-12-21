@@ -52,7 +52,7 @@ impl Answer {
                 .map(|(i, c)| i + c.len_utf8());
             let bound = pending
                 .char_indices()
-                .nth(170)
+                .nth(if self.sent == 0 { 104 } else { 170 })
                 .map(|(n, _)| pending[..n].rfind(' ').filter(|i| *i > 0).unwrap_or(n));
             let n = match (punctuation, bound) {
                 (Some(p), Some(b)) => p.min(b),
@@ -160,7 +160,8 @@ impl Session {
                 }
             });
         }
-        let prompt = serde_json::json!({"history":engine.recent_facts(),"voice":task}).to_string();
+        let facts = engine.recent_facts();
+        let prompt = serde_json::json!({"voice":task,"history":&facts[facts.len().saturating_sub(4)..]}).to_string();
         let mut answer = Answer::default();
         let queue = feedback::Sentences::new();
         let mut audio = self.audio;
@@ -176,7 +177,10 @@ impl Session {
                 return Err("Прервано".into());
             }
             if first {
-                crate::health(format_args!("fast_first_ms={}", start.elapsed().as_millis()));
+                let first_ms = start.elapsed().as_millis();
+                crate::health(format_args!("fast_first_ms={first_ms}"));
+                #[cfg(feature="desktop-lab")]
+                if crate::lab::MEASURE.get().is_some() {println!("fast_first_ms={first_ms}");}
                 first = false;
             }
             answer.wire.push_str(piece);
@@ -192,6 +196,10 @@ impl Session {
             answer.drain(false, &mut speak);
             Ok(())
         });
+        let total = start.elapsed().as_millis();
+        crate::health(format_args!("llm_total_ms={total}"));
+        #[cfg(feature="desktop-lab")]
+        if crate::lab::MEASURE.get().is_some() {println!("llm_total_ms={total}");}
         classifier.store(true, Ordering::Release);
         if canceled() || queue.canceled() {
             return Err("Прервано".into());

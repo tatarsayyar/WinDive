@@ -172,6 +172,65 @@ fn address(raw: &str) -> Option<String> {
     let n = digits.parse::<u32>().ok()?;
     (1..=1048576).contains(&n).then(|| format!("{c}{n}"))
 }
+/// A single explicit numeric edit in the foreground worksheet. No formulas,
+/// ranges, saves or selection changes are dispatched by this operation.
+pub(crate) fn number_edit(task: &str) -> Option<(String, f64)> {
+    let request = task.trim().trim_end_matches(['.','!']).to_lowercase();
+    let tail = ["замени значение в ячейке ", "замени ячейку ", "установи значение в ячейке ", "set cell "]
+        .iter().find_map(|prefix| request.strip_prefix(prefix))?;
+    let (cell, raw) = tail.split_once(" на ").or_else(|| tail.split_once(" to "))?;
+    let cell = address(cell)?;
+    let raw = raw.trim().replace(',', ".");
+    if raw.len()>24 || !raw.bytes().all(|b| b.is_ascii_digit() || b==b'.' || b==b'-') {
+        return None;
+    }
+    let number: f64 = raw.parse().ok()?;
+    number.is_finite().then_some((cell, number))
+}
+
+pub(crate) fn write_number(name: &str, number: f64, valid: impl Fn() -> bool) -> R<()> {
+    let book = Book::bind()?;
+    let range = range(&book.sheet, name)?;
+    let flag = |object: &IDispatch, property| -> R<bool> {
+        bool::try_from(&call(object, property, DISPATCH_PROPERTYGET, None)?)
+            .map_err(|_| CHANGED.into())
+    };
+    if flag(&book.sheet, "ProtectContents")? || flag(&range, "MergeCells")?
+        || flag(&range, "HasArray")? || flag(&range, "HasFormula")? {
+        return Err("Для записи нужна отдельная ячейка без формулы на доступном листе.".into());
+    }
+    let before = call(&range, "Value2", DISPATCH_PROPERTYGET, None)?;
+    if matches!(before.vt(), windows::Win32::System::Variant::VT_EMPTY | windows::Win32::System::Variant::VT_NULL) {
+        return Err("Существующее значение ячейки не найдено.".into());
+    }
+    if !valid() || !book.same() || !same_dispatch(&book.sheet, &prop(&book.window, "ActiveSheet")?) {
+        return Err(CHANGED.into());
+    }
+
+    let mut value = VARIANT::from(number);
+    let mut named = -3; // DISPID_PROPERTYPUT
+    let params = DISPPARAMS { rgvarg:&mut value, rgdispidNamedArgs:&mut named, cArgs:1, cNamedArgs:1 };
+    retry::member(&range, "Value2", windows::Win32::System::Com::DISPATCH_PROPERTYPUT, &params, None)
+        .map_err(|_| "Excel отклонил запись ячейки".to_owned())?;
+    if !valid() || !book.same() || f64::try_from(&call(&range, "Value2", DISPATCH_PROPERTYGET, None)?).ok() != Some(number) {
+        return Err("Excel не подтвердил новое значение ячейки. Проверьте лист.".into());
+    }
+    Ok(())
+}
+
+fn same_dispatch(a: &IDispatch, b: &IDispatch) -> bool {
+    use windows::core::IUnknown;
+    matches!((a.cast::<IUnknown>(), b.cast::<IUnknown>()), (Ok(a), Ok(b)) if a.as_raw() == b.as_raw())
+}
+
+#[test]
+fn simple_cell_write_uses_one_numeric_value() {
+    assert_eq!(number_edit("Замени значение в ячейке B2 на 145."), Some(("B2".into(),145.0)));
+    assert_eq!(number_edit("set cell B2:B3 to 145"), None);
+    assert_eq!(number_edit("set cell B2 to =145"), None);
+    assert_eq!(number_edit("set cell B2 to 145 then save"), None);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
     Cell(String),

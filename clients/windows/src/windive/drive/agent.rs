@@ -748,7 +748,7 @@ impl Targets {
                 let [x, y] = self.coords((l, t));
                 let [x2, y2] = self.coords((r, b));
                 json!({"id":format!("@{}",i+1),"role":crate::platform::uia::role(n.kind),
-                "name":if private_text(&n.name) {String::from("[private]")} else {n.name.chars().take(name_limit).collect::<String>()},"bounds":[x,y,x2,y2]})
+                "name":if private_text(&n.name) {String::from("[private]")} else {n.name.chars().take(name_limit).collect::<String>()},"bounds":[x,y,x2,y2],"focus":n.focus})
             })
             .collect()
     }
@@ -1583,6 +1583,7 @@ impl Drive {
         let mut cascade = brain::Cascade::new(cfg)?;
         let mut required_drags = feedback::requested_strokes(task);
         cascade.route(required_drags>0);
+        let mut planner_requests = 0;
         cascade.preheat();
         struct StepReset;
         impl Drop for StepReset {
@@ -1605,6 +1606,10 @@ impl Drive {
         let mut last_wheel = None;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
+        let search_filled = browser(origin_window) && self.fill_site_search(task,origin_window)?;
+        if search_filled {
+            history.push(json!({"action":"site_search_filled","effect":"The intended page search field already contains the exact requested text. Verify the result list. Open an article if requested, then read the article. Do not retype, use browser shortcuts or leave this site."}));
+        }
         'observe: loop {
             self.active()?;
             if let (Some(t),Some(probe))=(transition.take(),signal) {
@@ -1809,7 +1814,7 @@ impl Drive {
             let decision = if guide_only || required_drags > 0 || !strokes.is_empty() {
                 None
             } else {
-                cascade.decision(task, &history, !ax.nodes.is_empty())
+                cascade.decision(&history, !ax.nodes.is_empty())
             };
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let ui=ax.map();
@@ -1877,6 +1882,9 @@ impl Drive {
                 feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
             }
             let saved_edit=saved_in==Some(window) && written_to==Some(window);
+            if is_browser && browsing::site_search(&request) && !search_filled {
+                feedback::note(&mut context, "site_search", "Activate the page search control identified by its accessible name. Once the page field appears, enter the exact requested query. Do not use Ctrl+L or Ctrl+F. After opening the result, verify the article.");
+            }
             if is_browser && !require_navigation {
                 feedback::note(&mut context,"page","Use the actual page controls. Never substitute browser address bar or Find for an in-page field. Preserve literal words exactly. If opening a search field, activate the page search control alone, then reobserve.");
             }
@@ -2068,6 +2076,12 @@ impl Drive {
             let queued = strokes.front().cloned();
             // Carry a continuation across observations only after a successful drag.
             let mut continuation=strokes.iter().skip(1).cloned().collect::<std::collections::VecDeque<_>>();
+            if queued.is_none() && cascade.go_only() && !input.artwork {
+                if planner_requests >= 5 {
+                    return Err("Достигнут лимит запросов OpenCode Go для задачи. Проверьте результат и уточните следующий шаг.".into());
+                }
+                planner_requests += 1;
+            }
             let hedge = cascade.hedge(slot);
             thread::spawn(move || {
                 if let Some(stroke) = queued {
@@ -2654,8 +2668,8 @@ impl Drive {
                 // A fallback can repeat Ctrl+L after the first planner already
                 // focused the address bar. Skip only this non-editing step and
                 // still require the normal focused-field and URL checks.
-                if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"))
-                    && !address_batch && !require_navigation && !task.contains("://")
+                if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"|"ctrl+f"))
+                    && !address_batch && (!require_navigation || browsing::site_search(&request)) && !task.contains("://")
                     && !request.contains("адресн") && !request.contains("address bar") && !request.contains("omnibox")
                     && !request.contains(a["value"].as_str().unwrap_or("")) {
                     feedback::note(&mut notes, "page_focus", "Use a page field, not the browser toolbar.");

@@ -10,6 +10,20 @@ pub(in crate::drive) fn is_browser(hwnd: isize) -> bool {
     probe::image_path(probe::owner_of(probe::hwnd(hwnd)).0).is_some_and(|p| apps::is_browser_exe(&p))
 }
 
+pub(in crate::drive) fn explicit(task: &str) -> Option<(&'static str, &'static str)> {
+    let task = task.trim().trim_end_matches(['.','!']).to_lowercase();
+    let (verb, name) = task.split_once(' ')?;
+    let action = match verb {
+        "сверни" | "minimize" => "minimize_window",
+        "восстанови" | "покажи" | "активируй" | "restore" | "focus" => "focus_window",
+        "разверни" | "maximize" => "maximize_window",
+        _ => return None,
+    };
+    let name = ["активное окно ", "текущее окно ", "окно браузера ", "окно ", "the active ", "the "]
+        .iter().find_map(|p|name.strip_prefix(p)).unwrap_or(name).trim();
+    apps::alias(name).map(|exe| (action, exe))
+}
+
 struct Window {
     hwnd: isize,
     pid: u32,
@@ -110,8 +124,8 @@ impl WindowRegistry {
 
     // A model may choose the handle, but cannot substitute a different
     // executable for the one explicitly identified in a single-app request.
-    fn named(&self, value:&str, request:&str)->Result<&Window,String> {
-        let w=self.find(value)?;
+    fn named(&self, action:&str, value:&str, request:&str)->Result<&Window,String> {
+        let w=self.find(action,value)?;
         let names=request.split(|ch:char| !ch.is_alphanumeric() && !matches!(ch,'.'|'-'|'_'))
             .filter_map(|s| apps::alias(s.trim_matches('.'))).collect::<std::collections::BTreeSet<_>>();
         if names.len()==1 && !names.iter().any(|name|w.matches(name)) {
@@ -120,13 +134,24 @@ impl WindowRegistry {
         Ok(w)
     }
 
-    fn find(&self, value: &str) -> Result<&Window, String> {
+    fn find(&self, action:&str, value: &str) -> Result<&Window, String> {
         let mut candidates = self.0.iter().filter(|w| w.matches(value.trim()));
         let first = candidates.next().ok_or("Нет такого окна. Обновите список окон.")?;
-        if candidates.next().is_some() {
-            return Err("Несколько окон этого приложения. Уточните hwnd.".into());
+        let Some(other) = candidates.next() else {return Ok(first);};
+        let preferred = |w:&Window| match action {
+            "minimize_window" | "maximize_window" => w.foreground,
+            "focus_window" => w.iconic,
+            _ => false,
+        };
+        let front_pid = self.0.iter().find(|window| window.foreground && window.matches(value))
+            .map(|window| window.pid);
+        let mut preferred = std::iter::once(first).chain(std::iter::once(other)).chain(candidates)
+            .filter(|window| preferred(window)
+                && (action != "focus_window" || front_pid.is_none_or(|pid| pid == window.pid)));
+        match (preferred.next(), preferred.next()) {
+            (Some(window), None) => Ok(window),
+            _ => Err("Несколько окон этого приложения. Уточните окно.".into()),
         }
-        Ok(first)
     }
 }
 
@@ -142,7 +167,7 @@ impl Drive {
         if action == "list_windows" {
             return Ok(());
         }
-        let w = registry.named(value,task)?;
+        let w = registry.named(action,value,task)?;
         let h = probe::hwnd(w.hwnd);
         if !w.still_bound() {
             return Err("Выбранное окно изменилось.".into());
@@ -205,15 +230,15 @@ mod tests {
     #[test]
     fn title_and_class_are_not_identifiers() {
         let registry = WindowRegistry(vec![win(1, "ChatGPT.exe"), win(2, "Antigravity.exe")]);
-        assert!(registry.find("кодекс").is_err());
-        assert!(registry.named("2","сверни кодекс").is_err());
-        assert!(registry.named("1","покажи Codex.exe").is_err());
-        assert_eq!(registry.named("2","переключись на антигравити").unwrap().hwnd,2);
-        assert!(registry.find("Codex.exe").is_err());
-        assert_eq!(registry.find("чат гпт").unwrap().hwnd, 1);
-        assert_eq!(registry.find("антигравити").unwrap().hwnd, 2);
-        assert!(registry.find("Chrome_WidgetWin_1").is_err());
-        assert!(registry.find("3").is_err());
+        assert!(registry.find("","кодекс").is_err());
+        assert!(registry.named("","2","сверни кодекс").is_err());
+        assert!(registry.named("","1","покажи Codex.exe").is_err());
+        assert_eq!(registry.named("","2","переключись на антигравити").unwrap().hwnd,2);
+        assert!(registry.find("","Codex.exe").is_err());
+        assert_eq!(registry.find("","чат гпт").unwrap().hwnd, 1);
+        assert_eq!(registry.find("","антигравити").unwrap().hwnd, 2);
+        assert!(registry.find("","Chrome_WidgetWin_1").is_err());
+        assert!(registry.find("","3").is_err());
         assert_eq!(registry.context("")[0]["title"], "ChatGPT");
         assert_eq!(registry.context("")[1]["title"], "Antigravity");
         let other = WindowRegistry(vec![win(3, "Notepad.exe"), win(4, "Codex.exe")]);
@@ -223,9 +248,9 @@ mod tests {
     #[test]
     fn ambiguous_target_needs_a_handle() {
         let registry = WindowRegistry(vec![win(1, "CodeX.exe"), win(2, "Codex.exe")]);
-        assert!(registry.find("кодекс").is_err());
-        assert_eq!(registry.named("2","сверни кодекс").unwrap().hwnd,2);
-        assert!(registry.named("1","переключись на антигравити").is_err());
-        assert_eq!(registry.find("2").unwrap().hwnd, 2);
+        assert!(registry.find("","кодекс").is_err());
+        assert_eq!(registry.named("","2","сверни кодекс").unwrap().hwnd,2);
+        assert!(registry.named("","1","переключись на антигравити").is_err());
+        assert_eq!(registry.find("","2").unwrap().hwnd, 2);
     }
 }

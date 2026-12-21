@@ -247,9 +247,51 @@ fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant
     }
 }
 
+// ValuePattern is a second proof for browser Edit controls when TextPattern
+// exposes a selection but rebases its positions after replacement. Keep only
+// a digest of the expected value. Surrounding text never leaves this stack.
+fn edit_value(el: &IUIAutomationElement) -> Option<String> {
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_ValuePatternId};
+    unsafe {
+        if el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || el.CurrentControlType().ok()? != UIA_EditControlTypeId {
+            return None;
+        }
+        let value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok()?;
+        (value.len() <= 2048).then(|| value.to_string())
+    }
+}
+
+fn value_projection(el: &IUIAutomationElement, text: &str) -> Option<[u8;32]> {
+    let original = edit_value(el)?;
+    let p = pattern(el)?;
+    unsafe {
+        let doc = p.DocumentRange().ok()?;
+        let selected = selection(&p)?;
+        // A Value and TextPattern pair can have different representations.
+        // Only project a range for which they agree on the before image.
+        let full = doc.GetText(2049).ok()?;
+        let full = full.to_string();
+        if full != original && full.strip_suffix('\n') != Some(&original) {
+            return None;
+        }
+        let base = offset(&doc)?;
+        let start = usize::try_from(offset(&selected)?.checked_sub(base)?).ok()?;
+        let end = selected.Clone().ok()?;
+        end.MoveEndpointByRange(START, &selected, END).ok()?;
+        let end = usize::try_from(offset(&end)?.checked_sub(base)?).ok()?;
+        let index = |n| original.char_indices().nth(n).map(|p|p.0)
+            .or_else(||(original.chars().count()==n).then_some(original.len()));
+        let low = index(start)?;
+        let high = index(end)?;
+        if high < low || low == high && text.is_empty() {return None;}
+        crate::settings::digest(format!("{}{text}{}", &original[..low], &original[high..]).as_bytes()).ok()
+    }
+}
+
 enum Expectation {
     Native(Range),
-    Automation(Place),
+    Automation(Option<Place>, Option<[u8;32]>),
     Address,
     EmptyEdit,
     Unsupported,
@@ -263,7 +305,10 @@ impl Expectation {
             // Verify the entire value only when this same Edit was empty.
             // equals performs a provider-side comparison, without fetching text.
             Field::Automation(..) if field.equals("") => Some(Self::EmptyEdit),
-            Field::Automation(_, el, _) => place(el).map(Self::Automation),
+            Field::Automation(_, el, _) => {
+                let (position, value) = (place(el), value_projection(el,text));
+                (position.is_some() || value.is_some()).then_some(Self::Automation(position,value))
+            }
         }
         .unwrap_or(Self::Unsupported)
     }
@@ -397,7 +442,14 @@ impl TextWitness {
             }
             let observed = match (&self.field, &self.expected) {
                 (Field::Native(h), Expectation::Native(want)) => Range::native(*h).map(|now| now == *want),
-                (Field::Automation(_, el, _), Expectation::Automation(pos)) => inserted(el, *pos, text, until),
+                (Field::Automation(_, el, _), Expectation::Automation(pos, value)) => {
+                    if let Some(expected) = value
+                        && edit_value(el).and_then(|v| crate::settings::digest(v.as_bytes()).ok()) == Some(*expected) {
+                        Some(true)
+                    } else {
+                        pos.and_then(|position| inserted(el, position, text, until))
+                    }
+                }
                 (_, Expectation::Address | Expectation::EmptyEdit) => Some(self.field.equals(text)),
                 _ => None,
             };

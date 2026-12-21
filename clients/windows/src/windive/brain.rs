@@ -491,14 +491,11 @@ impl Observation {
             self.ui.iter().chain(&self.history).chain(&self.session_memory).any(|r|contains(r,key)))
     }
     pub(crate) fn prompt(&self, ui: &Value) -> String {
-        // Adjacent readbacks often share the same memory. Keep it before
-        // the changing task, and keep observations and the image at the tail.
-        // Display serializes borrowed values directly instead of cloning
-        // the entire session and all history rows through json! each turn.
-        format!(r#"{{"session_memory":{},"task":{},"history":{},"windows":{},"UIA":{}}}"#,
-            serde_json::to_string(&self.session_memory).expect("JSON values"),
-            json!(self.task),
-            serde_json::to_string(&self.history[self.history.len().saturating_sub(12)..]).expect("JSON values"), self.windows, ui)
+        // Start with the stable task, followed by the evolving observation.
+        format!(r#"{{"task":{},"windows":{},"UIA":{},"history":{},"session_memory":{}}}"#,
+            json!(self.task), self.windows, ui,
+            serde_json::to_string(&self.history[self.history.len().saturating_sub(8)..]).expect("JSON values"),
+            serde_json::to_string(&self.session_memory).expect("JSON values"))
     }
 
     fn reading(&self) -> bool {
@@ -521,19 +518,36 @@ pub fn compact(ui: &[Value]) -> String {
 fn pack(ui:&[Value],reading:bool)->String {
     use std::fmt::Write;
     let mut lines = String::new();
-    for n in ui {
+    let mut rows: Vec<_> = ui.iter().filter(|n| {
+        n["focus"]==true || !n["name"].as_str().unwrap_or_default().trim().is_empty()
+            || matches!(n["role"].as_str(), Some("field"|"edit"|"button"|"checkbox"|"combobox"))
+    }).collect();
+    if !reading {
+        rows.sort_by_key(|n| {
+            let label=n["name"].as_str().unwrap_or_default().to_lowercase();
+            if n["focus"]==true {0}
+            else if matches!(n["role"].as_str(),Some("field"|"edit")) || label.split_whitespace().any(|word|word=="search" || word.starts_with("поиск")) {1}
+            else if matches!(n["role"].as_str(),Some("button"|"checkbox"|"combobox")) {2}
+            else {3}
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let limit = if reading {96} else {30};
+    for n in rows {
         let id = n["id"].as_str().unwrap_or("");
-        let role = match n["role"].as_str().unwrap_or("") {
-            "button" => "btn",
-            other => other,
-        };
-        let focus=if n["focus"]==true{" [focused]"}else{""};
-        let name=n["name"].as_str().unwrap_or_default().replace(['\n','\r','\t']," ");
-        if reading {
-            let _ = writeln!(lines, "{id} {role}{focus} {name}");
-            continue;
+        let role = n["role"].as_str().unwrap_or("");
+        let focus = if n["focus"] == true {" *"} else {""};
+        let name = n["name"].as_str().unwrap_or_default().replace(['\n','\r','\t']," ");
+        let rect = n["bounds"].as_array();
+        let center = rect.filter(|r|r.len()==4).and_then(|r|
+            Some(((r[0].as_i64()?+r[2].as_i64()?)/2,(r[1].as_i64()?+r[3].as_i64()?)/2)));
+        if !seen.insert((role,name.clone(),if reading {None}else{center},focus)) {continue;}
+        if !reading && let Some((x,y))=center {
+            let _ = writeln!(lines,"{id} {role}{focus} {name} {x},{y}");
+        } else {
+            let _ = writeln!(lines,"{id} {role}{focus} {name}");
         }
-        let _ = writeln!(lines, "{id} {role}{focus} {name} {}", n["bounds"]);
+        if seen.len() >= limit {break;}
     }
     lines
 }
@@ -548,7 +562,7 @@ fn readback_keeps_names_and_ids_and_uses_a_stable_prefix() {
     let first=v.prompt(&json!(small));
     v.task="What date?".into();
     let next=v.prompt(&json!(small));
-    assert_eq!(first.split("\"task\":").next(),next.split("\"task\":").next());
+    assert!(first.starts_with("{\"task\":") && next.ends_with("[{\"result\":\"ready\"}]}"));
     assert_eq!(serde_json::from_str::<Value>(&next).unwrap()["UIA"],small);
     v.history.push(json!({"action":"invalid_plan"}));
     assert!(!v.reading());
@@ -627,9 +641,9 @@ fn checked_plan(
                     _ => "unavailable",
                 };
                 crate::diagnostic::record("decision2", code);
-                if error != "deadline" {
-                    cascade::pause_decision(&slot.url, &slot.model, error);
-                }
+                cascade::pause_decision(&slot.url, &slot.model, error);
+            } else {
+                cascade::decision_ok(&slot.url, &slot.model);
             }
             format!("Decision {} ms", start.elapsed().as_millis())
         },
@@ -2049,7 +2063,7 @@ fn request_stream(
     let quick=budget==HttpBudget::Quick;
     let timeout=match budget {
         // Only the optional classifier runs in front of the planner.
-        HttpBudget::Quick if !warm && body.is_some() => Duration::from_millis(1400),
+        HttpBudget::Quick if !warm && body.is_some() => Duration::from_millis(700),
         HttpBudget::Quick=>Duration::from_secs(4),
         HttpBudget::Standard=>settings::registry::timeout(false),
         HttpBudget::Artwork=>settings::registry::timeout(true),

@@ -32,16 +32,17 @@ fn pause_interval(error: &str, strikes: u8) -> Duration {
     if ["HTTP 401", "HTTP 403", "HTTP 429 key"].iter().any(|code|error.contains(code)) {
         return COOLDOWN;
     }
-    let base=if error.contains("HTTP 429") { 6 } else { 1 };
-    Duration::from_secs(base << strikes.saturating_sub(1).min(3))
+    if error.contains("HTTP 429") { Duration::from_secs(20) }
+    else if strikes >= 2 { Duration::from_secs(25) }
+    else { Duration::ZERO }
 }
 
 pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
     let mut slots = PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let strikes=slots.iter().find(|s|s.endpoint==endpoint && s.model==model
-        && s.until+Duration::from_secs(20)>now).map_or(1,|s|s.strikes.saturating_add(1));
-    slots.retain(|s| s.until > now && !(s.endpoint == endpoint && s.model == model));
+        && s.until+Duration::from_secs(30)>now).map_or(1,|s|s.strikes.saturating_add(1));
+    slots.retain(|s| s.until + Duration::from_secs(30) > now && !(s.endpoint == endpoint && s.model == model));
     slots.push(Failure {
         endpoint: endpoint.into(),
         model: model.into(),
@@ -51,7 +52,12 @@ pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
     });
 }
 
-fn decision_available(endpoint: &str, model: &str) -> bool {
+pub(super) fn decision_ok(endpoint: &str, model: &str) {
+    PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|s| s.endpoint != endpoint || s.model != model);
+}
+
+pub(super) fn decision_available(endpoint: &str, model: &str) -> bool {
     let now = Instant::now();
     !PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .any(|s| s.until > now && s.endpoint == endpoint && s.model == model)
@@ -60,9 +66,11 @@ fn decision_available(endpoint: &str, model: &str) -> bool {
 #[test]
 fn decision_failure_does_not_suppress_planner() {
     let origin = "https://example.invalid/advice";
-    assert_eq!(pause_interval("WinHTTP 12002",1),Duration::from_secs(1));
+    assert_eq!(pause_interval("WinHTTP 12002",1),Duration::ZERO);
     assert_eq!(pause_interval("HTTP 429 key",1),COOLDOWN);
     assert!(pause_interval("HTTP 429 model",1)<COOLDOWN);
+    pause_decision(origin, "model","WinHTTP 12002");
+    assert!(decision_available(origin,"model"));
     pause_decision(origin, "model","WinHTTP 12002");
     assert!(!decision_available(origin, "model"));
     assert!(available(origin, "model"));
@@ -210,6 +218,7 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
 pub(crate) struct Cascade {
     plans: Vec<Planner>,
     decision: Option<Slot>,
+    decision_used: bool,
     attempted: Vec<usize>,
     escalate: bool,
     committed: Vec<(usize, [u8; 32])>,
@@ -241,6 +250,7 @@ impl Cascade {
         let mut c = Self {
             plans: Vec::new(),
             decision: super::router(cfg),
+            decision_used: false,
             attempted: Vec::new(),
             escalate: false,
             committed: Vec::new(),
@@ -410,11 +420,12 @@ impl Cascade {
         extra
     }
 
-    pub fn decision(&self, _task:&str, _history:&[serde_json::Value], _has_controls:bool)->Option<Slot>{
-        self.decision
-            .as_ref()
-            .filter(|s| self.attempted.is_empty() && available(&s.url, &s.model) && decision_available(&s.url, &s.model))
-            .cloned()
+    pub fn decision(&mut self, history:&[serde_json::Value], has_controls:bool)->Option<Slot>{
+        if self.decision_used || !history.is_empty() || !has_controls {return None;}
+        let slot = self.decision.as_ref().filter(|slot| available(&slot.url,&slot.model)
+            && decision_available(&slot.url,&slot.model))?;
+        self.decision_used = true;
+        Some(slot.clone())
     }
     pub fn detailed(&self) -> bool {
         self.escalate
@@ -447,7 +458,12 @@ impl Cascade {
             }
         }
     }
+    pub fn go_only(&self) -> bool {
+        self.plans.iter().all(|p| origin(&p.cfg.endpoint) == settings::GO)
+    }
+
     pub fn hedge(&self, slot: usize) -> Option<hedge::Reserve> {
+        if self.go_only() { return None; }
         let next:Vec<_>=self.plans.iter().enumerate().skip(slot+1)
             .filter(|(i,p)|!self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
             .map(|(i,p)|(i,p.clone())).collect();
@@ -621,7 +637,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
     let all = |endpoint: &str| profile(endpoint, "custom");
     let models = |plans: Vec<Planner>| plans.into_iter().map(|p| p.cfg.model).collect::<Vec<_>>();
     assert_eq!(models(fast_plans(&go, all).unwrap()),
-        [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL, settings::GO_MODELS[2],settings::GO_MODELS[3]]);
+        [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL, settings::GO_MODELS[2]]);
     assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
     assert_eq!(models(fast_plans(&relay, |_| panic!("no further profiles")).unwrap()),
         [settings::DEFAULT_MODEL]);
@@ -630,7 +646,7 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
         if endpoint == settings::OPENAI { cfg.key.clear(); }
         cfg
     }).unwrap();
-    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::DEFAULT_MODEL, settings::GO_MODELS[2],settings::GO_MODELS[3]]);
+    assert_eq!(models(skip_terra), [settings::GO_MODELS[0], settings::DEFAULT_MODEL, settings::GO_MODELS[2]]);
     assert_eq!(models(fast_plans(&terra, |_| profile(REST, LIGHT)).unwrap()), [TERRA]);
     assert!(fast_plans(&profile(REST, LIGHT), all).is_err());
 }
@@ -648,7 +664,7 @@ fn go_uses_only_configured_reserves_in_order() {
     let mut openai = Settings { endpoint: settings::OPENAI.into(), ..cfg.clone() };
     c.reserves(&cfg, &relay, &openai, false);
     assert_eq!(c.plans.iter().map(|p|p.cfg.model.as_str()).collect::<Vec<_>>(),
-        [settings::GO_MODELS[0],TERRA,settings::DEFAULT_MODEL,settings::GO_MODELS[2],settings::GO_MODELS[3]]);
+        [settings::GO_MODELS[0],TERRA,settings::DEFAULT_MODEL,settings::GO_MODELS[2]]);
     c.plans.truncate(1);
     openai.key.clear();
     c.reserves(&cfg, &relay, &openai, false);
@@ -683,6 +699,7 @@ fn failover_and_cancel() {
     let mut c = Cascade {
         plans: vec![slot(HELIUM), slot(LIGHT)],
         decision: None,
+        decision_used: false,
         attempted: vec![],
         escalate: false,
         committed: Vec::new(),

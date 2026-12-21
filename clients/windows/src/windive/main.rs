@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "3.1.0";
+const VERSION: &str = "3.2.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -674,7 +674,7 @@ fn live(
                             }
                             if let Some(audio) = feedback::started_since(start) {
                                 match audio {
-                                    Ok(latency) => health(format_args!("audio_ms={}", latency.as_millis())),
+                                    Ok(latency) => health(format_args!("tts_start_ms={}", latency.as_millis())),
                                     Err(_) => health(format_args!("audio_failed")),
                                 }
                             }

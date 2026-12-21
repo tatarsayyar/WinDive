@@ -32,7 +32,7 @@ pub(super) fn command(task: &str) -> Option<Action> {
     })
 }
 
-mod registry;
+pub(super) mod registry;
 pub(super) use registry::{WindowRegistry, is_browser};
 
 impl Drive {

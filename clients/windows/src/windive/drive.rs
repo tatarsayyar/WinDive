@@ -625,6 +625,31 @@ impl Drive {
             if let Some(label) = &self.result { emit(label.clone()); }
             return Ok(());
         }
+        if let Some((action, app)) = window::registry::explicit(task) {
+            let _motion = crate::platform::win::monitor::watch_motion();
+            let registry = window::registry::WindowRegistry::read();
+            self.window_tool(&registry, action, app, task)?;
+            let status = crate::i18n::bi("Window state verified.", "Состояние окна подтверждено.");
+            self.result = Some(status.into());
+            emit(status.into());
+            return Ok(());
+        }
+        if crate::excel::foreground() && let Some((cell, number)) = crate::excel::number_edit(task) {
+            let physical = self.physical;
+            crate::excel::write_number(&cell, number, || !self.stop.load(SeqCst)
+                && self.epoch == self.generation.load(SeqCst)
+                && physical != u64::MAX && physical == crate::platform::win::monitor::user_input_count())?;
+            let status = format!("Excel {cell} · {number}");
+            self.result = Some(status.clone());
+            emit(status);
+            return Ok(());
+        }
+        if let Some(literal) = find_literal(task)
+            && window::registry::is_browser(crate::scene::window()) {
+            self.find_in_browser(literal)?;
+            if let Some(status) = self.result.as_ref() {emit(status.clone());}
+            return Ok(());
+        }
         if let Some(steps)=local(task) {
             for a in steps {
                 self.check_activation(&a,task)?;
@@ -649,6 +674,50 @@ impl Drive {
         }
         self.remote = false;
         result.and(release.map(|_| ()))
+    }
+}
+
+fn find_literal(task: &str) -> Option<&str> {
+    let request = task.trim().trim_end_matches(['.','!']);
+    let (verb, tail) = request.split_once(' ')?;
+    if !matches!(verb.to_lowercase().as_str(),"найди"|"find") {return None;}
+    let tail = tail.strip_prefix("слово ").unwrap_or(tail);
+    let (start,end) = if tail.starts_with('«') {('«','»')} else {('"','"')};
+    let (literal, rest) = tail.strip_prefix(start)?.split_once(end)?;
+    matches!(rest.trim().to_ascii_lowercase().as_str(),"через ctrl+f"|"using ctrl+f"|"with ctrl+f")
+        .then_some(literal).filter(|q|!q.is_empty() && q.chars().count()<=120 && !q.chars().any(char::is_control))
+}
+
+impl Drive {
+    fn find_in_browser(&mut self, literal:&str) -> Result<(),String> {
+        let owner=crate::scene::window();
+        let _motion=crate::platform::win::monitor::watch_motion();
+        let physical=self.physical;
+        self.execute(&action("press","ctrl+f"),[0.;4])?;
+        let started=std::time::Instant::now();
+        let field=loop {
+            self.check(false)?;
+            if crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
+            if let Some(f)=crate::duplex::BrowserFind::focused(owner) {break f;}
+            if started.elapsed()>std::time::Duration::from_millis(450) {
+                return Err("Строка Ctrl+F не подтверждена. Текст не введён.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let stable=||physical!=u64::MAX && crate::platform::win::monitor::user_input_count()==physical && field.current(owner);
+        if !stable() {return Err("Строка поиска больше не активна.".into());}
+        self.execute(&action("press","ctrl+a"),[0.;4])?;
+        let stop=&self.stop;
+        self.input.type_dictation(literal,true,||!stop.load(SeqCst) && stable())?;
+        let start=std::time::Instant::now();
+        while stable() && start.elapsed()<std::time::Duration::from_millis(600) {
+            if field.matched(literal) && stable() {
+                self.result=Some("Совпадение на странице подтверждено.".into());
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err("Поиск выполнен, совпадение не подтверждено.".into())
     }
 }
 

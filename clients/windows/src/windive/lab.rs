@@ -158,10 +158,11 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             }
             engine.origin=origin;
             if fast {
-                conversation.run(&mut engine,&cfg,sentence,&mut |_|{})?;
+                println!("giga_ms={}",end.elapsed().as_millis());
+            conversation.run(&mut engine,&cfg,sentence,&mut |_|{})?;
                 println!("fast_response_ms={}",end.elapsed().as_millis());
                 if engine.result.is_some() && let Ok((a,b))=crate::feedback::playback_after(end,std::time::Duration::from_secs(10)){
-                    println!("fast_audio_ms={} fast_duration_ms={}",a.as_millis(),b.as_millis());
+                    println!("tts_start_ms={} fast_duration_ms={}",a.as_millis(),b.as_millis());
                 }
             } else {
                 draft.dictate(&mut engine,sentence,end,start)?;
@@ -373,6 +374,11 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}
     match (args[0].to_str(), &args[1..]) {
         (Some("--edge-audit"), []) => edge_audit(false)?,
+        (Some("--edge-v320"), []) => edge_samples(&[
+            "Расскажи, что такое радуга?",
+            "Медленно прокрути вниз.",
+            "Спорт.",
+        ])?,
         (Some("--edge-command-audit"), []) => edge_audit(true)?,
         (Some("--edge-replay" | "--edge-speakers"), [pack, paths @ ..]) if !paths.is_empty() => {
             edge_replay(Path::new(pack), paths, args[0] == "--edge-speakers")?;
@@ -1204,9 +1210,6 @@ fn edge_replay(pack: &Path, paths: &[OsString], audible: bool) -> Result<(), Str
     })
 }
 fn edge_audit(commands: bool) -> Result<(), String> {
-    let began = Instant::now();
-    let v = super::giga::edge::Edge::new()?;
-    println!("edge_load_ms={}", began.elapsed().as_millis());
     // Fixed synthetic inputs to exercise the wake-word path separately from
     // the existing unaddressed status/echo corpus. Never accept arbitrary text.
     let phrases = if commands { [
@@ -1224,6 +1227,13 @@ fn edge_audit(commands: bool) -> Result<(), String> {
         "Подсказки скрыты",
         "Команда отправлена",
     ] };
+    edge_samples(&phrases)
+}
+
+fn edge_samples(phrases: &[&str]) -> Result<(), String> {
+    let began = Instant::now();
+    let v = super::giga::edge::Edge::new()?;
+    println!("edge_load_ms={}", began.elapsed().as_millis());
     for phrase in phrases {
         let start = Instant::now();
         let mut first = None;

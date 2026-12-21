@@ -406,6 +406,112 @@ enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),
 }
+fn in_browser_document(api:&IUIAutomation, el:&IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
+    unsafe {
+        let Ok(walker)=api.RawViewWalker() else {return false;};
+        let mut current=el.clone();
+        for _ in 0..18 {
+            let Ok(parent)=walker.GetParentElement(&current) else {break;};
+            if parent.CurrentControlType().ok()==Some(UIA_DocumentControlTypeId) {return true;}
+            current=parent;
+        }
+    }
+    false
+}
+
+pub(crate) fn invoke_page_search(owner:isize, valid:impl Fn()->bool) -> Result<bool,String> {
+    use windows::Win32::UI::Accessibility::*;
+    let Some(api)=focus_api() else {return Ok(false);};
+    unsafe {
+        let root=api.ElementFromHandle(probe::hwnd(owner)).map_err(|_|"Нет дерева браузера")?;
+        for label in ["открыть поиск","open search","поиск по сайту","search site"] {
+            let condition=api.CreatePropertyCondition(UIA_NamePropertyId,&windows::Win32::System::Variant::VARIANT::from(label))
+                .map_err(|_|"Не удалось найти кнопку поиска")?;
+            let Ok(button)=root.FindFirst(TreeScope_Descendants,&condition) else {continue;};
+            if button.CurrentControlType().ok()!=Some(UIA_ButtonControlTypeId)
+                || !button.CurrentIsEnabled().is_ok_and(|v|v.as_bool())
+                || !button.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool())
+                || !in_browser_document(&api,&button) {continue;}
+            if !valid() || crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
+            let Ok(invoke)=button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {continue;};
+            invoke.Invoke().map_err(|_| "Сайт не открыл поиск")?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) struct PageSearchEdit(Field);
+impl PageSearchEdit {
+    pub(crate) fn bind(owner:isize) -> Option<Self> {
+        let pid=probe::owner_of(probe::hwnd(owner)).0;
+        let field=Field::bind(pid,false)?;
+        if let Field::Automation(api,el,_)=&field
+            && in_browser_document(api,el) && field.equals("") && field.current(pid)
+            && crate::scene::window()==owner {
+            return Some(Self(field));
+        }
+        None
+    }
+    pub(crate) fn current(&self,owner:isize)->bool {
+        crate::scene::window()==owner && self.0.current(probe::owner_of(probe::hwnd(owner)).0)
+    }
+    pub(crate) fn equals(&self,text:&str)->bool {self.0.equals(text)}
+}
+
+pub(crate) struct BrowserFind(Field);
+impl BrowserFind {
+    pub(crate) fn focused(owner:isize) -> Option<Self> {
+        use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
+        let pid = probe::owner_of(probe::hwnd(owner)).0;
+        let path = probe::image_path(pid)?;
+        if !matches!(path.rsplit('\\').next()?.to_ascii_lowercase().as_str(), "chrome.exe"|"msedge.exe"|"brave.exe"|"chromium.exe") {
+            return None;
+        }
+        let Field::Automation(api, edit, continuous) = Field::bind(pid,false)? else {return None;};
+        unsafe {
+            let id = edit.CurrentAutomationId().ok()?.to_string();
+            let name = edit.CurrentName().ok()?.to_string().to_lowercase();
+            if edit.CurrentControlType().ok()? != UIA_EditControlTypeId || !id.starts_with("view_")
+                || !matches!(name.as_str(), "find"|"find in page"|"найти"|"найти на странице"|"поиск на странице") {
+                return None;
+            }
+        }
+        let result = Self(Field::Automation(api, edit, continuous));
+        result.count_label().map(|_|()).and_then(|_|(crate::scene::window()==owner).then_some(result))
+    }
+
+    pub(crate) fn current(&self, owner:isize) -> bool {
+        crate::scene::window()==owner && self.0.current(probe::owner_of(probe::hwnd(owner)).0)
+    }
+
+    fn count_label(&self) -> Option<String> {
+        use windows::Win32::UI::Accessibility::UIA_StatusBarControlTypeId;
+        let Field::Automation(api,edit,_) = &self.0 else {return None;};
+        unsafe {
+            let walker = api.RawViewWalker().ok()?;
+            let parent = walker.GetParentElement(edit).ok()?;
+            let mut child = walker.GetFirstChildElement(&parent).ok()?;
+            for _ in 0..12 {
+                if child.CurrentControlType().ok()? == UIA_StatusBarControlTypeId {
+                    return Some(child.CurrentName().ok()?.to_string());
+                }
+                child = walker.GetNextSiblingElement(&child).ok()?;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn matched(&self, needle:&str) -> bool {
+        self.0.equals(needle) && self.count_label().is_some_and(|label| {
+            let mut numbers = label.split(|c:char| !c.is_ascii_digit())
+                .filter_map(|s|s.parse::<u32>().ok());
+            matches!((numbers.next(),numbers.next()),(Some(at),Some(count)) if at > 0 && at<=count)
+        })
+    }
+}
+
 impl Field {
     fn focused(api: &IUIAutomation, pid: u32, _continuous: bool) -> Option<IUIAutomationElement> {
         use windows::Win32::UI::Accessibility::*;

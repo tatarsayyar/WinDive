@@ -1,6 +1,52 @@
 //! One task's navigation evidence. Never store a URL or a window caption in diagnostics.
 use super::*;
 
+pub(super) fn site_search(request: &str) -> bool {
+    ["на сайте", "по сайту", "поиск сайта", "on the site", "site search", "website search"]
+        .iter().any(|s| request.contains(s))
+        && ["поиск", "найди", "search"].iter().any(|s| request.contains(s))
+        && !request.contains("ctrl+f")
+}
+
+fn literal_query(task:&str) -> Option<&str> {
+    let (_,tail) = task.split_once('«').or_else(||task.split_once('"'))?;
+    let query = tail.split(['»','"']).next()?;
+    (task.contains('»') || task.matches('"').count()==2)
+        .then_some(query).filter(|q| !q.is_empty() && q.chars().count()<=120
+            && !q.chars().any(char::is_control) && !private_text(q))
+}
+
+impl Drive {
+    pub(super) fn fill_site_search(&mut self, task:&str, owner:isize) -> ResultOf<bool> {
+        let lower = task.to_lowercase();
+        if !site_search(&lower)
+            || !["открой поиск","open search"].iter().any(|x|lower.contains(x))
+            || !["введи","type","enter"].iter().any(|x|lower.contains(x)) {
+            return Ok(false);
+        }
+        let Some(query) = literal_query(task) else {return Ok(false);};
+        let physical = self.physical;
+        let stop = self.stop.clone();
+        let valid = || !stop.load(SeqCst) && physical!=u64::MAX
+            && crate::platform::win::monitor::user_input_count()==physical && crate::scene::window()==owner;
+        if !crate::duplex::invoke_page_search(owner,valid)? {return Ok(false);}
+        let start=Instant::now();
+        let field=loop {
+            if !valid() {return Err("Окно или ввод изменились.".into());}
+            if let Some(field)=crate::duplex::PageSearchEdit::bind(owner) {break field;}
+            if start.elapsed()>Duration::from_millis(600) {return Err("Поле поиска сайта не подтвердило фокус.".into());}
+            thread::sleep(Duration::from_millis(16));
+        };
+        self.input.type_dictation(query,true,||valid() && field.current(owner))?;
+        let start=Instant::now();
+        while valid() && field.current(owner) && start.elapsed()<Duration::from_millis(420) {
+            if field.equals(query) {return Ok(true);}
+            thread::sleep(Duration::from_millis(16));
+        }
+        Err("Не удалось подтвердить ввод в поиск сайта. Проверьте поле.".into())
+    }
+}
+
 pub(super) fn one_relative_move(s:&str)->bool {
     ["предыдущую вкладку","следующую вкладку","previous tab","next tab"].iter().any(|x|s.contains(x)) &&
         !["дважды","два раза","ещё","еще","затем","twice","again","then"].iter().any(|x|s.contains(x))
