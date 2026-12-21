@@ -7,7 +7,7 @@ use crate::{
     voice,
 };
 use data_encoding::BASE64;
-use freefall_windows::win::monitor;
+use crate::platform::win::monitor;
 
 // Explicit WAV and measurement modes can bind two test windows. The WAV
 // fixture further restricts allowed actions to Select All and switch.
@@ -727,7 +727,7 @@ fn desktop(
     turn: &AtomicU64,
     emit: &mut impl FnMut(String),
 ) -> ResultOf<&'static str> {
-    let mut cap = WinCapture::new(None)?;
+    let mut cap = WinCapture::new()?;
     crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
     let mut last = Instant::now();

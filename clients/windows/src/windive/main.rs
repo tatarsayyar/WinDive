@@ -8,6 +8,7 @@ mod diagnostic;
 mod dictation;
 mod clipboard;
 mod drive;
+mod platform;
 mod duplex;
 mod excel;
 mod feedback;
@@ -31,7 +32,7 @@ mod ui;
 mod update;
 mod voice;
 
-use freefall_windows::win;
+use crate::platform::win;
 use settings::{Settings, load, sha256};
 use std::{
     path::Path,
@@ -48,7 +49,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.2";
+const VERSION: &str = "2.0.3";
 const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";

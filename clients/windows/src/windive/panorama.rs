@@ -1,16 +1,18 @@
 //! Physical monitor selection for local commands and cloud planning.
 //! Only the initial frame is submitted. Later pixels never leave this thread.
 mod local;
+pub(crate) fn display_list()->Vec<(isize,[f64;4])>{
+    local::layout().unwrap_or_default().into_iter().map(|d|(d.handle,d.bounds())).collect()
+}
 mod marks;
 mod snapshot;
 pub use local::{Selection, View};
 
-use freefall_client_core::{
-    backend::{Capture, Frame},
-    privacy::CapturePlan,
+use crate::platform::{
+    backend::Frame,
     protocol::DisplayInfo,
 };
-use freefall_windows::{frame::{Bgra, downscale_ref}, win::{capture::WinCapture, jpeg::Jpeg, probe}};
+use crate::platform::{frame::{Bgra, downscale_ref}, win::{capture::WinCapture, jpeg::Jpeg, probe}};
 thread_local! {
     static JPEG: std::cell::RefCell<Option<Jpeg>> = const { std::cell::RefCell::new(None) };
 }
@@ -149,7 +151,7 @@ pub fn scaled(frame: &Frame, limit: u32) -> Result<Vec<u8>, String> {
 }
 
 fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
-    use freefall_windows::frame::downscale;
+    use crate::platform::frame::downscale;
     let side = frame.width.max(frame.height);
     if side <= limit {
         return Ok(frame.jpeg.clone());
@@ -296,15 +298,8 @@ pub struct Scene {
     small: std::sync::OnceLock<Bgra>,
     pub(crate) signal: Option<Signal>,
 }
-fn grab(cap: &mut dyn Capture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
-    cap.grab(
-        display,
-        &CapturePlan {
-            region: bounds,
-            keep: None,
-            windows: None,
-        },
-    )
+fn grab(cap: &mut WinCapture, display: u32, bounds: [f64; 4]) -> Result<Frame, String> {
+    cap.grab(display,bounds)
 }
 impl Scene {
     pub fn capture(cap: &mut WinCapture, requested: u32) -> Result<(Self, Frame), String> {
@@ -318,7 +313,6 @@ impl Scene {
     }
     fn capture_impl(cap:&mut WinCapture,requested:u32,crop:bool,raw:bool)->Result<(Self,Frame),String>{
         cap.refresh();
-        cap.discard_pending();
         // SAFETY: the handle is validated by anchor and rechecked after capture.
         let window = unsafe { GetForegroundWindow() };
         let owner = anchor(window)?;
@@ -336,7 +330,7 @@ impl Scene {
             if image.width as u64 * image.height as u64 > 22_000_000 { return Err(NO_SCREEN.into()); }
             signal = Some(Signal::new(display, bounds, owner.rect, image));
             raw_frame = Some(image.clone());
-            Frame { width:image.width, height:image.height, owner:None, jpeg:Vec::new() }
+            Frame { width:image.width, height:image.height, jpeg:Vec::new() }
         } else {
             grab(cap, display, bounds)?
         };
@@ -459,7 +453,7 @@ impl Scene {
     pub fn current(&self) -> bool {
         anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
     }
-    fn check(&self, cap: &mut dyn Capture) -> Result<(), String> {
+    fn check(&self, cap: &mut WinCapture) -> Result<(), String> {
         cap.refresh();
         if self.monitor.number()? != self.display
             || cap.display_bounds(self.display) != Some(self.bounds)

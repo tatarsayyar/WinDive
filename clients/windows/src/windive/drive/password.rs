@@ -50,7 +50,7 @@ impl Drive {
         // Providers can only receive the literal after the foreground and focus checks.
         unsafe {
             let h = GetForegroundWindow();
-            let pid = freefall_windows::win::probe::pid_of(h);
+            let pid = crate::platform::win::probe::pid_of(h);
             if pid == 0 || pid == std::process::id() {
                 return Err(PICK.into());
             }
@@ -86,7 +86,7 @@ impl Drive {
             field.SetFocus().map_err(|_| FAIL)?;
             for _ in 0..20 {
                 self.check(true)?;
-                if h != GetForegroundWindow() || self.physical != freefall_windows::win::monitor::user_input_count() {
+                if h != GetForegroundWindow() || self.physical != crate::platform::win::monitor::user_input_count() {
                     return Err(FAIL.into());
                 }
                 if let Ok(focused) = api.GetFocusedElement()
@@ -99,7 +99,7 @@ impl Drive {
                             focused.GetCurrentPatternAs(UIA_ValuePatternId).map_err(|_| FAIL)?;
                         self.check(true)?;
                         if h != GetForegroundWindow()
-                            || self.physical != freefall_windows::win::monitor::user_input_count()
+                            || self.physical != crate::platform::win::monitor::user_input_count()
                             || !focused.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
                         {
                             return Err(FAIL.into());

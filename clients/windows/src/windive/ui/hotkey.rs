@@ -55,7 +55,7 @@ impl Chord {
     }
 
     fn event(&mut self, vk: u32, down: bool, tag: usize) -> bool {
-        if tag == freefall_windows::keys::EXTRA_INFO || vk >= 256 {
+        if tag == crate::platform::keys::EXTRA_INFO || vk >= 256 {
             return false;
         }
         let bit = match VIRTUAL_KEY(vk as u16) {
@@ -109,7 +109,7 @@ fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bo
             ki: KEYBDINPUT {
                 wVk: vk,
                 dwFlags: flags,
-                dwExtraInfo: freefall_windows::keys::EXTRA_INFO,
+                dwExtraInfo: crate::platform::keys::EXTRA_INFO,
                 ..Default::default()
             },
         },
@@ -244,7 +244,7 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
     }
     detach(hwnd, old);
     ACTIVE.set(next);
-    freefall_windows::win::monitor::dictation_alt_shortcut(next == Choice::CtrlAltD);
+    crate::platform::win::monitor::dictation_alt_shortcut(next == Choice::CtrlAltD);
     Ok(())
 }
 
@@ -410,7 +410,7 @@ mod tests {
                         for key in [a, b, b] {
                             assert_eq!(c.transition(key.0.into(), true, 0), (false, None));
                         }
-                        let tag = freefall_windows::keys::EXTRA_INFO;
+                        let tag = crate::platform::keys::EXTRA_INFO;
                         assert_eq!(c.transition(win.0.into(), false, tag), (false, None));
                         for (key, fire) in [(first, false), (last, true)] {
                             let mask = (key == win).then_some(win);
@@ -433,7 +433,7 @@ mod tests {
                 let keys: Vec<_> = inputs.iter().map(|input| {
                     assert_eq!(input.r#type, INPUT_KEYBOARD);
                     let k = unsafe { input.Anonymous.ki };
-                    assert_eq!(k.dwExtraInfo, freefall_windows::keys::EXTRA_INFO);
+                    assert_eq!(k.dwExtraInfo, crate::platform::keys::EXTRA_INFO);
                     (k.wVk, k.dwFlags)
                 }).collect();
                 let mask = VIRTUAL_KEY(0xE8);
@@ -489,7 +489,7 @@ mod tests {
         let mut c = Chord::default();
         for pressed in [true, false] {
             for key in [VK_CONTROL, VK_LWIN] {
-                assert!(!c.event(key.0.into(), pressed, freefall_windows::keys::EXTRA_INFO));
+                assert!(!c.event(key.0.into(), pressed, crate::platform::keys::EXTRA_INFO));
             }
         }
     }

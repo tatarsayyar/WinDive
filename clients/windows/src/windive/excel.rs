@@ -2,7 +2,7 @@
 //! Additional allowlisted object operations live in objects; no macro or formula dispatch.
 pub(crate) mod objects;
 mod retry;
-use freefall_windows::win::{monitor::user_input_count, probe};
+use crate::platform::win::{monitor::user_input_count, probe};
 use windows::Win32::{
     Foundation::{HWND, LPARAM},
     System::{
@@ -316,7 +316,7 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
             for w in probe::raw_windows().into_iter().filter(|w| w.visible && !w.tool) {
                 let h = probe::hwnd(w.hwnd);
                 if probe::pid_of(h) == child.id() && class(h) == "XLMAIN" {
-                    freefall_windows::win::input::activate_window(h);
+                    crate::platform::win::input::activate_window(h);
                     activated = true;
                     break;
                 }
@@ -489,7 +489,7 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
 #[cfg(feature = "desktop-lab")]
 pub fn ribbon(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
     use super::{commands, drive, load, voice};
-    use freefall_windows::{uia::control, win::ax::LiveTree};
+    use crate::platform::{uia::control, win::ax::LiveTree};
     use std::{
         sync::{Arc, atomic::AtomicBool},
         thread::sleep,
@@ -525,7 +525,7 @@ pub fn ribbon(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         })
         .ok_or("Учебное окно Excel не найдено")?;
     if unsafe { GetForegroundWindow() } != h {
-        freefall_windows::win::input::activate_window(h);
+        crate::platform::win::input::activate_window(h);
         sleep(Duration::from_millis(360))
     }
     let book = Book::bind()?;

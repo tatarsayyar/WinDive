@@ -709,9 +709,9 @@ mod tests {
         let mut tab = Tab::open(None, &mut || drive.check(true)).unwrap();
         let path = tab.owned.as_ref().unwrap()._run.path().to_owned();
         assert!(path.join("profile/DevToolsActivePort").exists());
-        let before = freefall_windows::win::monitor::user_input_count();
-        freefall_windows::win::monitor::exercise_escape();
-        assert_eq!(freefall_windows::win::monitor::user_input_count(), before + 1);
+        let before = crate::platform::win::monitor::user_input_count();
+        crate::platform::win::monitor::exercise_escape();
+        assert_eq!(crate::platform::win::monitor::user_input_count(), before + 1);
         let err = tab.call("Page.getFrameTree", json!({}), &mut || drive.check(true));
         assert!(err.is_err());
         assert_eq!(drive.release_for_lab().unwrap(), 0);

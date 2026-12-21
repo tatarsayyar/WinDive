@@ -2,7 +2,7 @@
 //! A receipt authorises observation, never a replay of an uncertain write.
 use super::*;
 use crate::excel::objects::{self, Table};
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 const STALE: &str = "Источник изменился или недоступен. Обновите данные перед переносом.";
@@ -708,7 +708,7 @@ impl Drive {
             return Err(STALE.into());
         }
         let h = probe::hwnd(peer);
-        freefall_windows::win::input::activate_window(h);
+        crate::platform::win::input::activate_window(h);
         let start = Instant::now();
         while crate::scene::window() != peer && start.elapsed() < Duration::from_millis(900) {
             self.wait(15)?;

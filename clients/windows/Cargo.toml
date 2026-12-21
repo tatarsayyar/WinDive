@@ -1,6 +1,6 @@
 [package]
-name = "freefall-windows"
-description = "WinDive for Windows and the legacy command-line client"
+name = "windive"
+description = "WinDive for Windows x64"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,21 +14,10 @@ desktop-lab = []
 microsoft-store = []
 
 [[bin]]
-name = "freefall-windows"
-path = "src/main.rs"
-
-[[bin]]
 name = "WinDive"
 path = "src/windive/main.rs"
 
-# Win32 test target for the end-to-end test on windows-latest: a window with
-# a text field, a password field and a button. On other OSes it only says so.
-[[bin]]
-name = "freefall-fixture"
-path = "src/bin/fixture.rs"
-
 [dependencies]
-freefall-client-core.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
 data-encoding = "=2.11.1"

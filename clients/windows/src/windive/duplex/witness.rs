@@ -133,6 +133,15 @@ enum Place {
     Append(i32),
     Caret(i32),
 }
+fn append_prefix(start: i32, caret: i32) -> Option<i32> {
+    caret.checked_sub(start).filter(|n| *n >= 0)
+}
+#[test]
+fn chromium_offsets_are_relative_to_the_editor() {
+    assert_eq!(append_prefix(12,18), Some(6));
+    assert_eq!(append_prefix(12,12), Some(0));
+    assert_eq!(append_prefix(12,10), None);
+}
 fn place(el: &IUIAutomationElement) -> Option<Place> {
     let p = pattern(el)?;
     // Chrome can return no selection in an empty edit, or update the
@@ -148,8 +157,15 @@ fn place(el: &IUIAutomationElement) -> Option<Place> {
         }
         let r = selection(&p)?;
         let pos = offset(&r)?;
-        if doc.is_some_and(|d| d.CompareEndpoints(END, &r, START).ok() == Some(0)) {
-            return Some(Place::Append(pos));
+        if let Some(d) = doc {
+            // Chromium offsets may include the entire page before this
+            // editable. At an inline boundary the caret and the preceding
+            // text end can compare unequal despite the same character offset.
+            let end = d.Clone().ok()?;
+            end.MoveEndpointByRange(START, &d, END).ok()?;
+            if d.CompareEndpoints(END, &r, START).ok() == Some(0) || offset(&end) == Some(pos) {
+                return append_prefix(offset(&d)?, pos).map(Place::Append);
+            }
         }
         Some(Place::Caret(pos))
     }
@@ -296,6 +312,23 @@ impl TextWitness {
             field,
             expected,
         })
+    }
+
+    /// Drafting may insert at a caret but must never replace a selection.
+    pub(crate) fn draft_caret(&self) -> bool {
+        self.valid() && match &self.field {
+            Field::Native(h) => Range::native(*h).is_some_and(|r| r.start == r.end),
+            Field::Automation(_, el, _) => pattern(el)
+                .and_then(|p| selection(&p))
+                .is_some_and(|r| unsafe { r.CompareEndpoints(START, &r, END).ok() == Some(0) }),
+        }
+    }
+
+    pub(crate) fn batch_draft(&self) -> bool {
+        match &self.field {
+            Field::Native(h) => probe::class_name(probe::hwnd(*h)).eq_ignore_ascii_case("edit"),
+            Field::Automation(..) => self.can_batch(),
+        }
     }
 
     pub fn can_batch(&self) -> bool {

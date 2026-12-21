@@ -73,7 +73,7 @@ pub(super) fn run(
                 let mut buf = [0u16; 256];
                 let n = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-                        freefall_windows::win::probe::hwnd(window),
+                        crate::platform::win::probe::hwnd(window),
                         &mut buf,
                     )
                 };

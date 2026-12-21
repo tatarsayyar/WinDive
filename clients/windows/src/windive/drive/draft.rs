@@ -1,12 +1,13 @@
 //! Explicit composition is a one-shot local operation. No Enter, clipboard or planner.
 use super::*;
 use crate::i18n::bi;
-use freefall_windows::win::monitor;
+use crate::platform::win::monitor;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Request<'a> {
     app: Option<&'static str>,
     body: Option<&'a str>,
+    rejected: bool,
 }
 
 fn target(s: &str) -> Option<Option<&'static str>> {
@@ -42,8 +43,38 @@ fn strip<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
 }
 
 pub(super) fn parse(task: &str) -> Option<Request<'_>> {
-    let s = task.trim();
-    let s = strip(s, &["я хочу в нём", "я хочу в нем", "я хочу", "пожалуйста"]).unwrap_or(s);
+    let task = task.trim();
+    // A clause naming the active app must bind to that app, not to an
+    // unrelated foreground window if focus changed during recognition.
+    if let Some(rest) = strip(
+        task,
+        &["сейчас вот открыт экран", "сейчас открыт экран", "сейчас открыт"],
+    ) {
+        let (name, rest) = rest.split_once(['.', ','])?;
+        let app = target(&name.trim().to_lowercase())?;
+        let mut request = parse_direct(rest.trim())?;
+        if request.app.is_none() {
+            request.app = app;
+        }
+        return Some(request);
+    }
+    parse_direct(task)
+}
+
+fn parse_direct(task: &str) -> Option<Request<'_>> {
+    let contextual = strip(
+        task,
+        &[
+            "я хочу в нём",
+            "я хочу в нем",
+            "в текущем окне",
+            "в этом окне",
+            "in this window",
+        ],
+    );
+    let s = contextual
+        .or_else(|| strip(task, &["я хочу", "пожалуйста"]))
+        .unwrap_or(task);
     let verbs = &[
         "напечатай",
         "напечатать",
@@ -76,6 +107,7 @@ pub(super) fn parse(task: &str) -> Option<Request<'_>> {
             .split_once(" и ")
             .or_else(|| name.split_once(" and "))
             .or_else(|| name.split_once(", "))?;
+        let app = strip(app, &["окно", "приложение"]).unwrap_or(app);
         (target(&app.to_lowercase())?, strip(verb, verbs)?)
     } else {
         let rest = strip(s, verbs)?;
@@ -84,12 +116,13 @@ pub(super) fn parse(task: &str) -> Option<Request<'_>> {
             let (app, tail) = t
                 .char_indices()
                 .chain(std::iter::once((t.len(), ' ')))
+                .take_while(|(i, _)| *i <= 64)
                 .filter(|(_, c)| matches!(c, ' ' | ':' | ',' | '.'))
                 .find_map(|(i, _)| {
                     target(&t[..i].to_lowercase()).map(|app| (app, t[i..].trim_start_matches([' ', ','])))
                 })?;
             (app, tail)
-        } else if s.len() != task.trim().len() && task.to_lowercase().starts_with("я хочу в н") {
+        } else if contextual.is_some() {
             (None, rest)
         } else {
             return None;
@@ -124,6 +157,7 @@ pub(super) fn parse(task: &str) -> Option<Request<'_>> {
     Some(Request {
         app,
         body: valid.then_some(literal),
+        rejected: !valid && !clean.trim_matches([' ', '.', '!', '?']).is_empty(),
     })
 }
 
@@ -140,7 +174,18 @@ impl Drive {
         self.verified_note = false;
         self.remote = false;
         self.result = None;
+        let invalid = bi(
+            "Give only the draft, without extra commands.",
+            "Продиктуйте только текст без дополнительных команд.",
+        );
+        let caret_error = bi(
+            "Place the caret without selecting text. Nothing was replaced.",
+            "Поставьте курсор без выделения. Текст не заменён.",
+        );
         let result = (|| -> Result<&str, String> {
+            if request.rejected {
+                return Err(invalid.into());
+            }
             self.check(false)?;
             if sensitive(task) || private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key)) {
                 return Err(bi("Protected content. No input.", "Защищённый текст. Ввода не было.").into());
@@ -150,7 +195,7 @@ impl Drive {
             let owner = if let Some(exe) = request.app {
                 let (handle, pid) = self.existing_window(exe, false)?;
                 let owner = handle.0 as isize;
-                if crate::scene::window() != owner || freefall_windows::win::probe::pid_of(handle) != pid {
+                if crate::scene::window() != owner || crate::platform::win::probe::pid_of(handle) != pid {
                     return Err("Окно изменилось до начала ввода.".into());
                 }
                 if let Some(origin) = self.origin.as_mut() {
@@ -180,8 +225,8 @@ impl Drive {
             }
             let Some(body) = request.body else {
                 return Ok(bi(
-                    "Field ready. Say “Type” followed by your text.",
-                    "Поле готово. Скажите «Напечатай» и сам текст.",
+                    "Field ready. Say “Type in this window” followed by your text.",
+                    "Поле готово. Скажите «Напечатай в этом окне» и сам текст.",
                 ));
             };
             let witness = crate::duplex::TextWitness::begin(body, false)?;
@@ -191,16 +236,29 @@ impl Drive {
             // Some Chromium editors expose an empty range before the first
             // input, then replace its endpoints. Ask the same element for
             // exact equality, without fetching the contents of the editor.
+            // The empty ProseMirror paragraph in Codex exposes one LF.
+            // Do not trim arbitrary user whitespace or read the draft back.
             let blank = field(Some(""));
+            let placeholder = !blank && field(Some("\n"));
+            if !blank && !witness.draft_caret() {
+                return Err(caret_error.into());
+            }
             self.edit_risk = Some(owner);
             self.sent_text = true;
+            let batch = witness.batch_draft();
             for chunk in chunks(body) {
-                self.input
-                    .type_verified_phrase(chunk, || valid() && witness.valid() && field(None))?;
+                self.input.type_draft(chunk, batch, || {
+                    valid() && field(None) && (witness.draft_caret() || (blank && witness.valid() && field(Some(""))))
+                })?;
             }
-            self.verified_note = (blank && valid() && witness.valid() && field(Some(body)))
-                || (witness.confirmed(body) && valid() && field(None))
-                || (blank && valid() && witness.valid() && field(Some(body)));
+            // After switching windows Electron may publish its updated tree
+            // well after the normal per-keystroke deadline. Poll proof only.
+            let exact = || (blank || placeholder) && field(Some(body));
+            self.verified_note = confirm_draft(
+                || valid() && witness.valid() && field(None),
+                || exact() || witness.confirmed(body),
+                std::time::Duration::from_millis(1600),
+            );
             if !self.verified_note {
                 return Err(bi(
                     "Check your draft. Input was not repeated.",
@@ -212,6 +270,8 @@ impl Drive {
         })();
         let label = match &result {
             Ok(label) => *label,
+            Err(e) if e == caret_error => caret_error,
+            Err(_) if request.rejected => invalid,
             Err(_) if self.sent_text => bi(
                 "Check the draft before continuing.",
                 "Проверьте черновик перед продолжением.",
@@ -227,6 +287,44 @@ impl Drive {
             emit(done.to_string());
         })
     }
+}
+
+fn confirm_draft(current: impl Fn() -> bool, proof: impl Fn() -> bool, limit: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    while current() {
+        if proof() {
+            return current();
+        }
+        if std::time::Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+#[test]
+fn electron_confirmation_can_lag_but_never_cross_focus() {
+    use std::{cell::Cell, time::Duration};
+    let n = Cell::new(0);
+    assert!(confirm_draft(
+        || true,
+        || {
+            n.set(n.get() + 1);
+            n.get() == 2
+        },
+        Duration::from_secs(1)
+    ));
+    let focused = Cell::new(true);
+    assert!(!confirm_draft(
+        || focused.get(),
+        || {
+            focused.set(false);
+            true
+        },
+        Duration::from_secs(1)
+    ));
+    assert!(!confirm_draft(|| true, || false, Duration::ZERO));
 }
 
 fn chunks(mut s: &str) -> impl Iterator<Item = &str> {
@@ -247,7 +345,8 @@ fn explicit_local_drafts_only() {
         parse("Переключись на Codex и напечатай «Проверь проект в Rust»"),
         Some(Request {
             app: Some("Codex.exe"),
-            body: Some("Проверь проект в Rust")
+            body: Some("Проверь проект в Rust"),
+            rejected: false,
         })
     );
     assert_eq!(
@@ -261,6 +360,14 @@ fn explicit_local_drafts_only() {
             .unwrap()
             .body,
         None
+    );
+    assert_eq!(
+        parse("Сейчас вот открыт экран Кодекс. Я хочу в нём впечатать в текущем окне задачу для решения."),
+        Some(Request {
+            app: Some("Codex.exe"),
+            body: None,
+            rejected: false
+        })
     );
     for t in [
         "Напиши в Кодексе: текст и нажми Enter",
@@ -277,6 +384,16 @@ fn explicit_local_drafts_only() {
     ] {
         assert!(parse(t).is_none())
     }
+    assert_eq!(
+        parse("Активируй окно Codex и напечатай: Черновик").unwrap().body,
+        Some("Черновик")
+    );
+    assert_eq!(
+        parse("В текущем окне напиши текст: Проверь отчёт").unwrap().body,
+        Some("Проверь отчёт")
+    );
+    assert!(parse("Введи в этом окне: Тест и нажми Enter").unwrap().rejected);
+    assert!(!parse("Введи в этом окне задачу.").unwrap().rejected);
     let input = "Пример🎨".repeat(56);
     assert_eq!(chunks(&input).collect::<String>(), input);
 }

@@ -251,6 +251,7 @@ thread_local! {
     static LIGHT_MODE: Cell<bool> = const { Cell::new(false) };
     static MODE: Cell<Mode> = const { Cell::new(Mode::Idle) };
     static STATUS: RefCell<(String,bool)> = const { RefCell::new((String::new(),false)) };
+    static ANSWER_VISIBLE: Cell<bool> = const { Cell::new(false) };
     static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
     static THEME: RefCell<Theme> = RefCell::new(Theme::new(DARK));
 }
@@ -706,8 +707,12 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             } else {
                 p.muted
             };
+            if ANSWER_VISIBLE.get() {
+                rounded(dc, rect([33, 526, 9, 9]), 5, tint);
+                label(dc, rect(ANSWER_HEADER), &displayed(msg), 0, p.muted, DT_SINGLELINE | DT_VCENTER);
+                return;
+            }
             rounded(dc, rect([33, 543, 9, 9]), 5, tint);
-            if !*error && inline_answer(msg) { return; }
             label(
                 dc,
                 rect([54, 534, 512, 49]),
@@ -755,9 +760,41 @@ fn error_code(message: &str) -> &'static str {
     "FAILED"
 }
 const ANSWER_VIEW: i32 = 390;
+const ANSWER_HEADER: Area = [54, 519, 512, 22];
+const ANSWER_AREA: Area = [54, 541, 512, 44];
 fn inline_answer(s: &str) -> bool {
     s.starts_with("Ответ · ") || s.starts_with("Answer · ")
 }
+fn clear_answer(hwnd: HWND) {
+    if ANSWER_VISIBLE.replace(false) {
+        let view = child(hwnd, ANSWER_VIEW);
+        set(view, "");
+        unsafe {
+            let _ = ShowWindow(view, SW_HIDE);
+            let _ = InvalidateRect(Some(hwnd), Some(&rect([0, 519, WIDTH, HEIGHT - 519])), false);
+        }
+    }
+}
+
+// Coalesce replies separately. A "listening" event may follow the answer
+// before the next UI timer tick. Only the child edit retains the reply.
+#[derive(Default)]
+struct PendingMessages {
+    answer: Option<String>,
+    status: Option<String>,
+}
+impl PendingMessages {
+    fn push(&mut self, value: &str, key: &str) {
+        let clean = scrub(value, key);
+        if inline_answer(&clean) {
+            self.answer = Some(clean);
+            self.status = None;
+        } else {
+            self.status = Some(clean);
+        }
+    }
+}
+
 fn status(hwnd: HWND, message: &str, error: bool) {
     // A translated tip must never replace a specific provider error or HTTP code.
     let message = if message.trim().is_empty() {
@@ -765,23 +802,30 @@ fn status(hwnd: HWND, message: &str, error: bool) {
         else { bi("Working…", "Выполняю…") }
     } else { message };
     if error {
+        clear_answer(hwnd);
         let code = error_code(message);
         crate::diagnostic::record(ACTION.get(), code);
         crate::diagnostic::step(ACTION.get(), code);
     }
+    let message = if !error && inline_answer(message) {
+        let view = child(hwnd, ANSWER_VIEW);
+        // The localized heading is already rendered separately.
+        let body = message.strip_prefix("Ответ · ").or_else(|| message.strip_prefix("Answer · ")).unwrap_or(message);
+        set(view, body);
+        ANSWER_VISIBLE.set(true);
+        unsafe { let _ = ShowWindow(view, SW_SHOWNA); }
+        if unsafe { SendMessageW(view, windows::Win32::UI::Controls::EM_GETLINECOUNT, None, None) }.0 > 2 {
+            bi("Answer · scroll to read more", "Ответ · прокрутите, чтобы прочитать дальше")
+        } else {
+            bi("Answer", "Ответ")
+        }
+    } else { message };
     let changed = MODE.get() == Mode::Live && STATUS.with_borrow(|s| tray::phase(&s.0) != tray::phase(message));
     STATUS.with_borrow_mut(|s| *s = (message.to_owned(), error));
-    // One child owned by the main window. No top-level caption, activation or
-    // accumulating windows, even for a stream of long Live replies.
-    if let Ok(view) = unsafe { GetDlgItem(Some(hwnd), ANSWER_VIEW) } {
-        let show = !error && inline_answer(message);
-        if show { set(view, &displayed(message)); } else { set(view, ""); }
-        unsafe { let _ = ShowWindow(view, if show { SW_SHOWNA } else { SW_HIDE }); }
-    }
     if changed {
         tray::sync(hwnd);
     }
-    let area = rect([0, 520, WIDTH, HEIGHT - 520]);
+    let area = rect([0, 519, WIDTH, HEIGHT - 519]);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), Some(&area), false);
         if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
@@ -1090,6 +1134,10 @@ fn scrub(value: &str, key: &str) -> String {
     } else {
         value.replace(key, "••••")
     };
+    if inline_answer(&value) {
+        // Win32 multiline EDIT expects CRLF. Preserve paragraphs and indentation.
+        return value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    }
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn quit(hwnd: HWND) {
@@ -1110,7 +1158,7 @@ fn stop(hwnd: HWND) {
     if MODE.get() == Mode::Idle {
         return;
     }
-    freefall_windows::win::monitor::interrupt_typing();
+    crate::platform::win::monitor::interrupt_typing();
     JOB.with_borrow(|job| {
         if let Some(job) = job {
             job.stop.store(true, Ordering::Release)
@@ -1217,7 +1265,7 @@ fn receive(hwnd: HWND) {
     // window calls, which may synchronously deliver additional notifications.
     let mut models = None;
     let mut slow = false;
-    let mut message = None;
+    let mut messages = PendingMessages::default();
     let mut ready = false;
     let mut done = None;
     JOB.with_borrow_mut(|slot| {
@@ -1245,7 +1293,7 @@ fn receive(hwnd: HWND) {
                         }
                         job.progress = std::time::Instant::now();
                         job.warned = false;
-                        message = Some(scrub(&value, &job.key));
+                        messages.push(&value, &job.key);
                     }
                     Ok(Event::Finished(r)) => {
                         models = job.models.take();
@@ -1279,7 +1327,10 @@ fn receive(hwnd: HWND) {
             crate::overlay::show(crate::scene::window(), i18n::hint(Key::Analyzing), None);
         }
     }
-    if let Some(value) = message {
+    if let Some(answer) = messages.answer {
+        status(hwnd, &answer, false);
+    }
+    if let Some(value) = messages.status {
         if MODE.get() == Mode::Task && (value.starts_with("Готово ·") || value.starts_with("Done ·")) {
             crate::overlay::answer(crate::scene::window(), &value, None);
         }
@@ -1330,6 +1381,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
     }
+    clear_answer(hwnd);
     let mut cfg = settings(hwnd);
     crate::diagnostic::reset();
     let use_route=next.controls_desktop() && !matches!(task.as_str(),"::conversation"|"::dictate");
@@ -1613,6 +1665,7 @@ fn command(hwnd: HWND, id: i32) {
     ACTION.set(action);
     crate::diagnostic::step(action, "clicked");
     if matches!(id, RUN | LIVE | DICTATE | CONVERSE | PROBE | SAVE | LANGUAGE | ROUTES) {
+        clear_answer(hwnd);
         status(hwnd, bi("Starting…", "Запускаю…"), false);
     }
     if catalog::open() && id != THEME_BTN {
@@ -1730,6 +1783,9 @@ fn command(hwnd: HWND, id: i32) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: Win32 invokes this procedure for our own registered window.
     unsafe {
+        if matches!(msg, WM_CLOSE | WM_DESTROY) {
+            clear_answer(hwnd);
+        }
         if msg == WM_CLOSE || msg == WM_SIZE && wp.0 == SIZE_MINIMIZED as usize {
             tour::stop_audio();
         }
@@ -1806,7 +1862,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 hotkey::remove(hwnd);
                 tray::remove(hwnd);
                 if let Some(job) = JOB.take() {
-                    freefall_windows::win::monitor::interrupt_typing();
+                    crate::platform::win::monitor::interrupt_typing();
                     job.stop.store(true, Ordering::Release);
                     if job.hotkey {
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
@@ -1838,6 +1894,16 @@ fn control_bounds(id: i32, area: Area) -> Area {
         _ => area,
     }
 }
+fn layout_answer(hwnd: HWND) {
+    let view = child(hwnd, ANSWER_VIEW);
+    if view.is_invalid() { return; }
+    let r = rect(ANSWER_AREA);
+    unsafe {
+        SendMessageW(view, WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[0].0 as usize))), None);
+        let _ = MoveWindow(view, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+    }
+}
+
 fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
     if dpi <= 0 {
         return;
@@ -1887,6 +1953,7 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
             );
             let _ = MoveWindow(handle, px(x), px(y), px(w), px(h), true);
         }
+        layout_answer(hwnd);
         drop(old);
     }
 }
@@ -1927,13 +1994,13 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
 
 fn create_controls(parent: HWND) -> windows::core::Result<()> {
     unsafe {
-        let view = CreateWindowExW(
+        CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR::null(),
             WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-            px(54), px(531), px(512), px(52), Some(parent),
+            0, 0, 0, 0, Some(parent),
             Some(HMENU(ANSWER_VIEW as isize as *mut _)), None, None,
         )?;
-        SendMessageW(view, WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))), None);
+        layout_answer(parent);
     }
     for &(id, caption, area) in CONTROLS {
         let [x, y, w, h] = control_bounds(id, area);
@@ -2184,6 +2251,32 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn answer_survives_status_batch_and_keeps_redacted_paragraphs() {
+        let mut batch = PendingMessages::default();
+        batch.push("Ответ · первый", "");
+        batch.push("Answer · A\n  abc\r\n\rB", "abc");
+        batch.push("  Слушаю   дальше ", "");
+        assert_eq!(batch.answer.as_deref(), Some("Answer · A\r\n  ••••\r\n\r\nB"));
+        assert_eq!(batch.status.as_deref(), Some("Слушаю дальше"));
+        batch.push("Ответ · второй", "");
+        assert_eq!(batch.answer.as_deref(), Some("Ответ · второй"));
+        assert!(batch.status.is_none());
+    }
+
+    #[test]
+    fn answer_scales_with_footer_without_covering_status() {
+        for dpi in [96, 120, 144, 192, 96] {
+            DPI.set(dpi);
+            let header = rect(ANSWER_HEADER);
+            let body = rect(ANSWER_AREA);
+            assert!(header.top > px(518) && header.bottom <= body.top);
+            assert!(body.bottom < px(HEIGHT) && body.right < px(WIDTH));
+            assert_eq!(body.right - body.left, px(512));
+            assert_eq!(body.bottom - body.top, px(44));
+        }
+    }
 
     #[test]
     fn commands_remain_clickable_without_a_speech_pack() {

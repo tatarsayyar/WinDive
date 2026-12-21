@@ -1,7 +1,7 @@
 //! App playbooks are untrusted hints, never executable plans. No window
 //! titles, paths, user requests, pixels or UIA names enter a research job.
 use crate::{Settings, settings};
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},

@@ -1,8 +1,8 @@
 //! One expendable local observation. No pixels leave the process until a final
 //! command passes the normal privacy, provider and foreground checks.
 use super::*;
-use freefall_client_core::backend::Frame;
-use freefall_windows::win::monitor::user_input_count;
+use crate::platform::backend::Frame;
+use crate::platform::win::monitor::user_input_count;
 use std::sync::Mutex;
 
 struct Job {
@@ -117,14 +117,14 @@ impl Cache {
                 let mut nav = navigator::Navigator::default();
                 // D3D and WIC initialization only. Capture starts on a speech pulse.
                 let start = Instant::now();
-                let mut device = WinCapture::new(None).ok();
+                let mut device = WinCapture::new().ok();
                 if std::env::var_os("WINDIVE_PROFILE").is_some() {
                     println!("device init_ms={} preview=true",start.elapsed().as_millis());
                 }
                 loop {
                     match rx.recv_timeout(Duration::from_millis(180)) {
                         Ok(job) if job.fresh() => {
-                            if device.is_none() { device=WinCapture::new(None).ok(); }
+                            if device.is_none() { device=WinCapture::new().ok(); }
                             let fresh = device.as_mut().and_then(|cap| {
                                 let result=job.prepare(&mut nav,cap);
                                 cap.end_preview();

@@ -1,6 +1,6 @@
 //! Task-local feedback. Never propagate verbatim edits, parse errors or UIA values.
 use super::*;
-use freefall_windows::uia::control::EDIT;
+use crate::platform::uia::control::EDIT;
 use std::collections::BTreeMap;
 
 #[derive(Default)]

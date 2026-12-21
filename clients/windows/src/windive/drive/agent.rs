@@ -9,7 +9,7 @@ mod sketch;
 pub(super) mod qa;
 use super::*;
 use crate::{navigator, panorama, scene};
-use freefall_windows::win::{ax::LiveControl, probe};
+use crate::platform::win::{ax::LiveControl, probe};
 use std::time::Instant;
 use windows::{
     Win32::{
@@ -99,7 +99,7 @@ fn address_field(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bo
 // A candidate can be focused via UIA, but never authorizes typing by itself.
 fn address_candidate(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)->bool {
     if !matches!(browser,"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe")
-        || n.kind!=freefall_windows::uia::control::EDIT || !n.enabled
+        || n.kind!=crate::platform::uia::control::EDIT || !n.enabled
         || private_text(&n.name) || sensitive(&n.name) || session::denied(&n.name,task)
         || !url.starts_with("https://") && !url.starts_with("http://")
         || private_text(url) || url.contains('@') || url.chars().any(char::is_whitespace) {return false;}
@@ -111,7 +111,7 @@ fn address_candidate(n:&LiveControl, task:&str, url:&str, browser:&str, top:i32)
 #[test]
 fn replace_only_a_focused_browser_address() {
     let mut n=LiveControl{enabled:true,focus:true,name:"Address and search bar".into(),rect:[90,40,950,80],
-        kind:freefall_windows::uia::control::EDIT,..Default::default()};
+        kind:crate::platform::uia::control::EDIT,..Default::default()};
     let url="https://en.wikipedia.org";
     assert!(address_field(&n,"",url,"chrome.exe",0));
     assert!(!address_field(&n,"",url,"notepad.exe",0));
@@ -537,7 +537,7 @@ fn scoped_clicks() {
     ] {
         let target = Targets {
             window: 1,
-            nodes: vec![LiveControl {name:label.into(), enabled:true, kind:freefall_windows::uia::control::BUTTON, rect:[12,12,60,50], ..Default::default()}],
+            nodes: vec![LiveControl {name:label.into(), enabled:true, kind:crate::platform::uia::control::BUTTON, rect:[12,12,60,50], ..Default::default()}],
             bounds: [0.,0.,100.,100.],
         };
         for a in [json!({"action":"ax","id":"@1","op":"activate"}),json!({"action":"click","x":320,"y":300})] {
@@ -554,7 +554,7 @@ struct Targets {
 #[cfg(test)]
 pub(crate) fn edit_keys() -> ([u8; 32], [u8; 32]) {
     let field = |x| LiveControl {
-        kind: freefall_windows::uia::control::EDIT,
+        kind: crate::platform::uia::control::EDIT,
         rect: [x, 20, x + 100, 60],
         ..Default::default()
     };
@@ -602,7 +602,7 @@ fn display_node(n:&LiveControl)->bool {
     let label=n.name.trim().to_lowercase();
     n.id.eq_ignore_ascii_case("CalculatorResults")
         || ["display is","на экране","выражение"].iter().any(|s|label.starts_with(s))
-        || n.kind==freefall_windows::uia::control::TEXT && label.chars().any(|c|c.is_ascii_digit())
+        || n.kind==crate::platform::uia::control::TEXT && label.chars().any(|c|c.is_ascii_digit())
             && label.chars().all(|c|c.is_ascii_digit() || " .,−-+".contains(c))
 }
 fn transient_uia(error:&str)->bool {
@@ -632,7 +632,7 @@ fn browser_moves_and_calculator_readout() {
     assert!(viewport_jump(&action("press","ctrl+end")));
     assert!(!viewport_jump(&action("type","ctrl+end")));
     assert!(!viewport_jump(&action("press","ctrl+l")));
-    let mut n=LiveControl {kind:freefall_windows::uia::control::TEXT,name:"408".into(),..Default::default()};
+    let mut n=LiveControl {kind:crate::platform::uia::control::TEXT,name:"408".into(),..Default::default()};
     assert!(display_node(&n));
     n.name="Password 123".into();
     assert!(!display_node(&n));
@@ -703,7 +703,7 @@ impl Targets {
             .collect();
         nodes.sort_by_cached_key(|n| {
             let primary = matches!(
-                freefall_windows::uia::role(n.kind),
+                crate::platform::uia::role(n.kind),
                 "button" | "field" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox"
             );
             let score = if original || words.is_empty() {
@@ -726,7 +726,7 @@ impl Targets {
             return now.iter().filter(visible).any(|n| !self.nodes.iter().any(|b|b.same(n)
                 && b.selected==n.selected && b.expanded==n.expanded && b.toggle==n.toggle)).then_some(None);
         }
-        let mut fields=now.iter().filter(visible).filter(|n|n.focus && n.kind==freefall_windows::uia::control::EDIT);
+        let mut fields=now.iter().filter(visible).filter(|n|n.focus && n.kind==crate::platform::uia::control::EDIT);
         let n=fields.next()?;
         if fields.next().is_some() || private_text(&n.name) || sensitive(&n.name)
             || self.nodes.iter().any(|b|b.focus && b.same(n)) {return None}
@@ -752,7 +752,7 @@ impl Targets {
                 let [l, t, r, b] = n.rect;
                 let [x, y] = self.coords((l, t));
                 let [x2, y2] = self.coords((r, b));
-                json!({"id":format!("@{}",i+1),"role":freefall_windows::uia::role(n.kind),
+                json!({"id":format!("@{}",i+1),"role":crate::platform::uia::role(n.kind),
                 "name":if private_text(&n.name) {String::from("[private]")} else {n.name.chars().take(name_limit).collect::<String>()},"bounds":[x,y,x2,y2]})
             })
             .collect()
@@ -788,7 +788,7 @@ impl Targets {
     }
     // Coordinate clicks and UIA Invoke can activate the same button.
     fn button(&self, a: &Value) -> Option<&LiveControl> {
-        let is_button = |n: &LiveControl| n.kind == freefall_windows::uia::control::BUTTON;
+        let is_button = |n: &LiveControl| n.kind == crate::platform::uia::control::BUTTON;
         match a["action"].as_str()? {
             "ax" if a["op"] == "activate" => self.get(&a["id"]).ok().filter(|n| is_button(n)),
             "click" => {
@@ -918,7 +918,7 @@ impl Targets {
             "ax" => {
                 let n = self.get(&a["id"])?;
                 if !n.actionable() {return Err(BLOCKED.into());}
-                if !v.is_empty() && n.kind != freefall_windows::uia::control::EDIT {
+                if !v.is_empty() && n.kind != crate::platform::uia::control::EDIT {
                     return Err("Ввод доступен только для поля".into());
                 }
                 if a["op"] == "toggle" && n.toggle.is_none() {
@@ -1162,7 +1162,7 @@ pub(crate) fn activate_named(title: &str, folder: bool, allowed: impl Fn() -> bo
     if matches.next().is_some() || probe::pid_of(h) != w.pid || !title_matches(h, title) || !allowed() {
         return false;
     }
-    freefall_windows::win::input::activate_window(h);
+    crate::platform::win::input::activate_window(h);
     true
 }
 
@@ -1257,14 +1257,14 @@ impl Drive {
         &mut self,
         cap: &mut WinCapture,
         crop: bool,
-    ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
+    ) -> ResultOf<(panorama::Scene, crate::platform::backend::Frame, panorama::View)> {
         self.capture_view(cap,crop,false)
     }
     fn capture_view(
         &mut self,
         cap: &mut WinCapture,
         crop: bool, planner: bool,
-    ) -> ResultOf<(panorama::Scene, freefall_client_core::backend::Frame, panorama::View)> {
+    ) -> ResultOf<(panorama::Scene, crate::platform::backend::Frame, panorama::View)> {
         let start = Instant::now();
         loop {
             self.active()?;
@@ -1499,8 +1499,6 @@ impl Drive {
                             x: x.into(),
                             y: y.into(),
                         }],
-                        Mode::Drive,
-                        None,
                     )?;
                     self.active()?;
                     if !g.valid() {
@@ -1546,7 +1544,7 @@ impl Drive {
         let capture=|slot:&mut Option<WinCapture>|->ResultOf<()>{
             if slot.is_none(){
                 let t=Instant::now();
-                *slot=Some(WinCapture::new(None)?);
+                *slot=Some(WinCapture::new()?);
                 if std::env::var_os("WINDIVE_PROFILE").is_some(){println!("device init_ms={}",t.elapsed().as_millis());}
             }
             Ok(())
@@ -2546,7 +2544,7 @@ impl Drive {
                             match read {
                                 Ok(now) if now.valid() && now.window==window => {
                                     let node=now.nodes.into_iter().find(|n|n.focus);
-                                    if !is_browser || node.as_ref().is_some_and(|n|n.kind==freefall_windows::uia::control::EDIT) {
+                                    if !is_browser || node.as_ref().is_some_and(|n|n.kind==crate::platform::uia::control::EDIT) {
                                         return Ok(node);
                                     }
                                 }

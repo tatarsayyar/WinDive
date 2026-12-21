@@ -1,5 +1,5 @@
 use super::*;
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::time::Instant;
 use windows::{
     Win32::{Foundation::*, UI::WindowsAndMessaging::*},
@@ -95,7 +95,7 @@ impl Drive {
         self.check(true)?;
         if probe::pid_of(*h)!=*pid {return Err("Окно изменилось.".into());}
         if fold {unsafe{let _=ShowWindowAsync(*h,SW_MINIMIZE);}}
-        else {freefall_windows::win::input::activate_window(*h);}
+        else {crate::platform::win::input::activate_window(*h);}
         let start=Instant::now();
         while start.elapsed()<Duration::from_millis(600) {
             self.check(false)?;
@@ -194,7 +194,7 @@ impl Drive {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(480) {
             self.check(false)?;
-            if self.physical != freefall_windows::win::monitor::user_input_count() {
+            if self.physical != crate::platform::win::monitor::user_input_count() {
                 break;
             }
             let h = unsafe { GetForegroundWindow() };

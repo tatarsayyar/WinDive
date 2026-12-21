@@ -1,6 +1,6 @@
 //! Local, deterministic Russian commands. Unknown selectors never fall through to a cloud click.
-use freefall_windows::uia::control;
-use freefall_windows::win::ax::{DataRole, LiveControl};
+use crate::platform::uia::control;
+use crate::platform::win::ax::{DataRole, LiveControl};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     See(String),

@@ -127,7 +127,6 @@ fn speech() -> PathBuf {
         for folder in [
             crate::speech_setup::default_pack(&appdata.join(r"WinDive\Models")),
             near.with_file_name("gigaam-v4"),
-            appdata.join(r"Freefall\Models\gigaam-v4"),
         ] {
             if folder.join("network/streaming.json").is_file() && folder.join("manifest.json").is_file() {
                 return folder;
@@ -299,32 +298,6 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
         out.model = old.model;
         return out;
     }
-    let legacy = root.join(r"Freefall\Desktop");
-    let named = match endpoint {
-        OPENAI => Some("openai.dpapi"),
-        OPENROUTER => Some("openrouter.dpapi"),
-        _ => None,
-    };
-    let hashed = sha256(endpoint.as_bytes())
-        .ok()
-        .map(|id| format!("custom-{}.dpapi", id.to_ascii_uppercase()));
-    for name in named.into_iter().chain(hashed.as_deref()) {
-        if let Ok(raw) = fs::read(legacy.join(name))
-            && let Ok(plain) = dpapi(&raw, false)
-            && let Ok(k) = String::from_utf8(plain)
-            && !k.is_empty()
-        {
-            out.key = k;
-            if let Ok(m) = fs::read_to_string(legacy.join(name).with_extension("model")) {
-                let mut candidate = out.clone();
-                candidate.model = m.trim().to_owned();
-                if validate(&candidate).is_ok() {
-                    out.model = candidate.model
-                }
-            }
-            break;
-        }
-    }
     out
 }
 fn load_at(root: &Path) -> Settings {
@@ -368,9 +341,6 @@ fn list_at(root: Option<&Path>) -> Vec<(String, String)> {
     if let Some(dir) = root {
         if let Some(s) = read(&dir.join(r"WinDive\profile-v1.dpapi")) {
             custom.insert(s.endpoint);
-        }
-        if let Ok(url) = fs::read_to_string(dir.join(r"Freefall\Desktop\compatible-endpoint.txt")) {
-            custom.insert(url.trim().to_owned());
         }
         if let Ok(files) = fs::read_dir(dir.join(r"WinDive\providers-v2")) {
             for entry in files.flatten() {

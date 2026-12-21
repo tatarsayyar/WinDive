@@ -33,14 +33,14 @@ jobs:
       - name: Test the entire locked workspace
         working-directory: clients
         run: cargo test --locked
-      - name: Check regex timing with optimizations
+      - name: Test production privacy and payment guards
         working-directory: clients
-        run: cargo test --locked --release -p freefall-gate --test backtracking
+        run: 'cargo test --locked --release -p windive --bin WinDive drive::session::'
       - name: Verify paste and cancellation on a private window station
         env:
           WD_ISOLATED_PASTE: "1"
         working-directory: clients
-        run: cargo test --locked -p freefall-windows --bin WinDive -- clipboard::private_station_paste --exact --ignored --test-threads=1
+        run: cargo test --locked -p windive --bin WinDive -- clipboard::private_station_paste --exact --ignored --test-threads=1
       - name: Build one EXE and run isolated checks without desktop access
         shell: pwsh
         run: |

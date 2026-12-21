@@ -4,8 +4,8 @@ use super::{
     feedback, hints,
     scene::{Frame, Guard, Watcher},
 };
-use freefall_client_core::{backend::Input, lines::Button, plan::PlannedEvent as E, protocol::Mode};
-use freefall_windows::win::{ax::LiveControl as Node, input::WinInput};
+use crate::platform::{backend::Input, lines::Button, plan::PlannedEvent as E};
+use crate::platform::win::{ax::LiveControl as Node, input::WinInput};
 use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
 const CHANGED: &str = "Окно или элемент изменились. Покажите номера заново.";
@@ -94,7 +94,7 @@ fn owns(g: &Guard, (x, y): (i32, i32)) -> bool {
         && unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize == g.window }
 }
 fn send(input: &mut WinInput, events: &[E]) -> R<()> {
-    input.post(events, Mode::Drive, None).map(|_| ())
+    input.post(events)
 }
 pub(super) fn click(input: &mut WinInput, g: &Guard, p: (i32, i32)) -> R<()> {
     if !owns(g, p) {

@@ -18,14 +18,13 @@ pub(crate) fn own_command(task: &str) -> bool {
 
 use super::{Settings, apps, brain, settings};
 pub(super) use agent::sensitive;
-use freefall_client_core::{
+use crate::platform::{
     backend::Input,
     lines::Button,
     plan::PlannedEvent as E,
-    protocol::Mode,
-    safety::{Decision, InputArbiter},
+
 };
-use freefall_windows::{
+use crate::platform::{
     keys,
     win::{
         capture::WinCapture,
@@ -284,7 +283,7 @@ pub fn continuation(prefix: &str, tail: &str) -> bool {
     local(tail).is_none() && note_request(tail).is_none() && !partial(tail)
 }
 
-fn accessory_name(name: &str) -> Option<&'static str> {
+pub(crate) fn accessory_name(name: &str) -> Option<&'static str> {
     match name {
         "колкулятор" | "калкулятор" | "калькулятор" | "calculator" | "calc" => {
             Some("калькулятор")
@@ -328,7 +327,7 @@ fn reopen_target(task: &str) -> Option<&'static str> {
         .find_map(|prefix| s.strip_prefix(prefix).and_then(named_app))
 }
 
-fn package_family(pid: u32) -> Option<String> {
+pub(crate) fn package_family(pid: u32) -> Option<String> {
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
@@ -353,7 +352,7 @@ fn package_family(pid: u32) -> Option<String> {
     String::from_utf16(&name[..name.iter().position(|&c| c == 0)?]).ok()
 }
 
-fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
+pub(crate) fn target_image(target: &str, image: &str, family: impl FnOnce() -> Option<String>) -> bool {
     let Some(file) = std::path::Path::new(image).file_name().and_then(|f| f.to_str()) else {
         return false;
     };
@@ -772,13 +771,15 @@ fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
                     x => x,
                 })
                 .collect::<Vec<_>>();
-            if names.len() > 6
-                || names.is_empty()
-                || names.iter().any(|s| s.is_empty() || keys::virtual_key(s).is_err())
-            {
+            if names.len() > 6 || names.is_empty() {
                 return Err("Неизвестное сочетание клавиш".into());
             }
-            if names.contains(&"win") && (names.contains(&"r") || names.contains(&"l")) {
+            let codes = names
+                .iter()
+                .map(|s| keys::virtual_key(s))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "Неизвестное сочетание клавиш".to_string())?;
+            if keys::forbidden_system_chord(&codes) {
                 return Err("Системное сочетание недоступно".into());
             }
             for name in &names {
@@ -824,6 +825,19 @@ fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
     }
     Ok(out)
 }
+#[test]
+fn system_chord_guard_checks_key_codes_and_preserves_dictation() {
+    for alias in ["win", "Windows", "CMD", "meta", "command"] {
+        for combo in [format!("{alias}+R"), format!("L + {alias}"), format!("ctrl+{alias}+r")] {
+            assert!(events(&action("press", &combo), [0.; 4]).is_err(), "{combo}");
+        }
+    }
+    for combo in ["ctrl+win", "win+i", "ctrl+l", "ctrl+r"] {
+        let chord = events(&action("press", combo), [0.; 4]).unwrap();
+        assert_eq!(chord.len(), 4);
+    }
+    assert!(events(&action("press", "ctrl++r"), [0.; 4]).is_err());
+}
 pub fn dispatch(input: &mut dyn Input, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
     let kind = a["action"].as_str().ok_or("Нет команды")?;
     let v = a["value"].as_str().unwrap_or("");
@@ -838,7 +852,7 @@ pub fn dispatch(input: &mut dyn Input, a: &Value, bounds: [f64; 4]) -> Result<()
         })?;
     } else {
         let ev = events(a, bounds)?;
-        let res = input.post(&ev, Mode::Drive, None);
+        let res = input.post(&ev);
         let released = input.release_all();
         res?;
         released?;
@@ -896,7 +910,6 @@ pub struct Drive {
     remote: bool,
     input: WinInput,
     monitor: Monitor,
-    arbiter: InputArbiter,
     pub nav: super::navigator::Navigator,
     pub result: Option<String>,
     caption: Option<(isize, String, Option<crate::overlay::Mark>)>,
@@ -935,7 +948,6 @@ impl Drive {
             remote: false,
             input: WinInput::default(),
             monitor: Monitor::start()?,
-            arbiter: InputArbiter::new(),
             nav: Default::default(),
             result: None,
             caption: None,
@@ -951,18 +963,12 @@ impl Drive {
         Ok(self.input.held().len())
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
-        let mut interrupted = false;
-        for event in self.monitor.drain() {
-            match self.arbiter.observe(event, busy) {
-                Decision::KillAll => self.stop.store(true, SeqCst),
-                Decision::Interrupt => interrupted = true,
-                _ => (),
-            }
-        }
+        let (interrupted, stop) = self.monitor.poll();
+        if stop { self.stop.store(true,SeqCst); }
         // A steering interrupt also changes the counter. Hook events and Esc
         // still take priority, even when a newer command has already arrived.
         let input_changed = busy && self.remote
-            && (self.physical == u64::MAX || freefall_windows::win::monitor::user_input_count() != self.physical);
+            && (self.physical == u64::MAX || crate::platform::win::monitor::user_input_count() != self.physical);
         let stale = busy && superseded(
             self.remote, self.current, self.sequence.load(SeqCst),
             self.epoch, self.generation.load(SeqCst),
@@ -997,8 +1003,8 @@ impl Drive {
     }
     pub(super) fn active_calculator() -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
-        let pid = freefall_windows::win::probe::owner_of(hwnd).0;
-        freefall_windows::win::probe::image_path(pid).is_some_and(|p| {
+        let pid = crate::platform::win::probe::owner_of(hwnd).0;
+        crate::platform::win::probe::image_path(pid).is_some_and(|p| {
             [
                 "\\calculatorapp.exe",
                 "\\calculator.exe",
@@ -1010,7 +1016,7 @@ impl Drive {
         })
     }
     fn reuse_window(&mut self, target: &str) -> Result<bool, String> {
-        use freefall_windows::win::{input::activate_window, monitor::user_input_count, probe};
+        use crate::platform::win::{input::activate_window, monitor::user_input_count, probe};
         // Explorer also owns the shell. Browsers must match the full path
         // resolved by the same application registry that launches them.
         if target == "проводник" {
@@ -1109,7 +1115,7 @@ impl Drive {
     }
     fn execute_target(&mut self, a: &Value, bounds: [f64; 4], address: bool) -> Result<(), String> {
         if matches!(a["action"].as_str(), Some("open" | "switch"))
-            && !a["value"].as_str().is_some_and(|name| freefall_windows::win::input::system_apps().contains_key(name))
+            && !a["value"].as_str().is_some_and(|name| crate::platform::win::input::system_apps().contains_key(name))
         {
             apps::init()
         }
@@ -1206,7 +1212,7 @@ impl Drive {
             return self.compose(cfg, task, request, emit);
         }
         if let Some(request) = task.trim().strip_prefix("/cdp ") {
-            self.physical = freefall_windows::win::monitor::user_input_count();
+            self.physical = crate::platform::win::monitor::user_input_count();
             self.check(false)?;
             self.result = None;
             self.sent_text = false;
@@ -1231,7 +1237,7 @@ impl Drive {
         if !self.local_only && !crate::lab::baseline()
             && let Some(request)=cdp::natural(task,self.browser.active()){
             if private_text(task)||sensitive(task)||(!cfg.key.is_empty()&&task.contains(&cfg.key)){return Err("Защищённое содержимое.".into())}
-            self.physical=freefall_windows::win::monitor::user_input_count();
+            self.physical=crate::platform::win::monitor::user_input_count();
             self.check(false)?;
             self.sent_text=false;
             self.verified_note=false;
@@ -1283,7 +1289,7 @@ impl Drive {
                 } else {"local action completed"};
             self.session_memory.remember(task, &cfg.key, summary);
         }
-        if result.is_ok() && self.physical == freefall_windows::win::monitor::user_input_count() {
+        if result.is_ok() && self.physical == crate::platform::win::monitor::user_input_count() {
             if let Some((owner, label, mark)) = self.caption.take() {
                 self.annotation = mark;
                 crate::overlay::answer(owner, &label, mark);
@@ -1293,7 +1299,7 @@ impl Drive {
         } else if let Err(e) = &result
             && self.origin.is_some()
             && !self.stop.load(SeqCst)
-            && self.physical == freefall_windows::win::monitor::user_input_count()
+            && self.physical == crate::platform::win::monitor::user_input_count()
             && !e.contains("прервано") {
             // Only fixed local labels. Do not echo provider text or credentials.
             let label = if e.contains("заблокировано") {
@@ -1310,7 +1316,7 @@ impl Drive {
         result
     }
     fn execute_inner(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
-        self.physical = freefall_windows::win::monitor::user_input_count();
+        self.physical = crate::platform::win::monitor::user_input_count();
         self.check(false)?;
         self.remote = false;
         self.verified_note = false;
@@ -1353,7 +1359,7 @@ impl Drive {
                 stop: self.stop.clone(),
                 generation: self.generation.clone(),
                 epoch: self.epoch,
-                physical: freefall_windows::win::monitor::user_input_count(),
+                physical: crate::platform::win::monitor::user_input_count(),
                 window: super::scene::window(),
                 view: None,
             };
@@ -1383,7 +1389,7 @@ impl Drive {
             return Ok(());
         }
         if !agent::guidance(task) && (!self.local_only || crate::excel::foreground() || self.work.token().is_some()) {
-            let _motion=freefall_windows::win::monitor::watch_motion();
+            let _motion=crate::platform::win::monitor::watch_motion();
             self.remote=true;
             let result=self.document_goal(task);
             let released=self.input.release_all();
@@ -1399,7 +1405,7 @@ impl Drive {
         }
         let mut steps = local(task);
         let foreground = unsafe { GetForegroundWindow() };
-        let own = freefall_windows::win::probe::pid_of(foreground) == std::process::id();
+        let own = crate::platform::win::probe::pid_of(foreground) == std::process::id();
         let self_dictation = own
             && steps.as_ref().is_some_and(|p| p.len() == 1 && p[0]["action"] == "type")
             && ["напечат", "напиш", "введи ", "набери ", "запиши "]
@@ -1416,9 +1422,9 @@ impl Drive {
             let old = unsafe { GetForegroundWindow() };
             self.execute(&action("open", "блокнот"), [0.; 4])?;
             let top = unsafe { GetForegroundWindow() };
-            let pid = freefall_windows::win::probe::pid_of(top);
+            let pid = crate::platform::win::probe::pid_of(top);
             if top == old
-                || !freefall_windows::win::probe::image_path(pid)
+                || !crate::platform::win::probe::image_path(pid)
                     .is_some_and(|p| p.to_lowercase().ends_with(r"\notepad.exe"))
             {
                 return Err("Не удалось подтвердить новое окно Блокнота. Ввод остановлен.".into());
@@ -1477,11 +1483,11 @@ impl Drive {
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());
         self.planned = true;
         self.remote = true;
-        let _motion = freefall_windows::win::monitor::watch_motion();
+        let _motion = crate::platform::win::monitor::watch_motion();
         let result = self.agent(cfg, task, emit);
         let release = self.input.release_all();
         if self.trace {
-            if let Some(us) = freefall_windows::win::monitor::takeover_delay_us() {
+            if let Some(us) = crate::platform::win::monitor::takeover_delay_us() {
                 println!("takeover_to_release_us={us}");
             }
             println!("release_all={} held={}", release.is_ok(), self.input.held().len());

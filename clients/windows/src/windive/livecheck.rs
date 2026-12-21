@@ -1,5 +1,5 @@
 //! Explicit, local-only acceptance test. Never send keys to an existing document.
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::{
     path::Path,
     process::{Child, Command},
@@ -122,7 +122,7 @@ pub fn dictate(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result
     if !owned() || !field(edit).is_empty() {
         return Err("Пустое поле не найдено.".into());
     }
-    freefall_windows::win::input::activate_window(window);
+    crate::platform::win::input::activate_window(window);
     if !wait(focused) {
         return Err("Проверьте фокус в Блокноте.".into());
     }
@@ -174,7 +174,7 @@ pub fn run() -> Result<(), String> {
     if !field(edit).is_empty() {
         return Err("Поле занято".into());
     }
-    freefall_windows::win::input::activate_window(nh);
+    crate::platform::win::input::activate_window(nh);
     let stop = Arc::new(AtomicBool::new(false));
     let quit = stop.clone();
     thread::spawn(move || {
@@ -294,7 +294,7 @@ pub fn run() -> Result<(), String> {
             || act == "press" && v == "ctrl+a")
             && front() != note.id()
         {
-            freefall_windows::win::input::activate_window(nh);
+            crate::platform::win::input::activate_window(nh);
         }
         let fg = front();
         if fg != note.id() && fg != calc_id {
@@ -422,7 +422,7 @@ fn replay(
     if !field(edit).is_empty() {
         return Err("Поле занято".into());
     }
-    freefall_windows::win::input::activate_window(nh);
+    crate::platform::win::input::activate_window(nh);
     let mut times = Vec::new();
     let result = super::voice::replay_mode(
         &pack,

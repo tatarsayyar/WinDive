@@ -305,7 +305,7 @@ pub fn init() {
 
         // Restore curated Windows core apps so duplicate Start Menu shortcuts
         // can never blank them out.
-        apps.extend(freefall_windows::win::input::system_apps().clone());
+        apps.extend(crate::platform::win::input::system_apps().clone());
 
         // Register default Windows browser (e.g. Chrome or Edge) under Russian/English aliases.
         if let Some(browser) = detect_default_browser(&apps) {
@@ -328,6 +328,6 @@ pub fn init() {
             }
         }
 
-        freefall_windows::win::input::set_apps(apps);
+        crate::platform::win::input::set_apps(apps);
     });
 }

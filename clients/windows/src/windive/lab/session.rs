@@ -1,7 +1,7 @@
 //! Attended desktop check. Only synthetic pixels and the fixed questions below can reach the planner.
 //! The returned answer is checked as data; model actions are never dispatched by this check.
 use super::*;
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::{thread, time::Duration};
 use windows::{
     Win32::{Foundation::*, UI::WindowsAndMessaging::*},

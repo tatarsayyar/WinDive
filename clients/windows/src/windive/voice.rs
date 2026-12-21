@@ -459,7 +459,7 @@ impl Origin {
     // Advance by exactly one, never resnapshot a possibly unrelated event.
     pub(super) fn interrupt_for_steer(&mut self) -> bool {
         if self.hotkey || !self.valid() { return false; }
-        freefall_windows::win::monitor::interrupt_typing();
+        crate::platform::win::monitor::interrupt_typing();
         self.focus.1 = self.focus.1.saturating_add(1);
         self.valid()
     }
@@ -477,7 +477,7 @@ impl Origin {
     }
 }
 pub(super) fn speech_input(hotkey: bool) -> u64 {
-    use freefall_windows::win::monitor;
+    use crate::platform::win::monitor;
     if hotkey { monitor::dictation_input_count() } else { monitor::user_input_count() }
 }
 
@@ -1102,7 +1102,7 @@ pub fn replay_mode(
 // in a caller-bound test process. Never synthesize Enter or read back an address.
 pub fn check_address(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
     use crate::{drive, duplex, lab, scene};
-    use freefall_windows::win::probe;
+    use crate::platform::win::probe;
     const FAILED: &str = "Нужна пустая адресная строка в тестовом Chrome.";
     let pid = lab::bound_pid().filter(|p|*p>0).ok_or(FAILED)?;
     let window = scene::window();

@@ -627,7 +627,7 @@ impl Monitor {
                         if let Some(owner) = session(id) {
                             if owner == self.own {
                                 // Never short-circuit the initial scan on another owner.
-                                use freefall_windows::win::probe::{image_path, start_time};
+                                use crate::platform::win::probe::{image_path, start_time};
                                 let created = start_time(id);
                                 if !initial && self.warm_hosts.get(&id).is_some_and(|&t| created == Some(t)) {
                                     continue;

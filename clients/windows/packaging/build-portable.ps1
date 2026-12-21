@@ -6,7 +6,7 @@ $target="x86_64-pc-windows-msvc"
 $oldFlags=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 try {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'
-    $common=@('--locked','--release','--manifest-path',$manifest,'--target',$target,'-p','freefall-windows','--bin','WinDive')
+    $common=@('--locked','--release','--manifest-path',$manifest,'--target',$target,'-p','windive','--bin','WinDive')
     & "$PSScriptRoot/preflight.ps1" -Mode Release
     cargo build @common
     if ($LASTEXITCODE) {throw "WinDive build failed"}

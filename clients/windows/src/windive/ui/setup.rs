@@ -50,7 +50,6 @@ fn find_giga() -> Option<PathBuf> {
     [
         local.as_ref().map(|p| crate::speech_setup::default_pack(&p.join(r"WinDive\Models"))),
         env::current_exe().ok().map(|p| p.with_file_name("gigaam-v4")),
-        local.map(|p| p.join(r"Freefall\Models\gigaam-v4")),
     ]
     .into_iter()
     .flatten()

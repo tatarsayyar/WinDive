@@ -3,8 +3,8 @@ pub(crate) mod acoustic;
 mod full;
 mod session;
 use super::{Apartment, Settings, brain, drive, load, settings, sha256, update, voice};
-use freefall_client_core::{backend::Input, plan::PlannedEvent as E, privacy::TargetBinding, protocol::Mode};
-use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
+use crate::platform::{backend::Input, plan::PlannedEvent as E};
+use crate::platform::{frame::Bgra, win::jpeg::Jpeg};
 use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path, time::Instant};
 
@@ -61,16 +61,10 @@ struct Recorder {
     apps: std::cell::RefCell<Vec<String>>,
 }
 impl Input for Recorder {
-    fn name(&self) -> &'static str {
-        "isolated"
-    }
-    fn post(&mut self, e: &[E], m: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
-        if m != Mode::Drive {
-            return Err("mode".into());
-        }
-        let _ = freefall_windows::keys::records(e, [0, 0, 1920, 1080])?;
+    fn post(&mut self, e:&[E])->Result<(),String>{
+        let _ = crate::platform::keys::records(e, [0, 0, 1920, 1080])?;
         self.events.extend_from_slice(e);
-        Ok("isolated")
+        Ok(())
     }
     fn open_app(&self, name: &str) -> Result<String, String> {
         self.apps.borrow_mut().push(name.to_owned());
@@ -149,7 +143,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     let task = task.to_str().filter(|t| !t.trim().is_empty()).ok_or("Нужна команда")?;
     let mut engine = drive::Drive::new(Default::default())?;
     if let Some(pid)=bound_pid() {
-        use freefall_windows::win::{probe,input};
+        use crate::platform::win::{probe,input};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let allowed=std::env::var("WINDIVE_START_WINDOW").unwrap_or_default();
         let handles:Vec<_>=probe::raw_windows().into_iter()
@@ -164,10 +158,10 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         if probe::pid_of(target)!=pid {return Err("Окно проверки сменилось".into())}
         if front!=target {
             let start=Instant::now();
-            let physical=freefall_windows::win::monitor::user_input_count();
+            let physical=crate::platform::win::monitor::user_input_count();
             input::activate_window(target);
             while unsafe{GetForegroundWindow()}!=target && start.elapsed().as_millis()<450 {
-                if physical!=freefall_windows::win::monitor::user_input_count() {return Err("Старт отменён".into());}
+                if physical!=crate::platform::win::monitor::user_input_count() {return Err("Старт отменён".into());}
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
         }
@@ -175,9 +169,9 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         if task=="::activate" {return Ok(())}
         if task=="::interrupt-check" {return interrupt::check(&mut engine);}
         if task=="::snapshot" {
-            use freefall_windows::win::capture::WinCapture;
+            use crate::platform::win::capture::WinCapture;
             use std::io::Write;
-            let mut cap=WinCapture::new(None)?;
+            let mut cap=WinCapture::new()?;
             let (scene,frame)=super::panorama::Scene::capture_mode(&mut cap,0,true)?;
             if !scene.current() || scene.window!=target.0 as isize || probe::pid_of(target)!=pid {
                 return Err("Окно проверки сменилось".into());
@@ -197,7 +191,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     if let Ok(allowed) = std::env::var("WINDIVE_START_WINDOW")
         && !allowed.is_empty()
     {
-        use freefall_windows::win::monitor::{user_input_count, watch_motion};
+        use crate::platform::win::monitor::{user_input_count, watch_motion};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let _motion = watch_motion();
         let input = user_input_count();
@@ -240,7 +234,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     if bound_pid().is_some() && !task.starts_with("::") && cfg.provider == settings::Provider::Api
         && let Some(ms)=std::env::var("WINDIVE_SPEECH_LEAD_MS").ok()
             .and_then(|v| v.parse::<u64>().ok()).filter(|ms| (100..=3000).contains(ms)) {
-        use freefall_windows::win::monitor::user_input_count;
+        use crate::platform::win::monitor::user_input_count;
         let input=user_input_count();
         let window=crate::scene::window();
         let tick=Instant::now();
@@ -257,7 +251,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     let start = Instant::now();
     engine.trace = true;
     let result = if task=="::app-name" {
-        use freefall_windows::win::probe;
+        use crate::platform::win::probe;
         let h=crate::scene::window();
         let pid=probe::pid_of(probe::hwnd(h));
         if bound_pid()!=Some(pid) {return Err("Окно проверки сменилось".into());}
@@ -305,7 +299,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
                 let mut ack=[0;1];
                 std::io::stdout().flush().map_err(|_|"Verifier disconnected")?;
                 std::io::stdin().read_exact(&mut ack).map_err(|_|"Verifier disconnected")?;
-                if ack!=[b'+'] || crate::drive::agent::live::fixture_window(freefall_windows::win::probe::hwnd(crate::scene::window()))!=Some(true){
+                if ack!=[b'+'] || crate::drive::agent::live::fixture_window(crate::platform::win::probe::hwnd(crate::scene::window()))!=Some(true){
                     return Err("Отменено. Нет подтверждения тестового окна.".into())
                 }
             }
@@ -363,7 +357,7 @@ fn visible_layers() -> Option<[windows::Win32::Foundation::HWND; 2]> {
         layers
             .into_iter()
             .all(|h| {
-                freefall_windows::win::probe::pid_of(h) == std::process::id()
+                crate::platform::win::probe::pid_of(h) == std::process::id()
                     && IsWindowVisible(h).as_bool()
                     && crate::overlay::excluded(h)
             })
@@ -379,7 +373,7 @@ fn overlay_check() -> Result<(), String> {
         UI::WindowsAndMessaging::*,
     };
     let title = std::env::var("WINDIVE_BOUND_WINDOW").map_err(|_| "Нет окна проверки")?;
-    let mut cap = freefall_windows::win::capture::WinCapture::new(None)?;
+    let mut cap = crate::platform::win::capture::WinCapture::new()?;
     // SAFETY: use only an explicitly bound foreground window. No pixels leave the process.
     unsafe {
         let front = GetForegroundWindow();
@@ -711,7 +705,7 @@ pub(super) struct Trial<'a> {
 }
 impl Trial<'_> {
     pub(super) fn title(self) -> Option<String> {
-        use freefall_windows::win::probe;
+        use crate::platform::win::probe;
         let hwnd = probe::hwnd(self.target);
         if super::scene::window() != self.target
             || probe::owner_of(hwnd).0 != self.owner
@@ -728,7 +722,7 @@ impl Trial<'_> {
         self.title().is_some()
     }
     pub fn reason(self) -> &'static str {
-        use freefall_windows::win::probe;
+        use crate::platform::win::probe;
         if probe::start_time(self.owner) != Some(self.born) {
             "завершён процесс"
         } else if probe::owner_of(probe::hwnd(self.target)).0 != self.owner {
@@ -864,7 +858,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         commands::{self, Intent},
         scene,
     };
-    use freefall_windows::win::{ax::LiveTree, probe};
+    use crate::platform::win::{ax::LiveTree, probe};
     use std::sync::{Arc, atomic::AtomicBool};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
     unsafe {
@@ -911,7 +905,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
             }) {
                 continue;
             }
-            freefall_windows::win::input::activate_window(h);
+            crate::platform::win::input::activate_window(h);
             return true;
         }
         false
@@ -1191,7 +1185,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
 // cannot click, type, switch windows or launch applications. The only audio
 // sent to stdout is the synthesizer's reference, never microphone samples.
 fn check_voice(owner: &OsString) -> Result<(), String> {
-    use freefall_windows::win::probe;
+    use crate::platform::win::probe;
     use std::sync::{Arc, atomic::AtomicBool};
     let owner: u32 = owner.to_str().and_then(|s| s.parse().ok()).ok_or("PID")?;
     let target = super::scene::window();

@@ -7,7 +7,7 @@ if($version -cnotmatch '^\d+\.\d+\.\d+(-rc\d+)?$'){throw 'Invalid product versio
 $product='WinDive-Rust-Windows-x64'
 $feed=Join-Path $dir 'WinDive-Rust.json'
 $hash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-$secret=Join-Path $env:LOCALAPPDATA 'Freefall\BuildSigning\private.dpapi'
+$secret=Join-Path (& "$PSScriptRoot/signing-directory.ps1") 'private.dpapi'
 Add-Type -AssemblyName System.Security
 $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
 $rsa.PersistKeyInCsp=$false

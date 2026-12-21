@@ -1,5 +1,5 @@
 use super::*;
-use freefall_windows::{frame::Bgra, win::jpeg::Jpeg};
+use crate::platform::{frame::Bgra, win::jpeg::Jpeg};
 
 // The reader negotiates NV12, so thumbnails can be sampled directly from
 // the Y and interleaved UV planes without a full-sized RGB allocation.

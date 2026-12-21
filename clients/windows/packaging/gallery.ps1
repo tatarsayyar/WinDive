@@ -37,7 +37,7 @@ $scratch=[IO.Directory]::CreateTempSubdirectory('windive-gallery-').FullName
 try {
     $env:LOCALAPPDATA=Join-Path $scratch 'empty'
     $env:WINDIVE_GALLERY=$scratch
-    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p freefall-windows --bin WinDive @features ui::gallery::release_gallery -- --exact --ignored
+    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive @features ui::gallery::release_gallery -- --exact --ignored
     if ($LASTEXITCODE) { throw 'Native UI render failed' }
     [IO.Directory]::CreateDirectory($dest) | Out-Null
     Add-Type -AssemblyName System.Drawing

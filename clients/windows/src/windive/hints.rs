@@ -449,7 +449,7 @@ pub fn show(window: isize, rects: Vec<BoxPx>, numbered: bool, grid: bool) -> Res
                 let mut bounds = RECT::default();
                 let mut next = RECT::default();
                 let mut msg = MSG::default();
-                let owner = freefall_windows::win::probe::owner_of(source).0;
+                let owner = crate::platform::win::probe::owner_of(source).0;
                 let hook = (owner != 0).then(|| {
                     SetWinEventHook(
                         EVENT_OBJECT_DESTROY,

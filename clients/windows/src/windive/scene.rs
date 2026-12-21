@@ -1,6 +1,6 @@
 //! A single UIA apartment per session. Keep only the most recent visible control tree.
 //! Slow providers never block microphone capture or cause retries of an input action.
-use freefall_windows::win::{
+use crate::platform::win::{
     ax::{LiveAction, LiveControl, LiveTree},
     monitor::user_input_count,
     probe,

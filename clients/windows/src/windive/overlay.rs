@@ -1,7 +1,7 @@
 //! The message and target are click-through. Only the session strip is interactive.
 //! All three layers require capture exclusion.
 use crate::i18n::{self, Key, Lang};
-use freefall_windows::win::{monitor::user_input_count, probe};
+use crate::platform::win::{monitor::user_input_count, probe};
 use std::{
     sync::{Mutex, mpsc, atomic::{AtomicU64, Ordering}},
     thread,
@@ -290,7 +290,7 @@ static CONTROL_OWNER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsi
 pub(super) fn controls(hwnd:HWND,state:u32) {
     CONTROL_OWNER.store(hwnd.0 as isize,Ordering::Release);
     CONTROL_STATE.store(state,Ordering::Release);
-    if state == 0 { freefall_windows::win::monitor::dictation_panel(0); }
+    if state == 0 { crate::platform::win::monitor::dictation_panel(0); }
 }
 fn control_action(x:i32,width:i32)->u32 {
     if !(0..width).contains(&x) { return 0; }
@@ -623,7 +623,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             rendered=state;
             if state==0 { pinned=None; PRESS.set(None); released=false; }
             panel.clear();
-            freefall_windows::win::monitor::dictation_panel(0);
+            crate::platform::win::monitor::dictation_panel(0);
             display=monitor(POINT::default());
             if state!=0 && let Some((work,dpi))=display
                 && let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
@@ -660,7 +660,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             let POINT{x,y}=*origin;
             let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
-                if first { freefall_windows::win::monitor::dictation_panel(panel.h.0 as isize); }
+                if first { crate::platform::win::monitor::dictation_panel(panel.h.0 as isize); }
                 strip=Some((work,RECT{left:x,top:y,right:x+w,bottom:y+h}));
             }
         }

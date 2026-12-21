@@ -1,6 +1,6 @@
 //! Local dictation with an explicit recipient and a bounded insertion lease.
 use super::{addressed, commands::Intent, dictation, drive::Drive, voice::Origin};
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering::SeqCst},
@@ -173,14 +173,14 @@ pub(crate) fn focused_label(window:isize) -> Option<String> {
 }
 
 /// Query only the current edit. Large web documents can outlive a complete tree request.
-pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::LiveControl> {
+pub(crate) fn focused_edit(window:isize) -> Option<crate::platform::win::ax::LiveControl> {
     let pid=probe::pid_of(probe::hwnd(window));
     if let Some(handle)=native_edit(pid).ok()? {
         let mut rect=windows::Win32::Foundation::RECT::default();
         unsafe {windows::Win32::UI::WindowsAndMessaging::GetWindowRect(probe::hwnd(handle),&mut rect).ok()?;}
         if unsafe{GetForegroundWindow()}!=probe::hwnd(window)||native_edit(pid).ok()?!=Some(handle){return None;}
-        return Some(freefall_windows::win::ax::LiveControl {
-            focus:true, enabled:true, kind:freefall_windows::uia::control::EDIT,
+        return Some(crate::platform::win::ax::LiveControl {
+            focus:true, enabled:true, kind:crate::platform::uia::control::EDIT,
             rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
         })
     }
@@ -197,8 +197,8 @@ pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::Li
             || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
             || element.CurrentIsPassword().ok()?.as_bool()
             || GetForegroundWindow()!=probe::hwnd(window) || probe::pid_of(probe::hwnd(window))!=pid {return None;}
-        Some(freefall_windows::win::ax::LiveControl {
-            name, focus:true, enabled:true, kind:freefall_windows::uia::control::EDIT,
+        Some(crate::platform::win::ax::LiveControl {
+            name, focus:true, enabled:true, kind:crate::platform::uia::control::EDIT,
             rect:[rect.left,rect.top,rect.right,rect.bottom], ..Default::default()
         })
     }
@@ -206,7 +206,7 @@ pub(crate) fn focused_edit(window:isize) -> Option<freefall_windows::win::ax::Li
 
 // One element, one UIA transaction. A full Chromium subtree can take seconds
 // to settle. Do not cache the element, the edit's value or any protected name.
-fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<freefall_windows::win::ax::LiveControl>{
+fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<crate::platform::win::ax::LiveControl>{
     use windows::Win32::UI::Accessibility::*;
     // SAFETY: caller owns the UIA client on this thread. Only inspect the name
     // after an affirmative focus/writable check, then validate foreground again.
@@ -228,8 +228,8 @@ fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<freefall_wi
         let name=e.CurrentName().ok()?.to_string();
         if !e.CurrentHasKeyboardFocus().ok()?.as_bool() || GetForegroundWindow()!=probe::hwnd(window)
             || probe::pid_of(probe::hwnd(window))!=pid {return None;}
-        Some(freefall_windows::win::ax::LiveControl {
-            name,focus:true,enabled:true,kind:freefall_windows::uia::control::EDIT,
+        Some(crate::platform::win::ax::LiveControl {
+            name,focus:true,enabled:true,kind:crate::platform::uia::control::EDIT,
             rect:[r.left,r.top,r.right,r.bottom],..Default::default()
         })
     }

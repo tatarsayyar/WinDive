@@ -5,7 +5,7 @@ use crate::{
     livecheck::{field, message, spawn, wait},
     overlay, voice,
 };
-use freefall_windows::win::probe;
+use crate::platform::win::probe;
 use std::{
     sync::{OnceLock, atomic::AtomicU32},
     time::{Duration, Instant},
@@ -234,7 +234,7 @@ pub(crate) fn run() -> Result<(), String> {
     if length != 0 {
         return Err("coach_not_empty".into());
     }
-    freefall_windows::win::input::activate_window(hwnd);
+    crate::platform::win::input::activate_window(hwnd);
     let result = if wait(|| target.focused()) {
         hotkey::coach_hook().and_then(|()| exercise(target, cfg))
     } else {

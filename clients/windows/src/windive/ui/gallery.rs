@@ -57,10 +57,42 @@ fn release_gallery() {
                 let answer = format!("Ответ · {}", "Я".repeat(count));
                 status(h, &answer, false);
                 assert_eq!(GetAncestor(view, GA_ROOT), h);
-                assert_eq!(text(view), displayed(&answer));
+                assert_eq!(text(view), "Я".repeat(count));
                 assert_eq!(GetForegroundWindow(), before);
             }
             status(h, "OK", false);
+            assert_eq!(text(view), "Я".repeat(2500));
+            assert!(STATUS.with_borrow(|s| s.0 == "OK"));
+            for dpi in [96, 144, 96, 192] {
+                DPI.set(dpi);
+                let old = THEME.replace(Theme::new(palette()));
+                layout_answer(h);
+                let mut bounds = RECT::default();
+                GetWindowRect(view, &mut bounds).unwrap();
+                let expected = rect(ANSWER_AREA);
+                assert_eq!(bounds.right - bounds.left, expected.right - expected.left);
+                assert_eq!(bounds.bottom - bounds.top, expected.bottom - expected.top);
+                assert_eq!(SendMessageW(view, WM_GETFONT, None, None).0,
+                    THEME.with_borrow(|t| t.fonts[0].0 as isize));
+                assert_eq!(GetForegroundWindow(), before);
+                for &(id, _, _) in CONTROLS {
+                    SendMessageW(child(h, id), WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))), None);
+                }
+                drop(old);
+            }
+            if lang == Lang::Ru {
+                let example = "Ответ · В Codex открыт пустой черновик. Продиктуйте задачу, и я введу её в поле сообщения. Текст останется в черновике. После проверки вы сможете отправить его самостоятельно.";
+                status(h, example, false);
+                assert!(!text(view).starts_with("Ответ · "));
+                assert!(STATUS.with_borrow(|s| s.0.contains("прокрутите")));
+                let shown = pixels(h);
+                clear_answer(h);
+                assert_ne!(shown, pixels(h));
+                if let Some(dest) = std::env::var_os("WINDIVE_GALLERY_ANSWER") {
+                    fs::write(dest, shown).unwrap();
+                }
+            }
+            clear_answer(h);
             assert!(text(view).is_empty());
             command(h, SETUP_BTN);
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
@@ -97,6 +129,7 @@ fn release_gallery() {
                         SendMessageW(ctrl,WM_SETFONT,Some(WPARAM(THEME.with_borrow(|t|t.fonts[1].0 as usize))),None);
                         MoveWindow(ctrl,px(x),px(y),px(w),px(height),false).unwrap();
                     }
+                    layout_answer(h);
                     drop(old);
                     mark::reload(h);
                     for light in [false,true] {
@@ -166,6 +199,15 @@ fn pixels(hwnd:HWND)->Vec<u8> {
                 }
             }
             SendMessageW(ctrl, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
+            assert!(RestoreDC(dc, save).as_bool());
+        }
+        if ANSWER_VISIBLE.get() {
+            let r = rect(ANSWER_AREA);
+            let save = SaveDC(dc);
+            assert_ne!(save, 0);
+            assert!(SetViewportOrgEx(dc, r.left, r.top, None).as_bool());
+            IntersectClipRect(dc, 0, 0, r.right-r.left, r.bottom-r.top);
+            SendMessageW(child(hwnd, ANSWER_VIEW), WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
             assert!(RestoreDC(dc, save).as_bool());
         }
         assert!(GdiFlush().as_bool());

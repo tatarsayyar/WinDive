@@ -94,7 +94,7 @@ fn keep_in_view(hwnd: HWND) {
 // Read-only: do not claim the mutex, send messages, open or modify any window.
 // Explorer may return an overflow anchor. This does not prove user pinning.
 pub(crate) fn tray_status() -> serde_json::Value {
-    use freefall_windows::win::probe::{image_path, pid_of};
+    use crate::platform::win::probe::{image_path, pid_of};
     let Ok(hwnd) = (unsafe { FindWindowW(w!("WinDiveLiveRust.Tray"), PCWSTR::null()) }) else {
         return serde_json::json!({
             "running": false, "icon_rect_found": false,
@@ -173,12 +173,12 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
                 if let Err(error) = PostMessageW(Some(hwnd), RESTORE, WPARAM(launched_installed as usize), LPARAM(0)) {
                     // The previous instance may have destroyed its window
                     // after FindWindowW. Retry ownership, not a stale HWND.
-                    if freefall_windows::win::probe::pid_of(hwnd) != pid {
+                    if crate::platform::win::probe::pid_of(hwnd) != pid {
                         continue;
                     }
                     return Err(error);
                 }
-                while Instant::now() < deadline && freefall_windows::win::probe::pid_of(hwnd) == pid {
+                while Instant::now() < deadline && crate::platform::win::probe::pid_of(hwnd) == pid {
                     if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
                         return Ok(None);
                     }

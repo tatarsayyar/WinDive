@@ -2,7 +2,7 @@
 //! decoding → monitor queue → Drive's live arbiter → WinInput release, not
 //! physical OS delivery, desktop latency or a person's reaction time.
 use super::{bound_pid, drive::Drive};
-use freefall_windows::win::{monitor, probe};
+use crate::platform::win::{monitor, probe};
 use std::{sync::atomic::Ordering::SeqCst, time::Instant};
 use windows::{
     Win32::{

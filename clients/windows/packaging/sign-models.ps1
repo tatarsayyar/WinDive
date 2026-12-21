@@ -5,11 +5,11 @@ $domain=if($Routes){"WinDive-Routes-v1"}else{"WinDive-Models-v1"}
 if(!$Folder){$Folder="$PSScriptRoot\..\src\windive\$kind"}
 $ErrorActionPreference='Stop'
 $manifest="$PSScriptRoot\..\..\Cargo.toml"
-cargo build --locked --manifest-path $manifest -p freefall-windows --example sign_models
+cargo build --locked --manifest-path $manifest -p windive --example sign_models
 if($LASTEXITCODE){throw 'Could not build offline signer'}
 $target=(cargo metadata --locked --manifest-path $manifest --format-version 1 --no-deps|ConvertFrom-Json).target_directory
 $payload=(Resolve-Path "$Folder\$name.payload.json").Path
-$private=Join-Path $env:LOCALAPPDATA 'Freefall\BuildSigning'
+$private=& "$PSScriptRoot/signing-directory.ps1"
 Add-Type -AssemblyName System.Security
 $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
 $rsa.PersistKeyInCsp=$false

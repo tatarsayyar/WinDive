@@ -69,7 +69,7 @@ pub(super) fn valid_focus(original: Focus, current: Focus) -> bool {
 pub(super) fn focus() -> Focus {
     // SAFETY: read a window identifier only, without sending anything to it.
     let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    (hwnd.0 as isize, freefall_windows::win::monitor::user_input_count())
+    (hwnd.0 as isize, crate::platform::win::monitor::user_input_count())
 }
 pub(super) fn name_only(raw: &str) -> bool {
     let name = raw.trim().trim_end_matches(['.', '!', '?', ':', ',', '…']).trim_end();

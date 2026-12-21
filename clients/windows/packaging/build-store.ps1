@@ -26,7 +26,7 @@ if (!$sdk) {throw 'Install the Windows SDK with MakeAppx.'}
 $old=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 try {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'
-    cargo build --manifest-path $manifest --locked --target $target --release -p freefall-windows --bin WinDive --features microsoft-store
+    cargo build --manifest-path $manifest --locked --target $target --release -p windive --bin WinDive --features microsoft-store
     if ($LASTEXITCODE) {throw 'Store build failed'}
 } finally {$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=$old}
 $meta=cargo metadata --manifest-path $manifest --locked --format-version 1 --no-deps | ConvertFrom-Json

@@ -1,8 +1,8 @@
 //! Physical monitor binding. No D3D device, screenshot, focus change or activation
 //! is needed for local UI Automation, numbered labels or the pointer grid.
 use super::{Anchor, NO_SCREEN, anchor, select};
-use freefall_client_core::protocol::DisplayInfo;
-use freefall_windows::win::{ax::LiveControl, probe};
+use crate::platform::protocol::DisplayInfo;
+use crate::platform::win::{ax::LiveControl, probe};
 use windows::Win32::{
     Foundation::{LPARAM, RECT},
     Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
@@ -15,14 +15,14 @@ const UNPLUGGED: &str = "Состав или положение экранов �
 const OUTSIDE: &str = "Активное окно вне выбранного экрана. Перенесите окно или скажите «Экран авто».";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Display {
-    handle: isize,
+pub(super) struct Display {
+    pub(super) handle: isize,
     rect: Rect,
     primary: bool,
 }
 
 impl Display {
-    fn bounds(self) -> [f64; 4] {
+    pub(super) fn bounds(self) -> [f64; 4] {
         let [l, t, r, b] = self.rect.map(f64::from);
         [l, t, r - l, b - t]
     }
@@ -51,11 +51,11 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, param: LPAR
 }
 
 fn sort_displays(ds: &mut [Display]) {
-    // Match clients/windows/src/win/capture.rs::monitors exactly, including ties.
+    // Match platform/win/capture.rs exactly, including ties.
     ds.sort_by_key(|d| (!d.primary, d.rect[0], d.rect[1]));
 }
 
-fn layout() -> Result<Vec<Display>, String> {
+pub(super) fn layout() -> Result<Vec<Display>, String> {
     let mut ds = Vec::<Display>::new();
     let param = LPARAM(std::ptr::from_mut(&mut ds) as isize);
     // SAFETY: ds outlives this enumeration; the callback never retains the pointer.
@@ -168,7 +168,6 @@ impl Selection {
                         origin: [x, y],
                         width_pt: w,
                         height_pt: h,
-                        scale: 1.,
                     }
                 })
                 .collect::<Vec<_>>();

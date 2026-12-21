@@ -233,8 +233,8 @@ pub(crate) fn uninstall() -> Result<(), String> {
         return Ok(());
     }
     if let Ok(hwnd) = unsafe { FindWindowW(w!("WinDiveLiveRust.Tray"), PCWSTR::null()) } {
-        let pid = freefall_windows::win::probe::pid_of(hwnd);
-        if freefall_windows::win::probe::image_path(pid).is_some_and(|p| same_path(Path::new(&p), &exe)) {
+        let pid = crate::platform::win::probe::pid_of(hwnd);
+        if crate::platform::win::probe::image_path(pid).is_some_and(|p| same_path(Path::new(&p), &exe)) {
             let _ = unsafe {
                 PostMessageW(
                     Some(hwnd),
