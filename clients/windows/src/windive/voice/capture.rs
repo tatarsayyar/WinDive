@@ -74,10 +74,64 @@ struct Capture {
 }
 
 fn wasapi_err(what: &str, err: windows::core::Error) -> String {
+    if err.code().0 as u32 == 0x80070005 {
+        return crate::i18n::bi("Enable microphone access for desktop apps in Windows (0x80070005).",
+            "Разрешите доступ к микрофону для классических приложений Windows (0x80070005).").into();
+    }
     format!(
         "Микрофон недоступен (WASAPI {what} 0x{:08x}). Проверьте доступ Windows и перенаправление звука RDP.",
         err.code().0 as u32
     )
+}
+
+fn take_string(s: windows::core::PWSTR) -> String {
+    // Both GetId and PropVariantToStringAlloc transfer CoTaskMem ownership.
+    unsafe {
+        let value = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0.cast()));
+        value
+    }
+}
+
+fn devices(en: &IMMDeviceEnumerator) -> Vec<(String, IMMDevice)> {
+    unsafe {
+        let Ok(list) = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return Vec::new() };
+        (0..list.GetCount().unwrap_or_default()).filter_map(|i| {
+            let dev = list.Item(i).ok()?;
+            let id = take_string(dev.GetId().ok()?);
+            (!id.is_empty()).then_some((id,dev))
+        }).collect()
+    }
+}
+
+fn selected(en: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
+    let mic = crate::settings::audio().mic;
+    if !mic.is_empty() {
+        // Never redirect a selected, disconnected device to another microphone.
+        return devices(en).into_iter().find(|(id,_)| *id == mic).map(|(_,dev)| dev)
+            .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x80070490u32 as i32)));
+    }
+    unsafe { en.GetDefaultAudioEndpoint(eCapture,eCommunications).or_else(|_| en.GetDefaultAudioEndpoint(eCapture,eConsole)) }
+}
+
+// UI thread already owns an OleInitialize guard. Never open an input stream for a menu.
+pub(crate) fn microphones() -> Vec<(String, String)> {
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantClear};
+    let key = windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14,
+    };
+    unsafe {
+        let Ok(en) = CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL) else { return Vec::new() };
+        devices(&en).into_iter().enumerate().map(|(i,(id,dev))| {
+            let title = dev.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(&key)).ok()
+                .and_then(|mut value| {
+                    let label = PropVariantToStringAlloc(&value).ok().map(take_string);
+                    let _ = PropVariantClear(&mut value);
+                    label
+                }).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Mic {}", i+1));
+            (id,title)
+        }).collect()
+    }
 }
 
 // Read-only endpoint discovery at session start. No audio stream or device lease.
@@ -87,8 +141,7 @@ pub(super) fn check_input() -> Result<(), String> {
     unsafe {
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| wasapi_err("enum", e))?;
-        devices.GetDefaultAudioEndpoint(eCapture, eCommunications)
-            .or_else(|_| devices.GetDefaultAudioEndpoint(eCapture, eConsole))
+        selected(&devices)
             .map(|_| ())
             .map_err(|e| format!("{} (0x{:08x})", crate::i18n::bi(
                 "No microphone. Select a Windows input or enable RDP audio recording.",
@@ -199,9 +252,7 @@ impl Capture {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| wasapi_err("enum", e))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eCapture, eCommunications)
-                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+            let device = selected(&enumerator)
                 .map_err(|e| wasapi_err("endpoint", e))?;
             let mut client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
@@ -917,7 +968,7 @@ fn capture_loop<T>(
                     mic = Some(device);
                     last = Instant::now();
                 }
-                Err(e) if exhausted(remote, restarts, recovering, retry_since.elapsed()) => return Err(e),
+                Err(e) if e.contains("0x80070005") || exhausted(remote, restarts, recovering, retry_since.elapsed()) => return Err(e),
                 Err(_) => {
                     if !paused {
                         paused = true;

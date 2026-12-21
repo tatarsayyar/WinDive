@@ -93,6 +93,9 @@ pub(in crate::drive) fn natural(task: &str, active: bool) -> Option<Request<'_>>
             "какой ",
             "какая ",
             "в каком ",
+            "для каких ",
+            "для чего ",
+            "для какой ",
             "когда ",
             "что ",
             "как ",
@@ -226,6 +229,7 @@ impl Browser {
 fn normal_tasks_and_followups() {
     assert!(natural("Открой в Chrome https://example.org и прочитай заголовок", false).is_some());
     assert!(natural("Какая дата?", true).is_some());
+    assert!(natural("Для каких примеров предназначен этот домен?", true).is_some());
     for s in [
         "Открой https://jspaint.app и нарисуй дом",
         "Открой в Firefox https://example.org",

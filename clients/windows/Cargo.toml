@@ -73,6 +73,7 @@ features = [
     "Win32_System_JobObjects",
     "Win32_Security",
     "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

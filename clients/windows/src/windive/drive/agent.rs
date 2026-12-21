@@ -1534,7 +1534,10 @@ impl Drive {
         let result=self.plan_turns(cfg,task,emit,&mut device);
         if let Some(mut cap)=device {
             cap.end_preview();
-            if result.is_ok(){DEVICE.with(|d|d.replace(Some(cap)));}
+            // An active managed tab normally needs no further WGC frames.
+            // Release staging textures and the D3D context on this COM thread.
+            if !self.browser.active() && result.is_ok(){DEVICE.with(|d|d.replace(Some(cap)));}
+            else {crate::panorama::clear_jpeg();}
         }
         result
     }

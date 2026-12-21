@@ -18,6 +18,7 @@ pub struct Navigator {
     pub screen: super::panorama::Selection,
     watcher: Option<Watcher>,
     spoken: bool,
+    persist_speech: bool,
     context: Option<Context>,
     pub(super) hint: Option<(isize, Rect)>,
     last: Option<String>,
@@ -285,6 +286,10 @@ fn verify(before: &Frame, after: &Frame, n: &Node, desired: Option<bool>, focus:
     None
 }
 impl Navigator {
+    pub(crate) fn restore_speech(&mut self) {
+        self.spoken = crate::settings::audio().spoken;
+        self.persist_speech = true;
+    }
     pub fn start(&mut self) {
         self.watcher.get_or_insert_with(Watcher::new);
     }
@@ -410,6 +415,11 @@ impl Navigator {
                 }
                 if !on {
                     feedback::quiet()
+                }
+                if self.persist_speech {
+                    let mut audio = crate::settings::audio();
+                    audio.spoken = on;
+                    crate::settings::save_audio(&audio)?;
                 }
                 self.spoken = on;
                 return Ok(if on {

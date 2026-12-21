@@ -1109,6 +1109,9 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         }
         return;
     }
+    if result.as_ref().is_err_and(|e| e.contains("0x80070005")) && previous == Mode::Live {
+        setup::offer_privacy(hwnd);
+    }
     let was_dictating = DICTATING.replace(false);
     OFFLINE.set(false);
     modes::update_label(hwnd);
@@ -1329,6 +1332,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         return;
     }
     let mut cfg = settings(hwnd);
+    crate::diagnostic::reset();
     let use_route=next.controls_desktop() && !matches!(task.as_str(),"::conversation"|"::dictate");
     if use_route {
         cfg=match modes::config(&cfg) {
@@ -2010,6 +2014,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         if !modes::offline() && let Ok(route)=modes::config(&cfg) {crate::brain::warm_start(&route);}
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
+        setup::refresh_devices();
         tips::attach(hwnd);
         super::voice::warm(std::path::Path::new(&cfg.speech));
         hotkey::install(hwnd);

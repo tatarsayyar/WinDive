@@ -83,6 +83,9 @@ pub(crate) fn submit(text: &str) -> bool {
     a.editing = false;
     a.next = Some((id, t.into()));
     interrupt_typing();
+    drop(lock);
+    crate::diagnostic::accepted();
+    crate::health(format_args!("steer_accepted=true"));
     true
 }
 impl Drive {
@@ -120,6 +123,7 @@ impl Drive {
         }
         let mut text = task.to_owned();
         loop {
+            self.edit_risk = None;
             let result = self.run_once(cfg, &text, emit);
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut released = false;
@@ -159,6 +163,7 @@ impl Drive {
             if held != 0 || self.stop.load(SeqCst) || epoch != self.generation.load(SeqCst) {
                 return Err("Задача остановлена".into());
             }
+            crate::health(format_args!("steer_held={held}"));
             self.epoch = epoch;
             self.redirected = true;
             self.preview = None;
@@ -174,6 +179,17 @@ impl Drive {
             self.check(false)?;
             if self.origin.as_ref().is_some_and(|o| !o.input_valid()) {
                 return Err("Управление перехвачено.".into());
+            }
+            if self.edit_risk.take().is_some_and(|hwnd|hwnd==crate::scene::window()) {
+                // Ctrl+Z may undo a user's prior edit. Do not type into a selection,
+                // append to a fragment or attempt an unverified rollback.
+                let msg=crate::i18n::bi(
+                    "Input interrupted. Check the text before repeating your new command.",
+                    "Ввод прерван. Проверьте текст и повторите новую команду.");
+                crate::health(format_args!("steer_partial_edit=true"));
+                crate::overlay::answer(crate::scene::window(), msg, None);
+                emit(msg.into());
+                return Err(msg.into());
             }
             emit(crate::i18n::bi("Rechecking the new goal…", "Проверяю новую цель…").into());
             text = goal;

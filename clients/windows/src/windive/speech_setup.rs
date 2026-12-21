@@ -65,9 +65,19 @@ fn link_group(current: &Path, pack: &Path, files: &serde_json::Value, stop: &Ato
     Ok(())
 }
 
+pub(crate) fn runtime_ready() -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|p| {
+        let sys = Path::new(&p).join("System32");
+        ["vcruntime140.dll", "msvcp140.dll"].iter().all(|name| sys.join(name).is_file())
+    })
+}
+
 fn install_at(local: &Path, current: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
     use super::{giga, giga_source, settings};
     check(stop)?;
+    if !runtime_ready() {
+        return Err(crate::i18n::bi("Install Microsoft Visual C++ x64 before GigaAM.", "Для GigaAM установите Microsoft Visual C++ x64.").into());
+    }
     let scratch = Run::new()?;
     let parent = model_dir(local)?;
     emit("Проверяю подписи реестра GigaAM…".into());

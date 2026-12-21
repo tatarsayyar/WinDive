@@ -80,10 +80,12 @@ impl Drop for OwnedBrowser {
         // Run::drop owns only this new profile.
     }
 }
-fn spawn(visible: bool) -> Result<OwnedBrowser> {
-    let run = Run::new()?;
-    runtime_tmp::check_space(run.path(), 100 * 1024 * 1024)?;
-    let exe = [
+pub(crate) fn browser_path() -> Option<&'static Path> {
+    find_browser(Path::is_file)
+}
+
+fn find_browser(available: impl Fn(&Path) -> bool) -> Option<&'static Path> {
+    [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -91,7 +93,20 @@ fn spawn(visible: bool) -> Result<OwnedBrowser> {
     ]
     .into_iter()
     .map(Path::new)
-    .find(|p| p.is_file())
+    .find(|p| available(p))
+}
+
+#[test]
+fn browser_fallback() {
+    assert!(find_browser(|_| true).unwrap().ends_with("chrome.exe"));
+    assert!(find_browser(|p| p.ends_with("msedge.exe")).unwrap().ends_with("msedge.exe"));
+    assert!(find_browser(|_| false).is_none());
+}
+
+fn spawn(visible: bool) -> Result<OwnedBrowser> {
+    let run = Run::new()?;
+    runtime_tmp::check_space(run.path(), 100 * 1024 * 1024)?;
+    let exe = browser_path()
     .ok_or("Установите Chrome или Edge.")?;
     let profile = run.path().join("profile");
     std::fs::create_dir(&profile).map_err(|_| BAD)?;
@@ -537,23 +552,21 @@ fn publication(date: &str, q: &str) -> Option<String> {
     parts.next().is_none().then(|| v.to_owned())
 }
 fn public_heading(raw: &str) -> String {
-    // A heading is display-only. Exempt complete protocol terms in prose,
-    // never their neighbouring data or a credential assignment.
     let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut screened = title.clone();
-    for term in ["Hypertext Transfer Protocol", "JSON Web Token"] {
-        if let Some((left, right)) = title.split_once(term)
-            && (left.is_empty() || left.ends_with([' ', ':']))
-            && (right.is_empty()
-                || right.starts_with(" (")
-                || right.starts_with(" --")
-                || right.starts_with(" Version"))
-        {
-            screened = title.replacen(term, "standard", 1);
-        }
-    }
-    if super::private_text(&screened)
-        || super::sensitive(&screened)
+    // A transfer *amount* matters, a document number or protocol version
+    // does not. Always check the intact title for credentials and cards first.
+    let mut after_standard = false;
+    let screened = title.split_whitespace().filter(|word| {
+        let id = word.trim_matches(['(', ')', '[', ']', ',', ':']);
+        let reference = after_standard && id.bytes().all(|b| b.is_ascii_digit());
+        after_standard = matches!(id.to_ascii_lowercase().as_str(), "rfc" | "iso" | "iec");
+        let version = id.split_once('/').is_some_and(|(name, ver)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())
+                && ver.contains('.') && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+        !reference && !version
+    }).collect::<Vec<_>>().join(" ");
+    if super::private_display(&title)
         || super::session::denied(&screened, "")
         || title.chars().any(char::is_control)
     {
@@ -722,7 +735,9 @@ mod tests {
     }
     #[test]
     fn read_only_terms_do_not_authorize_secrets() {
-        for s in ["JSON Web Token (JWT)", "Hypertext Transfer Protocol -- HTTP/1.1"] {
+        for s in ["JSON Web Token (JWT)", "Hypertext Transfer Protocol -- HTTP/1.1",
+            "RFC 7230: Document Transfer Protocol", "RFC 7519: Identity Token (JWT)",
+            "RFC 2616: Hypertext Transfer Protocol -- HTTP/1.1"] {
             assert_eq!(public_heading(s), s)
         }
         for s in [
@@ -730,7 +745,8 @@ mod tests {
             "JSON Web Token (JWT) password: private",
             "Hypertext Transfer Protocol -- HTTP/1.1 4111 1111 1111 1111",
             "Transfer 1000",
-            "Token = private",
+            "Token = private", "Identity Token : private", "RFC 7519 key = private",
+            "RFC 7230 Transfer 1000", r#"{"key":"private"}"#,
         ] {
             assert!(public_heading(s).is_empty())
         }

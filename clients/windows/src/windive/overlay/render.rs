@@ -63,7 +63,7 @@ pub(super) const REVEAL_MS: u32 = STROKE_MS + 112;
 
 fn label_rect(text:&str, scale:f32, work:RECT, [x,y,w,h]:[i32;4], gap:i32) -> Option<(i32,i32,i32,i32)> {
     if text.is_empty() {return None;}
-    let cw=((text.chars().map(|c|if c as u32>=0x900{14.}else{8.}).sum::<f32>()+28.)*scale).round() as i32;
+    let cw=(measure(crate::i18n::hints(),text,13.*scale,work.right as f32-work.left as f32)?.0 + 24.*scale).ceil() as i32;
     let ch=(30.*scale).round() as i32;
     let (l,t,r,b) = (work.left+2,work.top+2,work.right-2-cw,work.bottom-2-ch);
     if r<l || b<t {return None;}
@@ -136,6 +136,16 @@ impl Brush {
         Some(Self(b))
     }
 }
+// Use the same GDI+ font, format and physical pixel units for layout and drawing.
+fn measure(lang:Lang, text:&str, size:f32, width:f32)->Option<(f32,i32)> {
+    if text.is_empty(){return Some((0.,1));}
+    let mut result=None;
+    Surface::draw(1,1,|g|{
+        result=g.typeset(lang,text,gp::RectF{X:0.,Y:0.,Width:width,Height:size*32.},size,None);
+        Some(())
+    })?;
+    result
+}
 impl Graphics {
     fn fill(&self, path: &Path, color: u32) -> Option<()> {
         let b = Brush::new(color)?;
@@ -153,6 +163,9 @@ impl Graphics {
         }
     }
     fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32, alpha: u32) -> Option<()> {
+        self.typeset(lang,text,area,size,Some(alpha)).map(|_|())
+    }
+    fn typeset(&self,lang:Lang,text:&str,area:gp::RectF,size:f32,ink:Option<u32>)->Option<(f32,i32)> {
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let mut family = null_mut();
@@ -161,7 +174,7 @@ impl Graphics {
                 Lang::Ja => w!("Yu Gothic"),
                 Lang::Ko => w!("Malgun Gothic"),
                 Lang::Hi => w!("Nirmala UI"),
-                _ => w!("Segoe UI"),
+                _ => w!("Segoe UI Variable"),
             };
             if gp::GdipCreateFontFamilyFromName(face, null_mut(), &mut family) != gp::Ok {
                 check(gp::GdipCreateFontFamilyFromName(
@@ -187,6 +200,13 @@ impl Graphics {
                 fmt.0,
                 gp::StringTrimmingEllipsisCharacter,
             ))?;
+            let Some(alpha)=ink else {
+                let mut bounds=gp::RectF::default();
+                let mut lines=0;
+                check(gp::GdipMeasureString(self.0,PCWSTR(text.as_ptr()),text.len() as i32,
+                    font.0,&area,fmt.0,&mut bounds,null_mut(),&mut lines))?;
+                return Some((bounds.Width.ceil(),lines.max(1)));
+            };
             let b = Brush::new((alpha << 24) | 0xfafafa)?;
             check(gp::GdipDrawString(
                 self.0,
@@ -196,7 +216,8 @@ impl Graphics {
                 &area,
                 fmt.0,
                 b.0.cast(),
-            ))
+            ))?;
+            Some((area.Width,1))
         }
     }
 }
@@ -239,8 +260,9 @@ impl Surface {
             let stop=Path::rounded(103.*s,4.*s,32.*s,32.*s,16.*s)?;
             g.fill(&stop,0xffe7172f)?;
             g.fill(&Path::rounded(113.*s,14.*s,12.*s,12.*s,2.*s)?,0xffffffff)?;
-            g.stroke(&Path::rounded(148.*s,12.*s,16.*s,16.*s,8.*s)?,0xffeeeeef,1.9*s)?;
-            g.fill(&Path::rounded(152.*s,8.*s,8.*s,10.*s,2.*s)?,0xff141519)?;
+            let power=Path::new()?;
+            unsafe{ check(gp::GdipAddPathArc(power.0,148.*s,12.*s,16.*s,16.*s,-55.,290.))?; }
+            g.stroke(&power,0xfff4f4f6,1.85*s)?;
             g.fill(&Path::rounded(155.*s,9.*s,2.*s,11.*s,s)?,0xfffafafa)?;
             Some(())
         })
@@ -294,7 +316,7 @@ impl Surface {
             check(gp::GdipGetImageGraphicsContext(image.0.cast(), &mut graphics))?;
             let g = Graphics(graphics);
             check(gp::GdipSetSmoothingMode(g.0, gp::SmoothingModeHighQuality))?;
-            check(gp::GdipSetTextRenderingHint(g.0, gp::TextRenderingHintAntiAliasGridFit))?;
+            check(gp::GdipSetTextRenderingHint(g.0, gp::TextRenderingHintAntiAlias))?;
             paint(&g)?;
             drop(g);
             drop(image);
@@ -319,29 +341,21 @@ impl Surface {
     ) -> Option<Self> {
         let answer = matches!(kind, Kind::Answer | Kind::Coach);
         let compact = kind.compact();
-        let extent: f32 = text
-            .chars()
-            .map(|c| match c {
-                ' ' | '.' | ',' | ':' | 'i' | 'l' | '!' => 4.5,
-                '…' | 'W' | 'M' | 'Ж' | 'Ш' | 'Щ' => 15.,
-                c if c as u32 >= 0x900 => 16.,
-                _ => 9.,
-            })
-            .sum();
         let topic=matches!(kind,Kind::Topic(_));
-        let goal = if topic { (extent+76.).clamp(146.,338.) } else if compact {
+        let font=if topic {14.} else {15.5};
+        let extent=if compact{0.}else{measure(lang,text,font*s,16384.)?.0/s};
+        let goal = if topic { (extent+66.).clamp(146.,358.) } else if compact {
             38.
         } else if answer {
-            (extent + 42.).clamp(112., 408.)
+            (extent + 34.).clamp(124., 436.)
         } else {
-            (extent + 34.).clamp(78., 362.)
+            (extent + 34.).clamp(86., 380.)
         };
         let width = ((62. + (goal - 38.) * reveal) * s).round().min(max_width as f32) as i32;
-        let lines = if answer {
-            (extent / (goal - 38.)).ceil().clamp(1., 3.)
-        } else {
-            1.
-        };
+        let layout_width=(goal*s).min(max_width as f32-24.*s)-30.*s;
+        let lines=if answer && extent*s>layout_width {
+            measure(lang,text,font*s,layout_width.max(1.))?.1.clamp(1,3) as f32
+        }else{1.};
         let height = ((62. + (lines - 1.) * 23. * reveal) * s).round() as i32;
         let (x, y) = (12. * s, 12. * s);
         let (w, h) = (width as f32 - 2. * x, height as f32 - 2. * y);
@@ -349,7 +363,7 @@ impl Surface {
             return None;
         }
         let progress=!line.is_empty() && fade>0.;
-        let line_w=if progress {((line.chars().count() as f32*7.3+28.).clamp(130.,350.)*s).ceil() as i32} else {0};
+        let line_w=if progress {((measure(lang,line,12.*s,16384.)?.0/s+24.).clamp(130.,350.)*s).ceil() as i32} else {0};
         let total_w=width.max(line_w+4).min(max_width);
         let total_h=height+if progress {(26.*s).ceil() as i32} else {0};
         Self::draw(total_w, total_h, |g| {
@@ -389,12 +403,12 @@ impl Surface {
             for i in (1..=steps).rev() {
                 let d = i as f32 - 0.5;
                 let shadow = Path::rounded(x - d, y - d + 2. * s, w + 2. * d, h + 2. * d, r + d)?;
-                let opacity = (18. * (1. - d / steps as f32) / s).round() as u32;
+                let opacity = (24. * (1. - d / steps as f32).powi(2) / s).round() as u32;
                 g.fill(&shadow, opacity << 24)?;
             }
             let body = Path::rounded(x, y, w, h, r)?;
             g.fill(&body, 0xfc17181b)?;
-            g.stroke(&body, 0x52ffffff, s)?;
+            g.stroke(&body, 0x46ffffff, (0.85*s).max(1.))?;
             let dot = |offset: f32, radius: f32, color: u32| {
                 let r = radius * s;
                 let p = Path::rounded(
@@ -422,12 +436,12 @@ impl Surface {
                     lang,
                     text,
                     gp::RectF {
-                        X: x + 10. * s,
+                        X: x + 15. * s,
                         Y: y + 3. * s,
-                        Width: w - 20. * s,
+                        Width: w - 30. * s,
                         Height: h - 6. * s,
                     },
-                    15. * s,
+                    font * s,
                     (((reveal - 0.70) / 0.30).clamp(0., 1.) * 255.).round() as u32,
                 ),
             }

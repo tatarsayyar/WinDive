@@ -15,7 +15,10 @@ use windows::Win32::{
     Media::Audio::*,
     System::Com::{CLSCTX_ALL, CoCreateInstance},
 };
-const TAIL: Duration = Duration::from_millis(180);
+// The last mixer read precedes playback on the RDP client. Keep an
+// acoustic tail after drain, not after enqueue. Explicit stop stays first.
+const TAIL: Duration = Duration::from_millis(1450);
+const REMOTE_TAIL: Duration = Duration::from_millis(2850);
 const MAX_PLAYBACK: Duration = Duration::from_secs(14);
 static SPEAKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
 static PLAYED: Mutex<VecDeque<Interval>> = Mutex::new(VecDeque::new());
@@ -23,6 +26,7 @@ static PLAYED: Mutex<VecDeque<Interval>> = Mutex::new(VecDeque::new());
 #[derive(Clone, Copy)]
 struct Interval {
     contains_wake: bool,
+    words: u128,
     start: Instant,
     end: Option<Instant>,
 }
@@ -38,14 +42,29 @@ impl Interval {
     }
 }
 
-/// A spoken status without the wake name cannot be the source of an
-/// addressed command. Still suppress overlapping dictation and any reply
-/// that quotes a wake name. Only store this bit, never the spoken text.
-pub fn reject_echo(end: Instant, addressed: bool) -> bool {
+// A short-lived word sketch, never a copy of the message or microphone text.
+// It extends suppression only for very late matching replies, so unrelated
+// commands do not have to wait for the full RDP round trip.
+fn sketch(text: &str) -> u128 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .fold(0, |bits, word| bits | (1u128 << (KEY.hash_one(word.to_lowercase()) % 128)))
+}
+
+fn late_copy(item: Interval, end: Instant, words: u128) -> bool {
+    words.count_ones() >= 2 && words & item.words == words
+        && item.includes(end, Duration::from_secs(5))
+}
+
+pub fn reject_echo(end: Instant, addressed: bool, heard: &str) -> bool {
+    let words = sketch(heard);
+    let tail=if super::voice::session_rdp(){REMOTE_TAIL}else{TAIL};
     PLAYED.lock().map_or(true, |history| {
         history
             .iter()
-            .any(|item| item.includes(end, TAIL) && (!addressed || item.contains_wake))
+            .any(|item| (!addressed || item.contains_wake) && (item.includes(end, tail) || late_copy(*item, end, words)))
     })
 }
 
@@ -59,6 +78,7 @@ fn begin(message: &str) {
         }
         history.push_back(Interval {
             contains_wake,
+            words: sketch(message),
             start: Instant::now(),
             end: None,
         });
@@ -591,13 +611,19 @@ impl Stream {
 fn playback_rejects_accidental_wake_and_own_speech_until_tail_expires() {
     let zero = Instant::now();
     let finished = zero + Duration::from_secs(1);
-    let status = Interval { contains_wake: false, start: zero, end: Some(finished) };
+    let status = Interval { contains_wake: false, words: sketch("Голосовые ответы включены."), start: zero, end: Some(finished) };
+    let delayed = finished + Duration::from_millis(4346);
+    assert!(late_copy(status, delayed, sketch("голосовые ответы включены")));
+    assert!(!late_copy(status, delayed, sketch("открой блокнот")));
+    assert!(!late_copy(status, delayed + Duration::from_secs(1), status.words));
+    assert!(status.includes(finished + Duration::from_millis(2200), REMOTE_TAIL));
+    assert!(!status.includes(finished + Duration::from_millis(3000), REMOTE_TAIL));
     assert!(status.includes(zero + Duration::from_millis(100), TAIL));
     assert!(status.includes(finished + Duration::from_millis(150), TAIL));
     assert!(!status.includes(finished + TAIL + Duration::from_millis(1), TAIL));
     begin("Компьютер, проверка.");
     let middle = Instant::now();
     end();
-    assert!(reject_echo(middle, true));
-    assert!(reject_echo(middle, false));
+    assert!(reject_echo(middle, true, ""));
+    assert!(reject_echo(middle, false, ""));
 }

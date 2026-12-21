@@ -1,12 +1,13 @@
 pub(crate) mod agent;
 mod cdp;
+pub(crate) use cdp::browser_path;
 pub(crate) mod steer;
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
 mod password;
 mod goal;
-pub(crate) use session::private_text;
+pub(crate) use session::{private_display, private_text};
 
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
 pub(crate) fn own_command(task: &str) -> bool {
@@ -859,6 +860,7 @@ pub struct Drive {
     pub local_only: bool,
     session_memory: session::Memory,
     pub(crate) redirected:bool,
+    edit_risk: Option<isize>,
     browser:cdp::Browser,
     work:goal::Work,
     pub(crate) preview:Option<agent::prefetch::Cache>,
@@ -897,6 +899,7 @@ impl Drive {
             local_only: false,
             session_memory: session::Memory::default(),
             redirected:false,
+            edit_risk:None,
             browser:Default::default(),
             work:goal::Work::default(),
             preview:None,
@@ -914,6 +917,7 @@ impl Drive {
         })
     }
     // The explicit bound-window diagnostic reads actual controller state.
+    pub(crate) fn held_count(&self)->usize {self.input.held().len()}
     pub(crate) fn release_for_lab(&mut self) -> Result<usize, String> {
         self.input.release_all()?;
         Ok(self.input.held().len())
@@ -1087,6 +1091,11 @@ impl Drive {
             apps::init()
         }
         self.check(true)?;
+        // Never infer that an interrupted write is atomic, even on error.
+        if a["action"]=="type" || (a["action"]=="press" &&
+            matches!(a["value"].as_str(),Some("ctrl+a"|"ctrl+v"|"ctrl+x"|"delete"|"backspace"))) {
+            self.edit_risk=Some(crate::scene::window());
+        }
         if !self.remote
             && a["action"] == "press"
             && a["value"] == "ctrl+a"
@@ -1392,6 +1401,7 @@ impl Drive {
                     origin.retarget(top.0 as isize);
                 }
                 self.check(true)?;
+                self.edit_risk = Some(top.0 as isize);
                 if unsafe { GetForegroundWindow() } != top
                     || !self.input.type_new_note(&text, top, || {
                         self.stop.load(SeqCst)

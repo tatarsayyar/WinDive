@@ -52,7 +52,22 @@ enum Kind {
     Answer,
     Coach,
 }
+const DONE_MS:u64=3300;
+const STATUS_MS:u64=4500;
+pub(crate) fn answer_ms(label:&str)->u64 {
+    5000 + 60 * label.chars().take(150).count() as u64
+}
 impl Kind {
+    fn lifetime(self, label:&str)->u128 {
+        match self {
+            Self::Listening | Self::Coach => u128::MAX,
+            Self::Thinking | Self::Topic(_) | Self::Idle => 30000,
+            Self::Done => DONE_MS.into(),
+            Self::Status => STATUS_MS.into(),
+            Self::Answer => answer_ms(label).into(),
+        }
+    }
+
     fn compact(self) -> bool {
         matches!(self, Self::Idle | Self::Listening | Self::Thinking)
     }
@@ -104,7 +119,7 @@ pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
     };
     post(owner, label, target, kind);
 }
-// The one-shot Drive input hook ends before the five-second answer does.
+// The one-shot Drive input hook ends before the answer does.
 // Task categories only. Never echo prompts, identifiers or field contents.
 pub fn topic(task:&str)->&'static str {
     let lower=task.to_lowercase();
@@ -133,7 +148,7 @@ fn last_input() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
 }
 pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
-    let label = if crate::drive::private_text(text) {
+    let label = if crate::drive::private_display(text) {
         i18n::bi("Private answer hidden","Личный ответ скрыт").to_owned()
     } else {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -231,7 +246,7 @@ impl Indicator {
         Some(Self {
             owner: status.owner, anchor: status.anchor?, mark, label, at:status.at, last:None,
             flight: None,
-            duration_ms: if answer {5000} else {1550},
+            duration_ms: if answer {answer_ms(&status.label).into()} else {STATUS_MS.into()},
         })
     }
 
@@ -499,6 +514,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 indicator = None;
             }
             Ok(Event::Show(mut s)) => {
+                // A listening heartbeat is not a new command. Let the message finish.
+                if s.kind==Kind::Listening && active.as_ref().is_some_and(|prev:&Status|
+                    matches!(prev.kind,Kind::Answer|Kind::Coach|Kind::Done|Kind::Status)
+                    && prev.at.elapsed().as_millis()<prev.kind.lifetime(&prev.label)) {
+                    listening=true;
+                    continue;
+                }
                 if active.is_none() {
                     since = Instant::now();
                 }
@@ -554,20 +576,11 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         }
         let Some(s) = active.as_mut() else { continue };
         let age = s.at.elapsed().as_millis();
-        let ttl = match s.kind {
-            Kind::Listening => u128::MAX,
-            Kind::Thinking | Kind::Topic(_) | Kind::Idle => 30000,
-            Kind::Done => 1500,
-            Kind::Status => 2200,
-            Kind::Answer => 5000,
-            Kind::Coach => 100_000,
-        };
-        let interrupted = (if s.kind == Kind::Coach {
-            s.owner != crate::scene::window()
-        } else {
-            s.physical == u64::MAX || s.physical != user_input_count()
-            || s.input.is_some_and(|stamp| Some(stamp) != last_input())
-        }) || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        let ttl = s.kind.lifetime(&s.label);
+        let interrupted = (s.kind != Kind::Coach && (s.physical == u64::MAX
+            || s.physical != user_input_count()
+            || s.input.is_some_and(|stamp| Some(stamp) != last_input())))
+            || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
         if interrupted || age >= ttl && !listening {
             bar.clear();
             highlight.clear();
@@ -636,3 +649,11 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn adaptive_message_time_is_bounded(){
+    assert_eq!(answer_ms("ёж"),5120);
+    assert_eq!(answer_ms(&"я".repeat(500)),14000);
+    assert!(Kind::Coach.lifetime("")>90_000);
+    assert!(DONE_MS>=3000 && STATUS_MS>=4000);
+}

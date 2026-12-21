@@ -242,7 +242,7 @@ pub(super) fn hint() -> String {
 }
 
 pub(super) fn caption() -> String {
-    format!("{} · {} ▾", bi("Dictation", "Диктовка"), ACTIVE.get().label())
+    bi("Sound and shortcuts ▾", "Звук и клавиши ▾").to_owned()
 }
 
 pub(super) fn coach_hook() -> Result<(), &'static str> {
@@ -284,6 +284,22 @@ pub(super) fn choose(hwnd: HWND) {
                 true,
             );
         };
+        let mut pref = crate::settings::audio();
+        let mics = crate::voice::microphones();
+        let item = |id, checked, title: &str| {
+            let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(title).as_ptr()));
+        };
+        let divider = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
+        item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
+        divider();
+        item(11, pref.mic.is_empty(), bi("Microphone · system default", "Микрофон · как в Windows"));
+        for (i, (id, label)) in mics.iter().enumerate() {
+            item(100 + i, id == &pref.mic, &label.replace('&', "&&"));
+        }
+        item(12, false, bi("Microphone privacy…", "Доступ к микрофону…"));
+        divider();
+        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Dictation shortcut", "Клавиши диктовки")).as_ptr()));
         for item in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
             let flags = if item == ACTIVE.get() {
                 MF_STRING | MF_CHECKED
@@ -307,6 +323,25 @@ pub(super) fn choose(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         if result == 0 {
             return;
+        }
+        if result == 12 { return setup::privacy(hwnd); }
+        if result >= 10 {
+            match result {
+                10 => pref.spoken = !pref.spoken,
+                11 => pref.mic.clear(),
+                id if id >= 100 => {
+                    let Some((device, _)) = mics.get((id-100) as usize) else {return};
+                    pref.mic.clone_from(device);
+                }
+                _ => return,
+            }
+            if let Err(e) = crate::settings::save_audio(&pref) { return status(hwnd, &e, true); }
+            setup::refresh_devices();
+            let message = if result != 10 { bi("Microphone saved.", "Микрофон выбран.") }
+                else if !pref.spoken { bi("Spoken replies off.", "Голосовые ответы выключены.") }
+                else if !crate::giga::edge::present() { bi("Install GigaEdge under Spoken replies.", "Установите GigaEdge в разделе «Голосовые ответы».") }
+                else { bi("Spoken replies on.", "Голосовые ответы включены.") };
+            return status(hwnd, message, false);
         }
         Choice::decode(result as u8)
     };

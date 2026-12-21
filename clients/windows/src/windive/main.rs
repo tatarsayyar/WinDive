@@ -48,7 +48,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.0.1";
 const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -169,6 +169,7 @@ fn live(
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
     let dictate = mode == Listening::Dictate;
+    if !dictate && trial.is_none() { engine.nav.restore_speech(); }
     if !dictate && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
@@ -264,7 +265,8 @@ fn live(
                     generation.fetch_add(1, SeqCst);
                     typing.store(false, SeqCst);
                     win::monitor::interrupt_typing();
-                } else if feedback::reject_echo(end, addressed && matches!(&text, duplex::Speech::Command(_)))
+                } else if feedback::reject_echo(end, addressed && matches!(&text, duplex::Speech::Command(_)),
+                    match &text {duplex::Speech::Command(s) | duplex::Speech::Literal(s) => s})
                     && !matches!(commands::parse(&control), Some(commands::Intent::Voice(false)))
                 {
                     if trial.is_some() {
@@ -329,7 +331,7 @@ fn live(
                 let hint = if dictate { dictation_hint() } else { status };
                 if trial.is_none() {
                     overlay::answer(scene::window(), hint, None);
-                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                    badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                 }
                 emit(hint.into());
             }
@@ -346,7 +348,7 @@ fn live(
                     overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
                     // Leave the readiness instruction in the top bubble until its
                     // normal expiry. An actual command replaces it immediately.
-                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                    badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if dictate {
@@ -420,7 +422,7 @@ fn live(
                         };
                         if trial.is_none() {
                             overlay::answer(scene::window(), hint, None);
-                            badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                            badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                         }
                         emit(hint.into());
                         continue;
@@ -527,7 +529,7 @@ fn live(
                                 continue;
                             }
                             if trial.is_none() {
-                                badge.after(Instant::now(), if engine.result.is_some() { 5100 } else { 1600 },
+                                badge.after(Instant::now(), engine.result.as_deref().map_or(4600, |s|overlay::answer_ms(s)+100),
                                     win::monitor::user_input_count());
                             }
                             if engine.sent_text {
@@ -598,21 +600,21 @@ fn live(
                                         i18n::bi("Select an editable field and enable dictation again.",
                                             "Выберите поле и включите диктовку заново.")
                                     }, None);
-                                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                                    badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
                                 emit(e)
                             } else {
-                                if trial.is_none() {
+                                if trial.is_none() && !engine.redirected {
                                     overlay::answer(scene::window(),
                                         i18n::bi("Action failed. Still listening.", "Команда не выполнена. Слушаю дальше."), None);
-                                    badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                                    badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
                                 let hint=if e.contains("HTTP 429"){"Лимит запросов. Повторите позже"}
                                     else if e.contains("не подтвержд") || e.contains("Проверьте документ"){"Проверьте документ. Повтор остановлен"}
                                     else if e.contains("Сменилось") || e.contains("изменил"){"Проверьте активное окно"}
                                     else if e.contains("заблокирован"){"Действие заблокировано"}
                                     else {"Не получилось. Слушаю дальше"};
-                                engine.nav.respond(hint);
+                                if !engine.redirected { engine.nav.respond(hint); }
                                 emit(e)
                             }
                         }
@@ -633,13 +635,16 @@ fn live(
                             "Фраза не закончена. Повторите команду целиком.");
                         if trial.is_none() {
                             overlay::answer(scene::window(), prompt, None);
-                            badge.after(Instant::now(), 5100, win::monitor::user_input_count());
+                            badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                         }
                         emit(prompt.into());
                     }
                 }
             }
         };
+        let released = engine.release_for_lab();
+        diagnostic::released(engine.held_count());
+        health(format_args!("held={}", engine.held_count()));
         let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok() && trial.is_none();
         stop.store(true, SeqCst);
         overlay::hide();
@@ -648,6 +653,7 @@ fn live(
         let published=if copied {duplex.clipboard.publish()}else{Ok(())};
         duplex.cancel();
         engine.nav.cancel();
+        released?;
         published?;
         if outcome.is_ok() {
             if pending.is_some() {
@@ -736,7 +742,11 @@ pub fn work(
         let start = Instant::now();
         emit(i18n::bi("Running command…", "Выполняю команду…").into());
         engine.local_only = local_only;
-        engine.gui_task(&cfg, &task, &mut emit)?;
+        let result = engine.gui_task(&cfg, &task, &mut emit);
+        let released = engine.release_for_lab();
+        diagnostic::released(engine.held_count());
+        released?;
+        result?;
         if engine.verified_note {
             emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));
         } else if engine.result.is_none() {

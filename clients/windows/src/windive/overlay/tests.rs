@@ -249,3 +249,12 @@ fn mixed_dpi_drag_progress_and_negative_origin() {
         }
     }
 }
+
+#[test]
+fn reading_time_counts_characters_and_coach_waits_for_the_user() {
+    assert_eq!(Kind::Coach.lifetime(""), u128::MAX);
+    assert_eq!(Kind::Status.lifetime(""), 4500);
+    assert_eq!(Kind::Done.lifetime(""), 3300);
+    assert_eq!(Kind::Answer.lifetime("Привет"), 5360);
+    assert_eq!(Kind::Answer.lifetime(&"字".repeat(320)), 14000);
+}

@@ -99,6 +99,28 @@ fn local() -> Result<PathBuf, String> {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| "Нет папки локального профиля Windows".into())
 }
+#[derive(Default)]
+pub(crate) struct AudioPrefs {
+    pub spoken: bool,
+    pub mic: String,
+}
+
+pub(crate) fn audio() -> AudioPrefs {
+    let parsed = local().ok()
+        .and_then(|root| fs::read(root.join(r"WinDive\audio-v1.json")).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    AudioPrefs {
+        spoken: parsed["spoken"].as_bool().unwrap_or_default(),
+        mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
+    let bytes = serde_json::json!({"spoken": p.spoken, "mic": p.mic}).to_string().into_bytes();
+    write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)
+}
+
 fn speech() -> PathBuf {
     let near = env::current_exe().unwrap_or_default().with_file_name("speech");
     if let Ok(appdata) = local() {

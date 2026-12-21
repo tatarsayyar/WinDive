@@ -197,7 +197,7 @@ pub(super) fn run(
                     "Неверная команда",
                 )?;
                 require(
-                    !feedback::reject_echo(end, addressed::addressed(text).is_some()),
+                    !feedback::reject_echo(end, addressed::addressed(text).is_some(), text),
                     "Команда отброшена как эхо",
                 )?;
                 speak(i, end)

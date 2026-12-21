@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 type VoiceProbe = mpsc::Receiver<Result<Vec<i16>, String>>;
 
 thread_local! {
+    static MIC: Cell<bool> = const { Cell::new(false) };
+    static BROWSER: Cell<Option<&'static str>> = const { Cell::new(None) };
     static INSTALLED: bool = super::super::install::installed_here();
     static FROM_PREFS: Cell<bool> = const {Cell::new(false)};
     static RESTART: Cell<bool> = const { Cell::new(false) };
@@ -201,6 +203,33 @@ pub(super) fn model_tick(hwnd: HWND) {
     buttons(hwnd);
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
 }
+pub(super) fn refresh_devices() {
+    if cfg!(test) { return; }
+    let mic = crate::settings::audio().mic;
+    MIC.set(crate::voice::microphones().iter().any(|(id,_)| mic.is_empty() || *id == mic));
+    BROWSER.set(crate::drive::browser_path().map(|p| if p.ends_with("msedge.exe") { "Edge" } else { "Chrome" }));
+}
+
+fn open_system(hwnd: HWND, target: PCWSTR) {
+    let opened = unsafe { windows::Win32::UI::Shell::ShellExecuteW(
+        Some(hwnd), w!("open"), target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if opened.0 as isize <= 32 {
+        status(hwnd, bi("Could not open the link.", "Не удалось открыть ссылку."), true);
+    }
+}
+
+pub(super) fn privacy(hwnd: HWND) {
+    open_system(hwnd, w!("ms-settings:privacy-microphone"));
+}
+
+pub(super) fn offer_privacy(hwnd: HWND) {
+    let prompt = bi("Enable microphone access for desktop apps. Open Windows settings?",
+        "Разрешите классическим приложениям доступ к микрофону. Открыть параметры Windows?");
+    if unsafe { MessageBoxW(Some(hwnd), PCWSTR(wide(prompt).as_ptr()), w!("WinDive"), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+        privacy(hwnd);
+    }
+}
+
 pub(super) fn model_action(hwnd: HWND, id: i32) {
     use ModelState::*;
     match model_state(id) {
@@ -221,6 +250,14 @@ pub(super) fn model_action(hwnd: HWND, id: i32) {
         }
         Installed | Current => status(hwnd, model_status(id), false),
         Invalid => pick(hwnd),
+        Missing | Update | Optional | Repair if id != VOICE && !crate::speech_setup::runtime_ready() => {
+            let prompt = bi("GigaAM needs Microsoft Visual C++ x64. Open the Microsoft installer?",
+                "Для GigaAM нужен Microsoft Visual C++ x64. Открыть установщик Microsoft?");
+            status(hwnd, prompt, true);
+            if unsafe { MessageBoxW(Some(hwnd), PCWSTR(wide(prompt).as_ptr()), w!("WinDive"), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+                open_system(hwnd, w!("https://aka.ms/vc14/vc_redist.x64.exe"));
+            }
+        }
         Missing | Update | Optional | Repair => start(
             hwnd, Mode::Download, if id == VOICE { "::voice".into() } else { String::new() },
         ),
@@ -304,6 +341,7 @@ pub(super) fn labels(hwnd: HWND) {
     }
 }
 pub(super) fn open(hwnd: HWND) {
+    refresh_devices();
     FROM_PREFS.set(PREFS.get());
     SETUP.set(true);
     render_page(hwnd, false);
@@ -419,6 +457,10 @@ pub(super) fn model_folder(hwnd: HWND, id: i32) {
         status(hwnd, bi("Could not open the model folder.", "Не удалось открыть папку модели."), true);
     }
 }
+fn ready(available: bool) -> &'static str {
+    if available { "✓" } else { bi("no", "нет") }
+}
+
 pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32)) {
     let heading = |y, title: &str| {
         rounded(dc, rect([32, y + 7, 4, 17]), 2, p.red);
@@ -446,11 +488,11 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     heading(224, speech_label());
     line(
         [32, 256, 534, 26],
-        if needs_giga() {
-            bi("GigaAM v4 by Sber and ONNX Runtime require 2 GB.", "GigaAM v4 от Сбера и ONNX Runtime. Для установки нужно 2 ГБ.")
-        } else {
-            model_status(DOWNLOAD)
-        },
+        &format!("GigaAM {}   GigaEdge {}   {} {}   {} {}   {} {}",
+            ready(speech_ready() && !matches!(ASR_STATE.get(), ModelState::Repair | ModelState::Invalid)),
+            ready(matches!(TTS_STATE.get(), ModelState::Installed | ModelState::Current)),
+            bi("AI","ИИ"), ready(CLOUD.get()), BROWSER.get().unwrap_or(bi("Browser","Браузер")),
+            ready(BROWSER.get().is_some()), bi("Mic","Микрофон"), ready(MIC.get())),
         0,
         p.muted,
     );

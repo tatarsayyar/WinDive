@@ -5,6 +5,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+static STEER: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); }
+pub fn accepted() { STEER.store(true, Relaxed); }
+pub fn released(count: usize) { HELD.store(count, Relaxed); }
+
 fn line(stage: &'static str, code: &'static str) -> Option<String> {
     let safe =
         |s: &str| !s.is_empty() && s.len() <= 48 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
@@ -12,9 +21,13 @@ fn line(stage: &'static str, code: &'static str) -> Option<String> {
         return None;
     }
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let held = match HELD.load(Relaxed) {
+        usize::MAX => "unknown".to_string(),
+        n => n.to_string(),
+    };
     Some(format!(
-        "unix_ms={ms} build={} stage={stage} code={code}\n",
-        crate::VERSION
+        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held}\n",
+        crate::VERSION, STEER.load(Relaxed)
     ))
 }
 fn write(file: &str, stage: &'static str, code: &'static str) {

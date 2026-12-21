@@ -13,6 +13,36 @@ pub(super) fn reset(task: &str) -> bool {
 }
 
 pub(crate) fn private_text(text: &str) -> bool {
+    check_private(text, false)
+}
+
+// Display-only prose is not an instruction, a form label or a value to type.
+// Never use this narrower predicate for input authorization or memory.
+pub(crate) fn private_display(text: &str) -> bool {
+    check_private(text, true)
+}
+
+fn credential_word(lower: &str, display: bool) -> bool {
+    for word in ["key", "ключ", "token", "токен"] {
+        for (pos, _) in lower.match_indices(word) {
+            let rest = &lower[pos + word.len()..];
+            let tail = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+            if tail.starts_with([':', '=', '：', '＝']) { return true; }
+            if matches!(word, "token" | "токен") {
+                if !display || lower[..pos].ends_with(['_', '-']) || rest.starts_with(['_', '-']) {
+                    return true;
+                }
+                // Bare values following a label are unsafe even without '='.
+                if let Some(v) = rest.split_whitespace().next()
+                    && (v.chars().any(|c| c.is_ascii_digit()) ||
+                        (pos == 0 && v.starts_with(char::is_alphanumeric))) { return true; }
+            }
+        }
+    }
+    false
+}
+
+fn check_private(text: &str, display: bool) -> bool {
     let lower = text.to_lowercase();
     [
         "парол",
@@ -22,7 +52,6 @@ pub(crate) fn private_text(text: &str) -> bool {
         "пин-код",
         "пин код",
         "секрет",
-        "токен",
         "password",
         "passcode",
         "passphrase",
@@ -31,7 +60,6 @@ pub(crate) fn private_text(text: &str) -> bool {
         "apikey",
         "api_key",
         "api-key",
-        "token",
         "secret",
         "bearer",
         "authorization:",
@@ -52,6 +80,7 @@ pub(crate) fn private_text(text: &str) -> bool {
     ]
     .iter()
     .any(|k| lower.contains(k))
+        || credential_word(&lower, display)
         || credential_marker(text)
         || (lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w,"ключ"|"ключа"|"ключом"|"ключи"|"ключей"))
             && ["доступ","api","апи","ssh","авторизац","шифрован","приватн","подпис","активац"].iter().any(|s|lower.contains(s)))
