@@ -29,7 +29,7 @@ API = "https://api.github.com/repos/" + REPO + "/releases/latest"
 SITE_REVISIONS = {
     "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
     "v2.0.2": "bb1952138bd04b91f62b9dc7d9a1f9ef0c25545a",
-    "v2.0.3": "c24d8a47006cc12bed07b2e5f9c21a5796945ab7",
+    "v2.0.3": "249f19a523f97b5254048673f7614ff1a04624e9",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
