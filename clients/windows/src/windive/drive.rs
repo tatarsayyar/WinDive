@@ -5,6 +5,8 @@ pub(crate) mod steer;
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
+mod draft;
+pub(crate) fn directed_draft(task: &str) -> bool { draft::parse(task).is_some() }
 mod password;
 mod goal;
 pub(crate) use session::{private_display, private_text};
@@ -1198,6 +1200,11 @@ impl Drive {
         self.caption = None;
         self.annotation = None;
         self.planned = false;
+        // Directed composition owns the whole request, including failures.
+        // Never feed a draft into a browser planner, session memory or a retry.
+        if let Some(request) = draft::parse(task) {
+            return self.compose(cfg, task, request, emit);
+        }
         if let Some(request) = task.trim().strip_prefix("/cdp ") {
             self.physical = freefall_windows::win::monitor::user_input_count();
             self.check(false)?;

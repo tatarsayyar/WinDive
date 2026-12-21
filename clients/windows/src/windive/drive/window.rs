@@ -20,7 +20,7 @@ pub(super) enum Action {
 pub(super) fn command(task: &str) -> Option<Action> {
     use Action::*;
     let s = task.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
-    for (verb, fold) in [("сверни ",true),("спрячь ",true),("minimize ",true),("переключись на ",false),("покажи ",false),("разверни ",false),("switch to ",false),("show ",false)] {
+    for (verb, fold) in [("сверни ",true),("спрячь ",true),("minimize ",true),("переключись на ",false),("переключись в ",false),("активируй ",false),("покажи ",false),("разверни ",false),("switch to ",false),("show ",false)] {
         if let Some(name)=s.strip_prefix(verb) {
             let exe=match name.trim() {
                 "кодекс"|"код экс"|"codex"|"codex desktop"|"кодекс десктоп"=>"Codex.exe",
@@ -57,7 +57,7 @@ pub(super) fn command(task: &str) -> Option<Action> {
 
 impl Drive {
     // Match Electron by executable, not by the private conversation in its caption.
-    fn existing_window(&mut self, exe: &str, fold:bool) -> Result<(), String> {
+    pub(super) fn existing_window(&mut self, exe: &str, fold:bool) -> Result<(HWND, u32), String> {
         let mut candidates = Vec::new();
         let mut count = 0;
         let alias=match exe {"Codex.exe"=>Some("ChatGPT.exe"),"ChatGPT.exe"=>Some("Codex.exe"),_=>None};
@@ -100,7 +100,7 @@ impl Drive {
         while start.elapsed()<Duration::from_millis(600) {
             self.check(false)?;
             if fold {
-                if unsafe {IsIconic(*h).as_bool()} && probe::pid_of(*h)==*pid{return Ok(())}
+                if unsafe {IsIconic(*h).as_bool()} && probe::pid_of(*h)==*pid{return Ok((*h, *pid))}
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -113,7 +113,7 @@ impl Drive {
                         println!("title_contains_antigravity={}",agent::title_matches(*h,"Antigravity"));
                     }
                 }
-                return Ok(());
+                return Ok((*h, *pid));
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -123,8 +123,8 @@ impl Drive {
     pub(super) fn window_action(&mut self, action: Action) -> Result<(), String> {
         use Action::*;
         self.check(true)?;
-        if let Existing(exe) = action {return self.existing_window(exe,false);}
-        if let Fold(exe)=action {return self.existing_window(exe,true);}
+        if let Existing(exe) = action {return self.existing_window(exe,false).map(|_|());}
+        if let Fold(exe)=action {return self.existing_window(exe,true).map(|_|());}
         let own = matches!(action, Hide | Show);
         // SAFETY: no handles are retained. Only the actual tray owner receives app messages.
         unsafe {
@@ -231,5 +231,6 @@ fn name_only_window_actions_never_launch_or_close() {
     assert_eq!(command("покажи чат джипити"),Some(Action::Existing("ChatGPT.exe")));
     assert_eq!(command("сверни блокнот"),Some(Action::Fold("Notepad.exe")));
     assert_eq!(command("закрой кодекс"),None);
+    assert_eq!(command("Переключись в Codex"),Some(Action::Existing("Codex.exe")));
     assert_eq!(command("сверни кодекс и нажми ввод"),None);
 }

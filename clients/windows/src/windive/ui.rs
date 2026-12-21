@@ -707,6 +707,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 p.muted
             };
             rounded(dc, rect([33, 543, 9, 9]), 5, tint);
+            if !*error && inline_answer(msg) { return; }
             label(
                 dc,
                 rect([54, 534, 512, 49]),
@@ -753,6 +754,10 @@ fn error_code(message: &str) -> &'static str {
     }
     "FAILED"
 }
+const ANSWER_VIEW: i32 = 390;
+fn inline_answer(s: &str) -> bool {
+    s.starts_with("Ответ · ") || s.starts_with("Answer · ")
+}
 fn status(hwnd: HWND, message: &str, error: bool) {
     // A translated tip must never replace a specific provider error or HTTP code.
     let message = if message.trim().is_empty() {
@@ -766,6 +771,13 @@ fn status(hwnd: HWND, message: &str, error: bool) {
     }
     let changed = MODE.get() == Mode::Live && STATUS.with_borrow(|s| tray::phase(&s.0) != tray::phase(message));
     STATUS.with_borrow_mut(|s| *s = (message.to_owned(), error));
+    // One child owned by the main window. No top-level caption, activation or
+    // accumulating windows, even for a stream of long Live replies.
+    if let Ok(view) = unsafe { GetDlgItem(Some(hwnd), ANSWER_VIEW) } {
+        let show = !error && inline_answer(message);
+        if show { set(view, &displayed(message)); } else { set(view, ""); }
+        unsafe { let _ = ShowWindow(view, if show { SW_SHOWNA } else { SW_HIDE }); }
+    }
     if changed {
         tray::sync(hwnd);
     }
@@ -1199,32 +1211,6 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     }
 }
 
-// A read-only text window keeps long answers selectable without taking focus from Live.
-fn show_answer(text: &str) {
-    let content = wide(text);
-    // SAFETY: the system edit control copies the string during CreateWindowExW.
-    unsafe {
-        let style =
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32);
-        if let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("EDIT"),
-            PCWSTR(content.as_ptr()),
-            style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            px(640),
-            px(320),
-            None,
-            None,
-            None,
-            None,
-        ) {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-}
-
 fn receive(hwnd: HWND) {
     crate::drive::steer::expire_browser(false);
     // Only the UI thread consumes the receiver. Release its borrow before any
@@ -1289,17 +1275,11 @@ fn receive(hwnd: HWND) {
         };
         crate::diagnostic::step(ACTION.get(), "waiting");
         status(hwnd, hint, false);
-        if MODE.get() == Mode::Live {
-            tray::show(hwnd);
-        }
         if MODE.get() == Mode::Task {
             crate::overlay::show(crate::scene::window(), i18n::hint(Key::Analyzing), None);
         }
     }
     if let Some(value) = message {
-        if value.starts_with("Ответ · ") && value.chars().count() > 156 {
-            show_answer(&displayed(&value));
-        }
         if MODE.get() == Mode::Task && (value.starts_with("Готово ·") || value.starts_with("Done ·")) {
             crate::overlay::answer(crate::scene::window(), &value, None);
         }
@@ -1946,6 +1926,15 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
 }
 
 fn create_controls(parent: HWND) -> windows::core::Result<()> {
+    unsafe {
+        let view = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR::null(),
+            WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+            px(54), px(531), px(512), px(52), Some(parent),
+            Some(HMENU(ANSWER_VIEW as isize as *mut _)), None, None,
+        )?;
+        SendMessageW(view, WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))), None);
+    }
     for &(id, caption, area) in CONTROLS {
         let [x, y, w, h] = control_bounds(id, area);
         let edit = is_edit(id);

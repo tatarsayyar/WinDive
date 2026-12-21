@@ -533,6 +533,8 @@ fn live(
                     }
                     let route = if literal {
                         "literal".into()
+                    } else if drive::directed_draft(&task) {
+                        "draft".into()
                     } else if intent.is_some() || excel::parse(&task).is_some() {
                         "element".into()
                     } else if drive::note_request(&task).is_some() {

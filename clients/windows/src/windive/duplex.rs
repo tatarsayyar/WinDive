@@ -21,6 +21,8 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 mod witness;
+mod recipient;
+pub(crate) use recipient::draft_field;
 pub(super) use witness::TextWitness;
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";

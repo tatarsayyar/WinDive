@@ -51,6 +51,17 @@ fn release_gallery() {
             setup::home(h);
             assert!(mark::header().is_some(), "Windows SDK icon resource missing");
             frame(h, &dir.join(format!("{}-home.bgr", lang.code())));
+            let view = child(h, ANSWER_VIEW);
+            let before = GetForegroundWindow();
+            for count in [180, 900, 2500] {
+                let answer = format!("Ответ · {}", "Я".repeat(count));
+                status(h, &answer, false);
+                assert_eq!(GetAncestor(view, GA_ROOT), h);
+                assert_eq!(text(view), displayed(&answer));
+                assert_eq!(GetForegroundWindow(), before);
+            }
+            status(h, "OK", false);
+            assert!(text(view).is_empty());
             command(h, SETUP_BTN);
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
             // Exercise the same commands as mouse/Enter on a fresh installation.
