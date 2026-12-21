@@ -21,6 +21,7 @@ static SPEECH: AtomicU64 = AtomicU64::new(0);
 static MOTION: AtomicUsize = AtomicUsize::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static PANEL: AtomicIsize = AtomicIsize::new(0);
+static BUBBLE_GRIP: AtomicIsize = AtomicIsize::new(0);
 static ALT: AtomicBool = AtomicBool::new(false);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static ESC: AtomicU64 = AtomicU64::new(0);
@@ -32,6 +33,12 @@ fn clock() -> u64 {
 }
 pub fn dictation_panel(h: isize) {
     PANEL.store(h, SeqCst)
+}
+pub fn dictation_grip(h: isize) {
+    BUBBLE_GRIP.store(h, SeqCst)
+}
+pub fn clear_dictation_grip(h: isize) {
+    let _ = BUBBLE_GRIP.compare_exchange(h, 0, SeqCst, SeqCst);
 }
 pub fn dictation_alt_shortcut(on: bool) {
     ALT.store(on, SeqCst)
@@ -125,8 +132,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
                 ) || msg == WM_MOUSEMOVE && MOTION.load(SeqCst) > 0)
             {
-                let panel = PANEL.load(SeqCst);
-                notify(msg == WM_LBUTTONDOWN && panel != 0 && WindowFromPoint(m.pt).0 as isize == panel)
+                let keep_dictation = msg == WM_LBUTTONDOWN && {
+                    let target=WindowFromPoint(m.pt).0 as isize;
+                    target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)
+                };
+                // Own overlay presses keep the dictation destination. They
+                // still interrupt general desktop work through INPUT/EVENTS.
+                notify(keep_dictation)
             }
         }
         CallNextHookEx(None, code, w, l)

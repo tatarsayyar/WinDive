@@ -93,8 +93,8 @@ pub(super) fn service(url: &str, key: bool) -> String {
     if !key {
         return bi("No key", "Нет ключа").to_owned();
     }
-    if let Some(ms) = crate::brain::last_http_ms(url) {
-        format!("{} · {ms} {}", bi("Connected", "Подключён"), bi("ms", "мс"))
+    if crate::brain::last_http_ms(url).is_some() {
+        bi("Connected", "Подключён").to_owned()
     } else {
         bi("Key saved", "Ключ сохранён").to_owned()
     }

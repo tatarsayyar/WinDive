@@ -2,23 +2,39 @@ use super::*;
 use windows::Win32::{Graphics::Dwm::DwmFlush, System::Threading::*};
 
 #[test]
-fn strip_drag_never_fires_restore_stop_or_quit() {
+fn drag_shares_the_anchor_without_restore_stop_or_quit() {
     let origin=POINT{x:300,y:20};
-    let press=Press{offset:POINT{x:15,y:18},action:crate::ui::RESTORE_MAIN,dragged:false};
-    let (click,pos)=press.drag(POINT{x:317,y:40},origin,4);
-    assert!(pos.is_none() && click.released(crate::ui::RESTORE_MAIN));
-    let (drag,pos)=press.drag(POINT{x:90,y:240},origin,4);
-    assert_eq!(pos,Some(POINT{x:75,y:222}));
+    let press=Press{
+        cursor:POINT{x:315,y:38},anchor:origin,dpi:1.,
+        action:crate::ui::RESTORE_MAIN,dragged:false,last:None
+    };
+    let click=press.drag(POINT{x:317,y:40});
+    assert!(click.last.is_none() && click.released(crate::ui::RESTORE_MAIN));
+    let drag=press.drag(POINT{x:90,y:240});
+    assert_eq!(drag.last,Some(POINT{x:75,y:222}));
     for action in [crate::ui::RESTORE_MAIN,END_SESSION,POWER] {
         assert!(!drag.released(action));
     }
+    let grip=Press{action:0,..press};
+    assert_eq!(grip.drag(POINT{x:90,y:240}).last,drag.last);
+    assert!(!grip.released(crate::ui::RESTORE_MAIN));
     for action in [END_SESSION,POWER] {
         let button=Press{action,..press};
-        assert!(button.drag(POINT::default(),origin,4).1.is_none());
+        assert!(button.drag(POINT::default()).last.is_none());
         assert!(button.released(action));
         assert!(!button.released(control_action(-1,ribbon::WIDTH)));
         assert!(!button.released(control_action(ribbon::WIDTH,ribbon::WIDTH)));
         assert!(!button.released(if action==END_SESSION {POWER} else {END_SESSION}));
+    }
+}
+
+#[test]
+fn message_grip_stays_small_at_fractional_dpi() {
+    for scale in [1.,1.25,1.5,2.] {
+        let area=grip((262.*scale) as i32,scale);
+        assert!((area.left..area.right).contains(&((34.*scale) as i32)));
+        assert!((area.top..area.bottom).contains(&((31.*scale) as i32)));
+        assert!(area.right < (60.*scale) as i32 && area.top > (5.*scale) as i32);
     }
 }
 
@@ -278,7 +294,17 @@ fn two_layers_on_desktop() {
         bar.clear();
         check(&mark, POINT { x: x + 15, y });
         mark.clear();
+        let mut grab=Popup::message(w!("WinDive.MessageGrip")).unwrap();
+        place_grip(&mut grab,start,width,dpi);
+        grab.present(0,0,255).unwrap();
+        let hit=grip(width,dpi);
+        let point=POINT{x:start.x+(hit.left+hit.right)/2,y:start.y+(hit.top+hit.bottom)/2};
+        assert!(excluded(grab.h));
+        assert_eq!(WindowFromPoint(point),grab.h);
+        assert_eq!(GetForegroundWindow(),front);
         assert!(before == capture());
+        grab.clear();
+        assert_eq!(WindowFromPoint(point),test.0);
     }
 }
 

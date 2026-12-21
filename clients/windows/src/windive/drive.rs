@@ -13,6 +13,7 @@ pub(crate) use session::{private_display, private_text};
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
 pub(crate) fn own_command(task: &str) -> bool {
     crate::settings_cmd::parse(task).is_some()
+        || agent::browsing::local_relative_tab(task)
         || matches!(window::command(task), Some(window::Action::Show | window::Action::Hide))
 }
 
@@ -648,6 +649,12 @@ impl Drive {
         if let Some(value) = password {
             self.password(value)?;
             if let Some(label) = &self.result { emit(label.clone()); }
+            return Ok(());
+        }
+        if let Some(label) = agent::browsing::relative_tab_task(self, task)? {
+            self.caption=Some((crate::scene::window(),label.into(),None));
+            self.result=Some(label.into());
+            emit(label.into());
             return Ok(());
         }
         if let Some((action, app)) = window::registry::explicit(task) {

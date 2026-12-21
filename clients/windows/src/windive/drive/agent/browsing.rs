@@ -78,8 +78,146 @@ fn search_submission_requires_requested_results() {
 }
 
 pub(super) fn one_relative_move(s:&str)->bool {
-    ["предыдущую вкладку","следующую вкладку","previous tab","next tab"].iter().any(|x|s.contains(x)) &&
+    relative_tab_key(s).is_some() || ["предыдущую вкладку","следующую вкладку","previous tab","next tab"].iter().any(|x|s.contains(x)) &&
         !["дважды","два раза","ещё","еще","затем","twice","again","then"].iter().any(|x|s.contains(x))
+}
+
+fn relative_tab_key(task: &str) -> Option<&'static str> {
+    let request = task.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let words = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.as_str() {
+        "перейти" | "перейди" | "переключи" | "переключись" | "переключить"
+        | "переключи вкладку" | "переключить вкладку" | "другая вкладка" | "другую вкладку"
+        | "на другую вкладку" | "перейди на другую вкладку" | "перейти на другую вкладку"
+        | "переключись на другую вкладку" | "переключись на следующую вкладку"
+        | "перейди на следующую вкладку" | "следующая вкладка" | "следующую вкладку"
+        | "switch" | "switch tab" | "switch tabs" | "switch to another tab" | "next tab" => Some("ctrl+tab"),
+        "предыдущая вкладка" | "предыдущую вкладку" | "перейди на предыдущую вкладку"
+        | "переключись на предыдущую вкладку" | "previous tab" | "switch to the previous tab" => Some("ctrl+shift+tab"),
+        _ => None,
+    }
+}
+
+pub(in crate::drive) fn local_relative_tab(task:&str) -> bool {
+    relative_tab_key(task).is_some() && browser(scene::window())
+}
+
+fn strip_bounds(owner:isize) -> Option<[i32; 4]> {
+    use windows::Win32::{Foundation::RECT, UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetWindowRect}};
+    let h=probe::hwnd(owner);
+    let mut rect=RECT::default();
+    unsafe {GetWindowRect(h,&mut rect)}.ok()?;
+    let dpi=unsafe {GetDpiForWindow(h)}.max(96) as i32;
+    Some([rect.left,rect.top,rect.right,rect.top+56*dpi/96])
+}
+
+fn browser_tabs(nodes: &[LiveControl], owner:isize) -> impl Iterator<Item = &LiveControl> {
+    let strip=strip_bounds(owner);
+    let tabs = nodes.iter().filter(|n| n.kind == crate::platform::uia::control::TAB_ITEM
+        && n.enabled && n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1]);
+    // The native strip is the first row. In-page ARIA tabs can also be
+    // exposed as TabItem, but they must not authorize a browser shortcut.
+    let top = tabs.clone().map(|n| n.rect[1]).min();
+    tabs.filter(move |n| top.is_some_and(|y| n.rect[1].abs_diff(y) <= 12)
+        && strip.is_some_and(|[_, y, _, bottom]| (y..bottom).contains(&n.rect[1])))
+}
+
+fn selected_browser_tab(nodes: &[LiveControl],owner:isize) -> Option<&[i32]> {
+    let mut selected = browser_tabs(nodes,owner).filter(|n| n.selected == Some(true));
+    let first = selected.next()?;
+    (!first.runtime_id.is_empty() && selected.next().is_none()).then_some(first.runtime_id.as_slice())
+}
+
+#[derive(PartialEq, Eq)]
+enum TabIdentity { Runtime(Vec<i32>), Caption(Vec<u16>), Image([u8; 32]) }
+
+#[derive(PartialEq, Eq)]
+pub(super) struct TabState(isize, TabIdentity);
+
+impl TabState {
+    pub(super) fn read(owner: isize, nodes: &[LiveControl], hash: [u8;32]) -> Self {
+        let identity = if let Some(tab) = selected_browser_tab(nodes,owner) {
+            TabIdentity::Runtime(tab.to_vec())
+        } else {
+            let title = caption(owner);
+            if title.is_empty() {TabIdentity::Image(hash)} else {TabIdentity::Caption(title)}
+        };
+        Self(owner, identity)
+    }
+}
+
+pub(super) struct SwitchCycle<T> { visited: Vec<T>, pending: bool }
+impl<T: Eq> SwitchCycle<T> {
+    pub(super) fn new() -> Self {Self {visited: Vec::new(), pending:false}}
+    pub(super) fn dispatched(&mut self, before: T) {
+        if self.visited.last() != Some(&before) {self.visited.push(before);}
+        self.pending = true;
+    }
+    pub(super) fn observed(&mut self, after: impl FnOnce() -> T) -> bool {
+        if !std::mem::take(&mut self.pending) {return false;}
+        let after=after();
+        // Selecting the current tab is not a traversal. The existing
+        // identical-action guard handles repeated no-op selections.
+        if self.visited.last()==Some(&after) {return false;}
+        if self.visited.contains(&after) {return true;}
+        self.visited.push(after);
+        false
+    }
+    pub(super) fn reset(&mut self) {self.visited.clear();self.pending=false;}
+}
+
+pub(super) fn selects_tab(step:&Value, ax:&Targets) -> bool {
+    tab_selection(step) || (matches!(step["action"].as_str(), Some("click"|"double_click"))
+        || step["action"]=="ax" && step["op"]=="activate") && {
+        if step.get("id").is_some() {
+            ax.get(&step["id"]).is_ok_and(|target| browser_tabs(&ax.nodes,ax.window).any(|tab| tab.same(target)))
+        } else if let Ok((x,y))=ax.point(step,false) {
+            browser_tabs(&ax.nodes,ax.window).any(|n| {
+                let [l,t,r,b]=n.rect; (l..r).contains(&x) && (t..b).contains(&y)
+            }) || strip_bounds(ax.window).is_some_and(|[l,t,r,b]|
+                (l+36..r-150).contains(&x) && (t+5..t+(b-t)*3/4).contains(&y))
+        } else { false }
+    }
+}
+
+pub(super) fn switches_window(step:&Value) -> bool {
+    step["action"] == "switch" || step["action"] == "press" && step["value"].as_str().is_some_and(|value|
+        matches!(value.to_ascii_lowercase().replace(' ', "").as_str(), "alt+tab" | "alt+shift+tab" | "shift+alt+tab"))
+}
+
+pub(in crate::drive) fn relative_tab_task(drive: &mut Drive, task: &str) -> ResultOf<Option<&'static str>> {
+    let owner = scene::window();
+    let Some(key) = relative_tab_key(task).filter(|_| browser(owner)) else {return Ok(None)};
+    let _motion = crate::platform::win::monitor::watch_motion();
+    let check = |physical| scene::window() == owner && physical != u64::MAX
+        && crate::platform::win::monitor::user_input_count() == physical;
+    let frame = drive.nav.observer().read(640)?;
+    if frame.window != owner || !frame.valid() || !check(drive.physical) {return Err(STALE.into());}
+    if browser_tabs(&frame.nodes,owner).count() < 2 {
+        return Err(crate::i18n::bi("Two browser tabs could not be confirmed.", "Не удалось подтвердить две вкладки браузера.").into());
+    }
+    let initial_title = caption(owner);
+    let selected = selected_browser_tab(&frame.nodes,owner).map(<[i32]>::to_vec);
+    drive.check(true)?;
+    if !check(drive.physical) {return Err(STALE.into());}
+    drive.execute(&action("press", key), [0.; 4])?;
+    let until = Instant::now() + Duration::from_millis(650);
+    loop {
+        drive.check(true)?;
+        if !check(drive.physical) {return Err(STALE.into());}
+        let current = caption(owner);
+        if !current.is_empty() && current != initial_title {break;}
+        if let Some(old) = selected.as_deref()
+            && let Ok(current) = drive.nav.observer().read(140)
+            && current.window == owner && current.valid()
+            && selected_browser_tab(&current.nodes,owner).is_some_and(|new| new != old) {break;}
+        if Instant::now() >= until {
+            return Err(crate::i18n::bi("Tab change could not be confirmed.", "Смена вкладки не подтверждена.").into());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    if drive.trace { println!("relative_tab moves=1 confirmed=true held={}", drive.held_count()); }
+    Ok(Some(crate::i18n::bi("Tab switched.", "Вкладка переключена.")))
 }
 
 // Compare a user-specified title against the active top-level caption. A
@@ -122,6 +260,29 @@ fn selection_is_not_tab_creation_or_document_switch() {
     for key in ["ctrl+t","alt+tab","ctrl+10","ctrl+0","ctrl+w"] {
         assert!(!tab_selection(&json!({"action":"press","value":key})));
     }
+}
+
+#[test]
+fn short_tab_switch_is_one_move_and_a_b_a_is_blocked() {
+    for task in ["Перейти", "Переключись!", "переключи вкладку", "другую вкладку"] {
+        assert_eq!(relative_tab_key(task),Some("ctrl+tab"));
+        assert!(one_relative_move(&task.to_lowercase()));
+    }
+    for task in ["перейти в настройки", "переключи вкладку GitHub", "не переключай", "next tab twice"] {
+        assert_eq!(relative_tab_key(task),None);
+    }
+    let mut cycle = SwitchCycle::new();
+    let mut sent = 0;
+    for _ in std::iter::once(relative_tab_key("Перейти").unwrap()) {
+        cycle.dispatched("A"); sent+=1;
+    }
+    assert_eq!(sent,1);
+    assert!(!cycle.observed(||"B"));
+    cycle.dispatched("B");
+    assert!(cycle.observed(||"A"));
+    cycle.reset();
+    cycle.dispatched("A");
+    assert!(!cycle.observed(||"A"));
 }
 
 pub(super) fn history_key(task:&str)->Option<&'static str> {

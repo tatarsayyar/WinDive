@@ -104,7 +104,6 @@ impl Cascade {
                             };
                             used.store(*i, Ordering::Release);
                             out.push(format!("reserve slot={i}"));
-                            crate::overlay::hedging(p.spatial());
                             attempt(p, &second, cancel, out)
                         }),
                     );
@@ -131,7 +130,6 @@ impl Cascade {
                         continue;
                     }
                     lines.push(format!("same_frame slot={n}"));
-                    crate::overlay::hedging(p.spatial());
                     idx = *n;
                     result = attempt(p, &view, halt, lines);
                 }

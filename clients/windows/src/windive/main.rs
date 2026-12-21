@@ -250,7 +250,6 @@ fn live(
     let mut badge = ListeningBadge::default();
     let mut missed_dictation = false;
     let spoken_finish = AtomicBool::new(false);
-    let mut times = std::collections::VecDeque::<u128>::new();
     let mut errors = 0usize;
     let mut confirmed = 0usize;
     let mut inputs = 0usize;
@@ -508,7 +507,7 @@ fn live(
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("paused");
                     println!("live paused t={}", began.elapsed().as_millis());
-                    emit("Пауза · жду микрофон или подключение RDP".into())
+                    emit("Пауза · жду микрофон".into())
                 }
                 Ok(Event::Text(n, id, physical, speech, start, mut origin)) => {
                     // Release on every return/continue, including stale or rejected text.
@@ -662,10 +661,6 @@ fn live(
                             if engine.verified_note {
                                 confirmed += 1
                             }
-                            if times.len() >= 5 {
-                                times.pop_front();
-                            }
-                            times.push_back(ms);
                             println!(
                                 "live dispatched {route} heard_ms={heard} sent_ms={ms} edit_confirmed={}",
                                 engine.verified_note
@@ -683,13 +678,13 @@ fn live(
                                     Err(_) => health(format_args!("audio_failed")),
                                 }
                             }
-                            emit(if let Some(result) = engine.result.take() {
-                                format!("{result} · {ms} мс")
-                            } else if engine.verified_note {
-                                format!("Поле подтвердило ввод за {ms} мс · слушаю")
-                            } else {
-                                format!("{ms} мс до отправки · слушаю")
-                            });
+                            emit(engine.result.take().unwrap_or_else(|| {
+                                if engine.verified_note {
+                                    i18n::bi("Text entered · listening", "Текст введён · слушаю")
+                                } else {
+                                    i18n::bi("Listening for the next command", "Слушаю следующую команду")
+                                }.into()
+                            }));
                         }
                         Err(e) => {
                             errors += 1;
@@ -720,7 +715,7 @@ fn live(
                                     }, None);
                                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
-                                emit(if dictate { message.into() } else { e })
+                                emit(if dictate { message.into() } else { ui::readable_error(&e).into() })
                             } else {
                                 if trial.is_none() && !engine.redirected {
                                     overlay::answer(scene::window(),
@@ -733,7 +728,7 @@ fn live(
                                     else if e.contains("заблокирован"){"Действие заблокировано"}
                                     else {"Не получилось. Слушаю дальше"};
                                 if !engine.redirected { engine.nav.respond(hint); }
-                                emit(e)
+                                emit(ui::readable_error(&e).into())
                             }
                         }
                     }
@@ -774,17 +769,8 @@ fn live(
             if dictate {
                 diagnostic::step("dictate", "canceled");
             }
-            let timing = if times.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " · {} мс",
-                    times.into_iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" / ")
-                )
-            };
-            emit(format!(
-                "{STOPPED} · действий {dispatched} · вводов {inputs} · подтверждено {confirmed} · сбоев {errors} · возвратов {resumes}{timing}"
-            ))
+            println!("live stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}");
+            emit(STOPPED.into())
         }
         outcome
     })
@@ -852,13 +838,14 @@ pub fn work(
         diagnostic::released(engine.held_count());
         released?;
         result?;
+        println!("task_done ms={} held={}", start.elapsed().as_millis(), engine.held_count());
         if engine.verified_note {
-            emit(format!("Поле подтвердило ввод за {} мс", start.elapsed().as_millis()));
+            emit(i18n::bi("Text entered.", "Текст введён.").into());
         } else if engine.result.is_none() {
             emit(if engine.sent_text {
                 i18n::bi("Text sent. Check the destination field.", "Текст отправлен. Проверьте поле ввода.").into()
             } else {
-                format!("{} · {} {}", i18n::bi("Done", "Готово"), start.elapsed().as_millis(), i18n::bi("ms", "мс"))
+                i18n::bi("Done", "Готово").into()
             });
         }
         Ok(())

@@ -579,21 +579,16 @@ fn button_shape(dc: HDC, r: RECT, canvas: u32, fill: u32, stroke: u32, edge: i32
 
 // Keep worker events unchanged for the ready/stop state machine.
 fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow::{Borrowed, Owned};
+    use std::borrow::Cow::Borrowed;
     if i18n::ui() == Lang::Ru { return Borrowed(message); }
     if let Some(answer) = message.strip_prefix("Ответ · ").filter(|s| !s.trim().is_empty()) { return Borrowed(answer); }
-    if message.starts_with(super::STOPPED) {
-        return Owned(message.replace(super::STOPPED, "Voice session ended")
-            .replace("действий", "actions").replace("вводов", "inputs")
-            .replace("подтверждено", "confirmed").replace("сбоев", "errors")
-            .replace("возвратов", "resumes").replace(" мс", " ms"));
-    }
     Borrowed(match message {
+        super::STOPPED => "Voice session ended.",
         super::READY_LOCAL => "Listening · local only. AI is not configured.",
         super::READY_AI => "Listening · local commands and AI",
         super::READY_DICTATE => "Microphone ready",
         super::READY_LIVE => "Live conversation · speak now",
-        "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
+        "Пауза · жду микрофон" => "Paused · waiting for the microphone",
         "Отменено · слушаю" => "Canceled · listening",
         "Слушаю продолжение команды…" => "Listening for the rest of the command…",
         "Проверяю подписанный выпуск…" => "Checking for signed updates…",
@@ -786,6 +781,17 @@ fn error_code(message: &str) -> &'static str {
     }
     "FAILED"
 }
+
+pub(super) fn readable_error(message: &str) -> &str {
+    match error_code(message) {
+        "HTTP_429" => bi("AI request limit reached. Try again later.", "Лимит запросов к ИИ исчерпан. Повторите позже."),
+        "HTTP_401" | "HTTP_403" => bi("Check the provider key in Settings.", "Проверьте ключ провайдера в настройках."),
+        "NETWORK" | "LIVE_CONNECTION" => bi("Could not connect. Check the network and try again.", "Не удалось подключиться. Проверьте интернет и повторите."),
+        "HTTP_5XX" => bi("The AI service is temporarily unavailable.", "Сервис ИИ временно недоступен."),
+        "TIMEOUT" => bi("The response took too long. Try again.", "Ответ занял слишком много времени. Повторите команду."),
+        _ => message,
+    }
+}
 const ANSWER_VIEW: i32 = 390;
 const ANSWER_HEADER: Area = [54, 519, 512, 22];
 const ANSWER_AREA: Area = [54, 541, 512, 44];
@@ -823,7 +829,6 @@ impl PendingMessages {
 }
 
 fn status(hwnd: HWND, message: &str, error: bool) {
-    // A translated tip must never replace a specific provider error or HTTP code.
     let message = if message.trim().is_empty() {
         if error { bi("Action failed. Check your settings.", "Сбой действия. Проверьте настройки.") }
         else { bi("Working…", "Выполняю…") }
@@ -834,6 +839,7 @@ fn status(hwnd: HWND, message: &str, error: bool) {
         crate::diagnostic::record(ACTION.get(), code);
         crate::diagnostic::step(ACTION.get(), code);
     }
+    let message = if error { readable_error(message) } else { message };
     let message = if !error && inline_answer(message) {
         let view = child(hwnd, ANSWER_VIEW);
         // The localized heading is already rendered separately.
@@ -1463,9 +1469,6 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         }
         return;
     }
-    if result.as_ref().is_err_and(|e| e.contains("0x80070005")) && previous == Mode::Live {
-        setup::offer_privacy(hwnd);
-    }
     let was_dictating = DICTATING.replace(false);
     DICTATION_EDIT.set(None);
     OFFLINE.set(false);
@@ -1498,9 +1501,12 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     }
     if result.is_ok() {
         let report = STATUS
-            .with_borrow(|s| (s.0.starts_with("WAV · 5/5 · ") || s.0.starts_with(super::STOPPED)).then(|| s.0.clone()));
+            .with_borrow(|s| s.0.starts_with("WAV · 5/5 · ").then(|| s.0.clone()));
         if let Some(report) = report {
             set(hwnd, &format!("WinDive · {}", displayed(&report)));
+        }
+        if previous == Mode::Probe {
+            status(hwnd, bi("Model checked.", "Модель проверена."), false);
         }
     }
     if previous == Mode::Stopping && !was_dictating && result.is_ok()
@@ -1521,8 +1527,18 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
             false,
         );
     } else if let Err(error) = result {
-        status(hwnd, &scrub(&error, &job.key), true);
-        if job.hotkey || previous == Mode::Download {
+        let denied = previous == Mode::Live && error.contains("0x80070005");
+        if denied {
+            let hint = bi(
+                "Allow microphone access from Settings → Sound and shortcuts.",
+                "Разрешите доступ к микрофону через «Настройки» → «Звук и клавиши».",
+            );
+            status(hwnd, hint, true);
+            crate::overlay::answer(crate::scene::window(), hint, None);
+        } else {
+            status(hwnd, &scrub(&error, &job.key), true);
+        }
+        if !denied && (job.hotkey || previous == Mode::Download) {
             if previous == Mode::Download { tray::show(hwnd); }
             // Do not put provider messages, user commands or screen content in a popup.
             let label = match error_code(&error) {
@@ -1576,7 +1592,7 @@ fn receive(hwnd: HWND) {
                         }
                         job.progress = std::time::Instant::now();
                         job.warned = false;
-                        messages.push(&value, &job.key);
+                        if MODE.get() != Mode::Probe { messages.push(&value, &job.key); }
                     }
                     Ok(Event::Finished(r)) => {
                         models = job.models.take();
@@ -1614,9 +1630,6 @@ fn receive(hwnd: HWND) {
         status(hwnd, &answer, false);
     }
     if let Some(value) = messages.status {
-        if MODE.get() == Mode::Task && (value.starts_with("Готово ·") || value.starts_with("Done ·")) {
-            crate::overlay::answer(crate::scene::window(), &value, None);
-        }
         if value == super::LOADING {
             status(hwnd, loading_hint(), false);
         } else {

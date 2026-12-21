@@ -214,14 +214,6 @@ pub(super) fn privacy(hwnd: HWND) {
     open_system(hwnd, w!("ms-settings:privacy-microphone"));
 }
 
-pub(super) fn offer_privacy(hwnd: HWND) {
-    let prompt = bi("Enable microphone access for desktop apps. Open Windows settings?",
-        "Разрешите классическим приложениям доступ к микрофону. Открыть параметры Windows?");
-    if unsafe { MessageBoxW(Some(hwnd), PCWSTR(wide(prompt).as_ptr()), w!("WinDive"), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
-        privacy(hwnd);
-    }
-}
-
 pub(super) fn model_action(hwnd: HWND, id: i32) {
     use ModelState::*;
     match model_state(id) {

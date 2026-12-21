@@ -92,30 +92,27 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
                 let frame=Surface::meter(state,lang,s,6,0.35)?;
                 center_frame(&frame,56.+74.*i as f32)?;
             }
-            let step=local("Шаг 2 · Сравниваю источники","Step 2 · Comparing sources");
-            let topic=Surface::progress_bubble(local("Ищу подтверждение","Checking the evidence"),
-                Kind::Topic(Instant::now()),lang,s,px(540.),1.,0.65,step,1.)?;
-            center_frame(&topic,356.)?;
-            let bubble=|text,kind,line|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,line,1.);
-            center_frame(&bubble(local("Проверил расписание.","I checked the schedule."),Kind::Answer,"")?,447.)?;
+            let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,"",0.);
+            center_frame(&bubble("",Kind::Thinking)?,369.)?;
+            center_frame(&bubble(local("Проверил расписание.","I checked the schedule."),Kind::Answer)?,447.)?;
             center_frame(&bubble(local("Ответ подтверждён по двум источникам.\nДанные в обоих совпадают.",
-                "The answer is supported by two sources.\nBoth sources give the same details."),Kind::Answer,"")?,510.)?;
+                "The answer is supported by two sources.\nBoth sources give the same details."),Kind::Answer)?,510.)?;
             center_frame(&bubble(local("На странице два расписания. Первое\nотносится к рабочим дням, второе —\nк выходным. Ближайшая встреча\nназначена на четверг, на десять утра.",
-                "The page lists two schedules. The first\nis for weekdays and the second is for\nweekends. The next meeting is on\nThursday at ten in the morning."),Kind::Answer,"")?,598.)?;
+                "The page lists two schedules. The first\nis for weekdays and the second is for\nweekends. The next meeting is on\nThursday at ten in the morning."),Kind::Answer)?,598.)?;
             let strip=Surface::meter(8,lang,s,7,0.2)?;
             let origin=POINT{x:center-strip.size.cx/2,y:px(723.)};
             let answer=bubble(local("Калькуляция подтверждена.\nДва источника дают одинаковые цифры.",
-                "The calculation is confirmed.\nBoth sources give the same figures."),Kind::Answer,step)?;
+                "The calculation is confirmed.\nBoth sources give the same figures."),Kind::Answer)?;
             let pos=super::super::message_position(work,origin,strip.size.cx,answer.size.cx,s);
             blit(&strip,origin.x,origin.y)?;
             blit(&answer,pos.x,pos.y)?;
             center_frame(&bubble(local("Выберите нужный файл, затем нажмите «Открыть».",
-                "Select the file you need, then choose Open."),Kind::Coach,"")?,905.)?;
+                "Select the file you need, then choose Open."),Kind::Coach)?,905.)?;
             for (kind,caption,offset) in [
                 (Kind::Idle,"",-204.),(Kind::Listening,"",-130.),(Kind::Thinking,"",-56.),
                 (Kind::Status,local("Открываю…","Opening…"),45.),(Kind::Done,local("Готово","Done"),183.),
             ] {
-                let frame=bubble(caption,kind,"")?;
+                let frame=bubble(caption,kind)?;
                 blit(&frame,center+px(offset)-frame.size.cx/2,px(979.))?;
             }
         }

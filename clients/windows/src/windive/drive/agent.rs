@@ -4,7 +4,7 @@ pub(crate) mod live;
 pub(crate) mod prefetch;
 mod feedback;
 mod arithmetic;
-mod browsing;
+pub(super) mod browsing;
 mod sketch;
 mod scroll;
 pub(super) mod qa;
@@ -820,32 +820,16 @@ impl Targets {
         })
     }
     fn indicate(&self, a:&Value, _focused:Option<&LiveControl>) {
-        use crate::{i18n::{bi,hint,Key}, overlay::{self,Mark}};
+        use crate::overlay::{self,Mark};
         let action=a["action"].as_str().unwrap_or_default();
-        let value=a["value"].as_str().unwrap_or_default();
-        let label=match action {
-            "ax" if value.is_empty() && a["op"]=="focus" => hint(Key::Focus),
-            "type" | "ax" if !value.is_empty() => {
-                if value.starts_with("https://") || value.starts_with("http://") {
-                    bi("Entering address","Ввожу адрес")
-                } else {hint(Key::Typing)}
-            }
-            "open" | "open_url" | "open_path" => hint(Key::Opening),
-            "switch" => hint(Key::Switching),
-            "scroll" => hint(Key::Scroll),
-            "move" => hint(Key::Moving),
-            "drag" => bi("Drawing / dragging","Рисую / тяну"),
-            "ax" | "click" | "double_click" | "right_click" => hint(Key::Click),
-            "press" => bi("Pressing keys","Нажимаю клавиши"),
-            _ => return,
-        };
-        // Never carry a task, UIA name, URL, path or typed data to the action caption.
+        if !matches!(action,"type" | "open" | "open_url" | "open_path" | "switch" | "scroll"
+            | "move" | "drag" | "ax" | "click" | "double_click" | "right_click" | "press") { return; }
         let mark=match action {
             "click" | "double_click" | "right_click" | "ax" =>
                 self.point(a,false).ok().map(|(x,y)|Mark::Ring(x,y)),
             _ => None,
         };
-        overlay::show(self.window,label,mark);
+        overlay::working(self.window,mark);
     }
     // UIA @numbers are local to one frame. Remember the target, not its number.
     fn signature(&self, a: &Value, focused: Option<&LiveControl>) -> ResultOf<[u8; 32]> {
@@ -1547,6 +1531,8 @@ impl Drive {
         let file_details = asks_file_size(&request);
         let mut recheck_size = false;
         let mut progress = Progress::default();
+        let mut tab_cycle = browsing::SwitchCycle::new();
+        let mut window_cycle = browsing::SwitchCycle::new();
         let mut views = feedback::Views::default();
         let mut replay = feedback::Replay::default();
         let mut canvas = feedback::Canvas::default();
@@ -1577,19 +1563,12 @@ impl Drive {
         let mut transition=None::<Transition>;
         let mut signal=None::<panorama::Signal>;
         let mut fallback=false;
-        let mut notice=None::<Instant>;
-        let topic=crate::overlay::topic(task);
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
         let mut required_drags = feedback::requested_strokes(task);
         cascade.route(required_drags>0);
         let mut planner_requests = 0;
         cascade.preheat();
-        struct StepReset;
-        impl Drop for StepReset {
-            fn drop(&mut self) { crate::overlay::step(0,0); }
-        }
-        let _steps = StepReset;
         let mut completed_steps = 0;
         let mut previous_slot = None;
         let history_key=browsing::history_key(task);
@@ -1738,6 +1717,11 @@ impl Drive {
             self.active()?;
             if !scene.current() {
                 continue;
+            }
+            if window_cycle.observed(|| window)
+                || tab_cycle.observed(|| browsing::TabState::read(window,&ax.nodes,hash)) {
+                if self.trace {println!("selection_cycle_stopped");}
+                return Err(crate::i18n::bi("Choose the tab or window by name.", "Укажите нужную вкладку или окно по имени.").into());
             }
             if search_filled && !search_landed && window == origin_window && let Some(before) = search_origin.as_ref()
                 && (search_submitted || history.iter().skip(1).any(browsing::transition)) {
@@ -2084,11 +2068,9 @@ impl Drive {
                 );
             }
             if previous_slot.replace(slot).is_some_and(|old| old!=slot) {
-                crate::overlay::hedging(planner.spatial());
-            } else if notice.is_none_or(|t|t.elapsed()>=Duration::from_millis(1400)){
-                crate::overlay::analyzing(window,topic,started);
+                if self.trace { println!("planner_switch slot={slot}"); }
             }
-            emit(format!("{} {}", crate::i18n::hint(crate::i18n::Key::Analyzing), scene.display));
+            crate::overlay::working(window,None);
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
             let stop = cancel.0.clone();
             let (tx, rx) = mpsc::sync_channel(1);
@@ -2221,6 +2203,8 @@ impl Drive {
                     continue 'observe;
                 }
                 let result=self.native_step(&registry,action,value,cfg,task)?;
+                if action=="focus_window" {window_cycle.dispatched(window);}
+                if matches!(action,"browser_read"|"objects") {window_cycle.reset();tab_cycle.reset();}
                 #[cfg(feature="desktop-lab")]
                 if window_probe && action!="list_windows" {
                     println!("verified_window={action}");
@@ -2536,7 +2520,6 @@ impl Drive {
                     cascade.rejected(slot);
                     continue 'observe;
                 }
-                crate::overlay::step(completed_steps + 1,completed_steps + 1 + steps.len());
                 if a["action"] == "wait_for" {
                     let tick = Instant::now();
                     let ready = self.wait_for(&a, &ax, &guard)?;
@@ -2751,6 +2734,7 @@ impl Drive {
                 }
                 let kind = a["action"].as_str().unwrap_or_default().to_owned();
                 let v = a["value"].as_str().unwrap_or_default();
+                let selects_tab = is_browser && browsing::selects_tab(&a,&ax);
                 let tick = Instant::now();
                 capture(device)?;
                 if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
@@ -2790,7 +2774,6 @@ impl Drive {
                 }
                 let try_alternative=|history:&mut Vec<Value>|{
                     history.push(json!({"action":"unavailable","effect":"Target unavailable. Try another menu, Windows search, window or browser within task scope. Never bypass a refusal."}));
-                    crate::overlay::show(window,crate::i18n::bi("Trying another route…","Ищу другой путь…"),None);
                 };
                 let history_move=is_browser && kind=="press" && matches!(v,"alt+left"|"alt+right");
                 let requested_history_move=history_move && history_key==Some(v);
@@ -2806,7 +2789,7 @@ impl Drive {
                 match kind.as_str() {
                     "error" if !fallback && !guide_only && !sensitive(v) && !private_text(v) &&
                       ["not found","cannot find","not visible","не найден","не наш","не вижу","найти"].iter().any(|m|v.to_lowercase().contains(m))=>{
-                        fallback=true;notice=Some(Instant::now());try_alternative(&mut notes);continue 'observe;
+                        fallback=true;try_alternative(&mut notes);continue 'observe;
                     }
                     "error" => return Err(v.to_owned()),
                     "done" | "say" | "answer" | "highlight" => {
@@ -2878,7 +2861,7 @@ impl Drive {
                             continue 'observe;
                         }
                         Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
-                            fallback=true;notice=Some(Instant::now());try_alternative(&mut notes);continue 'observe;
+                            fallback=true;try_alternative(&mut notes);continue 'observe;
                         }
                         result=>result?,
                     },
@@ -2889,6 +2872,13 @@ impl Drive {
                     }
                     let now=crate::scene::window();
                     if now!=0 && now!=window {switched_to=Some(now);}
+                }
+                if selects_tab {
+                    tab_cycle.dispatched(browsing::TabState::read(window, &ax.nodes, hash));
+                } else if browsing::switches_window(&a) {
+                    window_cycle.dispatched(window);
+                } else if matches!(kind.as_str(), "type" | "open_url" | "open_path") || kind=="ax" && !v.is_empty() {
+                    tab_cycle.reset();window_cycle.reset();
                 }
                 if folder_only {
                     let target=destination(&a)?;
@@ -3034,7 +3024,7 @@ impl Drive {
                     transition=Some(Transition::new(window,hash,95));
                     continue 'observe;
                 }
-                if tabs && history.last().is_some_and(browsing::tab_selection) {
+                if selects_tab || history.last().is_some_and(browsing::switches_window) {
                     // Tab UI can change while the rendered page still shows the old tab.
                     transition=Some(Transition::new(window,hash,240));
                     continue 'observe;

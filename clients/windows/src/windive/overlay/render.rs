@@ -316,6 +316,13 @@ impl Surface {
     }
     // The body is 38 logical pixels across at rest. Padding belongs to the
     // shadow, not the visible bubble. Keep its center on the same pixel grid.
+    pub(super) fn grip(width:i32,height:i32)->Option<Self> {
+        // A nonzero alpha activates native layered hit testing without
+        // putting a visible block in front of the primary label.
+        Self::draw(width,height,|g|
+            g.fill(&Path::rounded(0.,0.,width as f32,height as f32,0.5)?,0x01000000))
+    }
+
     #[cfg(test)]
     pub(super) fn bubble(text:&str,kind:Kind,lang:Lang,s:f32,max_width:i32,reveal:f32,pulse:f32)->Option<Self>{
         Self::progress_bubble(text,kind,lang,s,max_width,reveal,pulse,"",0.)
@@ -331,7 +338,10 @@ impl Surface {
         line:&str,fade:f32,
     ) -> Option<Self> {
         let answer = matches!(kind, Kind::Answer | Kind::Coach);
+        #[cfg(test)]
         let topic = matches!(kind, Kind::Topic(_));
+        #[cfg(not(test))]
+        let topic = false;
         let compact = kind.compact();
         let decorated = answer || topic;
         let font = if topic { 14. } else { 15.5 } * s;
@@ -392,6 +402,7 @@ impl Surface {
                 }
                 Kind::Thinking => return dots(cx,cy),
                 Kind::Idle => return dot(cx,cy,3.5,0xffd1d2d4),
+                #[cfg(test)]
                 Kind::Topic(_) if reveal < 0.70 => return dots(cx,cy),
                 _ if reveal < 0.70 => return dot(cx,cy,3.5,0xffd1d2d4),
                 _ => (),

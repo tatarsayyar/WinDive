@@ -296,7 +296,6 @@ fn realtime_vad_collision_consumes_only_our_create_once() {
 struct Session {
     socket: Socket,
     google: bool,
-    model: String,
     creates: std::sync::Mutex<Creates>,
 }
 fn provider_error(msg: &Value) -> ResultOf<()> {
@@ -369,7 +368,7 @@ impl Session {
                     let reply = reply?;
                     provider_error(&reply)?;
                     if reply.get("setupComplete").is_some() || reply["type"] == "session.updated" {
-                        return Ok(Self { socket, google, model, creates: Default::default() });
+                        return Ok(Self { socket, google, creates: Default::default() });
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -390,19 +389,16 @@ impl Session {
             Err(e) if slot.protocol=="google-live" && !stop.load(SeqCst) && !e.contains("429") => {
                 let fallback=crate::settings::registry::live_fallback(slot.model.trim_start_matches("models/"))
                     .ok_or(e)?;
-                emit(crate::i18n::bi("Connecting to the backup model…","Подключаю резервную модель…").to_string());
+                crate::health(format_args!("live_backup_started"));
                 slot.model=fallback;
                 Self::setup(&slot, cfg.lang, stop)?
             }
             Err(e) => return Err(e),
         };
-        emit(format!(
-            "{} · HTTP 101 · {} {} {}",
-            live.model,
-            crate::i18n::bi("Connected in", "Подключение за"),
-            now.elapsed().as_millis(),
-            crate::i18n::bi("ms", "мс")
-        ));
+        let connected_ms = now.elapsed().as_millis();
+        crate::health(format_args!("live_connected http=101 ms={connected_ms}"));
+        println!("live connected HTTP 101 ms={connected_ms}");
+        emit(crate::i18n::bi("Connected", "Подключено").into());
         Ok(live)
     }
     fn send(&self, j: Value) -> ResultOf<()> {
