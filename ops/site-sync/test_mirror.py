@@ -100,6 +100,43 @@ class MirrorTests(unittest.TestCase):
                     self.assertIn("downloads/v2.1.3/WinDive.exe", out)
             m.render(root, "v2.0.1", 11701760, "0"*64, "", raw)
 
+    def test_translation_only_for_matching_release(self):
+        raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+m.SITE_REVISIONS["v2.0.6"], 48*m.MIB)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tag in ("v2.0.6", "v2.0.7"):
+                m.render(root, tag, 11855872, "6"*16, "## Диктовка\nНовая команда.", raw)
+                en = (root/"en/index.html").read_text(encoding="utf-8")
+                ru = (root/"ru/index.html").read_text(encoding="utf-8")
+                self.assertIn("Новая команда.", ru)
+                self.assertNotIn("Новая команда.", en)
+                self.assertIn("Check for updates", en)
+                self.assertEqual("mixes Latin and Cyrillic" in en, tag == "v2.0.6")
+                self.assertIn("/downloads/"+tag+"/WinDive.exe", en)
+
+    def test_old_gallery_can_ship_with_signed_patch_release(self):
+        # The actual tag that stalled production contained the 2.0.3 gallery.
+        raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/refs/tags/v2.0.6", 48*m.MIB)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m.render(root, "v2.0.6", 11855872, "6"*16, "Изменение", raw)
+            for lang in ("ru","en"):
+                text = (root/lang/"index.html").read_text(encoding="utf8")
+                self.assertIn("/downloads/v2.0.6/WinDive.exe", text)
+                self.assertIn('alt="WinDive 2.0.3 · ', text)
+                self.assertIn("Снимки из версии 2.0.3" if lang=="ru" else "Screenshots from 2.0.3", text)
+            with m.zipfile.ZipFile(m.io.BytesIO(raw)) as z:
+                altered = m.io.BytesIO()
+                with m.zipfile.ZipFile(altered, "w") as out:
+                    for path in z.namelist():
+                        if "/docs/" in path and not path.endswith("/"):
+                            data = z.read(path)
+                            out.writestr(path, data+b"x" if path.endswith("/screens/en-home.png") else data)
+                with self.assertRaisesRegex(m.Rejected, "screenshot mismatch"):
+                    m.render(root, "v2.0.6", 11855872, "6"*16, "", altered.getvalue())
+            with self.assertRaisesRegex(m.Rejected, "gallery newer"):
+                m.render(root, "v2.0.2", 11785728, "2"*16, "", raw)
+
     def test_fresh_screens(self):
         raw = self.archive
         with tempfile.TemporaryDirectory() as tmp:

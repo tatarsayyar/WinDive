@@ -30,6 +30,7 @@ SITE_REVISIONS = {
     "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
     "v2.0.2": "bb1952138bd04b91f62b9dc7d9a1f9ef0c25545a",
     "v2.0.3": "249f19a523f97b5254048673f7614ff1a04624e9",
+    "v2.0.6": "07633b2183322980186962e08c47050402397ee7",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
@@ -111,7 +112,7 @@ def download(tag, assets, name):
     return data
 
 
-def release_help(body, tag, ru):
+def release_help(body, tag, ru, local_notes=""):
     # Accept both localized headings and unstructured bilingual release notes.
     # Only plain text reaches the page. The link always points to the verified tag.
     groups = (
@@ -142,6 +143,16 @@ def release_help(body, tag, ru):
             has_news = True
         if 0 < len(line) <= 600 and "://" not in line and "<" not in line:
             items.append("<p>" + html.escape(line) + "</p>")
+    # A release may only have notes in one language. Never copy a previous
+    # release's translation, or interpolate release HTML into the site.
+    if not items and local_notes:
+        items = ["<p>" + html.escape(html.unescape(t)) + "</p>"
+                 for t in re.findall(r"<p>([^<>]{1,600})</p>", local_notes)]
+        has_news = bool(items)
+    if not items:
+        hint = ("Скачайте WinDive.exe или выберите «Проверить обновления» в приложении." if ru else
+                "Download WinDive.exe or choose Check for updates in WinDive.")
+        items.append("<p>" + hint + "</p>")
     caption = "Первый запуск" if ru else "First launch"
     if has_news or not items:
         caption = "Что нового" if ru else "What's new"
@@ -158,6 +169,8 @@ def page(text, tag, size, revision, body, ru):
     label = label.replace(".", ",") + " МБ" if ru else label + " MB"
     direct = f"https://windive.sayyar.space/downloads/{tag}/WinDive.exe"
     original = re.search(r'class="version"[^>]*><i></i>WinDive (\d+\.\d+\.\d+)', text)[1]
+    notes = re.search(r'<details id="release" class="release-help">.*?</details>', text, re.S)
+    translation = notes[0] if notes and original == v and GH+"/releases/tag/"+tag+'"' in notes[0] else ""
     text = text.replace("WinDive "+original, "WinDive "+v).replace("· "+original+"<", "· "+v+"<")
     text = re.sub(r'https://windive\.sayyar\.space/downloads/(?:v[\d.]+/)?WinDive\.exe', direct, text)
     text, mirrors = re.subn(r'(<div class="mirror">WinDive [\d.]+ · )[\d.,]+ (?:MB|МБ)',
@@ -175,7 +188,7 @@ def page(text, tag, size, revision, body, ru):
     # Replace the static Pages snapshot, including stale links from the previous release.
     text = re.sub(r'<details id="release" class="release-help">.*?</details>\s*', '', text, flags=re.S)
     text = text.replace('/screens/', '/walkthrough/')
-    text = text.replace('<div class="steps">',release_help(body, tag, ru)+'\n<div class="steps">',1)
+    text = text.replace('<div class="steps">',release_help(body, tag, ru, translation)+'\n<div class="steps">',1)
     text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|site\.(?:css|js)|orbit\.js)(?:\?[^"]*)?"',
                   lambda m: m[1]+'?v='+revision[:12]+'"', text)
     return text
@@ -215,14 +228,26 @@ def render(stage, tag, size, revision, body, source):
 .release-help a{display:inline-block;margin-bottom:18px}
 """
             put(stage, name, data)
-        for name in PAGES:
-            page_html = page(asset(name).decode("utf-8"), tag, size, revision, body, name.startswith("ru/"))
-            check(('orbit.js?' in page_html) == needs_score, "inconsistent audio bundle")
-            put(stage, name, page_html.encode())
+        # Artwork follows UI changes, not every bugfix. Keep its true version
+        # and verify all six images against the manifest from the same archive.
         images = "walkthrough" if tag == "v2.0.1" else "screens"
+        screen_version = tag[1:]
         if images == "screens":
             gallery = asset("screens/gallery.txt").decode("utf-8-sig").splitlines()
-            check(gallery[0].split()[0] == tag[1:], "screenshots belong to another release")
+            stamp = re.fullmatch(r"(\S+) [A-Fa-f0-9]{64}", gallery[0] if gallery else "")
+            check(stamp is not None and len(gallery) == 7, "invalid gallery manifest")
+            screen_version = stamp[1]
+            check(version("v" + screen_version) <= version(tag), "gallery newer than release")
+        for name in PAGES:
+            ru = name.startswith("ru/")
+            page_html = page(asset(name).decode("utf-8"), tag, size, revision, body, ru)
+            if screen_version != tag[1:]:
+                label = "Снимки из версии " if ru else "Screenshots from "
+                page_html = re.sub(r'(<div class="kicker">[^<]*? · )' + re.escape(tag[1:]) + r'(?=</div>)',
+                                   lambda m: m[1]+label+screen_version, page_html)
+                page_html = page_html.replace('alt="WinDive '+tag[1:]+' · ', 'alt="WinDive '+screen_version+' · ')
+            check(('orbit.js?' in page_html) == needs_score, "inconsistent audio bundle")
+            put(stage, name, page_html.encode())
         for lang in ("ru", "en"):
             for view in ("home", "setup", "settings"):
                 name = f"{lang}-{view}.png"
