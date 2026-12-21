@@ -246,12 +246,23 @@ pub(crate) struct TextWitness {
     birth: u64,
     field: Field,
     expected: Expectation,
+    hotkey: bool,
 }
 
 impl TextWitness {
     // Emitted exclusively before dispatch. A failed postcondition must never
     // prompt the planner to insert the same URL again.
     pub(crate) const ADDRESS_BUSY: &'static str = "Адресная строка занята. Адрес не введён.";
+    pub(super) fn bound(r: &super::Recipient) -> Self {
+        let expected = match &r.field {
+            Field::Automation(_, el, true) => place(el).map(Expectation::Automation),
+            _ => None,
+        }.unwrap_or(Expectation::Unsupported);
+        Self {
+            focus: r.focus, lease: Some(r.stream.idle), pid: r.pid, birth: r.birth,
+            field: r.field.clone(), expected, hotkey: true,
+        }
+    }
     pub fn begin(text: &str, address: bool) -> Result<Self, String> {
         let start = Instant::now();
         let focus = addressed::focus();
@@ -285,7 +296,7 @@ impl TextWitness {
                     return Err(BLOCKED.into());
                 }
                 if let Some(field)=candidate.take(){
-                    let witness=Self{focus,lease,pid,birth,field,expected:Expectation::Address};
+                    let witness=Self{focus,lease,pid,birth,field,expected:Expectation::Address,hotkey:false};
                     if witness.valid() && start.elapsed()<=Duration::from_millis(1250){return Ok(witness)}
                 }
                 if !address || start.elapsed()>=Duration::from_millis(850){
@@ -311,6 +322,7 @@ impl TextWitness {
             birth,
             field,
             expected,
+            hotkey: false,
         })
     }
 
@@ -349,11 +361,12 @@ impl TextWitness {
     }
 
     pub fn valid(&self) -> bool {
-        addressed::valid_focus(self.focus, addressed::focus())
+        let same = || addressed::valid_focus(self.focus, crate::voice::speech_focus(self.hotkey));
+        same()
             && probe::start_time(self.pid) == Some(self.birth)
             && self.field.current(self.pid)
             && dictation::insert_lease() == Ok(self.lease)
-            && addressed::valid_focus(self.focus, addressed::focus())
+            && same()
     }
 
     /// Re-query only. An unavailable proof must never cause a second insertion.

@@ -279,6 +279,46 @@ fn clipboard_safe()->bool {
     }
 }
 
+#[test]
+#[ignore = "requires an explicitly selected empty Codex test draft and a synthetic GigaEdge WAV"]
+fn verify_codex_dictation_without_submit() {
+    let _apt = crate::Apartment::new().unwrap();
+    let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
+    let pid = probe::pid_of(probe::hwnd(owner));
+    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\chatgpt.exe"));
+    let birth = probe::start_time(pid).unwrap();
+    let path = std::env::var_os("WINDIVE_TEST_WAV").unwrap();
+    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
+    let focused = || crate::scene::window() == owner && probe::pid_of(probe::hwnd(owner)) == pid
+        && probe::start_time(pid) == Some(birth);
+    assert!(focused());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut engine = Drive::new(stop.clone()).unwrap();
+    engine.local_only = true;
+    let field = Field::bind(pid, true).unwrap();
+    let blank = || focused() && field.current(pid) && (field.equals("") || field.equals("\n"));
+    assert!(blank());
+    let start = Instant::now();
+    let mut session = Session::default();
+    let mut sent = false;
+    crate::voice::replay_dictation(&pack, &[path], &stop, |_, text, end, origin| {
+        assert!(!sent && blank());
+        let o = origin.as_ref().expect("no origin");
+        assert!(o.hotkey);
+        assert!(o.input_valid(), "input interrupted");
+        assert!(o.valid(), "focus changed");
+        assert!(text.trim_end_matches('.').to_lowercase() == crate::giga::edge::ENABLE.to_lowercase());
+        engine.origin = origin;
+        session.dictate(&mut engine, text, end, start)?;
+        sent = engine.sent_text;
+        println!("verified={} held={} elapsed_ms={}", engine.verified_note, engine.held_count(), end.elapsed().as_millis());
+        assert!(focused() && field.current(pid) && field.equals(text) && engine.verified_note);
+        Ok(())
+    }).unwrap();
+    assert!(sent && engine.held_count() == 0);
+}
+
+#[derive(Clone)]
 enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),
@@ -340,7 +380,7 @@ impl Field {
             // Only the field query gets a longer transaction, not microphone polling.
             let chromium=probe::image_path(pid).is_some_and(|p|matches!(
                 p.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase().as_str(),
-                "chrome.exe"|"msedge.exe"|"brave.exe"|"vivaldi.exe"|"opera.exe"));
+                "chrome.exe"|"msedge.exe"|"brave.exe"|"vivaldi.exe"|"opera.exe"|"chatgpt.exe"|"codex.exe"));
             host.SetConnectionTimeout(if chromium{300}else{90}).ok()?;
             host.SetTransactionTimeout(if chromium{220}else{55}).ok()?;
             let api: IUIAutomation = host.cast().ok()?;
@@ -420,6 +460,24 @@ fn delayed_utterance_requires_a_continuous_dictation_lease() {
     assert_eq!(stream.accept("текст", end, now, Some(idle), true), None);
 }
 
+fn confirm_prefix(valid: impl Fn() -> bool, exact: impl Fn() -> bool, patience: Duration) -> bool {
+    let start = Instant::now();
+    while valid() {
+        if exact() { return valid(); }
+        if start.elapsed() >= patience { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+#[test]
+fn delayed_dictation_proof_never_follows_focus_or_resends() {
+    use std::cell::Cell;
+    let visible = Cell::new(false);
+    assert!(confirm_prefix(|| true, || visible.replace(true), Duration::from_millis(500)));
+    assert!(!confirm_prefix(|| visible.get(), || { visible.set(false); true }, Duration::ZERO));
+}
+
 struct Recipient {
     // A physical interaction, another recording, or an unknown audio session
     // permanently ends this binding, even if focus later returns to the app.
@@ -453,7 +511,7 @@ impl Recipient {
             },
             pid,
             birth,
-            prefix: field.equals("").then(String::new),
+            prefix: (field.equals("") || field.equals("\n")).then(String::new),
             field,
         };
         (origin.valid() && recipient.current()).then_some(recipient)
@@ -575,21 +633,32 @@ impl Session {
             return Err(CHANGED.into());
         };
         let expected = recipient.prefix.take().and_then(|mut prefix| {
-            if prefix.len() + literal.len() > 512 || !recipient.field.equals(&prefix) {
+            if prefix.len() + literal.len() > 2048
+                || !(recipient.field.equals(&prefix) || prefix.is_empty() && recipient.field.equals("\n")) {
                 return None;
             }
             prefix.push_str(&literal);
             Some(prefix)
         });
-        let outcome = engine.insert_literal(&literal);
-        if outcome.is_ok()
-            && let Some(expected) = expected
-            && recipient.current()
-            && recipient.field.equals(&expected)
-            && recipient.current()
-        {
-            engine.verified_note = true;
-            recipient.prefix = Some(expected);
+        let bound = recipient.hotkey && matches!(recipient.field, Field::Automation(_, _, true));
+        let outcome = if bound {
+            // Reuse the positively verified edit. Do not open a second UIA
+            // client or retarget a different field while the hotkey drains.
+            let proof = TextWitness::bound(recipient);
+            engine.insert_bound(&literal, &proof)
+        } else {
+            engine.insert_literal(&literal)
+        };
+        if outcome.is_ok() && let Some(expected) = expected {
+            let confirmed = confirm_prefix(
+                || !engine.stop.load(SeqCst) && recipient.current(),
+                || recipient.field.equals(&expected),
+                if bound && !engine.verified_note { Duration::from_millis(1600) } else { Duration::ZERO },
+            );
+            if confirmed {
+                engine.verified_note = true;
+                recipient.prefix = Some(expected);
+            }
         }
         if outcome.is_err() {
             self.suspend()

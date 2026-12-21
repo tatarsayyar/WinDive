@@ -1174,8 +1174,12 @@ fn stop(hwnd: HWND) {
 fn finish(hwnd: HWND, result: Result<(), String>) {
     let Some(job) = JOB.take() else { return };
     let previous = MODE.get();
-    crate::diagnostic::step(ACTION.get(), if previous == Mode::Stopping { "stopped" }
-        else if result.is_err() { "failed" } else { "finished" });
+    // The dictation worker records verified, copied, unconfirmed, etc.
+    // A normal second Ctrl+Win is also Mode::Stopping. Keep its actual result.
+    if !DICTATING.get() || result.is_err() {
+        crate::diagnostic::step(ACTION.get(), if result.is_err() { "failed" }
+            else if previous == Mode::Stopping { "stopped" } else { "finished" });
+    }
     unsafe {
         let _ = KillTimer(Some(hwnd), 1);
         if job.hotkey {
@@ -1346,7 +1350,7 @@ fn receive(hwnd: HWND) {
         if show && let Some(ids) = models {
             catalog::show(hwnd, ids);
         }
-    } else if ready {
+    } else if ready && MODE.get() == Mode::Live {
         crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         tray::ready(hwnd);
         // Render after hiding the settings window, when the new owner is known.
@@ -1502,7 +1506,10 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }
     let stage = ACTION.get();
     if next.controls_desktop() {
-        crate::overlay::show(crate::scene::window(), "", None);
+        let hint = if DICTATING.get() {
+            bi("Starting microphone…", "Подключаю микрофон…")
+        } else { "" };
+        crate::overlay::show(crate::scene::window(), hint, None);
     }
     if thread::Builder::new()
         .name("WinDive".into())
@@ -1628,7 +1635,12 @@ fn toggle_dictation(hwnd: HWND) {
             mode(hwnd, Mode::Stopping);
             status(hwnd, bi("Finishing dictation…", "Завершаю диктовку…"), false);
         } else {
-            stop(hwnd);
+            let starting = JOB.with_borrow(|j| j.as_ref().is_some_and(|job| !job.listening));
+            if starting {
+                stop(hwnd);
+                crate::diagnostic::step("dictate", "not_ready");
+                crate::overlay::answer(crate::scene::window(), super::dictation_result(false, false, false, 0, 0).1, None);
+            }
         }
     } else if MODE.get() == Mode::Idle {
         ACTION.set("dictate");

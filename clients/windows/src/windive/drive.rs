@@ -1191,6 +1191,22 @@ impl Drive {
         }
         Ok(())
     }
+    pub(super) fn insert_bound(&mut self, text: &str, field: &super::duplex::TextWitness) -> Result<(), String> {
+        self.remote = false;
+        self.verified_note = false;
+        self.sent_text = false;
+        self.result = None;
+        self.check(false)?;
+        let valid = || self.local_only && !self.stop.load(SeqCst)
+            && self.origin.as_ref().is_some_and(|o| o.hotkey && o.valid())
+            && self.generation.load(SeqCst) == self.epoch && field.valid();
+        if !valid() { return Err("Поле ввода изменилось.".into()); }
+        self.edit_risk = Some(crate::scene::window());
+        self.input.type_dictation(text, field.can_batch(), valid)?;
+        self.sent_text = true;
+        self.verified_note = field.confirmed(text);
+        Ok(())
+    }
     pub fn insert_literal(&mut self, text: &str) -> Result<(), String> {
         self.remote = false;
         self.verified_note = false;

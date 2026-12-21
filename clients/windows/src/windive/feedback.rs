@@ -96,6 +96,7 @@ fn end() {
 
 struct Request {
     issued: Instant,
+    start_budget: Duration,
     ticket: u64,
     message: String,
     reply: mpsc::Sender<Result<(), String>>,
@@ -264,7 +265,7 @@ impl Audio {
                 self.sent += n as u32;
                 if !self.started {
                     valid(req)?;
-                    if req.issued.elapsed() > Duration::from_millis(390) {
+                    if req.issued.elapsed() > req.start_budget {
                         return Err(STOPPED);
                     }
                     self.client.Start().map_err(|_| FAILED)?;
@@ -501,10 +502,16 @@ fn plain(s: &str) -> String {
 }
 
 pub fn say(message: &str) -> Result<(), String> {
-    say_unless_canceled(message, &std::sync::atomic::AtomicBool::new(false))
+    speak(message, &std::sync::atomic::AtomicBool::new(false), Duration::from_millis(390))
 }
 
-pub(crate) fn say_unless_canceled(message: &str, canceled: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+// Long walkthrough sentences are synthesized off the UI thread. A late
+// first frame must not switch a Russian lesson to the Windows narrator.
+pub(crate) fn narrate(message: &str, canceled: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    speak(message, canceled, Duration::from_secs(3))
+}
+
+fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: Duration) -> Result<(), String> {
     REQUESTED.set(None);
     if message.chars().count() > 180
         || message
@@ -536,13 +543,14 @@ pub(crate) fn say_unless_canceled(message: &str, canceled: &std::sync::atomic::A
         ticket,
         message: text,
         issued: Instant::now(),
+        start_budget,
         reply,
     };
     if let Err(e) = submit(Job::Say(req)) {
         mark(ticket, |v| v.error = Some(FAILED));
         return Err(e);
     }
-    match result.recv_timeout(Duration::from_millis(460)) {
+    match result.recv_timeout(start_budget + Duration::from_millis(70)) {
         Ok(Ok(())) if GENERATION.load(Ordering::Acquire) != ticket => Err(STOPPED.into()),
         Ok(status) => status,
         Err(_) => {

@@ -156,6 +156,36 @@ fn listening_badge_resumes_once_after_command_or_focus_change() {
     assert!(!badge.due(t + Duration::from_secs(5), 8));
 }
 
+fn dictation_result(ready: bool, copied: bool, missed: bool, inputs: usize, confirmed: usize)
+    -> (&'static str, &'static str)
+{
+    use i18n::bi;
+    if !ready {
+        ("not_ready", bi("Wait for the microphone before speaking.", "Дождитесь подсказки «Говорите» перед диктовкой."))
+    } else if missed {
+        ("interrupted", bi("Dictation interrupted. Check the text.", "Ввод прерван. Проверьте текст в поле."))
+    } else if copied {
+        ("copied", bi("Copied · paste with Ctrl+V", "В буфере · вставьте Ctrl+V"))
+    } else if inputs == 0 {
+        ("no_speech", bi("No speech recognized. Check your microphone.", "Речь не распознана. Проверьте микрофон."))
+    } else if confirmed != inputs {
+        ("unconfirmed", bi("Check the field. Input was not repeated.", "Поле не подтвердило ввод. Проверьте текст."))
+    } else {
+        ("verified", bi("Text entered", "Текст введён"))
+    }
+}
+
+#[test]
+fn dictation_requires_proof_for_every_phrase() {
+    assert_eq!(dictation_result(true, false, false, 1, 0).0, "unconfirmed");
+    assert_eq!(dictation_result(true, false, false, 2, 1).0, "unconfirmed");
+    assert_eq!(dictation_result(true, false, false, 1, 1).0, "verified");
+    assert_eq!(dictation_result(true, false, true, 1, 1).0, "interrupted");
+    assert_eq!(dictation_result(true, true, false, 0, 0).0, "copied");
+    assert_eq!(dictation_result(true, false, false, 0, 0).0, "no_speech");
+    assert_eq!(dictation_result(false, false, false, 0, 0).0, "not_ready");
+}
+
 fn dictation_hint() -> &'static str {
     i18n::bi("Select an editable field and restart dictation.",
         "Выберите поле ввода и перезапустите диктовку.")
@@ -418,7 +448,9 @@ fn live(
                     println!("live paused t={}", began.elapsed().as_millis());
                     emit("Пауза · жду микрофон или подключение RDP".into())
                 }
-                Ok(Event::Text(n, id, physical, speech, start, origin)) => {
+                Ok(Event::Text(n, id, physical, speech, start, mut origin)) => {
+                    // Release on every return/continue, including stale or rejected text.
+                    let _delivery = origin.as_mut().and_then(|o| o.delivery.take());
                     if n != engine.generation.load(SeqCst) {
                         errors += 1;
                         pending = None;
@@ -562,7 +594,6 @@ fn live(
                     };
                     match outcome {
                         Ok(()) => {
-                            missed_dictation = false;
                             if dictate && duplex.clipboard.active() {
                                 if ui::coach::active() { break Err("coach_no_field".into()); }
                                 let caption = i18n::bi("No field · stop to copy", "Нет поля · при остановке скопирую");
@@ -704,14 +735,15 @@ fn live(
             health(format_args!(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
-            if finished_by_toggle || copied {
-                let message = if copied {i18n::bi("Copied · paste with Ctrl+V", "В буфере · вставьте Ctrl+V")}
-                    else if missed_dictation { dictation_hint() }
-                    else if inputs == 0 { i18n::bi("No speech recognized. Try again.", "Речь не распознана. Попробуйте ещё раз.") }
-                    else { i18n::bi("Dictation finished", "Диктовка завершена") };
-                overlay::show(scene::window(), message, None);
+            if finished_by_toggle || copied || dictate && spoken_finish.load(SeqCst) {
+                let (code, message) = dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed);
+                diagnostic::step("dictate", code);
+                overlay::answer(scene::window(), message, None);
                 emit(message.into());
                 return Ok(());
+            }
+            if dictate {
+                diagnostic::step("dictate", "canceled");
             }
             let timing = if times.is_empty() {
                 String::new()

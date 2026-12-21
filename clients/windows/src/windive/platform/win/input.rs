@@ -488,6 +488,24 @@ impl WinInput {
     }
 
     /// Bounded utterances in a verified UIA edit. Never resend a partial packet.
+    /// Only for a bound, writable hotkey editor. The caller checks the
+    /// dictation counter (including Esc, focus takeover and ordinary keys).
+    /// Wait out the finishing chord even between packets; never replay text.
+    pub fn type_dictation(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
+        if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
+            return Err("Нет безопасного ввода для этой фразы".into());
+        }
+        text_packets(text, if batch { TypingMode::VerifiedEdit } else { TypingMode::Paced }, || {
+            let start = std::time::Instant::now();
+            loop {
+                if !valid() { return Err("Ввод прерван. Проверьте поле.".into()); }
+                let ready = keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[]);
+                if ready.is_ok() || start.elapsed() >= Duration::from_millis(650) { return ready; }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }, send)
+    }
+
     pub fn type_verified_phrase(&self, text: &str, valid: impl Fn() -> bool) -> Result<(), String> {
         self.type_draft(text, true, valid)
     }

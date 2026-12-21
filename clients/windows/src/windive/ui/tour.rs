@@ -188,13 +188,13 @@ pub(super) fn stop_audio() {
     }
 }
 
-fn system_voice(ru: bool, text: &str, stop: &AtomicBool) -> windows::core::Result<()> {
+fn english_voice(text: &str, stop: &AtomicBool) -> windows::core::Result<()> {
     // SAFETY: COM is local to this worker. SAPI owns its completion event.
     unsafe {
         let category: ISpObjectTokenCategory = CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)?;
         category.SetId(SPCAT_VOICES, false)?;
         let token = category
-            .EnumTokens(if ru { w!("Language=419") } else { w!("Language=409") }, PCWSTR::null())?
+            .EnumTokens(w!("Language=409"), PCWSTR::null())?
             .Item(0)?;
         let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_INPROC_SERVER)?;
         voice.SetVoice(&token)?;
@@ -226,14 +226,14 @@ fn narrate(hwnd: HWND, l: Lesson) {
         let Ok(_apt) = crate::Apartment::new() else {
             return unavailable(owner, id);
         };
-        if ru
-            && crate::giga::edge::present()
-            && crate::feedback::prepare(&stop).is_ok()
-            && crate::feedback::say_unless_canceled(l.narration, &stop).is_ok()
-        {
-            return;
-        }
-        if !stop.load(Ordering::Acquire) && system_voice(ru, if ru { l.narration } else { l.body }, &stop).is_err() {
+        let spoken = if ru {
+            crate::giga::edge::present()
+                && crate::feedback::prepare(&stop).is_ok()
+                && crate::feedback::narrate(l.narration, &stop).is_ok()
+        } else {
+            english_voice(l.body, &stop).is_ok()
+        };
+        if !spoken && !stop.load(Ordering::Acquire) {
             unavailable(owner, id)
         }
     });

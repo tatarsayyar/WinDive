@@ -133,9 +133,11 @@ pub fn dictate(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result
         let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {
             return Err("Ожидалась фраза для диктовки.".into());
         };
-        if confirmed || line != expected || !origin.as_ref().is_some_and(voice::Origin::valid)
-            || !focused() || !field(edit).is_empty() {
-            return Err("Сменилось поле или не совпала тестовая фраза.".into());
+        if confirmed { return Err("Повторная вставка запрещена.".into()); }
+        if line != expected { return Err("Не совпала распознанная тестовая фраза.".into()); }
+        if !focused() || !field(edit).is_empty() { return Err("Сменилось тестовое поле.".into()); }
+        if !origin.as_ref().is_some_and(voice::Origin::valid) {
+            return Err("Во время распознавания изменились окно или ввод.".into());
         }
         engine.origin = origin;
         session.dictate(&mut engine, &line, end, start)?;

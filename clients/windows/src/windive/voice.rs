@@ -431,6 +431,8 @@ const NO_WORKER: &str = "Модуль речи завершил работу. С
 /// generation changes immediately, before the asynchronous pause is delivered.
 pub(super) struct Origin {
     pub(super) hotkey: bool,
+    // Held through dispatch, not for the lifetime of the editor binding.
+    pub(super) delivery: Option<Arc<()>>,
     focus: super::addressed::Focus,
     epoch: Arc<AtomicU64>,
     generation: u64,
@@ -442,6 +444,7 @@ impl Origin {
     pub(super) fn current_for_check() -> Self {
         Self {
             hotkey: false,
+            delivery: None,
             focus: super::addressed::focus(),
             epoch: Arc::new(AtomicU64::new(0)),
             generation: 0,
@@ -503,7 +506,7 @@ pub(crate) fn finish_dictation() -> bool {
     true
 }
 
-type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool), String>;
+type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool, Option<Arc<()>>), String>;
 struct Listening {
     cutoff: Option<Arc<Cutoff>>,
     dictate: bool,
@@ -617,22 +620,26 @@ fn owner(rx: mpsc::Receiver<Request>) {
                 &paths,
                 &live.cancel,
                 addressed,
+                live.dictate,
                 |file, text, end, focus| {
                     live.events
-                        .send(Ok((file as u64, text.to_owned(), end, focus, addressed)))
+                        .send(Ok((file as u64, text.to_owned(), end, focus, addressed, None)))
                         .map_err(|_| NO_WORKER)?;
                     ack.recv().map_err(|_| NO_WORKER.to_string())
                 },
             )
         } else {
+            let delivery = Arc::new(());
             stream(
                 &mut decoder,
+                &delivery,
                 &live.cancel,
                 &live.epoch,
                 &live.wake,
                 live.cutoff.as_deref(),
                 |generation, text, end, focus, addressed| {
-                    if live.events.send(Ok((generation, text, end, focus, addressed))).is_err() {
+                    let pending = (live.dictate && !text.trim().is_empty()).then(|| delivery.clone());
+                    if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
                         live.cancel.store(true, Ordering::Release)
                     }
                 },
@@ -740,7 +747,7 @@ fn correction_keeps_the_original_window_input_and_microphone() {
     assert!(bind_origin(false, "Поправка…"));
     assert!(!bind_origin(false, "открой блокнот"));
     let epoch = Arc::new(AtomicU64::new(3));
-    let origin = Origin { hotkey: false, focus: (7, 19), epoch: epoch.clone(), generation: 3 };
+    let origin = Origin { hotkey: false, delivery: None, focus: (7, 19), epoch: epoch.clone(), generation: 3 };
     assert!(origin.matches((7, 19)));
     assert!(!origin.matches((7, 20)));
     assert!(!origin.matches((8, 19)));
@@ -769,6 +776,11 @@ pub fn timed_with_wake(
     }
     let guard = Cancel(cancel.clone());
     let cutoff = dictate.then(|| Arc::new(Cutoff::new()));
+    // Register before submitting. The second chord may arrive while the first
+    // PCM event is still queued behind a cold decoder or an RDP handoff.
+    if let Some(end) = &cutoff {
+        *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(end);
+    }
     submit(Request {
         pack: pack.to_owned(),
         live: Some(Listening {
@@ -789,10 +801,7 @@ pub fn timed_with_wake(
             return Ok(());
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Ok(Ok((generation, text, end, focus, addressed))) => {
-                if text.is_empty() && let Some(cutoff) = &cutoff {
-                    *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(cutoff);
-                }
+            Ok(Ok((generation, text, end, focus, addressed, delivery))) => {
                 // Never reinterpret a queued dictated sentence as an instruction.
                 if !text.trim().is_empty() && addressed != wake.load(Ordering::SeqCst) {
                     continue;
@@ -800,6 +809,7 @@ pub fn timed_with_wake(
                 forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
                     let origin = focus.filter(|_| bind_origin(addressed, &text)).map(|focus| Origin {
                         hotkey: dictate,
+                        delivery: delivery.clone(),
                         focus,
                         generation,
                         epoch: epoch.clone(),
@@ -853,6 +863,7 @@ impl ModeSwitch {
 
 fn stream(
     decoder: &mut Decoder<'_>,
+    delivery: &Arc<()>,
     stop: &AtomicBool,
     epoch: &AtomicU64,
     wake: &AtomicBool,
@@ -868,7 +879,7 @@ fn stream(
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
     thread::scope(|scope| {
-        let read = scope.spawn(|| capture::run(stop, &quit, epoch, send));
+        let read = scope.spawn(|| capture::run_draining(stop, &quit, epoch, send, delivery));
         struct StopOnExit<'a>(&'a AtomicBool);
         impl Drop for StopOnExit<'_> {
             fn drop(&mut self) {
@@ -1193,9 +1204,10 @@ fn playback(
             return Err("Остановлено".into());
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok((file, text, end, focus, _))) => {
+            Ok(Ok((file, text, end, focus, _, _))) => {
                 let origin = focus.map(|focus| Origin {
-                    hotkey: false,
+                    hotkey: dictate,
+                    delivery: None,
                     focus,
                     generation: 0,
                     epoch: epoch.clone(),
@@ -1214,6 +1226,7 @@ fn play_frames(
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
     addressed: bool,
+    dictate: bool,
     mut accept: impl FnMut(usize, &str, Instant, Option<super::addressed::Focus>) -> Result<(), String>,
 ) -> Result<(), String> {
     use serde_json::json;
@@ -1230,6 +1243,7 @@ fn play_frames(
         }
         decoder.reset()?;
         let mut gate = Gate::new(addressed);
+        gate.hotkey = dictate;
         let mut count = 0usize;
         let start = Instant::now();
         let frames = raw

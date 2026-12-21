@@ -768,6 +768,34 @@ pub(super) fn run(
     epoch: &AtomicU64,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
 ) -> Result<(), String> {
+    run_draining(stop, quit, epoch, send, &Arc::new(()))
+}
+
+fn outstanding(delivery: &Arc<()>, stop: &AtomicBool, elapsed: Duration) -> bool {
+    Arc::strong_count(delivery) > 1 && !stop.load(Ordering::Acquire) && elapsed < Duration::from_secs(12)
+}
+
+#[test]
+fn last_phrase_retains_only_the_audio_watcher_until_dispatch_or_cancel() {
+    let ticket = Arc::new(());
+    let stop = AtomicBool::new(false);
+    let queued = ticket.clone();
+    assert!(outstanding(&ticket, &stop, Duration::from_millis(1266)));
+    assert!(!outstanding(&ticket, &stop, Duration::from_secs(12)));
+    stop.store(true, Ordering::Release);
+    assert!(!outstanding(&ticket, &stop, Duration::ZERO));
+    stop.store(false, Ordering::Release);
+    drop(queued);
+    assert!(!outstanding(&ticket, &stop, Duration::ZERO));
+}
+
+pub(super) fn run_draining(
+    stop: &AtomicBool,
+    quit: &AtomicBool,
+    epoch: &AtomicU64,
+    send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
+    delivery: &Arc<()>,
+) -> Result<(), String> {
     let started = Instant::now();
     // Publish the sequence and observation together. A single idle observation
     // must not count twice when reclaiming the microphone.
@@ -785,7 +813,7 @@ pub(super) fn run(
         let watcher = scope.spawn(move || {
             let mut monitor = Monitor::new(started);
 
-            while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
                 if monitor.is_none() {
                     monitor = Monitor::new(started);
                 }
@@ -805,7 +833,6 @@ pub(super) fn run(
                 while Instant::now() < deadline
                     && (fast || !w_fast.load(Ordering::Acquire))
                     && !stop.load(Ordering::Acquire)
-                    && !quit.load(Ordering::Acquire)
                     && !w_done.load(Ordering::Acquire)
                 {
                     thread::sleep(Duration::from_millis(15));
@@ -856,6 +883,13 @@ pub(super) fn run(
             Capture::open,
             Capture::next,
         );
+        // capture_loop already closed the microphone. Keep observing other
+        // recorders until the editor consumes the last phrase. Do NOT extend
+        // the 350 ms freshness check or freeze the last "idle" observation.
+        let closed = Instant::now();
+        while res.is_ok() && outstanding(delivery, stop, closed.elapsed()) {
+            thread::sleep(Duration::from_millis(8));
+        }
         drop(_end_watch);
         let _ = watcher.join();
         res
