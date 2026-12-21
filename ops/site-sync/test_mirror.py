@@ -1,0 +1,108 @@
+"""Run with Python 3.11+, cryptography and the public publisher key next to mirror.py."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cryptography.exceptions import InvalidSignature
+
+import mirror as m
+
+
+class MirrorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        commit = "40f5f06222340f28f19dd24b21590e2c47adbe89"
+        cls.archive = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+commit, 48*m.MIB)
+
+    def test_stable(self):
+        for bad in ("latest", "v2.0.2-rc1", "v3.1", "v2.0.2/..", "v2.00.2"):
+            with self.assertRaises(m.Rejected):
+                m.version(bad)
+        self.assertGreater(m.version("v2.0.10"), m.version("v2.0.9"))
+
+    def test_changed_instructions(self):
+        body = ("### Первый запуск\r\n1. **Новый шаг**\r\n2. <script>unsafe()</script>\r\n"
+                "### First launch\nUse [setup](https://invalid.example/).")
+        r = m.release_help(body, "v2.1.0", True)
+        e = m.release_help(body, "v2.1.0", False)
+        self.assertIn("Новый шаг", r)
+        self.assertNotIn("unsafe", r)
+        self.assertNotIn("Новый шаг", e)
+        self.assertIn("Use setup.", e)
+        self.assertNotIn("invalid.example", e)
+
+    def test_new_tag(self):
+        # Render only. No synthetic update or test feed is ever published.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = self.archive
+            with m.zipfile.ZipFile(m.io.BytesIO(raw)) as archive:
+                for name in m.PAGES:
+                    entry, = [f for f in archive.namelist() if f.endswith("/docs/"+name)]
+                    src = archive.read(entry).decode()
+                    out = m.page(src, "v2.1.3", 12345678, "0"*64, "### First launch\nExample", name.startswith("ru/"))
+                    self.assertNotIn("2.0.1", out)
+                    self.assertIn("12,3 МБ" if name.startswith("ru/") else "12.3 MB", out)
+                    self.assertIn('"softwareVersion":"2.1.3"', out)
+                    self.assertIn("downloads/v2.1.3/WinDive.exe", out)
+            m.render(root, "v2.0.1", 11701760, "0"*64, "", raw)
+
+    def test_fresh_screens(self):
+        raw = self.archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Test a future gallery stamp without replacing any real release.
+            with m.zipfile.ZipFile(m.io.BytesIO(raw)) as src:
+                out = m.io.BytesIO()
+                with m.zipfile.ZipFile(out, "w") as dst:
+                    for f in src.namelist():
+                        if "/docs/" not in f or f.endswith("/"):
+                            continue
+                        b = src.read(f)
+                        if f.endswith("/screens/gallery.txt"):
+                            b = b.replace(b"2.0.1 ", b"2.1.3 ", 1)
+                        dst.writestr(f, b)
+                m.render(root, "v2.1.3", 12345678, "1"*64, "", out.getvalue())
+                screen, = [f for f in src.namelist() if f.endswith("/screens/ru-home.png")]
+                self.assertEqual((root/"walkthrough/ru-home.png").read_bytes(), src.read(screen))
+
+    def test_atomic_rollback_and_downgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = "v2.1.1-"+"f"*16+"-abcdefgh"
+            (root/old).mkdir()
+            (root/"current").symlink_to(old)
+            with patch.object(m, "ROOT", root), patch.object(m, "release_info",
+                    return_value=("v2.1.0", {}, "", "a"*16)):
+                with self.assertRaises(m.Rejected):
+                    m.publish()
+            self.assertEqual((root/"current").readlink(), Path(old))
+            stage = root/"stage"
+            stage.mkdir()
+            new = "v2.2.1-"+"f"*16+"-ijklmnop"
+            m.activate(root, stage, new, old)
+            self.assertTrue((root/old).exists())
+            self.assertEqual((root/"current").readlink(), Path(new))
+
+    def test_real_release_and_corruption(self):
+        tag, assets, _, _ = m.release_info()
+        exe, data, sums = (m.download(tag, assets, name)
+                           for name in ("WinDive.exe", "WinDive-Rust.json", "SHA256SUMS.txt"))
+        pub = m.PUB.read_bytes()
+        m.authenticate(tag, exe, data, sums, pub)
+        with self.assertRaises(m.Rejected):
+            m.authenticate(tag, exe[:-1], data, sums, pub)
+        with self.assertRaises(m.Rejected):
+            m.authenticate(tag, exe, data, b"", pub)
+        feed = json.loads(data)
+        feed["signature"] = m.base64.b64encode(bytes(len(m.base64.b64decode(feed["signature"])))).decode()
+        bad = json.dumps(feed).encode()
+        checks = (m.sha(exe)+"  WinDive.exe\n"+m.sha(bad)+"  WinDive-Rust.json").encode()
+        with self.assertRaises(InvalidSignature):
+            m.authenticate(tag, exe, bad, checks, pub)
+
+
+if __name__ == "__main__":
+    unittest.main()

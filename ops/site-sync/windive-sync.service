@@ -1,0 +1,27 @@
+[Unit]
+Description=Verify and mirror the latest signed WinDive release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=windive-sync
+Group=windive-sync
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/windive-site-sync/mirror.py
+TimeoutStartSec=4min
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/sites/windive-mirror
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryMax=256M
+Nice=10
