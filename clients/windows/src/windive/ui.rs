@@ -42,6 +42,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+pub(crate) const REMOVE_IDLE: u32 = WM_APP + 64;
 const WIDTH: i32 = 598;
 const HEIGHT: i32 = 590;
 const CHOOSE: i32 = 117;
@@ -1755,6 +1756,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         match msg {
             tour::UNAVAILABLE => tour::failed(hwnd,wp.0),
+            REMOVE_IDLE if MODE.get() == Mode::Idle && !PREFS.get() && !setup::editing() && text(child(hwnd, TASK)).trim().is_empty() => quit(hwnd),
             WM_PAINT => paint(hwnd),
             WM_NOTIFY => tips::notify(lp),
             WM_CONTEXTMENU if wp.0 == child(hwnd, UPDATE).0 as usize && MODE.get() == Mode::Idle => updates(hwnd),
@@ -2065,6 +2067,9 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         tray::prepare(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 5000, None);
         setup::home(hwnd);
+        if let Err(e) = crate::install::apps::refresh() {
+            status(hwnd, &e, true);
+        }
         if let Some(warning) = crate::settings::profile_warning() {
             status(hwnd, warning, true);
         }

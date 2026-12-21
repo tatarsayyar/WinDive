@@ -48,7 +48,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.1";
+const VERSION: &str = "2.0.2";
 const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -802,6 +802,20 @@ fn main() {
     runtime_tmp::sweep();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
+        if args.len() == 1 && args[0] == "--uninstall" {
+            use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+            let status = unsafe { OleInitialize(None) }.map_err(|e| e.to_string()).and_then(|_| {
+                let r = install::apps::uninstall();
+                unsafe { OleUninitialize() };
+                r
+            });
+            if let Err(e) = status {
+                let msg: Vec<u16> = e.encode_utf16().chain([0]).collect();
+                unsafe { let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("WinDive"), MB_ICONERROR); }
+                std::process::exit(1);
+            }
+            return;
+        }
         let result = if args.len() == 1 && args[0] == "--copy-program" {
             install::copy_program()
         } else if args.len() == 1 && args[0] == "--apply-signed-update" {

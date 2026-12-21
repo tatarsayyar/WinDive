@@ -1,4 +1,5 @@
 //! Program Files installation with an optional per-user fallback. The UI thread owns the shell's STA.
+pub(crate) mod apps;
 use std::{
     env,
     ffi::OsString,
@@ -114,7 +115,7 @@ pub fn copy_program() -> Result<(), String> {
     let data = fs::read(env::current_exe().map_err(|_| WRITE_ERR)?).map_err(|_| WRITE_ERR)?;
     if existing(&path, 32 * 1024 * 1024, EXE_BUSY)? {
         return if fs::read(&path).map_err(|_| EXE_BUSY)? == data {
-            Ok(())
+            apps::machine(&path, super::VERSION)
         } else {
             Err(EXE_BUSY.into())
         };
@@ -125,7 +126,8 @@ pub fn copy_program() -> Result<(), String> {
             return Err(WRITE_ERR.into());
         }
         Ok(())
-    })
+    })?;
+    apps::machine(&path, super::VERSION)
 }
 pub fn install_machine() -> Result<String, String> {
     let dest = machine_target()?;
@@ -162,6 +164,7 @@ pub fn install_machine() -> Result<String, String> {
             publish(&link, create)?;
         }
     }
+    if machine_here() { apps::refresh()?; }
     Ok("WinDive установлен в Program Files. Откройте «WinDive Live» из меню «Пуск».".into())
 }
 pub fn installed_here() -> bool {
@@ -192,6 +195,7 @@ pub fn install() -> Result<String, String> {
         }
     }
     install_to(&src, &dir, &menu)?;
+    apps::user(&dir.join(EXE))?;
     Ok("Готово. В меню «Пуск» выберите WinDive Live.".into())
 }
 

@@ -1,4 +1,4 @@
-param([string]$OutputDirectory, [switch]$SignFeed)
+param([string]$OutputDirectory, [switch]$SignFeed, [switch]$SignPublisher)
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path -LiteralPath "$PSScriptRoot\..\..\..").Path
 $manifest="$repo\clients\Cargo.toml"
@@ -18,6 +18,17 @@ try {
     $folder=(New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
     $exe=Join-Path $folder 'WinDive.exe'
     Copy-Item -LiteralPath $source -Destination $exe -Force
+    # Authenticode and the update feed protect different things. Sign the final
+    # executable first, so the feed authenticates exactly what Windows runs.
+    if ($SignPublisher) {
+        $certs = @(Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -CodeSigningCert |
+            Where-Object { $_.HasPrivateKey -and $_.Verify() -and $_.Subject -ne $_.Issuer } |
+            Sort-Object Thumbprint -Unique)
+        if ($certs.Count -ne 1) { throw 'Select one trusted code signing identity on the build host.' }
+        $signature = Set-AuthenticodeSignature -LiteralPath $exe -Certificate $certs[0] -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+        if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+            (Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid') { throw 'Publisher signature verification failed.' }
+    }
     $run=Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
     if ($run.ExitCode) {throw 'WinDive offline self-test failed'}
     Get-FileHash -LiteralPath $exe -Algorithm SHA256

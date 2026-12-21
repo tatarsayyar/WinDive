@@ -421,7 +421,12 @@ pub fn apply_machine() -> Result<(), String> {
     let original = current_hash()?;
     // Re-authenticate the signed feed and the image inside the elevated process.
     let p = cache::load(&dir, super::VERSION, &original).ok_or(INVALID)?;
-    install(&super::install::machine_target()?, p)
+    let path = super::install::machine_target()?;
+    let version = p.version.clone();
+    install(&path, p)?;
+    // The image is already committed. Retry registration from its GUI on restart.
+    let _ = super::install::apps::machine(&path, &version);
+    Ok(())
 }
 
 pub fn on_exit(requested: bool) -> Result<bool, String> {
