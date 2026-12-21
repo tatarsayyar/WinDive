@@ -1024,6 +1024,7 @@ fn capture_loop<T>(
                     }
                     tail = None;
                 }
+                crate::overlay::microphone(&frame);
                 match send.try_send((generation, Some((last, frame)))) {
                     Ok(()) => {
                         paused = false;

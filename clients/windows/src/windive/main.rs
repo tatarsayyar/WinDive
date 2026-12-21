@@ -115,9 +115,34 @@ fn health(args: std::fmt::Arguments<'_>) {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Listening {
+enum Listening<'a> {
     Commands,
     Dictate,
+    Shortcut(&'a std::sync::OnceLock<VoiceMode>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceMode { Dictate, Commands, Conversation }
+
+// Only a complete, standalone first utterance can opt into desktop control.
+fn first_mode(text: &str) -> Option<VoiceMode> {
+    match text.trim().trim_end_matches(['.', '!', '?', ',', ':', '…']).trim().to_lowercase().as_str() {
+        "диктовка" | "режим диктовки" | "dictation" => Some(VoiceMode::Dictate),
+        "управление" | "управление голосом" | "голосовое управление" | "режим управления"
+            | "voice control" => Some(VoiceMode::Commands),
+        "живой разговор" | "режим лайв" | "лайв" | "live" => Some(VoiceMode::Conversation),
+        _ => None,
+    }
+}
+
+#[test]
+fn only_complete_mode_names_select_a_mode() {
+    assert_eq!(first_mode(" Диктовка. "), Some(VoiceMode::Dictate));
+    assert_eq!(first_mode("Управление!"), Some(VoiceMode::Commands));
+    assert_eq!(first_mode("Живой разговор"), Some(VoiceMode::Conversation));
+    for text in ["Управление проектом", "Это диктовка", "Live music", "Открой окно"] {
+        assert_eq!(first_mode(text), None);
+    }
 }
 
 // A completed one-shot action can clear the transient overlay. In an ongoing
@@ -187,19 +212,20 @@ fn dictation_requires_proof_for_every_phrase() {
 }
 
 fn dictation_hint() -> &'static str {
-    i18n::bi("Select an editable field and restart dictation.",
-        "Выберите поле ввода и перезапустите диктовку.")
+    i18n::bi("Could not verify the field. Repeat the phrase once the cursor is in place.",
+        "Не удалось подтвердить поле. Когда курсор в поле, повторите фразу.")
 }
 
 fn live(
     mut engine: drive::Drive,
     cfg: &Settings,
-    mode: Listening,
+    mode: Listening<'_>,
     emit: &mut impl FnMut(String),
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
-    let dictate = mode == Listening::Dictate;
+    let dictate = mode != Listening::Commands;
+    let mut choosing = matches!(mode, Listening::Shortcut(_));
     if !dictate && trial.is_none() { engine.nav.restore_speech(); }
     if !dictate && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
@@ -395,9 +421,8 @@ fn live(
                 partial=pulse;
                 if !engine.local_only && let Some(cache)=&engine.preview {cache.request(&engine);}
             }
-            if let Some(status) = duplex.update() {
+            if let Some(hint) = duplex.update() && !dictate {
                 health(format_args!("dictation_suspended"));
-                let hint = if dictate { dictation_hint() } else { status };
                 if trial.is_none() {
                     overlay::answer(scene::window(), hint, None);
                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
@@ -488,7 +513,10 @@ fn live(
                         pending = None;
                         missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
-                        let hint = if dictate { dictation_hint() } else {
+                        let hint = if dictate {
+                            i18n::bi("Input changed during speech. Repeat just that phrase.",
+                                "Ввод изменился во время речи. Повторите только эту фразу.")
+                        } else {
                             i18n::bi("Input changed. Repeat the command in the target window.",
                                 "Окно или ввод изменились. Повторите команду в нужном окне.")
                         };
@@ -498,6 +526,21 @@ fn live(
                         }
                         emit(hint.into());
                         continue;
+                    }
+                    if std::mem::take(&mut choosing) && literal
+                        && let Listening::Shortcut(choice) = mode
+                        && let Some(selected) = first_mode(&task)
+                    {
+                        if selected == VoiceMode::Dictate {
+                            let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
+                            overlay::answer(scene::window(), hint, None);
+                            emit(hint.into());
+                            continue;
+                        }
+                        if !voice::finishing(start) && !stop.load(SeqCst) {
+                            let _ = choice.set(selected);
+                        }
+                        break Ok(());
                     }
                     engine.origin = origin;
                     engine.current = id;
@@ -728,6 +771,9 @@ fn live(
         engine.nav.cancel();
         released?;
         published?;
+        if matches!(mode, Listening::Shortcut(choice) if choice.get().is_some()) {
+            return outcome;
+        }
         if outcome.is_ok() {
             if pending.is_some() {
                 errors += 1
@@ -760,12 +806,18 @@ fn live(
         outcome
     })
 }
-pub fn work(
+pub fn work(cfg: Settings, task: String, stop: Arc<AtomicBool>, local_only: bool,
+            emit: impl FnMut(String)) -> Result<(), String> {
+    work_with_choice(cfg, task, stop, local_only, emit, None)
+}
+
+fn work_with_choice(
     cfg: Settings,
     task: String,
     stop: Arc<AtomicBool>,
     local_only: bool,
     mut emit: impl FnMut(String),
+    choice: Option<&std::sync::OnceLock<VoiceMode>>,
 ) -> Result<(), String> {
     let _com = Apartment::new()?;
     if task == "Проверить речь в Блокноте и Калькуляторе" {
@@ -800,7 +852,7 @@ pub fn work(
     }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
-        "::dictate" => Some(Listening::Dictate),
+        "::dictate" => Some(choice.map_or(Listening::Dictate, Listening::Shortcut)),
         _ => None,
     };
     if let Some(mode) = mode {

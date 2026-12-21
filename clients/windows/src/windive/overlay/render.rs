@@ -242,6 +242,9 @@ impl Drop for Surface {
 impl Surface {
     // One stable control strip. Only this surface accepts pointer events.
     pub(super) fn controls(state:u32, lang:Lang, s:f32)->Option<Self> {
+        Self::meter(state,lang,s,0)
+    }
+    pub(super) fn meter(state:u32, lang:Lang, s:f32, level:u8)->Option<Self> {
         let label=match state {
             1=>crate::i18n::bi("Starting…","Запуск…"),
             2=>crate::i18n::bi("Dictation","Диктовка"),
@@ -255,12 +258,25 @@ impl Surface {
             g.fill(&base,0xfc141519)?;
             g.stroke(&base,0x68ffffff,s)?;
             let ink=if matches!(state,2|3){0xffff4658}else{0xffaaaaaf};
-            for x in [10.,15.] {
-                for y in [13.,18.5,24.] {
-                    g.fill(&Path::rounded(x*s,y*s,3.*s,3.*s,1.5*s)?,ink)?;
+            let voice = f32::from(level) / 10.;
+            let top = 11. - 2. * voice;
+            g.fill(&Path::rounded(14.*s,top*s,7.*s,(22.-top)*s,3.5*s)?,ink)?;
+            let mic=Path::new()?;
+            unsafe {
+                check(gp::GdipAddPathArc(mic.0,11.*s,12.*s,13.*s,13.*s,0.,180.))?;
+                check(gp::GdipStartPathFigure(mic.0))?;
+                check(gp::GdipAddPathLine(mic.0,17.5*s,25.*s,17.5*s,28.*s))?;
+                check(gp::GdipStartPathFigure(mic.0))?;
+                check(gp::GdipAddPathLine(mic.0,15.*s,28.*s,20.*s,28.*s))?;
+            }
+            g.stroke(&mic,ink,1.6*s)?;
+            if level>0 {
+                for (x,k) in [(6.,0.7),(28.,1.)] {
+                    let h=3.+12.*voice*k;
+                    g.fill(&Path::rounded(x*s,(18.-h/2.)*s,2.*s,h*s,s)?,0xff63e1b6)?;
                 }
             }
-            g.label(lang,label,gp::RectF{X:19.*s,Y:s,Width:81.*s,Height:38.*s},13.*s,255)?;
+            g.label(lang,label,gp::RectF{X:30.*s,Y:s,Width:71.*s,Height:38.*s},12.5*s,255)?;
             let stop=Path::rounded(104.*s,5.*s,30.*s,30.*s,7.*s)?;
             g.fill(&stop,0xffe7172f)?;
             g.fill(&Path::rounded(113.*s,14.*s,12.*s,12.*s,2.*s)?,0xffffffff)?;

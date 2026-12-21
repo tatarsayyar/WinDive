@@ -225,6 +225,7 @@ enum Event {
     Finished(Result<(), String>),
 }
 struct Job {
+    choice: Option<Arc<std::sync::OnceLock<super::VoiceMode>>>,
     models: Option<Vec<String>>,
     progress: std::time::Instant,
     warned: bool,
@@ -1199,6 +1200,21 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     OFFLINE.set(false);
     modes::update_label(hwnd);
     mode(hwnd, Mode::Idle);
+    // The previous worker has joined its audio thread before sending Finished.
+    if result.is_ok() && previous == Mode::Live && was_dictating
+        && let Some(selected) = job.choice.as_deref().and_then(|c| c.get())
+    {
+        let conversation = *selected == super::VoiceMode::Conversation;
+        command(hwnd, if conversation { CONVERSE } else { LIVE });
+        if MODE.get() == Mode::Idle {
+            tray::show(hwnd);
+        } else {
+            let hint = if conversation { bi("Connecting Live…", "Подключаю живой разговор…") }
+                else { bi("Starting voice control…", "Включаю управление…") };
+            crate::overlay::show(crate::scene::window(), hint, None);
+        }
+        return;
+    }
     if job.downloading {
         if result.is_ok() && !VOICE_DOWNLOAD.get() {
             let cfg = load();
@@ -1355,7 +1371,10 @@ fn receive(hwnd: HWND) {
         tray::ready(hwnd);
         // Render after hiding the settings window, when the new owner is known.
         // Use the multiline surface. The short status pill cuts off the stop gesture.
-        let prompt = if DICTATING.get() {
+        let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.choice.is_some())) {
+            bi("Say “Dictation”, “Voice control” or “Live”. Or start dictating.",
+                "Скажите «Диктовка», «Управление» или «Живой разговор». Можно сразу диктовать.").to_owned()
+        } else if DICTATING.get() {
             hotkey::hint()
         } else {
             bi("Speak now. Say “Stop” to finish.", "Скажите команду. Для завершения скажите «Стоп».").to_owned()
@@ -1381,6 +1400,10 @@ fn start(hwnd: HWND, next: Mode, task: String) {
     start_session(hwnd, next, task, false)
 }
 fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
+    run_session(hwnd, next, task, local_only, false)
+}
+fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_voice: bool) {
+    let choice = select_voice.then(|| Arc::new(std::sync::OnceLock::new()));
     if MODE.get() != Mode::Idle {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
@@ -1462,6 +1485,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     JOB.replace(Some(Job {
+        choice: choice.clone(),
         models: None,
         progress: std::time::Instant::now(),
         warned: false,
@@ -1533,7 +1557,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             } else if next == Mode::Download {
                 super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
             } else {
-                work(cfg, task, stop, local_only, &mut emit)
+                super::work_with_choice(cfg, task, stop, local_only, &mut emit, choice.as_deref())
             };
             let _ = tx.send(Event::Finished(result));
         })
@@ -1628,6 +1652,19 @@ fn pick(hwnd: HWND) {
     }
 }
 
+fn toggle_voice(hwnd: HWND) {
+    match MODE.get() {
+        Mode::Idle => {
+            tour::close(hwnd);
+            ACTION.set("dictate");
+            run_session(hwnd, Mode::Live, "::dictate".into(), true, true);
+            if MODE.get() == Mode::Idle { tray::show(hwnd); }
+        }
+        Mode::Live if !DICTATING.get() => stop(hwnd),
+        _ => toggle_dictation(hwnd),
+    }
+}
+
 fn toggle_dictation(hwnd: HWND) {
     tour::close(hwnd);
     if MODE.get() == Mode::Live && DICTATING.get() {
@@ -1636,8 +1673,9 @@ fn toggle_dictation(hwnd: HWND) {
             status(hwnd, bi("Finishing dictation…", "Завершаю диктовку…"), false);
         } else {
             let starting = JOB.with_borrow(|j| j.as_ref().is_some_and(|job| !job.listening));
+            // During reconnect there is no live PCM cutoff. Never ignore Stop.
+            stop(hwnd);
             if starting {
-                stop(hwnd);
                 crate::diagnostic::step("dictate", "not_ready");
                 crate::overlay::answer(crate::scene::window(), super::dictation_result(false, false, false, 0, 0).1, None);
             }
@@ -1840,17 +1878,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             crate::overlay::END_SESSION if MODE.get()==Mode::Live && DICTATING.get()=>toggle_dictation(hwnd),
             crate::overlay::END_SESSION if MODE.get()==Mode::Live || MODE.get()==Mode::Task=>stop(hwnd),
-            crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task)=>{
-                if MessageBoxW(Some(hwnd),if i18n::ui()==Lang::Ru {w!("Завершить сеанс и выйти из WinDive?")}else{w!("End this session and quit WinDive?")},w!("WinDive"),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES {
-                    if MODE.get()==Mode::Idle {quit(hwnd)} else {
-                        EXIT_AFTER_CLEANUP.set(true);
-                        if MODE.get()==Mode::Live && DICTATING.get(){toggle_dictation(hwnd)}else{stop(hwnd)}
-                    }
-                }
-            }
+            // X cancels pending speech without quitting the tray or activating a dialog.
+            crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
             WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
-            hotkey::TOGGLE => toggle_dictation(hwnd),
-            WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_dictation(hwnd),
+            hotkey::TOGGLE => toggle_voice(hwnd),
+            WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
             WM_TIMER if wp.0 == 1 => receive(hwnd),
             WM_TIMER if wp.0 == 2 && matches!(MODE.get(), Mode::Idle | Mode::Live) => {

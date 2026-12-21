@@ -598,17 +598,34 @@ impl Session {
             if !clipboard_safe() { return Err(CHANGED.into()); }
             return self.clipboard.append(text);
         }
-        // The WinDive window still has focus when the button is pressed.
-        // Bind on the first phrase only. Never follow focus into another field.
-        if !self.active {
-            let Some(mut recipient) = engine.origin.as_ref().and_then(Recipient::bind) else {
-                if engine.origin.as_ref().is_some_and(|origin|origin.hotkey && origin.valid())
+        // A click invalidates the old lease, not the entire dictation session.
+        // Only a new phrase with an unchanged onset may acquire a new field.
+        if self.recipient.as_ref().is_some_and(|r| !r.live()) {
+            self.suspend();
+        }
+        if self.recipient.is_none() {
+            let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
+            let mut bound = Recipient::bind(origin);
+            if bound.is_none() && origin.hotkey && origin.valid() {
+                std::thread::sleep(Duration::from_millis(45));
+                engine.check(false)?;
+                let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
+                if !origin.valid() { return Err(CHANGED.into()); }
+                bound = Recipient::bind(origin);
+            }
+            let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
+            let Some(mut recipient) = bound else {
+                if !self.active && origin.hotkey && origin.valid()
                     && dictation::idle_since().is_some() && clipboard_safe()
                     && engine.origin.as_ref().is_some_and(Origin::valid) {
                     return self.clipboard.append(text);
                 }
                 return Err("Не удалось проверить поле. Выберите обычное поле ввода и повторите фразу.".into());
             };
+            if origin.hotkey {
+                crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
+                crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
+            }
             recipient.stream.last = started.max(recipient.stream.idle);
             self.recipient = Some(recipient);
             self.active = true;

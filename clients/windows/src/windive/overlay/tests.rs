@@ -45,12 +45,30 @@ fn strip_and_message_avoid_calculator_and_fit_after_drag() {
 }
 
 #[test]
+fn meter_animates_only_the_microphone_at_any_scale() {
+    let _runtime = render::Runtime::start().unwrap();
+    for dpi in [100, 125, 150, 175, 200, 225, 250] {
+        let scale = dpi as f32 / 100.;
+        let rest = Surface::controls(2, Lang::Ru, scale).unwrap();
+        let active = Surface::meter(2, Lang::Ru, scale, 10).unwrap();
+        assert_eq!(rest.size, active.size);
+        assert_ne!(rest.bytes(), active.bytes());
+        let row = rest.size.cx as usize * 4;
+        let controls = (32. * scale).ceil() as usize * 4;
+        for (a,b) in rest.bytes().chunks_exact(row).zip(active.bytes().chunks_exact(row)) {
+            assert!(a[controls..] == b[controls..]);
+        }
+    }
+}
+
+#[test]
 fn premultiplied_surfaces() {
     let _runtime = render::Runtime::start().unwrap();
     for dpi in [100, 125, 150, 175, 200, 225, 250] {
         let s = dpi as f32 / 100.;
         for (name, frame) in [
             ("controls", Surface::controls(2,Lang::Ru,s).unwrap()),
+            ("speaking", Surface::meter(2,Lang::Ru,s,10).unwrap()),
             (
                 "idle",
                 Surface::bubble("", Kind::Idle, Lang::Ru, s, 2000, 0., 0.).unwrap(),

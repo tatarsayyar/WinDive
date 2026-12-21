@@ -286,6 +286,28 @@ impl Indicator {
 pub(super) const END_SESSION:u32=WM_APP+54;
 pub(super) const POWER:u32=WM_APP+55;
 static CONTROL_STATE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+// The capture thread reports one quantized peak, never samples or text.
+static MIC_PEAK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+fn mic_level(samples: &[i16]) -> u8 {
+    let power = samples.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+    let rms = (power / samples.len().max(1) as f32).sqrt();
+    if rms < 85. { 0 } else { (1. + (rms / 85.).log2() * 1.5).min(10.) as u8 }
+}
+pub(super) fn microphone(samples: &[i16]) {
+    if matches!(CONTROL_STATE.load(Ordering::Relaxed), 2 | 3) {
+        MIC_PEAK.fetch_max(mic_level(samples), Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn meter_follows_audio_and_rests_in_silence() {
+    assert_eq!(mic_level(&[0; 480]), 0);
+    assert_eq!(mic_level(&[30; 480]), 0);
+    assert!(mic_level(&[200; 480]) > 0);
+    assert!(mic_level(&[200; 480]) < mic_level(&[2000; 480]));
+    assert_eq!(mic_level(&[i16::MIN; 480]), 10);
+}
+
 static CONTROL_OWNER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
 pub(super) fn controls(hwnd:HWND,state:u32) {
     CONTROL_OWNER.store(hwnd.0 as isize,Ordering::Release);
@@ -327,6 +349,7 @@ impl Press {
 }
 unsafe extern "system" fn action_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     match msg{
+        WM_NCHITTEST=>LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE=>LRESULT(MA_NOACTIVATE as isize),
         WM_CANCELMODE | WM_CAPTURECHANGED=>{ PRESS.set(None); LRESULT(0) }
         WM_LBUTTONDOWN | WM_LBUTTONUP=>unsafe {
@@ -337,10 +360,14 @@ unsafe extern "system" fn action_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
                 let offset=POINT{x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32};
                 let action=control_action(offset.x,r.right);
                 if msg==WM_LBUTTONDOWN {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
                     PRESS.set(Some(Press{offset,action,dragged:false}));
                 } else if (0..r.bottom).contains(&offset.y) && previous.is_some_and(|p|p.released(action)) {
                     let _=PostMessageW(Some(owner),action,WPARAM(0),LPARAM(0));
                 }
+            }
+            if msg == WM_LBUTTONUP {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
             LRESULT(0)
         },
@@ -539,6 +566,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
     let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
     let mut rendered=0;
+    let mut meter = 0u8;
+    let mut sampled = Instant::now();
     let mut pinned=None;
     let mut display=None;
     let mut released=false;
@@ -621,6 +650,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let state=CONTROL_STATE.load(Ordering::Acquire);
         if state!=rendered && let Some(panel)=controls.as_mut() {
             rendered=state;
+            meter=0;
+            MIC_PEAK.store(0, Ordering::Relaxed);
             if state==0 { pinned=None; PRESS.set(None); released=false; }
             panel.clear();
             crate::platform::win::monitor::dictation_panel(0);
@@ -631,6 +662,20 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 panel.replace(Some((pos,image)));
             }
             last_frame=None;
+        }
+        // Replace only the bitmap. Hiding the HWND or moving it between
+        // down and up loses a click and also invalidates the editor lease.
+        if matches!(state, 2 | 3) && sampled.elapsed() >= Duration::from_millis(60) {
+            sampled = Instant::now();
+            let level = MIC_PEAK.swap(0, Ordering::Relaxed).max(meter.saturating_sub(2));
+            if level != meter && let Some(panel) = controls.as_mut()
+                && let Some((_,dpi)) = display && let Some((_,image)) = panel.frame.as_mut()
+                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level)
+            {
+                *image = next;
+                panel.last = None;
+                meter = level;
+            }
         }
         let mut strip=None;
         if let Some(panel)=controls.as_mut() && let Some((work,dpi))=display
@@ -644,7 +689,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     let (press,pos)=press.drag(cursor,*origin,(4.*dpi) as i32);
                     PRESS.set(Some(press));
                     if let Some(pos)=pos { pinned=Some(bounded(work,w,h,pos)); }
-                } else if !released {
+                } else if !released || press.action != crate::ui::RESTORE_MAIN {
                     // Release may have arrived during recv_timeout. Pump WM_LBUTTONUP
                     // once before discarding a gesture that ended outside the strip.
                     PRESS.set(Some(press));
