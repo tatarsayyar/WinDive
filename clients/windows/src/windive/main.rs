@@ -49,7 +49,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.3";
+const VERSION: &str = "2.0.4";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
