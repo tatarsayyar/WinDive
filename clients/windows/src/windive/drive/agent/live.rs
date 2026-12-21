@@ -137,7 +137,10 @@ impl StopPrefix {
             let normalized = crate::addressed::control_words(prefix);
             if STOP_WORDS.iter().any(|cmd| cmd.starts_with(prefix))
                 || (!normalized.is_empty() && prefix.len() <= 64 &&
-                    crate::addressed::MODE_STOPS.iter().any(|cmd| cmd.starts_with(&normalized))) {
+                    (crate::addressed::MODE_STOPS.iter().any(|cmd| cmd.starts_with(&normalized))
+                    || normalized.split_once(' ').is_some_and(|(v, tail)| matches!(v,"стоп"|"stop")
+                        && ["живой разговор","live","zhivoy","диктовка","управление","dictoka"]
+                            .iter().any(|name| name.starts_with(tail))))) {
                 self.0.push_str(prefix);
                 break;
             }
@@ -154,6 +157,9 @@ fn stop_handles_streamed_fragments_without_retaining_dictation() {
     let mut named = StopPrefix::default();
     assert!(!named.feed("Стоп, жи"));
     assert!(named.feed("вой."));
+    let mut mixed = StopPrefix::default();
+    assert!(!mixed.feed("stop жи"));
+    assert!(mixed.feed("вой."));
     let mut stop = StopPrefix::default();
     assert!(!stop.feed(" Сто"));
     assert!(stop.feed("п!"));

@@ -77,7 +77,7 @@ pub(super) fn dictated(raw: &str) -> Option<Speech> {
 
 #[test]
 fn named_voice_stops_never_become_text_or_plans() {
-    for raw in ["Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
+    for raw in ["stop dictoka", "Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
                 "Компьютер, стоп диктовку", "STOP LIVE"] {
         let stop = Some(Speech::Command("стоп".into()));
         assert_eq!(dictated(raw), stop);

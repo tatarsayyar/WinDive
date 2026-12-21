@@ -49,7 +49,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.5";
+const VERSION: &str = "2.0.6";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -164,7 +164,11 @@ fn route_voice(choosing: bool, text: &str) -> VoiceRoute {
     match (choosing, first_mode(text)) {
         (true, Some(mode)) => VoiceRoute::Select(mode),
         (true, None) => VoiceRoute::Repeat,
-        (false, Some(mode @ (VoiceMode::Commands | VoiceMode::Conversation))) => VoiceRoute::Select(mode),
+        (false, Some(mode)) => VoiceRoute::Select(mode),
+        // A mode and a command may arrive in the same segment. Do not type
+        // the instruction or execute the tail under an unintended mode.
+        (false, None) if text.split_once(['.', '!', '?', '…', '—'])
+            .is_some_and(|(head, rest)| first_mode(head).is_some() && !rest.trim().is_empty()) => VoiceRoute::Repeat,
         (false, _) => VoiceRoute::Text,
     }
 }
@@ -176,12 +180,21 @@ fn first_mode(text: &str) -> Option<VoiceMode> {
         "управление" | "управление голосом" | "голосовое управление" | "режим управления"
             | "включи управление" | "voice control" => Some(VoiceMode::Commands),
         "живой разговор" | "режим лайв" | "лайв" | "live" => Some(VoiceMode::Conversation),
-        _ => None,
+        name => match addressed::mode_label(&name.replace(' ', "")) {
+            Some("диктовка") => Some(VoiceMode::Dictate),
+            Some("управление") => Some(VoiceMode::Commands),
+            Some("живой разговор") => Some(VoiceMode::Conversation),
+            _ => None,
+        },
     }
 }
 
 #[test]
 fn noise_and_merged_labels_cannot_arm_dictation() {
+    assert_eq!(route_voice(false, "Диктовка."), VoiceRoute::Select(VoiceMode::Dictate));
+    assert_eq!(route_voice(false, "Upravlenie"), VoiceRoute::Select(VoiceMode::Commands));
+    assert_eq!(route_voice(true, "Живо и разговор."), VoiceRoute::Select(VoiceMode::Conversation));
+    assert_eq!(route_voice(false, "Управление. Выдели всё."), VoiceRoute::Repeat);
     for sample in ["", "Ага.", "Диктовка управления", "Диктовка. Управление!", "Управление, диктовка",
                    "Живой разговор, диктовка", "Диктовка, живой разговор", "Управление проектом"] {
         assert_eq!(route_voice(true, sample), VoiceRoute::Repeat);
@@ -238,7 +251,8 @@ fn synthesized_voice_modes() {
         let Some(duplex::Speech::Literal(heard)) = duplex::dictated(&heard) else {
             panic!("unexpected voice event for {expected:?}");
         };
-        assert_eq!(route_voice(true, &heard), VoiceRoute::Select(expected), "mode: {expected:?}");
+        // Only this fixture's synthesized, fixed utterance can appear here.
+        assert_eq!(route_voice(true, &heard), VoiceRoute::Select(expected), "mode: {expected:?}, synthetic: {heard:?}");
     }
 }
 
@@ -418,7 +432,10 @@ fn live(
                 }
                 let finish_dictation = dictate && addressed::mode_stop(&text);
                 let addressed = addressed::addressed(&text).is_some();
-                let speech = if dictate {
+                let before_stop = if dictate && !finish_dictation { addressed::before_stop(&text) } else { None };
+                let speech = if let Some(body) = before_stop {
+                    Some(duplex::Speech::Literal(body.to_owned()))
+                } else if dictate {
                     duplex::dictated(&text)
                 } else {
                     duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
@@ -512,6 +529,10 @@ fn live(
                     end,
                     origin,
                 ));
+                if before_stop.is_some() {
+                    finished.store(true, SeqCst);
+                    let _ = tx.send(Event::FinishDictation);
+                }
             };
             let result = match trial {
                 Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, process),
@@ -526,6 +547,11 @@ fn live(
             let _ = tx.send(Event::Exit(result));
         });
         emit(LOADING.into());
+        // A short pause can split "стоп" and the mode into two ASR events.
+        // Delay only this isolated word. Keep its original focus, time and
+        // delivery lease, and replay unrelated events in their original order.
+        let mut prefix: Option<(Instant, Event)> = None;
+        let mut queued = None;
         let outcome = loop {
             if let Some(t) = trial {
                 if began.elapsed() > Duration::from_secs(115) {
@@ -559,7 +585,33 @@ fn live(
                 }
                 emit(hint.into());
             }
-            match rx.recv_timeout(Duration::from_millis(30)) {
+            let incoming = queued.take().map_or_else(|| rx.recv_timeout(Duration::from_millis(30)), Ok);
+            let incoming = if let Some((at, first)) = prefix.take() {
+                match incoming {
+                    Ok(Event::Text(_, _, _, duplex::Speech::Literal(ref tail), _, _))
+                        if at.elapsed() <= Duration::from_millis(1500) && addressed::completes_stop(tail) => {
+                            spoken_finish.store(true, SeqCst);
+                            Ok(Event::FinishDictation)
+                        }
+                    Err(mpsc::RecvTimeoutError::Timeout) if at.elapsed() < Duration::from_millis(1500)
+                        && !voice::finishing(at) => {
+                            prefix = Some((at, first));
+                            continue;
+                        }
+                    Ok(Event::Paused) => Ok(Event::Paused),
+                    Ok(Event::FinishDictation) => Ok(Event::FinishDictation),
+                    Ok(next) => { queued = Some(next); Ok(first) }
+                    Err(mpsc::RecvTimeoutError::Timeout) => Ok(first),
+                    Err(e) => Err(e),
+                }
+            } else if dictate && !choosing && trial.is_none() && !ui::coach::active()
+                && matches!(&incoming, Ok(Event::Text(_, _, _, duplex::Speech::Literal(word), _, _))
+                    if addressed::stop_prefix(word))
+            {
+                prefix = Some((Instant::now(), incoming.unwrap()));
+                continue;
+            } else { incoming };
+            match incoming {
                 Ok(Event::FinishDictation) => break Ok(()),
                 Ok(Event::Ready) => {
                     if paused && heard_pcm {
@@ -667,6 +719,7 @@ fn live(
                                 break Ok(());
                             }
                             VoiceRoute::Select(_) => {
+                                if !choosing { continue; }
                                 choosing = false;
                                 // Failed attempts to choose a mode are not lost dictation.
                                 errors = 0;
@@ -679,6 +732,11 @@ fn live(
                                 continue;
                             }
                             VoiceRoute::Repeat => {
+                                if !choosing {
+                                    let hint = i18n::bi("Say just the mode, then pause.", "Скажите только название режима и сделайте паузу.");
+                                    overlay::coach(scene::window(), hint);
+                                    emit(hint.into());
+                                }
                                 // Keep the same instructions visible. No redisplay, no
                                 // clipboard fallback and no action on a partial match.
                                 diagnostic::step("dictate", "select_mode");
