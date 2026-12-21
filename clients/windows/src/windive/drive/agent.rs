@@ -1606,9 +1606,19 @@ impl Drive {
         let mut last_wheel = None;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
-        let search_filled = browser(origin_window) && self.fill_site_search(task,origin_window)?;
-        if search_filled {
-            history.push(json!({"action":"site_search_filled","effect":"The intended page search field already contains the exact requested text. Verify the result list. Open an article if requested, then read the article. Do not retype, use browser shortcuts or leave this site."}));
+        let search_origin = (browser(origin_window) && browsing::site_search(&request))
+            .then(|| browsing::caption(origin_window));
+        let search = if search_origin.is_some() { self.fill_site_search(task, origin_window)? } else { None };
+        let search_filled = search.is_some();
+        let search_submitted = matches!(search, Some(browsing::PageSearch::Submitted));
+        let mut search_landed = false;
+        let mut search_result_title = None;
+        if search_submitted {
+            navigation.navigated = browsing::Landing::new(search_origin.clone().unwrap_or_default())
+                .wait(self, origin_window)?;
+            history.push(json!({"action":"site_search_submitted","effect":"The page search field received the exact query and Enter once. Inspect the search results. Do not press Enter again, retype the search, or select a person or category instead of an article."}));
+        } else if search_filled {
+            history.push(json!({"action":"site_search_filled","effect":"The intended page search field already contains the exact requested text. If article results are requested, prefer a full news headline over autocomplete entries for a person or category. Do not retype, use browser shortcuts or leave this site."}));
         }
         'observe: loop {
             self.active()?;
@@ -1728,6 +1738,15 @@ impl Drive {
             self.active()?;
             if !scene.current() {
                 continue;
+            }
+            if search_filled && !search_landed && window == origin_window && let Some(before) = search_origin.as_ref()
+                && (search_submitted || history.iter().skip(1).any(browsing::transition)) {
+                let now = browsing::caption(window);
+                search_landed = !now.is_empty() && &now != before;
+                if search_landed {
+                    search_result_title = Some(now);
+                    if self.trace { println!("site_search_landing_confirmed"); }
+                }
             }
             // No intervening action, no crossing owners. Check the gesture before
             // crediting it to Canvas or letting a queued gesture cover the damage.
@@ -1882,7 +1901,11 @@ impl Drive {
                 feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
             }
             let saved_edit=saved_in==Some(window) && written_to==Some(window);
-            if is_browser && browsing::site_search(&request) && !search_filled {
+            let showing_results = search_result_title.as_ref().is_some_and(|title|
+                window == origin_window && &browsing::caption(window) == title);
+            if is_browser && showing_results {
+                feedback::note(&mut context, "site_search_landed", "Site search results are open. If the top results are people, teams, or categories, use the results' News/Articles filter if available. Open a full news headline before answering. Do not repeat the query, use the browser address bar, or scroll when the results filter is visible.");
+            } else if is_browser && browsing::site_search(&request) && !search_filled {
                 feedback::note(&mut context, "site_search", "Activate the page search control identified by its accessible name. Once the page field appears, enter the exact requested query. Do not use Ctrl+L or Ctrl+F. After opening the result, verify the article.");
             }
             if is_browser && !require_navigation {
@@ -1986,6 +2009,17 @@ impl Drive {
                 }
             }
             let mut ui=ui;
+            if showing_results {
+                // The search results have a document of their own. Prioritize
+                // visible links and filter controls below the browser chrome.
+                // A plan still uses the same target validation and snapshot.
+                let filtered = ui.iter().filter(|item| {
+                    matches!(item["role"].as_str(), Some("link" | "tab" | "button" | "radio" | "checkbox"))
+                        && item["name"].as_str().is_some_and(|name| !name.trim().is_empty())
+                        && item["bounds"][1].as_i64().is_some_and(|top| (160..970).contains(&top))
+                }).take(26).cloned().collect::<Vec<_>>();
+                if !filtered.is_empty() {ui=filtered;}
+            }
             let visible_ids=if is_browser && require_navigation && !guide_only && !marks && !original && !transfer {
                 base.update(window,&mut ui,navigation.navigated)
             } else {None};
@@ -2077,7 +2111,9 @@ impl Drive {
             // Carry a continuation across observations only after a successful drag.
             let mut continuation=strokes.iter().skip(1).cloned().collect::<std::collections::VecDeque<_>>();
             if queued.is_none() && cascade.go_only() && !input.artwork {
-                if planner_requests >= 5 {
+                // Only a witnessed navigation after confirmed page search
+                // earns the two calls needed to open and read the result.
+                if planner_requests >= if search_landed { 7 } else { 5 } {
                     return Err("Достигнут лимит запросов OpenCode Go для задачи. Проверьте результат и уточните следующий шаг.".into());
                 }
                 planner_requests += 1;
@@ -2400,6 +2436,12 @@ impl Drive {
                 feedback::note(&mut notes, "navigation_required",
                     "Navigation required before answering. Open the requested destination first. Verify it on screen.");
                 if self.trace { println!("navigation_required"); }
+                cascade.rejected(slot);
+                continue 'observe;
+            }
+            if showing_results && search_submitted && browsing::open_article(&request)
+                && steps.iter().any(browsing::final_reply) {
+                feedback::note(&mut notes, "article_required", "The results are still open. Open a matching article and read it before answering.");
                 cascade.rejected(slot);
                 continue 'observe;
             }
@@ -2753,7 +2795,7 @@ impl Drive {
                 let history_move=is_browser && kind=="press" && matches!(v,"alt+left"|"alt+right");
                 let requested_history_move=history_move && history_key==Some(v);
                 let landing = (is_browser && (history_move || kind == "open_url"
-                    || browsing::enter(&a) && navigation.typed.is_some()))
+                    || browsing::enter(&a) && (navigation.typed.is_some() || search_filled && !search_landed)))
                     .then(|| browsing::Landing::new(browsing::caption(window)));
                 let path=if paper_drag && kind=="drag" && a["value"]=="pencil" {
                     Some(tools.and_then(|t|t.trajectory(&a)).ok_or(STALE)?)

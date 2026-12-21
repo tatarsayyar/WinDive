@@ -62,7 +62,8 @@ fn valid_policy(d: &Value) -> bool {
             })
         })
     });
-    valid_adapters(d.get("realtime_adapters")) && bound("hedge_ms",300,10000) && bound("timeout_ms",1500,60000) &&
+    valid_adapters(d.get("realtime_adapters")) && valid_tts_adapters(d.get("tts_adapters"))
+        && bound("hedge_ms",300,10000) && bound("timeout_ms",1500,60000) &&
         d["hedge_ms"].as_u64()<d["timeout_ms"].as_u64() && bound("artwork_timeout_ms",5000,90000)
         && valid_chain("planner") && valid_chain("live")
         && d["transcription"].as_str().is_some_and(|id| !id.is_empty() && id.len()<=96
@@ -521,4 +522,30 @@ fn reserved_transports_cannot_silently_become_key_destinations(){
     row["sber"]["enabled"]=Value::Bool(false);
     row["yandex"]["url"]=Value::from("wss://invalid.invalid/");
     assert!(!valid_adapters(Some(row)));
+}
+
+// This is a published capability declaration. Until the compiled OAuth and
+// synthesis transport is verified, even a valid signed manifest cannot enable it.
+fn valid_tts_adapters(adapters: Option<&Value>) -> bool {
+    adapters.is_none_or(|actual| *actual == serde_json::json!({
+        "salutespeech": {
+            "transport": "sber-oauth-rest",
+            "enabled": false,
+            "verification": "unverified",
+            "voices": ["Nec_24000", "May_24000", "Ost_24000", "Bys_24000", "Tur_24000", "Pon_24000", "Kin_24000"],
+        },
+    }))
+}
+
+#[test]
+fn unverified_salutespeech_cannot_be_enabled_or_redirected_by_the_registry() {
+    let d: Value = serde_json::from_slice(include_bytes!("models-routes.payload.json")).unwrap();
+    let mut adapters = d["tts_adapters"].clone();
+    assert!(valid_tts_adapters(None));
+    assert!(valid_tts_adapters(Some(&adapters)));
+    adapters["salutespeech"]["enabled"] = Value::Bool(true);
+    assert!(!valid_tts_adapters(Some(&adapters)));
+    adapters["salutespeech"]["enabled"] = Value::Bool(false);
+    adapters["salutespeech"]["endpoint"] = "https://example.invalid".into();
+    assert!(!valid_tts_adapters(Some(&adapters)));
 }

@@ -16,20 +16,34 @@ fn literal_query(task:&str) -> Option<&str> {
             && !q.chars().any(char::is_control) && !private_text(q))
 }
 
+pub(super) enum PageSearch { Filled, Submitted }
+
+fn requests_results(task: &str) -> bool {
+    ["в результатах", "результаты поиска", "покажи результаты", "search results", "in the results"]
+        .iter().any(|phrase| task.contains(phrase))
+        && !["не отправ", "не нажим", "не запуска", "без отправ", "do not", "don't", "without submitting"]
+            .iter().any(|phrase| task.contains(phrase))
+}
+
+pub(super) fn open_article(task: &str) -> bool {
+    ["открой статью", "открой саму статью", "открой новость", "open the article", "open the news article"]
+        .iter().any(|phrase| task.contains(phrase))
+}
+
 impl Drive {
-    pub(super) fn fill_site_search(&mut self, task:&str, owner:isize) -> ResultOf<bool> {
+    pub(super) fn fill_site_search(&mut self, task:&str, owner:isize) -> ResultOf<Option<PageSearch>> {
         let lower = task.to_lowercase();
         if !site_search(&lower)
             || !["открой поиск","open search"].iter().any(|x|lower.contains(x))
             || !["введи","type","enter"].iter().any(|x|lower.contains(x)) {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(query) = literal_query(task) else {return Ok(false);};
+        let Some(query) = literal_query(task) else {return Ok(None);};
         let physical = self.physical;
         let stop = self.stop.clone();
         let valid = || !stop.load(SeqCst) && physical!=u64::MAX
             && crate::platform::win::monitor::user_input_count()==physical && crate::scene::window()==owner;
-        if !crate::duplex::invoke_page_search(owner,valid)? {return Ok(false);}
+        if !crate::duplex::invoke_page_search(owner,valid)? {return Ok(None);}
         let start=Instant::now();
         let field=loop {
             if !valid() {return Err("Окно или ввод изменились.".into());}
@@ -40,11 +54,27 @@ impl Drive {
         self.input.type_dictation(query,true,||valid() && field.current(owner))?;
         let start=Instant::now();
         while valid() && field.current(owner) && start.elapsed()<Duration::from_millis(420) {
-            if field.equals(query) {return Ok(true);}
+            if field.equals(query) {
+                if requests_results(&lower) && valid() && field.current(owner) {
+                    let enter = action("press", "enter");
+                    self.check_activation(&enter, task)?;
+                    if !valid() || !field.current(owner) {return Err("Поле поиска изменилось.".into());}
+                    self.execute(&enter, [0.; 4])?;
+                    return Ok(Some(PageSearch::Submitted));
+                }
+                return Ok(Some(PageSearch::Filled));
+            }
             thread::sleep(Duration::from_millis(16));
         }
         Err("Не удалось подтвердить ввод в поиск сайта. Проверьте поле.".into())
     }
+}
+
+#[test]
+fn search_submission_requires_requested_results() {
+    assert!(requests_results("найди в результатах следующую статью"));
+    assert!(!requests_results("открой поиск на сайте и введи запрос"));
+    assert!(!requests_results("покажи результаты поиска, но не отправляй форму"));
 }
 
 pub(super) fn one_relative_move(s:&str)->bool {

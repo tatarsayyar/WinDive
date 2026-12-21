@@ -2,7 +2,38 @@
 //! never a follow-up click. UIA reads come from the existing background watcher.
 use super::*;
 use crate::platform::win::monitor;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
+
+// Keep sub-tick waits local to this gesture. Changing the system timer
+// resolution would affect other applications and the RDP session.
+struct WheelTimer(Option<HANDLE>);
+impl WheelTimer {
+    fn new() -> Self {
+        Self(unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok())
+    }
+    fn wait(&self, remaining: Duration) {
+        let interval = remaining.min(Duration::from_millis(3));
+        if let Some(timer) = self.0 {
+            let relative = -(interval.as_nanos().div_ceil(100).max(1) as i64);
+            if unsafe { SetWaitableTimer(timer, &relative, 0, None, None, false) }.is_ok()
+                && unsafe { WaitForSingleObject(timer, 10) } == WAIT_OBJECT_0 {
+                return;
+            }
+        }
+        thread::sleep(interval);
+    }
+}
+impl Drop for WheelTimer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.0.take() {
+            let _ = unsafe { CloseHandle(timer) };
+        }
+    }
+}
 
 fn visible(nodes: &[LiveControl], needle: &str, [x, y, w, h]: [f64; 4]) -> bool {
     nodes.iter().any(|node| {
@@ -124,6 +155,7 @@ impl Drive {
         let mut edge = Boundary::default();
         let mut sent = 0;
         let _motion = monitor::watch_motion();
+        let clock = WheelTimer::new();
         while sent < lines.unsigned_abs() {
             // Do not queue events in Windows. On takeover no wheel event is
             // outstanding. Poll the cheap physical latch, not UIA, in pauses.
@@ -140,7 +172,7 @@ impl Drive {
                     }
                     return Err("Прокрутка прервана".into());
                 }
-                thread::sleep(remaining.min(Duration::from_millis(3)));
+                clock.wait(remaining);
             }
             if let Some(target) = until.as_ref() {
                 if sent == 0 && visible(&ax.nodes, target, ax.bounds) {

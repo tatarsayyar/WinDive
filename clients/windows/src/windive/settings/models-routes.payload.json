@@ -1,6 +1,6 @@
 {
   "schema": "WinDive-Routes-v2",
-  "revision": 5,
+  "revision": 6,
   "min_app_version": "3.2.0",
   "not_after": 1893456000,
   "roles": {
@@ -228,6 +228,14 @@
     "local": {"transport":"cascade", "recognizer":"gigaam-v4", "speaker":"gigaedge", "enabled":true},
     "yandex": {"transport":"speech-realtime", "enabled":false},
     "sber": {"transport":"gigachat-voice", "enabled":false}
+  },
+  "tts_adapters": {
+    "salutespeech": {
+      "transport": "sber-oauth-rest",
+      "enabled": false,
+      "verification": "unverified",
+      "voices": ["Nec_24000", "May_24000", "Ost_24000", "Bys_24000", "Tur_24000", "Pon_24000", "Kin_24000"]
+    }
   },
   "transcription": "gpt-4o-mini-transcribe",
   "hedge_ms": 3200,

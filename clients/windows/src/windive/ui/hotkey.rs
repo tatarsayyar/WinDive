@@ -321,7 +321,7 @@ pub(super) fn choose(hwnd: HWND) {
                 true,
             );
         };
-        let mut pref = crate::settings::audio();
+        let pref = crate::settings::audio();
         let mics = crate::voice::microphones();
         let item = |id, checked, title: &str| {
             let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -363,28 +363,30 @@ pub(super) fn choose(hwnd: HWND) {
         }
         if result == 12 { return setup::privacy(hwnd); }
         if result >= 10 {
-            match result {
-                10 => pref.spoken = !pref.spoken,
-                11 => pref.mic.clear(),
+            let action = match result {
+                10 => Setting::Spoken(!pref.spoken),
+                11 => Setting::MicrophoneDevice(String::new()),
                 id if id >= 100 => {
-                    let Some((device, _)) = mics.get((id-100) as usize) else {return};
-                    pref.mic.clone_from(device);
+                    let Some((device, _)) = mics.get((id - 100) as usize) else { return; };
+                    Setting::MicrophoneDevice(device.clone())
                 }
                 _ => return,
-            }
-            if let Err(e) = crate::settings::save_audio(&pref) { return status(hwnd, &e, true); }
-            setup::refresh_devices();
-            let message = if result != 10 { bi("Microphone saved.", "Микрофон выбран.") }
-                else if !pref.spoken { bi("Spoken replies off.", "Голосовые ответы выключены.") }
-                else if !crate::giga::edge::present() { bi("Install GigaEdge under Spoken replies.", "Установите GigaEdge в разделе «Голосовые ответы».") }
-                else { bi("Spoken replies on.", "Голосовые ответы включены.") };
-            return status(hwnd, message, false);
+            };
+            return apply_ui_setting(hwnd, action);
         }
         Choice::decode(result as u8)
     };
-    if let Err(error) = apply(hwnd, choice, true) {
-        return status(hwnd, error, true);
-    }
+    show_setting_result(hwnd, save_setting(hwnd, choice));
+}
+
+pub(super) fn select_setting(hwnd: HWND, shortcut: crate::settings_cmd::Shortcut) -> Result<String, String> {
+    use crate::settings_cmd::Shortcut::{CtrlWin, CtrlAltD, Off};
+    let choice = match shortcut { CtrlWin => Choice::CtrlWin, CtrlAltD => Choice::CtrlAltD, Off => Choice::Off };
+    save_setting(hwnd, choice)
+}
+
+fn save_setting(hwnd: HWND, choice: Choice) -> Result<String, String> {
+    apply(hwnd, choice, true)?;
     set(child(hwnd, PREF_MODE), &caption());
     let message = if choice == Choice::Off {
         bi("Dictation shortcut off.", "Горячая клавиша диктовки выключена.")
@@ -394,7 +396,7 @@ pub(super) fn choose(hwnd: HWND) {
             "Нажмите один раз для диктовки, ещё раз для остановки.",
         )
     };
-    status(hwnd, message, false);
+    crate::settings_cmd::confirm(message, crate::settings::audio().spoken)
 }
 
 #[cfg(test)]

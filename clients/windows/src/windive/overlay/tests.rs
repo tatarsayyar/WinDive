@@ -32,38 +32,40 @@ fn mode_changes_wait_for_the_button_release_but_shutdown_never_waits() {
 }
 
 #[test]
-fn expanded_hint_clears_main_caption_and_stop_strip_at_125_percent() {
+fn caption_moves_the_pair_together_without_changing_its_center() {
     let work=RECT{left:0,top:0,right:1920,bottom:1140};
     let title=RECT{left:577,top:177,right:1343,bottom:215};
-    let strip=RECT{left:1473,top:15,right:1791,bottom:110};
-    let p=message_position(work,strip,598,148);
-    assert!(p.x<title.right && p.y+148>title.top);
-    let safe=avoid_caption(work,p,598,148,title,Some(strip));
-    assert_eq!(safe.y,title.bottom);
-    assert!(safe.y>=strip.bottom && safe.x+598<=work.right);
-    assert_eq!(avoid_caption(work,p,598,45,title,Some(strip)),p);
-    let over=POINT{x:820,y:154};
-    assert_eq!(avoid_caption(work,over,318,95,title,None).y,title.bottom);
+    let origin=POINT{x:1160,y:15};
+    let safe=pair_position(work,origin,390,1.25,Some(title));
+    assert_eq!(safe,POINT{x:origin.x,y:title.bottom});
+    for width in [150,430,655] {
+        let p=message_position(work,safe,390,width,1.25);
+        assert_eq!(p.x+width/2,safe.x+195);
+        let visible_top=p.y+(render::BUBBLE_INSET*1.25).round() as i32;
+        let strip_bottom=safe.y+(ribbon::BODY_BOTTOM*1.25).round() as i32;
+        assert_eq!(visible_top-strip_bottom,10);
+    }
 }
 
 #[test]
 fn strip_and_message_avoid_calculator_and_fit_after_drag() {
     for scale in [1.,1.25,1.5,2.] {
-        let px=|v:f32|(v*scale) as i32;
+        let px=|v:f32|(v*scale).round() as i32;
         let work=RECT{left:-px(1500.),top:-px(900.),right:0,bottom:0};
         let calc=RECT{left:-px(940.),top:work.top,right:-px(560.),bottom:-px(180.)};
-        let (w,h)=(px(ribbon::WIDTH as f32),px(ribbon::HEIGHT as f32));
-        let (mw,mh)=(px(460.),px(134.));
-        let strip=|p:POINT|RECT{left:p.x,top:p.y,right:p.x+w,bottom:p.y+h};
-        let panel=strip(auto_position(work,Some(calc),w,h,scale));
-        let p=message_position(work,panel,mw,mh);
-        assert!(panel.right<calc.left || panel.left>calc.right);
-        assert!(p.x+mw<calc.left || p.x>calc.right);
-        assert_eq!(p.y,panel.bottom);
-        let bottom=strip(bounded(work,w,h,POINT{x:100,y:100}));
-        let p=message_position(work,bottom,mw,mh);
-        assert_eq!(p.y+mh,bottom.top);
+        let w=px(ribbon::WIDTH as f32);
+        let h=px(ribbon::HEIGHT as f32);
+        let (mw,mh)=(px(524.),px(180.));
+        let start=auto_position(work,Some(calc),w,h,scale);
+        let safe=pair_position(work,start,w,scale,None);
+        let p=message_position(work,safe,w,mw,scale);
+        assert!(safe.x+w<calc.left || safe.x>calc.right);
+        assert!(p.x+mw<=calc.left || p.x>=calc.right);
+        let bottom=pair_position(work,POINT{x:100,y:100},w,scale,None);
+        let p=message_position(work,bottom,w,mw,scale);
+        assert!(p.y+mh<=work.bottom);
         assert_eq!(p.x+mw,work.right);
+        assert_eq!(p.y+px(render::BUBBLE_INSET)-bottom.y-px(ribbon::BODY_BOTTOM),px(RIBBON_GAP));
         assert_eq!(auto_position(work,Some(work),w,h,scale),auto_position(work,None,w,h,scale));
     }
 }
@@ -183,12 +185,13 @@ fn two_layers_on_desktop() {
         assert!(!front.is_invalid());
         let mut status = Status {
             owner: front.0 as isize,
-            anchor: owner_rect(front.0 as isize),
+
             physical: user_input_count(),
             input: None,
             label: "Проверка…".into(),
             target: None,
             at: Instant::now(),
+            anchor: None,
             kind: Kind::Status,
         };
         let (pos, image) = capsule(&status, 1., 0.).unwrap();
@@ -298,6 +301,12 @@ fn localized_capsules() {
 fn showcase() {
     if let Some(path) = std::env::var_os("WINDIVE_SHOWCASE") {
         render::showcase::draw(std::path::Path::new(&path)).expect("GDI+ overlay PNG");
+    }
+    if let Some(dir) = std::env::var_os("WINDIVE_SHOWCASE_DPI_DIR") {
+        for percent in [100,125,150,200] {
+            let path = std::path::Path::new(&dir).join(format!("overlay-{percent}.png"));
+            render::showcase::live(&path,percent).expect("GDI+ live overlay PNG");
+        }
     }
 }
 

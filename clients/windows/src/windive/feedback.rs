@@ -1,7 +1,7 @@
 //! Opt-in speech via GigaEdge TTS. The ONNX session never leaves its worker.
 //! Only short status messages are accepted. Never interpret phrases as XML.
 mod resample;
-use super::giga::edge;
+use super::{giga::edge, settings::{self, TtsVoice}};
 use std::{
     collections::VecDeque,
     sync::{
@@ -110,6 +110,7 @@ struct Request {
     start_budget: Duration,
     ticket: u64,
     message: String,
+    voice: TtsVoice,
     reply: mpsc::Sender<Result<(), String>>,
     streaming: bool,
 }
@@ -123,6 +124,16 @@ struct Playback {
     error: Option<&'static str>,
 }
 impl Playback {
+    fn start_result(self, reference: Instant) -> Option<Result<Duration, &'static str>> {
+        if self.requested < reference {
+            return None;
+        }
+        if let Some(error) = self.error {
+            return Some(Err(error));
+        }
+        self.started.map(|at| at.checked_duration_since(reference).ok_or(FAILED))
+    }
+
     fn result(self, ticket: u64, reference: Instant) -> Option<Result<(Duration, Duration), String>> {
         if self.ticket != ticket {
             return Some(Err(STOPPED.into()));
@@ -148,14 +159,31 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 const STOPPED: &str = "Озвучка прервана";
 const FAILED: &str = "Windows не подтвердила воспроизведение речи";
 
-// say() already waited for the mixer. Do not hold the Live loop until the
-// whole sentence drains: another command may already be arriving.
+// Synchronous speech waits for the mixer. Streaming speech may still be
+// queued when the planner returns, which is distinct from a playback error.
 pub fn started_since(start: Instant) -> Option<Result<Duration, &'static str>> {
     let p = (*LAST.lock().ok()?)?;
-    if p.requested < start || REQUESTED.get() != Some(p.ticket) {
+    if REQUESTED.get() != Some(p.ticket) {
         return None;
     }
-    Some(p.started.and_then(|at| at.checked_duration_since(start)).ok_or(FAILED))
+    p.start_result(start)
+}
+
+#[test]
+fn unfinished_stream_does_not_report_audio_failure() {
+    let start = Instant::now();
+    let mut queued = Playback {
+        ticket: 1,
+        requested: start,
+        started: None,
+        ended: None,
+        error: None,
+    };
+    assert_eq!(queued.start_result(start), None);
+    queued.started = Some(start + Duration::from_millis(30));
+    assert_eq!(queued.start_result(start), Some(Ok(Duration::from_millis(30))));
+    queued.error = Some(FAILED);
+    assert_eq!(queued.start_result(start), Some(Err(FAILED)));
 }
 
 /// Diagnostic path only. The live executor waits for the matching stream to
@@ -323,7 +351,7 @@ impl Audio {
 }
 pub(super) struct Voice {
     engine: edge::Edge,
-    cache: VecDeque<(String, Vec<i16>)>,
+    cache: VecDeque<(TtsVoice, String, Vec<i16>)>,
     pinned: usize,
 }
 // Keep frequent acknowledgements ready even after a run of distinct dynamic replies.
@@ -343,9 +371,10 @@ pub fn screen_reply(number: usize) -> String {
 impl Voice {
     pub(super) fn new() -> Result<Self, String> {
         let engine = edge::Edge::new()?;
+        let voice = settings::audio().tts_voice;
         let mut cache = VecDeque::new();
         for phrase in PINNED {
-            cache.push_back((phrase.to_owned(), engine.render(phrase)?));
+            cache.push_back((voice, phrase.to_owned(), engine.render_with_voice(phrase, voice)?));
         }
         // Synthesize connected display names before listening. Do not run the
         // neural model on the command path for a known display.
@@ -355,7 +384,8 @@ impl Voice {
         };
         for number in 0..=displays {
             let text = screen_reply(number);
-            cache.push_back((text.clone(), engine.render(&text)?));
+            let pcm = engine.render_with_voice(&text, voice)?;
+            cache.push_back((voice, text, pcm));
         }
         Ok(Self {
             engine,
@@ -363,17 +393,27 @@ impl Voice {
             cache,
         })
     }
+    #[cfg(feature = "desktop-lab")]
     pub(super) fn synthesize(
         &mut self,
         message: &str,
+        emit: impl FnMut(&[i16]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.synthesize_with_voice(message, settings::audio().tts_voice, emit)
+    }
+
+    fn synthesize_with_voice(
+        &mut self,
+        message: &str,
+        voice: TtsVoice,
         mut emit: impl FnMut(&[i16]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        if let Some((_, pcm)) = self.cache.iter().find(|(k, _)| k == message) {
+        if let Some((_, _, pcm)) = self.cache.iter().find(|(id, text, _)| *id == voice && text == message) {
             emit(pcm)?;
         } else {
             let mut pcm = vec![];
             self.engine
-                .stream(message, |chunk| {
+                .stream_with_speaker(message, voice.speaker(), |chunk| {
                     emit(chunk).map_err(str::to_owned)?;
                     pcm.extend_from_slice(chunk);
                     Ok(())
@@ -383,14 +423,14 @@ impl Voice {
             if self.cache.len() >= self.pinned + 6 {
                 self.cache.remove(self.pinned);
             }
-            self.cache.push_back((message.to_owned(), pcm));
+            self.cache.push_back((voice, message.to_owned(), pcm));
         }
         Ok(())
     }
     fn play(&mut self, req: &Request, previous: &mut Option<Held>) -> Result<Audio, &'static str> {
         valid(req)?;
         let mut output = Audio::open().map_err(|_| FAILED)?;
-        self.synthesize(&req.message, |chunk| {
+        self.synthesize_with_voice(&req.message, req.voice, |chunk| {
             output.write(chunk, req)?;
             // The new stream is now running on the current default device.
             previous.take();
@@ -488,7 +528,12 @@ fn worker(rx: mpsc::Receiver<Job>) {
         let Some(v) = voice.as_mut() else { continue };
         match job {
             Job::Warm(tx) => {
-                let _ = tx.send(Ok(v.cache[0].1.clone()));
+                let mut sample = Vec::new();
+                let result = v.synthesize_with_voice(edge::ENABLE, settings::audio().tts_voice, |pcm| {
+                    sample.extend_from_slice(pcm);
+                    Ok(())
+                });
+                let _ = tx.send(result.map(|()| sample).map_err(str::to_owned));
             }
             Job::Say(mut req) => {
                 if req.streaming { req.issued = Instant::now(); }
@@ -604,6 +649,7 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
     let req = Request {
         ticket,
         message: text,
+        voice: settings::audio().tts_voice,
         issued: Instant::now(),
         start_budget,
         reply, streaming: false,
@@ -795,6 +841,16 @@ pub(crate) fn user_speaking(){
     if FAST.load(Ordering::Acquire){quiet();}
 }
 
+// A preview is local and explicit. A fresh queue invalidates both the
+// currently playing sentence and any older preview waiting on a cold model.
+pub(crate) fn preview_voice(message: &str) -> Result<(), String> {
+    let queue = Sentences::new();
+    if !edge::present() {
+        return Err("Установите GigaEdge в настройках речи.".into());
+    }
+    queue.push(message)
+}
+
 pub(crate) struct Sentences(u64);
 impl Sentences {
     pub(crate) fn new()->Self {
@@ -813,9 +869,16 @@ impl Sentences {
             REQUESTED.set(Some(self.0));
         }
         drop(slot);
-        let (reply,_)=mpsc::channel();
-        submit(Job::Say(Request{ticket:self.0,message:text,issued:Instant::now(),
-            start_budget:Duration::from_secs(10),reply,streaming:true}))
+        let (reply, _) = mpsc::channel();
+        submit(Job::Say(Request {
+            ticket: self.0,
+            message: text,
+            voice: settings::audio().tts_voice,
+            issued: Instant::now(),
+            start_budget: Duration::from_secs(10),
+            reply,
+            streaming: true,
+        }))
     }
 }
 #[test]

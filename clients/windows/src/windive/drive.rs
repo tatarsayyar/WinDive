@@ -12,7 +12,8 @@ pub(crate) use session::{private_display, private_text};
 
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
 pub(crate) fn own_command(task: &str) -> bool {
-    matches!(window::command(task), Some(window::Action::Show | window::Action::Hide))
+    crate::settings_cmd::parse(task).is_some()
+        || matches!(window::command(task), Some(window::Action::Show | window::Action::Hide))
 }
 
 use super::{Settings, apps, brain, settings};
@@ -528,6 +529,23 @@ impl Drive {
         self.annotation = None;
         self.planned = false;
         self.text_proof=None;
+        if let Some(action) = crate::settings_cmd::parse(task) {
+            self.physical = crate::platform::win::monitor::user_input_count();
+            self.check(false)?;
+            self.remote = false;
+            self.verified_note = false;
+            self.sent_text = false;
+            self.result = None;
+            if sensitive(task) || private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key)) {
+                return Err("Конфиденциальные данные не переданы.".into());
+            }
+            let label = crate::ui::request_setting(action)?;
+            self.nav.restore_speech();
+            crate::overlay::answer(crate::scene::window(), &label, None);
+            self.result = Some(label.clone());
+            emit(label);
+            return Ok(());
+        }
         if let Some(request) = task.trim().strip_prefix("/cdp ") {
             self.physical = crate::platform::win::monitor::user_input_count();
             self.check(false)?;
@@ -612,7 +630,14 @@ impl Drive {
             return Err("Опасное действие заблокировано.".into());
         }
         if let Some(action) = window::command(task) {
-            return self.window_action(action);
+            let shown = matches!(action, window::Action::Show);
+            self.window_action(action)?;
+            let label = if shown { crate::i18n::bi("WinDive shown.", "WinDive открыт.") }
+                else { crate::i18n::bi("WinDive minimized.", "WinDive свёрнут.") };
+            self.caption=Some((crate::scene::window(),label.into(),None));
+            self.result=Some(crate::settings_cmd::confirm(label, settings::audio().spoken)?);
+            emit(label.into());
+            return Ok(());
         }
         let password = password::request(task);
         if password.is_none() && (private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key))) {
@@ -657,7 +682,7 @@ impl Drive {
             }
             return Ok(());
         }
-        if self.local_only { return Err("Для этой команды подключите ИИ в настройках.".into()); }
+        if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ в настройках.".into()); }
         self.check(true)?;
         validate_planner(cfg)?;
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());

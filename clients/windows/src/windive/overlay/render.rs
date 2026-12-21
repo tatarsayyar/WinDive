@@ -57,6 +57,10 @@ resource!(Family, GpFontFamily, GdipDeleteFontFamily);
 resource!(Font, GpFont, GdipDeleteFont);
 resource!(Format, GpStringFormat, GdipDeleteStringFormat);
 
+pub(super) const BUBBLE_INSET: f32 = 12.;
+pub(super) const PANEL_RADIUS: f32 = 19.;
+pub(super) const MAX_MESSAGE_WIDTH: f32 = 500.;
+
 pub(super) const FLIGHT_MS:u32=142;
 const STROKE_MS: u32 = 192;
 pub(super) const REVEAL_MS: u32 = STROKE_MS + 112;
@@ -141,7 +145,7 @@ fn measure(lang:Lang, text:&str, size:f32, width:f32)->Option<(f32,i32)> {
     if text.is_empty(){return Some((0.,1));}
     let mut result=None;
     Surface::draw(1,1,|g|{
-        result=g.typeset(lang,text,gp::RectF{X:0.,Y:0.,Width:width,Height:size*32.},size,None);
+        result=g.typeset(lang,text,gp::RectF{X:0.,Y:0.,Width:width,Height:size*128.},size,None,false);
         Some(())
     })?;
     result
@@ -162,10 +166,21 @@ impl Graphics {
             check(gp::GdipDrawPath(self.0, pen.0, path.0))
         }
     }
-    fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32, alpha: u32) -> Option<()> {
-        self.typeset(lang,text,area,size,Some(alpha)).map(|_|())
+    fn panel(&self, [x,y,w,h]: [f32;4], radius: f32, scale: f32, alpha: f32) -> Option<()> {
+        for i in (1..=8).rev() {
+            let d = (i as f32 - 0.5) * scale;
+            let shadow = Path::rounded(x-d,y-d+1.5*scale,w+2.*d,h+2.*d,radius+d)?;
+            let opacity = (22. * alpha * (1. - (i as f32-0.5)/8.).powi(2)).round() as u32;
+            self.fill(&shadow, opacity << 24)?;
+        }
+        let body = Path::rounded(x,y,w,h,radius)?;
+        self.fill(&body, ((253.*alpha).round() as u32)<<24 | 0x171619)?;
+        self.stroke(&body, ((77.*alpha).round() as u32)<<24 | 0xdfd9da, (0.85*scale).max(1.))
     }
-    fn typeset(&self,lang:Lang,text:&str,area:gp::RectF,size:f32,ink:Option<u32>)->Option<(f32,i32)> {
+    fn label(&self, lang: Lang, text: &str, area: gp::RectF, size: f32, alpha: u32) -> Option<()> {
+        self.typeset(lang,text,area,size,Some(alpha),false).map(|_|())
+    }
+    fn typeset(&self,lang:Lang,text:&str,area:gp::RectF,size:f32,ink:Option<u32>,start:bool)->Option<(f32,i32)> {
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let mut family = null_mut();
@@ -194,8 +209,9 @@ impl Graphics {
                 &mut fmt,
             ))?;
             let fmt = Format(fmt);
-            check(gp::GdipSetStringFormatAlign(fmt.0, gp::StringAlignmentCenter))?;
-            check(gp::GdipSetStringFormatLineAlign(fmt.0, gp::StringAlignmentCenter))?;
+            let alignment=if start {gp::StringAlignmentNear} else {gp::StringAlignmentCenter};
+            check(gp::GdipSetStringFormatAlign(fmt.0, alignment))?;
+            check(gp::GdipSetStringFormatLineAlign(fmt.0, alignment))?;
             check(gp::GdipSetStringFormatTrimming(
                 fmt.0,
                 gp::StringTrimmingEllipsisCharacter,
@@ -315,115 +331,89 @@ impl Surface {
         line:&str,fade:f32,
     ) -> Option<Self> {
         let answer = matches!(kind, Kind::Answer | Kind::Coach);
+        let topic = matches!(kind, Kind::Topic(_));
         let compact = kind.compact();
-        let topic=matches!(kind,Kind::Topic(_));
-        let font=if topic {14.} else {15.5};
-        let extent=if compact{0.}else{measure(lang,text,font*s,16384.)?.0/s};
-        let accent = if answer { 26. } else { 0. };
-        let goal = if topic { (extent+66.).clamp(146.,358.) } else if compact {
-            38.
-        } else if answer {
-            (extent + 34. + accent).clamp(152., 454.)
+        let decorated = answer || topic;
+        let font = if topic { 14. } else { 15.5 } * s;
+        let inset = BUBBLE_INSET * s;
+        let side = 14. * s;
+        let text_left = if decorated { 43. * s } else { side };
+        let extent = if compact { 0. } else { measure(lang, text, font, 16384.)?.0 };
+        let cap = if answer { MAX_MESSAGE_WIDTH } else { 380. } * s;
+        let body_width = if compact {
+            38. * s
         } else {
-            (extent + 34.).clamp(86., 380.)
-        };
-        let width = ((62. + (goal - 38.) * reveal) * s).round().min(max_width as f32) as i32;
-        let layout_width=(goal*s).min(max_width as f32-24.*s)-(30.+accent)*s;
-        let lines=if answer && extent*s>layout_width {
-            measure(lang,text,font*s,layout_width.max(1.))?.1.clamp(1,3) as f32
-        }else{1.};
-        let height = ((62. + (if answer { 10. } else { 0. } + (lines - 1.) * 23.) * reveal) * s).round() as i32;
-        let (x, y) = (12. * s, 12. * s);
-        let (w, h) = (width as f32 - 2. * x, height as f32 - 2. * y);
+            // The drawing rectangle is rounded to a device pixel after measuring.
+            // Leave room for the last glyph's overhang at fractional DPI.
+            (extent + text_left + side + 7.*s).clamp(86. * s, cap)
+        }.min(max_width as f32 - 2. * inset);
+        let width = ((38. * s + (body_width - 38. * s) * reveal) + 2. * inset).round() as i32;
+        let layout = (body_width - text_left - side).max(s);
+        let measured_lines = if answer { measure(lang, text, font, layout)?.1 } else { 1 };
+        let has_more = kind == Kind::Answer && measured_lines > 5;
+        let lines = if has_more { 4 } else { measured_lines.min(5) } as f32;
+        let height = ((62. + (if answer { 4. } else { 0. }
+            + (lines - 1.) * 21. + if has_more { 19. } else { 0. }) * reveal) * s).round() as i32;
+        let (w,h) = (width as f32 - 2. * inset, height as f32 - 2. * inset);
         if w < 30. * s {
             return None;
         }
-        let progress=!line.is_empty() && fade>0.;
-        let line_w=if progress {((measure(lang,line,12.*s,16384.)?.0/s+24.).clamp(130.,350.)*s).ceil() as i32} else {0};
-        let total_w=width.max(line_w+4).min(max_width);
-        let total_h=height+if progress {(26.*s).ceil() as i32} else {0};
+        let progress = !line.is_empty() && fade > 0.;
+        let line_w = if progress {
+            (measure(lang,line,12.*s,16384.)?.0 + 26.*s).clamp(130.*s,350.*s)
+                .min(max_width as f32 - 2. * inset)
+        } else { 0. };
+        let total_w = width.max((line_w + 2. * inset).ceil() as i32).min(max_width);
+        let total_h = height + if progress { (30.*s).ceil() as i32 } else { 0 };
         Self::draw(total_w, total_h, |g| {
+            let x = (total_w as f32 - w) / 2.;
+            let y = inset;
+            g.panel([x,y,w,h],(h/2.).min(PANEL_RADIUS*s),s,1.)?;
             if progress {
-                let lw=(line_w as f32).min(total_w as f32-4.);
-                let lx=(total_w as f32-lw)/2.;
-                let ly=height as f32-6.*s;
-                let small=Path::rounded(lx,ly,lw,24.*s,12.*s)?;
-                g.fill(&small,(((244.*fade) as u32)<<24)|0x17181b)?;
-                g.stroke(&small,(((90.*fade) as u32)<<24)|0xffffff,s)?;
-                g.label(lang,line,gp::RectF{X:lx+5.*s,Y:ly+1.*s,Width:lw-10.*s,Height:22.*s},12.*s,(fade*255.) as u32)?;
+                let lx = (total_w as f32 - line_w) / 2.;
+                let ly = y + h + 6. * s;
+                g.panel([lx,ly,line_w,24.*s],12.*s,s,fade)?;
+                g.label(lang,line,gp::RectF{X:lx+7.*s,Y:ly,Width:line_w-14.*s,Height:24.*s},12.*s,(fade*255.) as u32)?;
             }
-            if total_w>width {
-                unsafe {check(gp::GdipTranslateWorldTransform(g.0,(total_w-width) as f32/2.,0.,gp::MatrixOrderAppend))?;}
-            }
-            if topic && reveal>0. {
-                let d=38.*s;
-                let circle=Path::rounded(x,y,d,d,d/2.)?;
-                g.fill(&circle,0xfc17181b)?;
-                g.stroke(&circle,0x52ffffff,s)?;
-                let dot=(3.5+pulse)*s;
-                g.fill(&Path::rounded(x+d/2.-dot,y+d/2.-dot,2.*dot,2.*dot,dot)?,0xffff3540)?;
-                let px=x+d+5.*s;
-                let pw=w-d-5.*s;
-                if pw>30.*s {
-                    let pill=Path::rounded(px,y+4.*s,pw,30.*s,15.*s)?;
-                    g.fill(&pill,0xf917181b)?;
-                    g.stroke(&pill,0x52ffffff,s)?;
-                    if reveal>0.8 {
-                        g.label(lang,text,gp::RectF{X:px+6.*s,Y:y+5.*s,Width:pw-12.*s,Height:28.*s},14.*s,255)?;
-                    }
-                }
-                return Some(());
-            }
-            let r = (h * 0.5).min(if answer {16. * s} else {21. * s});
-            let steps = (9. * s).ceil() as u32;
-            for i in (1..=steps).rev() {
-                let d = i as f32 - 0.5;
-                let shadow = Path::rounded(x - d, y - d + 2. * s, w + 2. * d, h + 2. * d, r + d)?;
-                let opacity = (24. * (1. - d / steps as f32).powi(2) / s).round() as u32;
-                g.fill(&shadow, opacity << 24)?;
-            }
-            let body = Path::rounded(x, y, w, h, r)?;
-            g.fill(&body, 0xfd171619)?;
-            g.stroke(&body, 0x4adfd9da, (0.85*s).max(1.))?;
-            if answer && reveal > 0.70 && w > 75.*s {
-                g.waveform(x+22.*s,y+h/2.,0.81*s,0.55,0.6,0xffff4149)?;
-            }
-            let dot = |offset: f32, radius: f32, color: u32| {
+            let dot = |cx: f32, cy: f32, radius: f32, color: u32| {
                 let r = radius * s;
-                let p = Path::rounded(
-                    width as f32 / 2. + offset * s - r,
-                    height as f32 / 2. - r,
-                    2. * r,
-                    2. * r,
-                    r,
-                )?;
-                g.fill(&p, color)
+                g.fill(&Path::rounded(cx-r,cy-r,2.*r,2.*r,r)?,color)
+            };
+            let (cx,cy) = (x+w/2.,y+h/2.);
+            let dots = |cx,cy| {
+                dot(cx-7.*s,cy,1.8,0xffc3c4c8)?;
+                dot(cx,cy,1.9+pulse,0xffff3540)?;
+                dot(cx+7.*s,cy,1.8,0xffc3c4c8)
             };
             match kind {
                 Kind::Listening => {
-                    dot(0., 16., 0x66a6262b)?;
-                    g.waveform(x+w/2., y+h/2., s, pulse, 0., 0xfffffafa)
+                    dot(cx,cy,16.,0x66a6262b)?;
+                    return g.waveform(cx/s,cy/s,s,pulse,0.,0xfffffafa);
                 }
-                Kind::Thinking | Kind::Topic(_) => {
-                    dot(-7., 2., 0xffc3c4c8)?;
-                    dot(0., 2. + pulse, 0xffff3540)?;
-                    dot(7., 2., 0xffc3c4c8)
-                }
-                Kind::Idle => dot(0., 3.5, 0xffd1d2d4),
-                _ if reveal < 0.70 => dot(0., 3.5, 0xffd1d2d4),
-                _ => g.label(
-                    lang,
-                    text,
-                    gp::RectF {
-                        X: x + (15. + accent) * s,
-                        Y: y + 3. * s,
-                        Width: (w - (30. + accent) * s).max(s),
-                        Height: h - 6. * s,
-                    },
-                    font * s,
-                    (((reveal - 0.70) / 0.30).clamp(0., 1.) * 255.).round() as u32,
-                ),
+                Kind::Thinking => return dots(cx,cy),
+                Kind::Idle => return dot(cx,cy,3.5,0xffd1d2d4),
+                Kind::Topic(_) if reveal < 0.70 => return dots(cx,cy),
+                _ if reveal < 0.70 => return dot(cx,cy,3.5,0xffd1d2d4),
+                _ => (),
             }
+            let alpha = (((reveal - 0.70) / 0.30).clamp(0.,1.) * 255.).round() as u32;
+            let text_width = (w - text_left - side).max(s);
+            if decorated && w > text_left + side {
+                let at = x + 22. * s;
+                if topic { dots(at,cy)?; }
+                else { let icon_scale = 0.78*s;
+                    g.waveform(at/icon_scale,(y+22.*s)/icon_scale,icon_scale,0.55,0.6,0xffff4149)?; }
+            }
+            let text_y = if answer { y + 10.*s } else { y };
+            let text_h = (y+h-text_y - if has_more {23.*s} else {0.} - if answer {7.*s} else {0.}).max(s);
+            g.typeset(lang,text,gp::RectF{X:x+text_left,Y:text_y,Width:text_width,Height:text_h},
+                font,Some(alpha),answer)?;
+            if has_more && reveal > 0.94 {
+                let hint = if lang == Lang::Ru { "Полный ответ в WinDive" } else { "Full answer in WinDive" };
+                g.typeset(lang,hint,gp::RectF{X:x+text_left,Y:y+h-24.*s,Width:text_width,Height:21.*s},
+                    11.*s,Some(170),true)?;
+            }
+            Some(())
         })
     }
     #[cfg(test)]

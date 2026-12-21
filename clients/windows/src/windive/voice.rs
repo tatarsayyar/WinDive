@@ -60,7 +60,9 @@ fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
-const EOU_TAIL_FRAMES: u32 = 10;
+// An undecided endpoint may extend VAD by at most 80 ms. A positive
+// endpoint still releases on the existing pause guard.
+const EOU_TAIL_FRAMES: u32 = 4;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
 const DRAIN_QUIET: u32 = 10;
 const DICTATION_END: u32 = 18;

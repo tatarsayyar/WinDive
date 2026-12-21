@@ -1,13 +1,14 @@
 // All geometry is logical pixels. The microphone, text and buttons share
 // a fixed strip. Only samples from the microphone advance the ribbon.
-use super::{Graphics, Path, Surface, check, gp};
+use super::{Graphics, Path, Surface, PANEL_RADIUS, check, gp};
 use crate::i18n::Lang;
 use std::f32::consts::TAU;
 
-pub(crate) const WIDTH: i32 = 254;
+pub(crate) const WIDTH: i32 = 312;
 pub(crate) const HEIGHT: i32 = 76;
-pub(crate) const STOP: i32 = 184;
-pub(crate) const CLOSE: i32 = 226;
+pub(crate) const STOP: i32 = 242;
+pub(crate) const CLOSE: i32 = 284;
+pub(crate) const BODY_BOTTOM: f32 = 68.;
 
 fn disc(x: f32, y: f32, r: f32, s: f32) -> Option<Path> {
     Path::rounded((x - r) * s, (y - r) * s, 2. * r * s, 2. * r * s, r * s)
@@ -35,9 +36,9 @@ impl Graphics {
 
     fn ribbon(&self, s: f32, level: f32, phase: f32) -> Option<()> {
         const N: usize = 100;
-        let (x, y) = (38., 38.);
-        self.fill(&disc(x, y, 35., s)?, 0xff15080c)?;
-        for (r, c) in [(34., 0x35a7000d), (30., 0x26ff1325), (21., 0x60a90611)] {
+        let (x, y) = (40., 38.);
+        self.fill(&disc(x, y, 30., s)?, 0xff15080c)?;
+        for (r, c) in [(29., 0x35a7000d), (26., 0x26ff1325), (19., 0x60a90611)] {
             self.fill(&disc(x, y, r, s)?, c)?;
         }
         // Sweep a pair of translucent ribbons around the same core. Their
@@ -49,7 +50,7 @@ impl Graphics {
                 let a = TAU * i as f32 / N as f32;
                 let outer = (a * 3. + phase).sin() * 2.7 + (a * 5. - phase * 2.).cos() * 1.3;
                 let inner = (a * 4. - phase - 0.6).cos() * 3.8 + (a * 2. + phase).sin() * 1.4;
-                let r = 24.8 + 3.4 * t + (1. - t) * inner + t * outer + level * 1.8;
+                let r = 21.8 + 3.0 * t + (1. - t) * inner + t * outer + level * 1.8;
                 let (sn, cs) = a.sin_cos();
                 *p = gp::PointF {
                     X: (x + r * cs) * s,
@@ -88,7 +89,7 @@ impl Surface {
             1 => ("Starting…", "Запуск…"),
             2 => ("Dictation", "Диктовка"),
             3 => ("Voice control", "Управление"),
-            8 => ("Live", "Живой\nразговор"),
+            8 => ("Live conversation", "Живой разговор"),
             4 => ("Working", "Выполняю"),
             5 => ("Finishing", "Завершаю"),
             7 => ("Choose mode", "Выбор режима"),
@@ -99,33 +100,19 @@ impl Surface {
             (WIDTH as f32 * s).ceil() as i32,
             (HEIGHT as f32 * s).ceil() as i32,
             |g| {
-                for i in 1..=5 {
-                    let d = i as f32;
-                    g.fill(
-                        &Path::rounded(
-                            (8. - d) * s,
-                            (13. - d) * s,
-                            (240. + 2. * d) * s,
-                            (52. + 2. * d) * s,
-                            (22. + d) * s,
-                        )?,
-                        0x16000000,
-                    )?;
-                }
-                let body = Path::rounded(8. * s, 12. * s, 240. * s, 52. * s, 22. * s)?;
-                g.fill(&body, 0xfe171619)?;
-                g.stroke(&body, 0x52ddd8da, 0.9 * s)?;
+                let body = [8.*s,8.*s,(WIDTH as f32-16.)*s,(BODY_BOTTOM-8.)*s];
+                g.panel(body,PANEL_RADIUS*s,s,1.)?;
                 g.ribbon(s, f32::from(level) / 10., phase)?;
                 g.label(
                     lang,
                     label,
                     gp::RectF {
-                        X: 74. * s,
+                        X: 76. * s,
                         Y: 13. * s,
-                        Width: 89. * s,
+                        Width: 140. * s,
                         Height: 50. * s,
                     },
-                    if matches!(state, 3 | 7 | 8) { 12. * s } else { 14. * s },
+                    14. * s,
                     255,
                 )?;
                 let (stop, close) = (STOP as f32, CLOSE as f32);

@@ -90,7 +90,8 @@ impl Session {
         engine.execute_task(cfg, task, emit)?;
         // When voice replies are enabled the normal navigator already speaks.
         // Never read an entered document, a secret or arbitrary UI data aloud.
-        if self.audio && !settings::audio().spoken && !engine.stop.load(Ordering::Acquire) {
+        if self.audio && !settings::audio().spoken && !engine.stop.load(Ordering::Acquire)
+            && !drive::own_command(task) {
             let answer = engine
                 .result
                 .as_deref()
@@ -121,6 +122,7 @@ impl Session {
         feedback::quiet();
         if !self.fast
             || engine.local_only
+            || settings::ui_route() == 4
             || engine.clear_requested(task)
             || drive::own_command(task)
             || drive::local(task).is_some()
@@ -222,7 +224,7 @@ impl Session {
             format!("Голос GigaEdge недоступен · {reply}")
         };
         crate::overlay::answer(crate::scene::window(), &message, None);
-        engine.result = Some(message);
+        engine.result = Some(format!("{} · {message}", crate::i18n::bi("Answer", "Ответ")));
         Ok(())
     }
 }

@@ -13,6 +13,7 @@ mod duplex;
 mod excel;
 mod feedback;
 mod live_fast;
+mod settings_cmd;
 mod giga;
 mod giga_source;
 mod hints;
@@ -55,7 +56,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "3.2.1";
+const VERSION: &str = "3.2.2";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -315,11 +316,15 @@ fn live(
                     return;
                 }
                 let finish_dictation = dictate && command == Some(Control::Stop);
-                let addressed = addressed::addressed(&text).is_some();
+                let addressed_body = addressed::addressed(&text);
+                let addressed = addressed_body.is_some();
                 let speech = if command == Some(Control::Stop) {
                     Some(duplex::Speech::Command("стоп".into()))
                 } else if dictate {
-                    Some(duplex::Speech::Literal(text.clone()))
+                    Some(match addressed_body.filter(|body| settings_cmd::parse(body).is_some()) {
+                        Some(body) => duplex::Speech::Command(body.to_string()),
+                        None => duplex::Speech::Literal(text.clone()),
+                    })
                 } else {
                     duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
                 };

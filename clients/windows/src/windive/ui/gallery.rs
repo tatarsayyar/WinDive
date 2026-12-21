@@ -13,6 +13,7 @@ fn release_gallery() {
     assert!(!dir.join("empty").exists());
     let cfg = load();
     assert!(cfg.key.is_empty() && cfg.speech.starts_with(dir.to_str().unwrap()));
+    let _com = crate::Apartment::new().unwrap();
     DPI.set(192);
     // SAFETY: the test owns the class, invisible window and all its children.
     unsafe {
@@ -116,6 +117,7 @@ fn release_gallery() {
             command(h,tour::CLOSE);
             assert!(!tour::active() && !SETUP.get());
             command(h, TAB);
+            check_accessibility(h, lang);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
             if lang==Lang::Ru && let Some(out)=std::env::var_os("WINDIVE_UI_SHOWCASE"){
@@ -151,6 +153,153 @@ fn release_gallery() {
         }
         UnregisterClassW(class, Some(instance.into())).unwrap();
     }
+}
+
+fn check_accessibility(hwnd: HWND, language: Lang) {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Accessibility::{CUIAutomation8, IUIAutomation, UIA_ButtonControlTypeId, UIA_EditControlTypeId},
+    };
+    // Read only accessible names, roles, and the Password flag. Never ask
+    // the browser or WinDive's key control for a ValuePattern value.
+    unsafe {
+        label_accessible_controls(hwnd);
+        let api: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+        let names = if language == Lang::Ru {
+            ["Идентификатор модели ИИ", "Адрес API", "Защищённый ключ API", "Прослушать", "Переключить тему оформления", "Справка WinDive"]
+        } else {
+            ["AI model ID", "API address", "Protected API key", "Preview voice", "Switch app theme", "WinDive help"]
+        };
+        for (id, name) in [MODEL, ENDPOINT, KEY, TTS_PREVIEW, THEME_BTN, GUIDE_BTN].into_iter().zip(names) {
+            let element = api.ElementFromHandle(child(hwnd, id)).unwrap();
+            assert_eq!(element.CurrentName().unwrap().to_string(), name);
+            let role = if is_edit(id) { UIA_EditControlTypeId } else { UIA_ButtonControlTypeId };
+            assert_eq!(element.CurrentControlType().unwrap(), role);
+            assert_eq!(element.CurrentIsPassword().unwrap().as_bool(), id == KEY);
+        }
+        for id in [TTS_VOICE, QUIET, OFFLINE_TOGGLE, LANGUAGE, ROUTES, PREF_MODE] {
+            let element = api.ElementFromHandle(child(hwnd, id)).unwrap();
+            assert!(!element.CurrentName().unwrap().is_empty());
+            assert_eq!(element.CurrentControlType().unwrap(), UIA_ButtonControlTypeId);
+        }
+        eprintln!("uia_settings={language:?} named=12 key_password=true");
+    }
+}
+
+#[test]
+#[ignore = "Set WINDIVE_GALLERY and an empty isolated LOCALAPPDATA beneath it"]
+fn settings_dispatcher() {
+    let root = std::env::var_os("WINDIVE_GALLERY").expect("test directory");
+    let root = Path::new(&root);
+    assert!(root.is_absolute());
+    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.join("empty"));
+    assert!(!root.join("empty").exists());
+    let _com = crate::Apartment::new().unwrap();
+    let cfg = load();
+    assert!(cfg.key.is_empty());
+    i18n::select(Some(Lang::Ru), Some(Lang::Ru));
+    use crate::settings::{self, TtsVoice};
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap();
+        let class = w!("WinDive.Settings.Gallery");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("WinDive settings"), WS_POPUP,
+            0, 0, px(WIDTH), px(HEIGHT), None, None, Some(instance.into()), None).unwrap();
+        create_controls(h).unwrap();
+        fill(h, &cfg);
+        page(h, true);
+        check_accessibility(h, Lang::Ru);
+
+        // Native button notifications use the same path as a click.
+        assert!(settings::quiet());
+        SendMessageW(h, WM_COMMAND, Some(WPARAM(QUIET as usize)), Some(LPARAM(child(h, QUIET).0 as isize)));
+        assert!(!settings::quiet());
+        let command = |phrase| {
+            let (send, receive) = mpsc::sync_channel(1);
+            *PENDING_SETTING.lock().unwrap() = Some((settings_cmd::parse(phrase).unwrap(), send));
+            SendMessageW(h, SETTING_REQUEST, None, None);
+            receive.recv_timeout(Duration::from_secs(1)).unwrap().unwrap()
+        };
+        command("тихий режим");
+        assert!(settings::quiet());
+        command("поставь голос два");
+        assert_eq!(settings::audio().tts_voice, TtsVoice::Male);
+        assert!(text(child(h, TTS_VOICE)).contains("Мужской"));
+        assert!(command("какой голос выбран").contains("Мужской"));
+        command("поставь голос один");
+        assert_eq!(settings::audio().tts_voice, TtsVoice::Female);
+        command("светлая тема");
+        assert!(LIGHT_MODE.get() && load().light);
+        command("тёмная тема");
+        assert!(!LIGHT_MODE.get() && !load().light);
+        command("язык английский");
+        assert_eq!(i18n::interface(), Some(Lang::En));
+        check_accessibility(h, Lang::En);
+        command("язык русский");
+        assert_eq!(i18n::interface(), Some(Lang::Ru));
+        command("быстрый каскад");
+        assert!(settings::audio().fast_live);
+        command("выключи ИИ");
+        assert_eq!(settings::ui_route(), 4);
+        command("разреши ИИ");
+        assert_eq!(settings::ui_route(), 0);
+        command("выбери микрофон по умолчанию");
+        assert!(settings::audio().mic.is_empty());
+        assert_eq!(text(child(h, KEY)), "");
+        #[cfg(feature = "desktop-lab")]
+        if let (Some(pack), Some(wavs)) = (std::env::var_os("WINDIVE_SETTINGS_QA_PACK"), std::env::var_os("WINDIVE_SETTINGS_QA_WAV")) {
+            replay_settings(h, Path::new(&pack), Path::new(&wavs));
+        }
+        DestroyWindow(h).unwrap();
+        UnregisterClassW(class, Some(instance.into())).unwrap();
+    }
+}
+
+#[cfg(feature = "desktop-lab")]
+fn replay_settings(hwnd: HWND, pack: &Path, wavs: &Path) {
+    use crate::settings::{self, TtsVoice};
+    use crate::settings_cmd::{Conversation, Page};
+    let expected = [
+        Setting::Voice(TtsVoice::Male), Setting::Voice(TtsVoice::Female),
+        Setting::Quiet(true), Setting::Quiet(false), Setting::Conversation(Conversation::Fast),
+        Setting::VoiceStatus, Setting::Spoken(true), Setting::Spoken(false),
+        Setting::Theme(Some(false)), Setting::Theme(Some(true)), Setting::Offline(true), Setting::Offline(false),
+        Setting::Languages(Some(Lang::En), true), Setting::Languages(Some(Lang::Ru), true),
+        Setting::Page(Page::Settings), Setting::Page(Page::Minimize), Setting::Page(Page::Show),
+    ];
+    let paths = (1..=expected.len()).map(|i| wavs.join(format!("settings-{i:02}.wav")).into_os_string()).collect::<Vec<_>>();
+    let mut applied = vec![false; expected.len()];
+    crate::voice::replay_mode(pack, &paths, &AtomicBool::new(false), true, |file, text, end, _| {
+        let Some(action) = crate::addressed::command(text, true).as_deref().and_then(settings_cmd::parse) else {
+            eprintln!("voice_ui_sample={} recognized=false", file + 1);
+            return Ok(());
+        };
+        if action != expected[file] {
+            eprintln!("voice_ui_sample={} matched=false", file + 1);
+            return Ok(());
+        }
+        apply_setting(hwnd, action.clone())?;
+        applied[file] = match action {
+            Setting::Voice(voice) => settings::audio().tts_voice == voice,
+            Setting::Quiet(quiet) => settings::quiet() == quiet,
+            Setting::Spoken(spoken) => settings::audio().spoken == spoken,
+            Setting::Conversation(Conversation::Fast) => settings::audio().fast_live,
+            Setting::Offline(offline) => (settings::ui_route() == 4) == offline,
+            Setting::Languages(lang, _) => i18n::interface() == lang,
+            Setting::Theme(Some(light)) => LIGHT_MODE.get() == light && load().light == light,
+            Setting::Page(Page::Settings) => PREFS.get(),
+            Setting::Page(Page::Show) => unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() },
+            Setting::Page(Page::Minimize) => unsafe { IsIconic(hwnd).as_bool() },
+            Setting::VoiceStatus => settings::audio().tts_voice == TtsVoice::Female,
+            _ => false,
+        };
+        eprintln!("voice_ui_sample={} verified={} local_ms={}", file + 1, applied[file], end.elapsed().as_millis());
+        Ok(())
+    }).unwrap();
+    let passed = applied.iter().filter(|&&ok| ok).count();
+    eprintln!("voice_ui_verified={passed}/{} model_cloud_calls=0", applied.len());
+    assert!(applied.iter().all(|&ok| ok), "At least one local voice action was not confirmed");
 }
 
 fn frame(hwnd: HWND, output: &Path) {

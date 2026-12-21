@@ -170,29 +170,27 @@ pub(super) fn saved(hwnd: HWND) {
     }
 }
 pub(super) fn toggle_offline(hwnd: HWND) {
-    let v = if offline() { 0 } else { 4 };
-    if let Err(e) = settings::save_ui_route(v) {
-        status(hwnd, &e, true);
-        return;
-    }
+    apply_ui_setting(hwnd, Setting::Offline(!offline()));
+}
+pub(super) fn set_offline(hwnd: HWND, offline_mode: bool) -> Result<&'static str, String> {
+    let v = if offline_mode { 4 } else { 0 };
+    settings::save_ui_route(v)?;
     CURRENT.store(v, Ordering::Release);
     CLOUD.set(!offline() && crate::drive::ai_configured(&settings(hwnd)));
     labels(hwnd);
-    status(
-        hwnd,
-        if offline() {
+    Ok(if offline() {
             bi(
                 "Offline commands and dictation only.",
                 "Работают только локальные команды и диктовка.",
             )
+        } else if MODE.get() == Mode::Live && OFFLINE.get() {
+            bi("AI enabled for the next session.", "ИИ разрешён для следующего сеанса.")
         } else {
             bi(
                 "AI enabled for commands. Dictation stays offline.",
                 "ИИ разрешён для команд. Диктовка остаётся локальной.",
             )
-        },
-        false,
-    );
+        })
 }
 pub(super) fn conversation(hwnd: HWND) {
     let item = unsafe {
@@ -213,38 +211,9 @@ pub(super) fn conversation(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         n
     };
-    if !matches!(item, 1..=3) {return;}
-    let mut prefs = settings::audio();
-    prefs.fast_live = item == 3;
-    if item==3 {
-        if let Err(e) = settings::save_audio(&prefs){return status(hwnd,&e,true)}
-        labels(hwnd);
-        status(hwnd,bi("Local speech and your selected AI.", "Речь на компьютере, ответы через выбранную модель ИИ."),false);
-        return;
-    }
-    let google = item == 1;
-    if let Err(e) = settings::routes::set_live_provider(google) {
-        status(hwnd, &e, true);
-        return;
-    }
-    if let Err(e)=settings::save_audio(&prefs){return status(hwnd,&e,true)}
-    labels(hwnd);
-    let missing = settings::for_endpoint(if google { GOOGLE } else { OPENAI })
-        .key
-        .is_empty();
-    status(
-        hwnd,
-        if missing {
-            if google {
-                bi("Add your Google API key.", "Добавьте ключ на вкладке Google.")
-            } else {
-                bi("Add your OpenAI API key.", "Добавьте ключ на вкладке OpenAI.")
-            }
-        } else {
-            bi("Conversation provider saved.", "Сервис для живого разговора сохранён.")
-        },
-        missing,
-    );
+    use crate::settings_cmd::Conversation::{Fast, Gemini, OpenAi};
+    let route = match item { 1 => Gemini, 2 => OpenAi, 3 => Fast, _ => return };
+    apply_ui_setting(hwnd, Setting::Conversation(route));
 }
 
 #[test]

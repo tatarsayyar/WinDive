@@ -99,12 +99,46 @@ fn local() -> Result<PathBuf, String> {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| "Нет папки локального профиля Windows".into())
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TtsVoice {
+    #[default]
+    Female,
+    Male,
+}
+impl TtsVoice {
+    fn from_id(id: Option<&str>) -> Self {
+        match id {
+            Some("voice_2") => Self::Male,
+            _ => Self::Female,
+        }
+    }
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Female => "voice_1",
+            Self::Male => "voice_2",
+        }
+    }
+    pub(crate) fn speaker(self) -> i32 {
+        match self {
+            Self::Female => 0,
+            Self::Male => 1,
+        }
+    }
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Female => Self::Male,
+            Self::Male => Self::Female,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AudioPrefs {
     pub spoken: bool,
     pub hints: bool,
     pub fast_live: bool,
     pub mic: String,
+    pub tts_voice: TtsVoice,
 }
 
 pub(crate) fn audio() -> AudioPrefs {
@@ -112,7 +146,12 @@ pub(crate) fn audio() -> AudioPrefs {
         .and_then(|root| fs::read(root.join(r"WinDive\audio-v1.json")).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .unwrap_or_default();
+    audio_from_json(&parsed)
+}
+
+fn audio_from_json(parsed: &Value) -> AudioPrefs {
     AudioPrefs {
+        tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
         spoken: parsed["spoken"].as_bool().unwrap_or_default(),
@@ -128,10 +167,36 @@ pub(crate) fn quiet() -> bool {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
-    let bytes = serde_json::json!({"spoken": p.spoken, "mic": p.mic,"hints":p.hints,"fast_live":p.fast_live}).to_string().into_bytes();
+    let bytes = audio_json(p).to_string().into_bytes();
     write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)?;
     QUIET.get_or_init(Default::default).store(!p.hints, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+fn audio_json(p: &AudioPrefs) -> Value {
+    json!({
+        "spoken": p.spoken,
+        "mic": p.mic,
+        "hints": p.hints,
+        "fast_live": p.fast_live,
+        "tts_voice": p.tts_voice.id(),
+    })
+}
+
+#[test]
+fn audio_prefs_migrate_without_resetting_other_values() {
+    let old = json!({"hints":true,"spoken":true,"fast_live":true,"mic":"test endpoint"});
+    let mut prefs = audio_from_json(&old);
+    assert_eq!(prefs.tts_voice, TtsVoice::Female);
+    assert_eq!(prefs.tts_voice.speaker(), 0);
+    prefs.tts_voice = prefs.tts_voice.next();
+    assert_eq!(prefs.tts_voice.speaker(), 1);
+    let saved = audio_json(&prefs);
+    assert_eq!(saved["tts_voice"], "voice_2");
+    assert!(prefs.spoken && prefs.hints && prefs.fast_live);
+    assert_eq!(prefs.mic, "test endpoint");
+    assert_eq!(audio_from_json(&saved).tts_voice, TtsVoice::Male);
+    assert_eq!(audio_from_json(&json!({"tts_voice":"unknown"})).tts_voice, TtsVoice::Female);
 }
 
 fn speech() -> PathBuf {

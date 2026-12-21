@@ -388,9 +388,9 @@ fn hide(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
-pub(super) fn wait_for_audio(hwnd: HWND) {
+pub(super) fn wait_for_audio(hwnd: HWND, hide_when_ready: bool) {
     // A tray command may start while the main window is already hidden.
-    WAITING.set(unsafe { IsWindowVisible(hwnd).as_bool() });
+    WAITING.set(hide_when_ready && unsafe { IsWindowVisible(hwnd).as_bool() });
 }
 pub(super) fn ready(hwnd: HWND) {
     // A user who restored the window explicitly must never lose it on a

@@ -384,8 +384,28 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 "Вечером над рекой поднялся тёплый ветер. Ты слышишь, как шумят деревья?",
                 "В 2026 году мы обработали 408 заявок.",
                 "Открой Chrome, найди WinDive на GitHub.",
+                if speaker == 0 { "Выбран женский голос." } else { "Выбран мужской голос." },
             ])?;
         }
+        (Some("--edge-settings-corpus"), []) => edge_samples_for(0, &[
+            "Компьютер, включи мужской голос.",
+            "Компьютер, включи женский голос.",
+            "Компьютер, тихий режим.",
+            "Компьютер, покажи подсказки на экране.",
+            "Компьютер, быстрый каскад.",
+            "Компьютер, какой голос выбран?",
+            "Компьютер, включи озвучку.",
+            "Компьютер, выключи озвучку.",
+            "Компьютер, тёмная тема.",
+            "Компьютер, светлая тема.",
+            "Компьютер, только офлайн.",
+            "Компьютер, разреши ИИ.",
+            "Компьютер, язык английский.",
+            "Компьютер, язык русский.",
+            "Компьютер, открой настройки.",
+            "Компьютер, сверни себя.",
+            "Компьютер, покажи себя.",
+        ])?,
         (Some("--edge-asr-corpus"), []) => edge_samples_for(1,&[
             "Открой новое окно.",
             "Покажи окно браузера и найди заголовок статьи.",
@@ -614,6 +634,46 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--test-dictation-wav"), [pack,paths @ ..]) if !paths.is_empty()=>{
             let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};
             voice::replay_dictation(&path, paths, &false.into(), |_,_,_,_|Ok(()))?;
+        }
+        (Some("--settings-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
+            let profile = std::env::var_os("LOCALAPPDATA").ok_or("Test profile required")?;
+            let profile = Path::new(&profile);
+            if !profile.is_absolute() || profile.exists() {
+                return Err("Use a fresh LOCALAPPDATA directory for settings replay.".into());
+            }
+            voice::replay_mode(Path::new(pack), paths, &false.into(), true, |file, text, end, _| {
+                let Some(action) = crate::addressed::command(text, true).as_deref()
+                    .and_then(crate::settings_cmd::parse) else {
+                    println!("settings_sample={} recognized=false", file + 1);
+                    return Ok(());
+                };
+                use crate::settings_cmd::Action;
+                let expected = match file {
+                    0 => matches!(action, Action::Voice(settings::TtsVoice::Male)),
+                    1 => matches!(action, Action::Voice(settings::TtsVoice::Female)),
+                    2 => matches!(action, Action::Quiet(true)),
+                    3 => matches!(action, Action::Quiet(false)),
+                    4 => matches!(action, Action::Conversation(crate::settings_cmd::Conversation::Fast)),
+                    5 => matches!(action, Action::VoiceStatus),
+                    6 => matches!(action, Action::Spoken(true)),
+                    7 => matches!(action, Action::Spoken(false)),
+                    8 => matches!(action, Action::Theme(Some(false))),
+                    9 => matches!(action, Action::Theme(Some(true))),
+                    10 => matches!(action, Action::Offline(true)),
+                    11 => matches!(action, Action::Offline(false)),
+                    12 => matches!(action, Action::Languages(Some(crate::i18n::Lang::En), true)),
+                    13 => matches!(action, Action::Languages(Some(crate::i18n::Lang::Ru), true)),
+                    14 => matches!(action, Action::Page(crate::settings_cmd::Page::Settings)),
+                    15 => matches!(action, Action::Page(crate::settings_cmd::Page::Minimize)),
+                    16 => matches!(action, Action::Page(crate::settings_cmd::Page::Show)),
+                    _ => false,
+                };
+                let saved = expected.then(|| crate::settings_cmd::preference(&action))
+                    .flatten().map(|result| result.is_ok());
+                println!("settings_sample={} matched_expected={expected} applied={saved:?} local_ms={}",
+                    file + 1, end.elapsed().as_millis());
+                Ok(())
+            })?;
         }
         (Some("--test-asr"), [pack,paths @ ..]) if !paths.is_empty()=>{
             let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};

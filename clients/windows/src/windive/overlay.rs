@@ -154,7 +154,7 @@ pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
     } else {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    post(owner, label.chars().take(320).collect(), mark, Kind::Answer);
+    post(owner, label, mark, Kind::Answer);
 }
 // Static, opt-in microphone instructions. Do not hide them on modifier
 // release or pointer jitter. The coach cancels on loss of target focus.
@@ -181,13 +181,13 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
     let target = target.and_then(|m| bounded_mark(m, anchor));
     let status = Status {
         owner,
+        anchor,
         physical: user_input_count(),
         input: (kind == Kind::Answer).then(last_input).flatten(),
         label,
         target,
         at: Instant::now(),
         kind,
-        anchor,
     };
     // Never wait for a graphics thread. Recreate it after a lost display
     // or a failed affinity check instead of caching a dead sender forever.
@@ -551,7 +551,7 @@ fn auto_position(work:RECT, owner:Option<RECT>, w:i32, h:i32, dpi:f32)->POINT {
     let home=bounded(work,w,h,POINT{x:(work.left+work.right-w)/2,y:work.top+gap});
     let Some(r)=owner else {return home};
     if r.bottom<=work.top || r.top>=home.y+(174.*dpi) as i32 {return home;}
-    for width in [w.max((460.*dpi) as i32),w] {
+    for width in [w.max(((render::MAX_MESSAGE_WIDTH+2.*render::BUBBLE_INSET)*dpi) as i32),w] {
         let mid=home.x+w/2;
         if mid+width/2+gap<=r.left || mid-width/2-gap>=r.right {return home;}
         let left=r.left-work.left;
@@ -564,9 +564,38 @@ fn auto_position(work:RECT, owner:Option<RECT>, w:i32, h:i32, dpi:f32)->POINT {
     home
 }
 
-fn message_position(work:RECT, strip:RECT, w:i32,h:i32)->POINT {
-    let y=if strip.bottom+h>work.bottom && strip.top-h>=work.top {strip.top-h} else {strip.bottom};
-    bounded(work,w,h,POINT{x:(strip.left+strip.right-w)/2,y})
+// Position by the visible outlines. The transparent margins belong to their shadows.
+const RIBBON_GAP: f32 = 8.;
+const PAIR_HEIGHT: f32 = 250.;
+
+fn message_position(work: RECT, origin: POINT, strip_width: i32, width: i32, dpi: f32) -> POINT {
+    POINT {
+        x: (origin.x+(strip_width-width)/2).clamp(work.left,(work.right-width).max(work.left)),
+        y: origin.y + (ribbon::BODY_BOTTOM*dpi).round() as i32
+            + (RIBBON_GAP*dpi).round() as i32 - (render::BUBBLE_INSET*dpi).round() as i32,
+    }
+}
+
+fn pair_position(work: RECT, pos: POINT, strip_width: i32, dpi: f32, caption: Option<RECT>) -> POINT {
+    let height = (PAIR_HEIGHT*dpi).ceil() as i32;
+    let pos = bounded(work,strip_width,height,pos);
+    let Some(title) = caption else { return pos; };
+    // Reserve the largest message from the start, so a growing answer cannot
+    // move the buttons and a new foreground window cannot move them sideways.
+    let widest = (((render::MAX_MESSAGE_WIDTH+2.*render::BUBBLE_INSET)*dpi).ceil() as i32)
+        .min(work.right-work.left);
+    let message = message_position(work,pos,strip_width,widest,dpi);
+    if message.x >= title.right || message.x+widest <= title.left
+        || pos.y >= title.bottom || pos.y+height <= title.top {
+        return pos;
+    }
+    if title.bottom+height <= work.bottom {
+        POINT {y:title.bottom,..pos}
+    } else if title.top-height >= work.top {
+        POINT {y:title.top-height,..pos}
+    } else {
+        pos
+    }
 }
 
 fn main_caption() -> Option<RECT> {
@@ -584,13 +613,13 @@ fn main_caption() -> Option<RECT> {
 
 // A wide message can extend past the strip into the window's close button.
 // Prefer a vertical offset so the message stays aligned with the controls.
-fn avoid_caption(work: RECT, p: POINT, w: i32, h: i32, title: RECT, strip: Option<RECT>) -> POINT {
+fn avoid_caption(work: RECT, p: POINT, w: i32, h: i32, title: RECT) -> POINT {
     let overlaps = |q: POINT, r: RECT| q.x < r.right && q.x+w > r.left && q.y < r.bottom && q.y+h > r.top;
     if !overlaps(p, title) { return p; }
     [
         POINT { y: title.bottom, ..p }, POINT { y: title.top-h, ..p },
         POINT { x: title.left-w, ..p }, POINT { x: title.right, ..p },
-    ].into_iter().find(|&q| q == bounded(work,w,h,q) && !strip.is_some_and(|r| overlaps(q,r))).unwrap_or(p)
+    ].into_iter().find(|&q| q == bounded(work,w,h,q)).unwrap_or(p)
 }
 
 fn refresh_strip(state: u32, rendered: u32, pressed: bool) -> bool {
@@ -599,11 +628,9 @@ fn refresh_strip(state: u32, rendered: u32, pressed: bool) -> bool {
 
 #[cfg(test)]
 fn capsule(s:&Status,reveal:f32,pulse:f32)->Option<(POINT,Surface)>{
-    with_progress(s,reveal,pulse,"",0.)
+    with_progress(s,reveal,pulse,"",0.,monitor(POINT::default())?)
 }
-fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32)->Option<(POINT,Surface)> {
-    // Desktop (0,0) is always on the primary display, even with negative virtual coordinates.
-    let (work, dpi) = monitor(POINT::default())?;
+fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(RECT,f32))->Option<(POINT,Surface)> {
     let image = Surface::progress_bubble(
         &s.label,
         s.kind,
@@ -702,7 +729,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                         s.kind=Kind::Topic(since);
                         s.label.clone_from(&topic);
                     }
-                } else if progress_step!=0 {
+                } else if progress_step!=0 && s.kind != Kind::Answer {
                     progress_step=0;
                     progress_at=Instant::now();
                 }
@@ -718,14 +745,17 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             MIC_PEAK.store(0, Ordering::Relaxed);
             if state==0 {
                 pinned=None; PRESS.set(None); released=false;
+                display=None;
                 panel.clear();
                 crate::platform::win::monitor::dictation_panel(0);
             }
-            display=monitor(POINT::default());
+            if state!=0 && display.is_none() { display=monitor(POINT::default()); }
             if state!=0 && let Some((work,dpi))=display
                 && let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
-                let pos=panel.frame.as_ref().map(|(p,_)| *p).unwrap_or_else(||
-                    auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi));
+                let pos=panel.frame.as_ref().map(|(p,_)| *p).unwrap_or_else(|| {
+                    let initial=auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi);
+                    pair_position(work,initial,image.size.cx,dpi,main_caption())
+                });
                 panel.replace(Some((pos,image)));
             }
             last_frame=None;
@@ -748,7 +778,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let mut strip=None;
         if let Some(panel)=controls.as_mut() && let Some((work,dpi))=display
             && let Some((origin,image))=panel.frame.as_mut() {
-            let (w,h)=(image.size.cx,image.size.cy);
+            let w=image.size.cx;
             // A NOACTIVATE background window can't capture the pointer outside its bounds.
             if let Some(press)=PRESS.take() {
                 let mut cursor=POINT::default();
@@ -756,7 +786,11 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 if held && unsafe { GetCursorPos(&mut cursor).is_ok() } {
                     let (press,pos)=press.drag(cursor,*origin,(4.*dpi) as i32);
                     PRESS.set(Some(press));
-                    if let Some(pos)=pos { pinned=Some(bounded(work,w,h,pos)); }
+                    if let Some(pos)=pos {
+                        let pos=pair_position(work,pos,w,dpi,main_caption());
+                        pinned=Some(pos);
+                        *origin=pos;
+                    }
                 } else if !released {
                     // Release may have arrived during recv_timeout. Pump WM_LBUTTONUP
                     // once before discarding a gesture that ended outside the strip.
@@ -765,19 +799,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 released=!held;
             } else {
                 released=false;
-                if pinned.is_none() && last_frame.is_none() && let Some(s)=active.as_ref() {
-                    *origin=auto_position(work,s.anchor,w,h,dpi);
-                }
+                *origin=pair_position(work,pinned.unwrap_or(*origin),w,dpi,main_caption());
             }
-            if let Some(pos)=pinned { *origin=bounded(work,w,h,pos); }
-            if PRESS.get().is_none() && let Some(title)=main_caption() {
-                *origin=avoid_caption(work,*origin,w,h,title,None);
-            }
-            let POINT{x,y}=*origin;
+            let origin=*origin;
             let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
                 if first { crate::platform::win::monitor::dictation_panel(panel.h.0 as isize); }
-                strip=Some((work,RECT{left:x,top:y,right:x+w,bottom:y+h}));
+                strip=Some((work,dpi,origin,w));
             }
         }
         let Some(s) = active.as_mut() else { continue };
@@ -822,7 +850,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         } else {
             0
         };
-        if progress_step!=0 && STEP.load(Ordering::Relaxed)==0 {
+        if progress_step!=0 && s.kind != Kind::Answer && STEP.load(Ordering::Relaxed)==0 {
             progress_step=0;
             progress_at=Instant::now();
         }
@@ -833,7 +861,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         if last_frame != Some(frame) {
             let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
             if strip.is_none() || !s.kind.compact(){
-                bar.replace(with_progress(s,reveal,pulse,&progress,line_alpha));
+                let placement = strip.map(|(work,dpi,_,_)|(work,dpi)).or_else(||monitor(POINT::default()));
+                bar.replace(placement.and_then(|display|with_progress(s,reveal,pulse,&progress,line_alpha,display)));
             }
             last_frame = Some(frame);
         }
@@ -844,10 +873,11 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         else {
             if let Some((pos,image))=bar.frame.as_mut() {
                 let (w,h)=(image.size.cx,image.size.cy);
-                if let Some((work,r))=strip { *pos=message_position(work,r,w,h); }
-                if let Some(title)=main_caption()
-                    && let Some(work)=strip.map(|(work,_)|work).or_else(||monitor(POINT::default()).map(|m|m.0)) {
-                    *pos=avoid_caption(work,*pos,w,h,title,strip.map(|(_,r)|r));
+                if let Some((work,dpi,origin,strip_width))=strip {
+                    *pos=message_position(work,origin,strip_width,w,dpi);
+                } else if let Some(title)=main_caption()
+                    && let Some((work,_))=monitor(POINT::default()) {
+                    *pos=avoid_caption(work,*pos,w,h,title);
                 }
             }
             bar.present(0,0,alpha)?;

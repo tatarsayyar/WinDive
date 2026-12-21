@@ -428,15 +428,25 @@ pub(crate) fn invoke_page_search(owner:isize, valid:impl Fn()->bool) -> Result<b
         for label in ["открыть поиск","open search","поиск по сайту","search site"] {
             let condition=api.CreatePropertyCondition(UIA_NamePropertyId,&windows::Win32::System::Variant::VARIANT::from(label))
                 .map_err(|_|"Не удалось найти кнопку поиска")?;
-            let Ok(button)=root.FindFirst(TreeScope_Descendants,&condition) else {continue;};
-            if button.CurrentControlType().ok()!=Some(UIA_ButtonControlTypeId)
-                || !button.CurrentIsEnabled().is_ok_and(|v|v.as_bool())
-                || !button.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool())
-                || !in_browser_document(&api,&button) {continue;}
-            if !valid() || crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
-            let Ok(invoke)=button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {continue;};
-            invoke.Invoke().map_err(|_| "Сайт не открыл поиск")?;
-            return Ok(true);
+            // Responsive headers often expose an offscreen mobile control
+            // before the desktop one, both with the same accessible name.
+            let Ok(buttons)=root.FindAll(TreeScope_Descendants,&condition) else {continue;};
+            let mut visible = None;
+            for index in 0..buttons.Length().unwrap_or(0).min(16) {
+                let Ok(button)=buttons.GetElement(index) else {continue;};
+                if button.CurrentControlType().ok()!=Some(UIA_ButtonControlTypeId)
+                    || !button.CurrentIsEnabled().is_ok_and(|v|v.as_bool())
+                    || !button.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool())
+                    || !in_browser_document(&api,&button) {continue;}
+                let Ok(invoke)=button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {continue;};
+                if visible.is_some() {return Ok(false);}
+                visible=Some(invoke);
+            }
+            if let Some(invoke)=visible {
+                if !valid() || crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
+                invoke.Invoke().map_err(|_| "Сайт не открыл поиск")?;
+                return Ok(true);
+            }
         }
     }
     Ok(false)

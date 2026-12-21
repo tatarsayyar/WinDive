@@ -104,11 +104,6 @@ impl Edge {
         Ok(Self{engine,_env:env,_files:files})
     }
 
-    pub fn stream(&self,text:&str,emit:impl FnMut(&[i16])->R<()>) -> R<()> {
-        // voice_2 (speaker 1) is the default in the official package.
-        self.stream_with_speaker(text,1,emit)
-    }
-
     pub(crate) fn stream_with_speaker<F:FnMut(&[i16])->R<()>>(&self,text:&str,speaker:i32,mut emit:F) -> R<()> {
         if !matches!(speaker,0|1) || text.is_empty() || text.len()>3800 {return Err(BAD.into());}
         let mut result=(None::<String>,&mut emit);
@@ -134,9 +129,17 @@ impl Edge {
         }
     }
 
+    #[cfg(test)]
     pub fn render(&self,text:&str) -> R<Vec<i16>> {
-        let mut pcm=Vec::new();
-        self.stream(text,|chunk|{pcm.extend_from_slice(chunk);Ok(())})?;
+        self.render_with_voice(text, crate::settings::audio().tts_voice)
+    }
+
+    pub(crate) fn render_with_voice(&self, text: &str, voice: crate::settings::TtsVoice) -> R<Vec<i16>> {
+        let mut pcm = Vec::new();
+        self.stream_with_speaker(text, voice.speaker(), |chunk| {
+            pcm.extend_from_slice(chunk);
+            Ok(())
+        })?;
         Ok(pcm)
     }
 }

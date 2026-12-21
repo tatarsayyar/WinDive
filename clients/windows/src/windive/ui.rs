@@ -1,5 +1,6 @@
 //! Native WinDive window. The UI thread owns every HWND. Workers exchange
-//! status strings and cancellation flags, never handles or borrowed UI state.
+//! status strings and cancellation flags. The settings dispatcher posts a
+//! signal to this thread and queues an owned action, never borrowed UI state.
 mod catalog;
 mod mark;
 mod modes;
@@ -52,6 +53,9 @@ use windows::{
 };
 
 pub(crate) const REMOVE_IDLE: u32 = WM_APP + 64;
+const SETTING_REQUEST: u32 = WM_APP + 70;
+const TTS_VOICE: i32 = 173;
+const TTS_PREVIEW: i32 = 174;
 const WIDTH: i32 = 598;
 const HEIGHT: i32 = 590;
 const CHOOSE: i32 = 117;
@@ -101,7 +105,7 @@ pub(crate) fn switch_voice(mode: crate::addressed::Control) {
 }
 fn quiet_label() -> &'static str {
     if crate::settings::quiet() {
-        bi("✓ Quiet mode · no frames", "✓ Тихий режим · без рамок")
+        bi("✓ Quiet mode", "✓ Тихий режим")
     } else {
         bi("Show on-screen hints", "Подсказки на экране")
     }
@@ -144,7 +148,9 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (CHOOSE, "Provider", [32, 145, 258, 34]),
     (ROUTES, "Live", [298, 145, 268, 34]),
     (CONVERSE, "Живой разговор", [45, 435, 252, 32]),
-    (QUIET, "Тихий режим", [304, 357, 262, 29]),
+    (TTS_VOICE, "Голос озвучки", [32, 357, 226, 29]),
+    (TTS_PREVIEW, "Прослушать", [264, 357, 112, 29]),
+    (QUIET, "Тихий режим", [382, 357, 184, 29]),
     (ENDPOINT, "", [32, 201, 534, 35]),
     (KEY, "", [32, 259, 534, 35]),
     (MODEL, "", [32, 317, 340, 35]),
@@ -275,12 +281,14 @@ thread_local! {
     static PREFS: Cell<bool> = const { Cell::new(false) };
     static BACKUP: Cell<bool> = const { Cell::new(false) };
     static DICTATING: Cell<bool> = const { Cell::new(false) };
+    static DICTATION_EDIT: Cell<Option<i32>> = const { Cell::new(None) };
     static CLOUD: Cell<bool> = const { Cell::new(false) };
     static LIGHT_MODE: Cell<bool> = const { Cell::new(false) };
     static MODE: Cell<Mode> = const { Cell::new(Mode::Idle) };
     static STATUS: RefCell<(String,bool)> = const { RefCell::new((String::new(),false)) };
     static ANSWER_VISIBLE: Cell<bool> = const { Cell::new(false) };
     static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
+    static DEFER_SETTINGS: Cell<Option<i32>> = const { Cell::new(None) };
     static THEME: RefCell<Theme> = RefCell::new(Theme::new(DARK));
 }
 
@@ -319,7 +327,7 @@ fn visible(id: i32, settings: bool) -> bool {
     if settings {
         return matches!(id, ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES
             | PREF_MODE | OFFLINE_TOGGLE | LANGUAGE | GO_TAB | GOOGLE_TAB | OPENAI_TAB
-            | ROUTER_TAB | QUIET | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE);
+            | ROUTER_TAB | QUIET | TTS_VOICE | TTS_PREVIEW | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE);
     }
     matches!(
         id,
@@ -655,7 +663,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
         } else if prefs {
             line(
                 [32, 73, 534, 24],
-                bi("API keys   ·   ✓  saved on this PC", "Ключи API   ·   ✓  сохранён на этом компьютере"),
+                bi("API keys stay on this PC", "Ключи API хранятся на этом компьютере"),
                 0,
                 p.ink,
             );
@@ -666,12 +674,6 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             ] {
                 line([32, y, 534, 22], name, 0, p.muted);
             }
-            line(
-            [32, 358, 262, 27],
-            bi("Local speech models", "Голосовые модели"),
-                0,
-                p.muted,
-            );
         } else {
             line([32, 73, 534, 30], bi("Voice control", "Голосовое управление компьютером"), 2, p.ink);
             for (y, title, desc) in [
@@ -863,16 +865,248 @@ fn page(hwnd: HWND, prefs: bool) {
     SETUP.set(false);
     render_page(hwnd, prefs);
 }
+
+use crate::settings_cmd::{self, Action as Setting};
+use std::{sync::{Mutex, atomic::AtomicIsize}, time::Duration};
+static SETTINGS_OWNER: AtomicIsize = AtomicIsize::new(0);
+type PendingSetting = (Setting, mpsc::SyncSender<Result<String, String>>);
+static PENDING_SETTING: Mutex<Option<PendingSetting>> = Mutex::new(None);
+
+pub(crate) fn request_setting(action: Setting) -> Result<String, String> {
+    let owner = SETTINGS_OWNER.load(Ordering::Acquire);
+    if owner == 0 {
+        return settings_cmd::preference(&action)
+            .unwrap_or_else(|| Err(bi("Open WinDive to change this setting.", "Откройте WinDive, чтобы изменить эту настройку.").into()));
+    }
+    let (reply, result) = mpsc::sync_channel(1);
+    let mut pending = PENDING_SETTING.lock().map_err(|_| "Настройки недоступны.")?;
+    if pending.is_some() { return Err("Дождитесь предыдущей команды настроек.".into()); }
+    let hwnd = HWND(owner as *mut _);
+    *pending = Some((action, reply));
+    if unsafe { PostMessageW(Some(hwnd), SETTING_REQUEST, WPARAM(0), LPARAM(0)) }.is_err() {
+        pending.take();
+        return Err("Окно настроек недоступно.".into());
+    }
+    drop(pending);
+    match result.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => result,
+        Err(_) => {
+            if let Ok(mut pending) = PENDING_SETTING.lock() { pending.take(); }
+            Err("Окно настроек не подтвердило команду.".into())
+        }
+    }
+}
+
+fn receive_setting(hwnd: HWND) {
+    let pending = PENDING_SETTING.lock().ok().and_then(|mut slot| slot.take());
+    if let Some((action, reply)) = pending {
+        let result = apply_setting(hwnd, action);
+        show_setting_result(hwnd, result.clone());
+        let _ = reply.send(result);
+    }
+}
+
+fn show_setting_result(hwnd: HWND, result: Result<String, String>) {
+    match result {
+        Ok(message) => status(hwnd, &message, false),
+        Err(error) => status(hwnd, &error, true),
+    }
+}
+
+fn apply_ui_setting(hwnd: HWND, action: Setting) {
+    let result = apply_setting(hwnd, action);
+    if let Ok(message) = &result {
+        crate::overlay::answer(hwnd.0 as isize, message, None);
+    }
+    show_setting_result(hwnd, result);
+}
+
+fn refresh_setting_controls(hwnd: HWND) {
+    let prefs = crate::settings::audio();
+    set(child(hwnd, QUIET), quiet_label());
+    let voice = match prefs.tts_voice {
+        crate::settings::TtsVoice::Female => bi("Female", "Женский"),
+        crate::settings::TtsVoice::Male => bi("Male", "Мужской"),
+    };
+    set(child(hwnd, TTS_VOICE), &format!("GigaEdge · {voice}  ▾"));
+    set(child(hwnd, PREF_MODE), &hotkey::caption());
+}
+
+fn voice_menu(hwnd: HWND) {
+    use crate::settings::TtsVoice::{Female, Male};
+    let selected = crate::settings::audio().tts_voice;
+    let voices = [Female, Male];
+    let index = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return; };
+        for (i, voice) in voices.into_iter().enumerate() {
+            let label = format!("{} ({})", settings_cmd::voice_label(voice), voice.id());
+            let flags = if voice == selected { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide(&label).as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(wide(bi(
+            "Six extra Russian voices require SaluteSpeech. Local voices work offline.",
+            "Ещё шесть русских голосов требуют SaluteSpeech. Локальные голоса работают офлайн.",
+        )).as_ptr()));
+        let mut r = RECT::default();
+        let _ = GetWindowRect(child(hwnd, TTS_VOICE), &mut r);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        choice
+    };
+    if let Some(voice) = usize::try_from(index - 1).ok().and_then(|i| voices.get(i)) {
+        apply_ui_setting(hwnd, Setting::Voice(*voice));
+    }
+}
+
+fn label_accessible_controls(hwnd: HWND) {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Accessibility::{CAccPropServices, IAccPropServices, PROPID_ACC_NAME},
+    };
+    unsafe {
+        let Ok(service): windows::core::Result<IAccPropServices> = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER) else { return; };
+        for (id, label) in [
+            (TASK, bi("WinDive command", "Команда WinDive")),
+            (MODEL, bi("AI model ID", "Идентификатор модели ИИ")),
+            (SEARCH, bi("Find an AI model", "Поиск модели ИИ")),
+            (ENDPOINT, bi("API address", "Адрес API")),
+            (KEY, bi("Protected API key", "Защищённый ключ API")),
+            (THEME_BTN, bi("Switch app theme", "Переключить тему оформления")),
+            (GUIDE_BTN, bi("WinDive help", "Справка WinDive")),
+        ] {
+            // Set the accessible name, never the edit's value. ES_PASSWORD
+            // remains on Key so Windows exposes the protected edit role.
+            let _ = service.SetHwndPropStr(child(hwnd, id), OBJID_CLIENT.0 as u32, 0, PROPID_ACC_NAME, PCWSTR(wide(label).as_ptr()));
+        }
+    }
+}
+
+fn launch_setting(hwnd: HWND, id: i32) {
+    match id {
+        UPDATE if !crate::STORE => start(hwnd, Mode::Update, "::update".into()),
+        VOICE | DOWNLOAD => setup::model_action(hwnd, id),
+        _ => command(hwnd, id),
+    }
+}
+
+fn apply_setting(hwnd: HWND, action: Setting) -> Result<String, String> {
+    use crate::settings_cmd::{Operation, Page, Provider};
+    if let Some(result) = settings_cmd::preference(&action) {
+        if result.is_ok() {
+            if matches!(&action, Setting::Conversation(_)) { modes::labels(hwnd); }
+            if matches!(&action, Setting::Microphone(_) | Setting::MicrophoneDevice(_)) { setup::refresh_devices(); }
+            refresh_setting_controls(hwnd);
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+        return result;
+    }
+    let message = match action {
+        Setting::Offline(value) => modes::set_offline(hwnd, value)?,
+        Setting::Theme(value) => {
+            let next = value.unwrap_or_else(|| !LIGHT_MODE.get());
+            super::settings::save_theme(next)?;
+            apply_theme(hwnd, next);
+            bi("Theme saved.", "Тема сохранена.")
+        }
+        Setting::Languages(language, both) => {
+            let ui = if both && matches!(language, None | Some(Lang::Ru | Lang::En)) { language }
+                else { i18n::interface() };
+            return save_language(hwnd, ui, language);
+        }
+        Setting::Shortcut(choice) => return hotkey::select_setting(hwnd, choice),
+        Setting::Page(Page::Show) => {
+            tray::show(hwnd);
+            bi("WinDive shown.", "WinDive открыт.")
+        }
+        Setting::Page(Page::Minimize) => {
+            unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+            bi("WinDive minimized.", "WinDive свёрнут.")
+        }
+        Setting::Page(section) => {
+            tray::show(hwnd);
+            match section {
+                Page::Home => page(hwnd, false),
+                Page::Settings => page(hwnd, true),
+                Page::Setup => setup::open(hwnd),
+                Page::Help => setup::guide(hwnd),
+                Page::Show | Page::Minimize => unreachable!(),
+            }
+            bi("WinDive page opened.", "Раздел WinDive открыт.")
+        }
+        Setting::Provider(provider) => {
+            let tab = match provider {
+                Provider::Go => GO_TAB, Provider::Google => GOOGLE_TAB,
+                Provider::OpenAi => OPENAI_TAB, Provider::Router => ROUTER_TAB,
+            };
+            tray::show(hwnd);
+            page(hwnd, true);
+            modes::select(hwnd, tab);
+            bi("Provider settings opened.", "Открыты настройки провайдера.")
+        }
+        Setting::Model(model) => {
+            let key = text(child(hwnd, KEY));
+            if !key.is_empty() && model.contains(&key) {
+                return Err(bi("Protected text was blocked.", "Секретные данные заблокированы.").into());
+            }
+            if model.len() > 160 || model.is_empty() || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._:@".contains(&b)) {
+                return Err(bi("Say the exact model ID or dictate it into the model field.", "Назовите точный ID модели или продиктуйте его в поле модели.").into());
+            }
+            tray::show(hwnd);
+            page(hwnd, true);
+            set(child(hwnd, MODEL), &model);
+            bi("Model selected. Save to apply.", "Модель выбрана. Нажмите «Сохранить», чтобы применить.")
+        }
+        Setting::Operation(operation) => {
+            if operation == Operation::Probe && modes::offline() {
+                return Err(bi("Enable AI before testing a provider.", "Разрешите ИИ перед проверкой провайдера.").into());
+            }
+            let id = match operation {
+                Operation::CheckUpdate => UPDATE,
+                Operation::Save => return save_ui_settings(hwnd),
+                Operation::Probe => PROBE,
+                Operation::SpeechFolder => SPEECH_FOLDER,
+                Operation::VoiceFolder => VOICE_FOLDER,
+                Operation::DownloadSpeech => DOWNLOAD,
+                Operation::DownloadVoice => VOICE,
+            };
+            if matches!(id, SPEECH_FOLDER | VOICE_FOLDER) {
+                setup::model_folder(hwnd, id);
+                bi("Opening model folder.", "Открываю папку модели.")
+            } else if MODE.get() == Mode::Idle {
+                launch_setting(hwnd, id);
+                bi("Started.", "Действие запущено.")
+            } else if DEFER_SETTINGS.get().is_none() {
+                DEFER_SETTINGS.set(Some(id));
+                bi("Will start when the current session ends.", "Запущу после завершения текущего сеанса.")
+            } else {
+                return Err(bi("Another action is already waiting.", "Другое действие уже ожидает запуска.").into());
+            }
+        }
+        _ => return Err("Настройка недоступна.".into()),
+    };
+    settings_cmd::confirm(message, crate::settings::audio().spoken)
+}
+
+fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
+    let cfg = settings(hwnd);
+    crate::settings::save_from_ui(&cfg).map_err(|error| scrub(&error, &cfg.key))?;
+    modes::saved(hwnd);
+    fill(hwnd, &load());
+    page(hwnd, false);
+    settings_cmd::confirm(bi("Settings saved.", "Настройки сохранены."), crate::settings::audio().spoken)
+}
+
 fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
     modes::labels(hwnd);
     setup::labels(hwnd);
+    refresh_setting_controls(hwnd);
     set(
         child(hwnd, SETUP_BTN),
         if SETUP.get() {
             i18n::tr(i18n::ui(), Key::Back)
         } else {
-            i18n::tr(i18n::ui(), Key::Setup)
+            bi("Setup", "Установка")
         },
     );
     set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
@@ -899,6 +1133,9 @@ fn render_page(hwnd: HWND, prefs: bool) {
 }
 
 fn enabled(id: i32, next: Mode) -> bool {
+    if DICTATING.get() && matches!(next, Mode::Live | Mode::Stopping) && DICTATION_EDIT.get() == Some(id) {
+        return true;
+    }
     match next {
         // Preflight explains a missing pack and offers the download on click.
         Mode::Idle => true,
@@ -1050,9 +1287,10 @@ fn languages(hwnd: HWND) {
         11..=20 => lang = Some(i18n::ALL[(id - 11) as usize]),
         _ => return status(hwnd, bi("Language unchanged.", "Язык не изменён."), false),
     }
-    if let Err(e) = crate::settings::save_languages(ui, lang) {
-        return status(hwnd, &e, true);
-    }
+    show_setting_result(hwnd, save_language(hwnd, ui, lang));
+}
+fn save_language(hwnd: HWND, ui: Option<Lang>, lang: Option<Lang>) -> Result<String, String> {
+    crate::settings::save_languages(ui, lang)?;
     i18n::select(ui, lang);
     for &(id, caption, _) in CONTROLS {
         if !is_edit(id) && !(FIRST..=LAST).contains(&id) {
@@ -1060,9 +1298,13 @@ fn languages(hwnd: HWND) {
         }
     }
     refresh_provider(hwnd);
-    mode(hwnd, Mode::Idle);
-    render_page(hwnd, true);
-    status(hwnd, bi("Language saved.", "Язык сохранён."), false);
+    // Relabel without replacing the current voice job or moving focus.
+    modes::labels(hwnd);
+    setup::labels(hwnd);
+    refresh_setting_controls(hwnd);
+    label_accessible_controls(hwnd);
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, true); }
+    crate::settings_cmd::confirm(bi("Language saved.", "Язык сохранён."), crate::settings::audio().spoken)
 }
 
 fn updates(hwnd: HWND) {
@@ -1181,6 +1423,7 @@ fn quit(hwnd: HWND) {
 }
 
 fn stop(hwnd: HWND) {
+    DEFER_SETTINGS.set(None);
     if MODE.get() == Mode::Idle {
         return;
     }
@@ -1198,8 +1441,10 @@ fn stop(hwnd: HWND) {
     status(hwnd, bi("Stopping session…", "Останавливаю сеанс…"), false);
 }
 fn finish(hwnd: HWND, result: Result<(), String>) {
+    let deferred = DEFER_SETTINGS.take();
     let Some(job) = JOB.take() else { return };
     let previous = MODE.get();
+    let completed = result.is_ok() && previous != Mode::Stopping && !job.stop.load(Ordering::Acquire);
     // The dictation worker records verified, copied, unconfirmed, etc.
     // A normal second Ctrl+Win is also Mode::Stopping. Keep its actual result.
     if !DICTATING.get() || result.is_err() {
@@ -1222,6 +1467,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         setup::offer_privacy(hwnd);
     }
     let was_dictating = DICTATING.replace(false);
+    DICTATION_EDIT.set(None);
     OFFLINE.set(false);
     modes::update_label(hwnd);
     mode(hwnd, Mode::Idle);
@@ -1289,6 +1535,9 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         }
     } else if STATUS.with_borrow(|s| s.0 == bi("Starting…", "Запускаю…") || s.0 == bi("Connecting…", "Подключаюсь…")) {
         status(hwnd, i18n::tr(i18n::ui(), Key::Done), false);
+    }
+    if completed && next_voice == 0 && let Some(id) = deferred {
+        launch_setting(hwnd, id);
     }
 }
 
@@ -1415,6 +1664,12 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
     }
+    if task == "::dictate" && own_protected_edit(hwnd) {
+        let label = bi("Dictation is unavailable in the API key field.", "Поле ключа API защищено от диктовки.");
+        status(hwnd, label, true);
+        crate::overlay::answer(hwnd.0 as isize, label, None);
+        return;
+    }
     clear_answer(hwnd);
     let mut cfg = settings(hwnd);
     crate::diagnostic::reset();
@@ -1510,6 +1765,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }));
     VOICE_DOWNLOAD.set(next == Mode::Download && task == "::voice");
     DICTATING.set(task == "::dictate");
+    DICTATION_EDIT.set(if DICTATING.get() { own_dictation_edit(hwnd) } else { None });
     OFFLINE.set(local_only);
     mode(hwnd, next);
     crate::diagnostic::step(ACTION.get(), "starting");
@@ -1532,7 +1788,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, if local_only && task.is_empty() {
             bi("Loading speech. Local only. Set up AI in Settings.", "Загружаю речь. Только локальные команды. ИИ можно подключить в настройках.")
         } else { loading_hint() }, false);
-        tray::wait_for_audio(hwnd);
+        tray::wait_for_audio(hwnd, DICTATION_EDIT.get().is_none());
     } else if next == Mode::Task && !crate::drive::own_command(&task) {
         // Minimize before handing off to the worker. No SetForegroundWindow
         // or automatic restore on a successful action: keep the target focused.
@@ -1668,6 +1924,23 @@ fn toggle_voice(hwnd: HWND) {
     }
 }
 
+fn own_dictation_edit(hwnd: HWND) -> Option<i32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    unsafe {
+        if GetForegroundWindow() != hwnd { return None; }
+        let focus = GetFocus();
+        let id = GetDlgCtrlID(focus);
+        (matches!(id, TASK | MODEL | SEARCH | ENDPOINT) && focus == child(hwnd, id)).then_some(id)
+    }
+}
+
+fn own_protected_edit(hwnd: HWND) -> bool {
+    unsafe {
+        GetForegroundWindow() == hwnd
+            && windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == child(hwnd, KEY)
+    }
+}
+
 fn toggle_dictation(hwnd: HWND) {
     tour::close(hwnd);
     if MODE.get() == Mode::Live && DICTATING.get() {
@@ -1742,29 +2015,19 @@ fn command(hwnd: HWND, id: i32) {
         LANGUAGE => languages(hwnd),
         INSTALL => setup::install(hwnd),
         VOICE | DOWNLOAD | HOME_DOWNLOAD => setup::model_action(hwnd, id),
+        MODELS | PROBE if modes::offline() => {
+            status(hwnd, bi("Enable AI before contacting a provider.", "Разрешите ИИ перед подключением к провайдеру."), true);
+        }
         MODELS => start(hwnd, Mode::Catalog, String::new()),
         SPEECH_DIR => pick(hwnd),
         TRAY_SETTINGS => setup::taskbar(hwnd),
         QUIT => quit(hwnd),
-        THEME_BTN => {
-            let next_light = !LIGHT_MODE.get();
-            match super::settings::save_theme(next_light) {
-                Ok(()) => {
-                    apply_theme(hwnd, next_light);
-                    status(hwnd, bi("Theme saved.", "Тема сохранена."), false);
-                }
-                Err(e) => status(hwnd, &e, true),
-            }
-        }
+        THEME_BTN => apply_ui_setting(hwnd, crate::settings_cmd::Action::Theme(None)),
         CHOOSE => choose(hwnd),
         GO_TAB | GOOGLE_TAB | OPENAI_TAB | ROUTER_TAB => modes::select(hwnd, id),
-        QUIET => {
-            let mut pref = crate::settings::audio();
-            pref.hints = !pref.hints;
-            if let Err(e) = crate::settings::save_audio(&pref) {return status(hwnd,&e,true)}
-            set(child(hwnd, QUIET),quiet_label());
-            status(hwnd,quiet_label(),false);
-        }
+        QUIET => apply_ui_setting(hwnd, crate::settings_cmd::Action::Quiet(!crate::settings::quiet())),
+        TTS_VOICE => voice_menu(hwnd),
+        TTS_PREVIEW => apply_ui_setting(hwnd, crate::settings_cmd::Action::Preview),
         ROUTES => modes::conversation(hwnd),
         CONVERSE => {
             if modes::offline() {
@@ -1794,9 +2057,16 @@ fn command(hwnd: HWND, id: i32) {
             if task.is_empty() || task.starts_with("::") {
                 status(hwnd, bi("Enter a command.", "Введите текст команды."), true);
             } else {
-                if crate::drive::private_text(&task) {
+                let private = crate::drive::private_text(&task);
+                if private {
                     set(child(hwnd, TASK), "");
                     unsafe { let _ = SendMessageW(child(hwnd, TASK), 0x00cd, None, None); }
+                }
+                if let Some(action) = settings_cmd::parse(&task) {
+                    if private || crate::drive::sensitive(&task) {
+                        return status(hwnd, bi("Protected input was blocked.", "Секретные данные заблокированы."), true);
+                    }
+                    return apply_ui_setting(hwnd, action);
                 }
                 if MODE.get()==Mode::Task {
                     if crate::drive::steer::submit(&task) {
@@ -1825,16 +2095,7 @@ fn command(hwnd: HWND, id: i32) {
             );
         }
         SAVE => {
-            let cfg = settings(hwnd);
-            match crate::settings::save_from_ui(&cfg) {
-                Ok(()) => {
-                    modes::saved(hwnd);
-                    fill(hwnd, &load());
-                    page(hwnd, false);
-                    status(hwnd, bi("Settings saved.", "Настройки сохранены."), false);
-                }
-                Err(err) => status(hwnd, &scrub(&err, &cfg.key), true),
-            }
+            show_setting_result(hwnd, save_ui_settings(hwnd));
         }
         PROBE => start(hwnd, Mode::Probe, "::probe".into()),
         SPEECH_FOLDER | VOICE_FOLDER => setup::model_folder(hwnd, id),
@@ -1888,6 +2149,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     command(hwnd, id);
                 }
             }
+            SETTING_REQUEST => receive_setting(hwnd),
             crate::overlay::END_SESSION if MODE.get()==Mode::Live && DICTATING.get()=>toggle_dictation(hwnd),
             crate::overlay::END_SESSION if MODE.get()==Mode::Live || MODE.get()==Mode::Task=>stop(hwnd),
             // X cancels pending speech without quitting the tray or activating a dialog.
@@ -1911,6 +2173,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                DEFER_SETTINGS.set(None);
+                SETTINGS_OWNER.store(0, std::sync::atomic::Ordering::Release);
                 tour::stop_audio();
                 crate::drive::steer::expire_browser(true);
                 crate::overlay::controls(hwnd,0);
@@ -2021,7 +2285,7 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         tour::REPLAY => bi("Replay","Повторить"),
         tour::CLOSE => bi("Close tour","Закрыть урок"),
         LANGUAGE => bi("Language    ▾", "Язык    ▾"),
-        SETUP_BTN => i18n::tr(i18n::ui(), Key::Setup),
+        SETUP_BTN => bi("Setup", "Установка"),
         TAB => i18n::tr(i18n::ui(), Key::Settings),
         HOME_DOWNLOAD => bi("Download · 486 MB", "Скачать · 486 МБ"),
         VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
@@ -2030,6 +2294,8 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         RUN => i18n::tr(i18n::ui(), Key::Run),
         CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
         QUIET => quiet_label(),
+        TTS_VOICE => bi("Voice", "Голос озвучки"),
+        TTS_PREVIEW => bi("Preview voice", "Прослушать"),
         CONVERSE => i18n::tr(i18n::ui(), Key::Live),
         MODELS => i18n::tr(i18n::ui(), Key::Find),
         PREVIOUS => i18n::tr(i18n::ui(), Key::Back),
@@ -2162,6 +2428,8 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         if !modes::offline() && let Ok(route)=modes::config(&cfg) {crate::brain::warm_start(&route);}
         apply_theme(hwnd, cfg.light);
         create_controls(hwnd)?;
+        label_accessible_controls(hwnd);
+        SETTINGS_OWNER.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
         setup::refresh_devices();
         tips::attach(hwnd);
         if !isolated {

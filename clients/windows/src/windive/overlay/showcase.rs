@@ -64,6 +64,66 @@ pub(crate) fn draw(path: &std::path::Path) -> Option<()> {
     save(&board,path)
 }
 
+pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
+    let _runtime=Runtime::start()?;
+    let s=percent as f32/100.;
+    let px=|v:f32|(v*s).round() as i32;
+    let (width,height)=(px(1160.),px(1064.));
+    let board=Surface::draw(width,height,|g|{
+        let blit=|frame:&Surface,x:i32,y:i32|{
+            let source=bitmap(frame)?;
+            unsafe {check(gp::GdipDrawImageRectI(g.0,source.0.cast(),x,y,frame.size.cx,frame.size.cy))}
+        };
+        g.fill(&Path::rounded(-1.,-1.,width as f32+2.,height as f32+2.,1.)?,0xff31333b)?;
+        g.label(Lang::En,&format!("WinDive · Live · {percent}%"),gp::RectF{
+            X:0.,Y:px(9.) as f32,Width:width as f32,Height:px(42.) as f32
+        },20.*s,255)?;
+        for row in 0..2 {
+            let x=px(16.+572.*row as f32);
+            let center=x+px(278.);
+            let lang=if row==0 {Lang::Ru} else {Lang::En};
+            let is_ru=lang==Lang::Ru;
+            let local=|ru:&'static str,en:&'static str|if is_ru {ru} else {en};
+            let work=RECT{left:x,top:px(52.),right:x+px(556.),bottom:px(1048.)};
+            g.fill(&Path::rounded(x as f32,work.top as f32,px(556.) as f32,px(996.) as f32,20.*s)?,
+                if is_ru {0xff464a56} else {0xffe7e9ef})?;
+            let center_frame=|frame:&Surface,y:f32|blit(frame,center-frame.size.cx/2,px(y));
+            for (i,state) in [2,3,8,7].into_iter().enumerate() {
+                let frame=Surface::meter(state,lang,s,6,0.35)?;
+                center_frame(&frame,56.+74.*i as f32)?;
+            }
+            let step=local("Шаг 2 · Сравниваю источники","Step 2 · Comparing sources");
+            let topic=Surface::progress_bubble(local("Ищу подтверждение","Checking the evidence"),
+                Kind::Topic(Instant::now()),lang,s,px(540.),1.,0.65,step,1.)?;
+            center_frame(&topic,356.)?;
+            let bubble=|text,kind,line|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,line,1.);
+            center_frame(&bubble(local("Проверил расписание.","I checked the schedule."),Kind::Answer,"")?,447.)?;
+            center_frame(&bubble(local("Ответ подтверждён по двум источникам.\nДанные в обоих совпадают.",
+                "The answer is supported by two sources.\nBoth sources give the same details."),Kind::Answer,"")?,510.)?;
+            center_frame(&bubble(local("На странице два расписания. Первое\nотносится к рабочим дням, второе —\nк выходным. Ближайшая встреча\nназначена на четверг, на десять утра.",
+                "The page lists two schedules. The first\nis for weekdays and the second is for\nweekends. The next meeting is on\nThursday at ten in the morning."),Kind::Answer,"")?,598.)?;
+            let strip=Surface::meter(8,lang,s,7,0.2)?;
+            let origin=POINT{x:center-strip.size.cx/2,y:px(723.)};
+            let answer=bubble(local("Калькуляция подтверждена.\nДва источника дают одинаковые цифры.",
+                "The calculation is confirmed.\nBoth sources give the same figures."),Kind::Answer,step)?;
+            let pos=super::super::message_position(work,origin,strip.size.cx,answer.size.cx,s);
+            blit(&strip,origin.x,origin.y)?;
+            blit(&answer,pos.x,pos.y)?;
+            center_frame(&bubble(local("Выберите нужный файл, затем нажмите «Открыть».",
+                "Select the file you need, then choose Open."),Kind::Coach,"")?,905.)?;
+            for (kind,caption,offset) in [
+                (Kind::Idle,"",-204.),(Kind::Listening,"",-130.),(Kind::Thinking,"",-56.),
+                (Kind::Status,local("Открываю…","Opening…"),45.),(Kind::Done,local("Готово","Done"),183.),
+            ] {
+                let frame=bubble(caption,kind,"")?;
+                blit(&frame,center+px(offset)-frame.size.cx/2,px(979.))?;
+            }
+        }
+        Some(())
+    })?;
+    save(&board,path)
+}
+
 pub(crate) fn ui_sheet(path:&std::path::Path, frames:&[Vec<u8>],width:i32,height:i32)->Option<()> {
     let _runtime = Runtime::start()?;
     let board=Surface::draw(width*2+48,height*2+48,|g|{
