@@ -104,10 +104,11 @@ class MirrorTests(unittest.TestCase):
         raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+m.SITE_REVISIONS["v2.0.6"], 48*m.MIB)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for tag in ("v2.0.6", "v2.0.7"):
+            for tag in ("v2.0.6", "v2.0.7", "v3.0.0"):
                 m.render(root, tag, 11855872, "6"*16, "## Диктовка\nНовая команда.", raw)
                 en = (root/"en/index.html").read_text(encoding="utf-8")
                 ru = (root/"ru/index.html").read_text(encoding="utf-8")
+                self.assertIn("<title>WinDive "+tag[1:4]+" — ", en)
                 self.assertIn("Новая команда.", ru)
                 self.assertNotIn("Новая команда.", en)
                 self.assertIn("Check for updates", en)
@@ -173,6 +174,19 @@ class MirrorTests(unittest.TestCase):
             m.activate(root, stage, new, old)
             self.assertTrue((root/old).exists())
             self.assertEqual((root/"current").readlink(), Path(new))
+
+    def test_switch_during_download(self):
+        with patch.object(m, "publish_current", side_effect=[m.ReleaseChanged(), None]) as run:
+            m.publish()
+            self.assertEqual(run.call_count, 2)
+        with patch.object(m, "publish_current", side_effect=m.ReleaseChanged()) as run:
+            with self.assertRaises(m.ReleaseChanged):
+                m.publish()
+            self.assertEqual(run.call_count, 2)
+        with patch.object(m, "publish_current", side_effect=m.Rejected("checksum mismatch")) as run:
+            with self.assertRaises(m.Rejected):
+                m.publish()
+            run.assert_called_once()
 
     def test_real_release_and_corruption(self):
         tag, assets, _, _ = m.release_info()

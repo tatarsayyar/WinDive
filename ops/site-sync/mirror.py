@@ -31,6 +31,7 @@ SITE_REVISIONS = {
     "v2.0.2": "bb1952138bd04b91f62b9dc7d9a1f9ef0c25545a",
     "v2.0.3": "249f19a523f97b5254048673f7614ff1a04624e9",
     "v2.0.6": "07633b2183322980186962e08c47050402397ee7",
+    "v3.0.0": "cc7d26c3b2bd8bf1e6a58aae09b1cba53b8be80b",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
@@ -41,6 +42,10 @@ MIB = 1024 ** 2
 
 
 class Rejected(Exception):
+    pass
+
+
+class ReleaseChanged(Rejected):
     pass
 
 
@@ -168,6 +173,8 @@ def page(text, tag, size, revision, body, ru):
     label = f"{size/1_000_000:.1f}"
     label = label.replace(".", ",") + " МБ" if ru else label + " MB"
     direct = f"https://windive.sayyar.space/downloads/{tag}/WinDive.exe"
+    series = ".".join(v.split(".")[:2])
+    text = re.sub(r"WinDive \d+\.\d+(?= — )", "WinDive " + series, text)
     original = re.search(r'class="version"[^>]*><i></i>WinDive (\d+\.\d+\.\d+)', text)[1]
     notes = re.search(r'<details id="release" class="release-help">.*?</details>', text, re.S)
     translation = notes[0] if notes and original == v and GH+"/releases/tag/"+tag+'"' in notes[0] else ""
@@ -276,6 +283,15 @@ def activate(root, stage, name, previous):
 
 def publish():
     os.umask(0o022)
+    try:
+        publish_current()
+    except ReleaseChanged:
+        # A new latest arrived while staging. Start over with fresh checksums.
+        print("Latest changed during download, retrying once")
+        publish_current()
+
+
+def publish_current():
     tag, assets, body, rev = release_info()
     current = ROOT / "current"
     previous = current.readlink().as_posix() if current.is_symlink() else ""
@@ -307,7 +323,8 @@ def publish():
             if old.is_file():
                 (stage / "downloads" / old_tag).mkdir()
                 os.link(old, stage / "downloads" / old_tag / "WinDive.exe")
-        check(release_info()[-1] == rev, "latest changed during download")
+        if release_info()[-1] != rev:
+            raise ReleaseChanged("latest changed during download")
         activate(ROOT, stage, tag+"-"+rev+"-"+stage.name[-8:], previous)
     print("Verified and published", tag, len(exe), sha(exe))
 
