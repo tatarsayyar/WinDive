@@ -239,55 +239,9 @@ impl Drop for Surface {
         }
     }
 }
+pub(super) mod ribbon;
+
 impl Surface {
-    // One stable control strip. Only this surface accepts pointer events.
-    pub(super) fn controls(state:u32, lang:Lang, s:f32)->Option<Self> {
-        Self::meter(state,lang,s,0)
-    }
-    pub(super) fn meter(state:u32, lang:Lang, s:f32, level:u8)->Option<Self> {
-        let label=match state {
-            1=>crate::i18n::bi("Starting…","Запуск…"),
-            2=>crate::i18n::bi("Dictation","Диктовка"),
-            3=>crate::i18n::bi("Listening","Слушаю"),
-            4=>crate::i18n::bi("Working","Выполняю"),
-            5=>crate::i18n::bi("Finishing","Завершаю"),
-            _=>crate::i18n::bi("Paused","Пауза"),
-        };
-        Self::draw((182.*s).ceil() as i32,(40.*s).ceil() as i32,|g|{
-            let base=Path::rounded(s,s,180.*s,38.*s,19.*s)?;
-            g.fill(&base,0xfc141519)?;
-            g.stroke(&base,0x68ffffff,s)?;
-            let ink=if matches!(state,2|3){0xffff4658}else{0xffaaaaaf};
-            let voice = f32::from(level) / 10.;
-            let top = 11. - 2. * voice;
-            g.fill(&Path::rounded(14.*s,top*s,7.*s,(22.-top)*s,3.5*s)?,ink)?;
-            let mic=Path::new()?;
-            unsafe {
-                check(gp::GdipAddPathArc(mic.0,11.*s,12.*s,13.*s,13.*s,0.,180.))?;
-                check(gp::GdipStartPathFigure(mic.0))?;
-                check(gp::GdipAddPathLine(mic.0,17.5*s,25.*s,17.5*s,28.*s))?;
-                check(gp::GdipStartPathFigure(mic.0))?;
-                check(gp::GdipAddPathLine(mic.0,15.*s,28.*s,20.*s,28.*s))?;
-            }
-            g.stroke(&mic,ink,1.6*s)?;
-            if level>0 {
-                for (x,k) in [(6.,0.7),(28.,1.)] {
-                    let h=3.+12.*voice*k;
-                    g.fill(&Path::rounded(x*s,(18.-h/2.)*s,2.*s,h*s,s)?,0xff63e1b6)?;
-                }
-            }
-            g.label(lang,label,gp::RectF{X:30.*s,Y:s,Width:71.*s,Height:38.*s},12.5*s,255)?;
-            let stop=Path::rounded(104.*s,5.*s,30.*s,30.*s,7.*s)?;
-            g.fill(&stop,0xffe7172f)?;
-            g.fill(&Path::rounded(113.*s,14.*s,12.*s,12.*s,2.*s)?,0xffffffff)?;
-            for (top,bottom) in [(150.,162.),(162.,150.)] {
-                let line=Path::new()?;
-                unsafe {check(gp::GdipAddPathLine(line.0,top*s,14.*s,bottom*s,26.*s))?;}
-                g.stroke(&line,0xfff4f4f6,2.*s)?;
-            }
-            Some(())
-        })
-    }
     fn draw(width: i32, height: i32, paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
         if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
             return None;
@@ -365,19 +319,20 @@ impl Surface {
         let topic=matches!(kind,Kind::Topic(_));
         let font=if topic {14.} else {15.5};
         let extent=if compact{0.}else{measure(lang,text,font*s,16384.)?.0/s};
+        let accent = if answer { 26. } else { 0. };
         let goal = if topic { (extent+66.).clamp(146.,358.) } else if compact {
             38.
         } else if answer {
-            (extent + 34.).clamp(124., 436.)
+            (extent + 34. + accent).clamp(152., 454.)
         } else {
             (extent + 34.).clamp(86., 380.)
         };
         let width = ((62. + (goal - 38.) * reveal) * s).round().min(max_width as f32) as i32;
-        let layout_width=(goal*s).min(max_width as f32-24.*s)-30.*s;
+        let layout_width=(goal*s).min(max_width as f32-24.*s)-(30.+accent)*s;
         let lines=if answer && extent*s>layout_width {
             measure(lang,text,font*s,layout_width.max(1.))?.1.clamp(1,3) as f32
         }else{1.};
-        let height = ((62. + (lines - 1.) * 23. * reveal) * s).round() as i32;
+        let height = ((62. + (if answer { 10. } else { 0. } + (lines - 1.) * 23.) * reveal) * s).round() as i32;
         let (x, y) = (12. * s, 12. * s);
         let (w, h) = (width as f32 - 2. * x, height as f32 - 2. * y);
         if w < 30. * s {
@@ -419,7 +374,7 @@ impl Surface {
                 }
                 return Some(());
             }
-            let r = (h * 0.5).min(21. * s);
+            let r = (h * 0.5).min(if answer {16. * s} else {21. * s});
             let steps = (9. * s).ceil() as u32;
             for i in (1..=steps).rev() {
                 let d = i as f32 - 0.5;
@@ -428,8 +383,11 @@ impl Surface {
                 g.fill(&shadow, opacity << 24)?;
             }
             let body = Path::rounded(x, y, w, h, r)?;
-            g.fill(&body, 0xfc17181b)?;
-            g.stroke(&body, 0x46ffffff, (0.85*s).max(1.))?;
+            g.fill(&body, 0xfd171619)?;
+            g.stroke(&body, 0x4adfd9da, (0.85*s).max(1.))?;
+            if answer && reveal > 0.70 && w > 75.*s {
+                g.waveform(x+22.*s,y+h/2.,0.81*s,0.55,0.6,0xffff4149)?;
+            }
             let dot = |offset: f32, radius: f32, color: u32| {
                 let r = radius * s;
                 let p = Path::rounded(
@@ -443,8 +401,8 @@ impl Surface {
             };
             match kind {
                 Kind::Listening => {
-                    dot(0., 7. + pulse * 3., 0x38fa1622)?;
-                    dot(0., 4.5 + pulse * 0.5, 0xffff3540)
+                    dot(0., 16., 0x66a6262b)?;
+                    g.waveform(x+w/2., y+h/2., s, pulse, 0., 0xfffffafa)
                 }
                 Kind::Thinking | Kind::Topic(_) => {
                     dot(-7., 2., 0xffc3c4c8)?;
@@ -457,9 +415,9 @@ impl Surface {
                     lang,
                     text,
                     gp::RectF {
-                        X: x + 15. * s,
+                        X: x + (15. + accent) * s,
                         Y: y + 3. * s,
-                        Width: w - 30. * s,
+                        Width: (w - (30. + accent) * s).max(s),
                         Height: h - 6. * s,
                     },
                     font * s,

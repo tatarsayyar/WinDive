@@ -1203,6 +1203,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     // The previous worker has joined its audio thread before sending Finished.
     if result.is_ok() && previous == Mode::Live && was_dictating
         && let Some(selected) = job.choice.as_deref().and_then(|c| c.get())
+        && selected.switches_worker()
     {
         let conversation = *selected == super::VoiceMode::Conversation;
         command(hwnd, if conversation { CONVERSE } else { LIVE });
@@ -1301,10 +1302,12 @@ fn receive(hwnd: HWND) {
                             ready = true;
                         }
                         // A quiet, connected session is healthy. Only watch its startup.
-                        if ready || value.contains(" · HTTP 101 · ") {
+                        if ready || value.contains(" · HTTP 101 · ") || job.listening && job.choice.as_deref()
+                            .is_some_and(|c| c.get() == Some(&super::VoiceMode::Dictate)) {
                             job.listening = true;
                             if MODE.get()==Mode::Live {
-                                crate::overlay::controls(hwnd,if DICTATING.get(){2}else{3});
+                                let picking = job.choice.as_deref().is_some_and(|c| c.get().is_none());
+                                crate::overlay::controls(hwnd, if picking {7} else if DICTATING.get() {2} else {3});
                             }
                         }
                         if value.starts_with("Пауза ·") {
@@ -1371,10 +1374,13 @@ fn receive(hwnd: HWND) {
         tray::ready(hwnd);
         // Render after hiding the settings window, when the new owner is known.
         // Use the multiline surface. The short status pill cuts off the stop gesture.
-        let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.choice.is_some())) {
-            bi("Say “Dictation”, “Voice control” or “Live”. Or start dictating.",
-                "Скажите «Диктовка», «Управление» или «Живой разговор». Можно сразу диктовать.").to_owned()
-        } else if DICTATING.get() {
+        if JOB.with_borrow(|j| j.as_ref().and_then(|job| job.choice.as_deref()).is_some_and(|c| c.get().is_none())) {
+            crate::overlay::coach(crate::scene::window(), bi(
+                "Say “Dictation”, “Voice control” or “Live”. Or start dictating.",
+                "Скажите «Диктовка», «Управление» или «Живой разговор». Можно сразу диктовать."));
+            return;
+        }
+        let prompt = if DICTATING.get() {
             hotkey::hint()
         } else {
             bi("Speak now. Say “Stop” to finish.", "Скажите команду. Для завершения скажите «Стоп».").to_owned()

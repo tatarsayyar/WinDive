@@ -124,6 +124,38 @@ enum Listening<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceMode { Dictate, Commands, Conversation }
 
+impl VoiceMode {
+    fn switches_worker(self) -> bool { matches!(self, Self::Commands | Self::Conversation) }
+}
+
+// GigaAM can merge consecutive mode names into one sentence. Ask again
+// instead of typing the labels or granting control based on a substring.
+fn conflicting_modes(text: &str) -> bool {
+    let normalized = text.to_lowercase();
+    let mut words = normalized.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    let kind = |w: &str| match w {
+        "диктовка" | "диктовку" | "диктовки" | "dictation" => 1,
+        "управление" | "управления" => 2,
+        "лайв" | "live" => 3,
+        _ => 0,
+    };
+    let first = kind(words.next().unwrap_or_default());
+    let second = words.next().unwrap_or_default();
+    let mut next = kind(second);
+    if second == "живой" && words.next() == Some("разговор") { next = 3; }
+    first != 0 && next != 0 && first != next
+}
+
+#[test]
+fn competing_mode_names_do_not_become_commands_or_input() {
+    for sample in ["Диктовка управления", "Диктовка. Управление!", "Управление, диктовка", "Диктовка, живой разговор"] {
+        assert!(conflicting_modes(sample));
+    }
+    for sample in ["Диктовка", "Управление проектом", "Порядок управления", "Нужна диктовка и управление"] {
+        assert!(!conflicting_modes(sample));
+    }
+}
+
 // Only a complete, standalone first utterance can opt into desktop control.
 fn first_mode(text: &str) -> Option<VoiceMode> {
     match text.trim().trim_end_matches(['.', '!', '?', ',', ':', '…']).trim().to_lowercase().as_str() {
@@ -137,11 +169,31 @@ fn first_mode(text: &str) -> Option<VoiceMode> {
 
 #[test]
 fn only_complete_mode_names_select_a_mode() {
+    assert!(!VoiceMode::Dictate.switches_worker());
+    assert!(VoiceMode::Commands.switches_worker());
+    assert!(VoiceMode::Conversation.switches_worker());
     assert_eq!(first_mode(" Диктовка. "), Some(VoiceMode::Dictate));
     assert_eq!(first_mode("Управление!"), Some(VoiceMode::Commands));
     assert_eq!(first_mode("Живой разговор"), Some(VoiceMode::Conversation));
     for text in ["Управление проектом", "Это диктовка", "Live music", "Открой окно"] {
         assert_eq!(first_mode(text), None);
+    }
+}
+
+#[test]
+#[ignore = "requires installed GigaEdge and GigaAM RNN-T"]
+fn synthesized_voice_modes() {
+    let speaker = giga::edge::Edge::new().unwrap();
+    let pack = lab::speech_pack(&load()).unwrap();
+    let mut decoder = giga::Giga::profile(&pack, true).unwrap();
+    for (utterance, expected) in [("Диктовка.", VoiceMode::Dictate), ("Управление.", VoiceMode::Commands),
+                                  ("Живой разговор.", VoiceMode::Conversation)] {
+        let pcm = speaker.render(utterance).unwrap();
+        for block in pcm.chunks(480) {
+            decoder.accept(&voice::resample(block)).unwrap();
+        }
+        let heard = decoder.finish().unwrap();
+        assert_eq!(first_mode(&heard), Some(expected), "mode: {expected:?}");
     }
 }
 
@@ -527,20 +579,37 @@ fn live(
                         emit(hint.into());
                         continue;
                     }
+                    if choosing && literal && conflicting_modes(&task) {
+                        let hint = i18n::bi("Heard two modes. Say just one, then pause.",
+                            "Услышал два режима. Скажите одно слово и сделайте паузу.");
+                        diagnostic::step("dictate", "mode_ambiguous");
+                        overlay::coach(scene::window(), hint);
+                        emit(hint.into());
+                        continue;
+                    }
                     if std::mem::take(&mut choosing) && literal
                         && let Listening::Shortcut(choice) = mode
-                        && let Some(selected) = first_mode(&task)
                     {
-                        if selected == VoiceMode::Dictate {
-                            let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
-                            overlay::answer(scene::window(), hint, None);
-                            emit(hint.into());
-                            continue;
+                        match first_mode(&task) {
+                            Some(selected @ (VoiceMode::Commands | VoiceMode::Conversation)) => {
+                                if !voice::finishing(start) && !stop.load(SeqCst) {
+                                    let _ = choice.set(selected);
+                                }
+                                break Ok(());
+                            }
+                            Some(VoiceMode::Dictate) => {
+                                let _ = choice.set(VoiceMode::Dictate);
+                                diagnostic::step("dictate", "mode_dictation");
+                                let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
+                                overlay::coach(scene::window(), hint);
+                                emit(hint.into());
+                                continue;
+                            }
+                            None => { let _ = choice.set(VoiceMode::Dictate); }
                         }
-                        if !voice::finishing(start) && !stop.load(SeqCst) {
-                            let _ = choice.set(selected);
-                        }
-                        break Ok(());
+                    }
+                    if dictate && literal && !ui::coach::active() {
+                        overlay::hide();
                     }
                     engine.origin = origin;
                     engine.current = id;
@@ -771,7 +840,7 @@ fn live(
         engine.nav.cancel();
         released?;
         published?;
-        if matches!(mode, Listening::Shortcut(choice) if choice.get().is_some()) {
+        if matches!(mode, Listening::Shortcut(choice) if choice.get().is_some_and(|v| v.switches_worker())) {
             return outcome;
         }
         if outcome.is_ok() {

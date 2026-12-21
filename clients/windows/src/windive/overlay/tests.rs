@@ -16,8 +16,8 @@ fn strip_drag_never_fires_restore_stop_or_quit() {
         let button=Press{action,..press};
         assert!(button.drag(POINT::default(),origin,4).1.is_none());
         assert!(button.released(action));
-        assert!(!button.released(control_action(-1,182)));
-        assert!(!button.released(control_action(182,182)));
+        assert!(!button.released(control_action(-1,ribbon::WIDTH)));
+        assert!(!button.released(control_action(ribbon::WIDTH,ribbon::WIDTH)));
         assert!(!button.released(if action==END_SESSION {POWER} else {END_SESSION}));
     }
 }
@@ -28,7 +28,7 @@ fn strip_and_message_avoid_calculator_and_fit_after_drag() {
         let px=|v:f32|(v*scale) as i32;
         let work=RECT{left:-px(1500.),top:-px(900.),right:0,bottom:0};
         let calc=RECT{left:-px(940.),top:work.top,right:-px(560.),bottom:-px(180.)};
-        let (w,h)=(px(182.),px(40.));
+        let (w,h)=(px(ribbon::WIDTH as f32),px(ribbon::HEIGHT as f32));
         let (mw,mh)=(px(460.),px(134.));
         let strip=|p:POINT|RECT{left:p.x,top:p.y,right:p.x+w,bottom:p.y+h};
         let panel=strip(auto_position(work,Some(calc),w,h,scale));
@@ -50,11 +50,11 @@ fn meter_animates_only_the_microphone_at_any_scale() {
     for dpi in [100, 125, 150, 175, 200, 225, 250] {
         let scale = dpi as f32 / 100.;
         let rest = Surface::controls(2, Lang::Ru, scale).unwrap();
-        let active = Surface::meter(2, Lang::Ru, scale, 10).unwrap();
+        let active = Surface::meter(2, Lang::Ru, scale, 10, 0.8).unwrap();
         assert_eq!(rest.size, active.size);
         assert_ne!(rest.bytes(), active.bytes());
         let row = rest.size.cx as usize * 4;
-        let controls = (32. * scale).ceil() as usize * 4;
+        let controls = (75. * scale).ceil() as usize * 4;
         for (a,b) in rest.bytes().chunks_exact(row).zip(active.bytes().chunks_exact(row)) {
             assert!(a[controls..] == b[controls..]);
         }
@@ -68,7 +68,7 @@ fn premultiplied_surfaces() {
         let s = dpi as f32 / 100.;
         for (name, frame) in [
             ("controls", Surface::controls(2,Lang::Ru,s).unwrap()),
-            ("speaking", Surface::meter(2,Lang::Ru,s,10).unwrap()),
+            ("speaking", Surface::meter(2,Lang::Ru,s,10,0.8).unwrap()),
             (
                 "idle",
                 Surface::bubble("", Kind::Idle, Lang::Ru, s, 2000, 0., 0.).unwrap(),

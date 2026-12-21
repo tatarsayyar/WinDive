@@ -24,7 +24,7 @@ use windows::{
 mod render;
 #[cfg(test)]
 pub(crate) use render::showcase::ui_sheet;
-use render::Surface;
+use render::{Surface, ribbon};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
     Rect(BoxPx),
@@ -294,7 +294,7 @@ fn mic_level(samples: &[i16]) -> u8 {
     if rms < 85. { 0 } else { (1. + (rms / 85.).log2() * 1.5).min(10.) as u8 }
 }
 pub(super) fn microphone(samples: &[i16]) {
-    if matches!(CONTROL_STATE.load(Ordering::Relaxed), 2 | 3) {
+    if matches!(CONTROL_STATE.load(Ordering::Relaxed), 2 | 3 | 7) {
         MIC_PEAK.fetch_max(mic_level(samples), Ordering::Relaxed);
     }
 }
@@ -316,15 +316,16 @@ pub(super) fn controls(hwnd:HWND,state:u32) {
 }
 fn control_action(x:i32,width:i32)->u32 {
     if !(0..width).contains(&x) { return 0; }
-    let x=x*182/width.max(1);
-    if x<100 {crate::ui::RESTORE_MAIN} else if x<138 {END_SESSION} else {POWER}
+    let x=x*ribbon::WIDTH/width.max(1);
+    if x<ribbon::STOP-21 {crate::ui::RESTORE_MAIN}
+    else if x<(ribbon::STOP+ribbon::CLOSE)/2 {END_SESSION} else {POWER}
 }
 #[test]
 fn controls_scale_without_overlapping() {
-    for w in [182,228,273,364]{
+    for w in [254,318,381,508]{
         assert_eq!(control_action(w/3,w),crate::ui::RESTORE_MAIN);
-        assert_eq!(control_action(w*119/182,w),END_SESSION);
-        assert_eq!(control_action(w*156/182,w),POWER);
+        assert_eq!(control_action(w*ribbon::STOP/ribbon::WIDTH,w),END_SESSION);
+        assert_eq!(control_action(w*ribbon::CLOSE/ribbon::WIDTH,w),POWER);
     }
 }
 #[derive(Clone,Copy)]
@@ -567,6 +568,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
     let mut rendered=0;
     let mut meter = 0u8;
+    let mut phase = 0f32;
     let mut sampled = Instant::now();
     let mut pinned=None;
     let mut display=None;
@@ -665,12 +667,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         }
         // Replace only the bitmap. Hiding the HWND or moving it between
         // down and up loses a click and also invalidates the editor lease.
-        if matches!(state, 2 | 3) && sampled.elapsed() >= Duration::from_millis(60) {
+        if matches!(state, 2 | 3 | 7) && sampled.elapsed() >= Duration::from_millis(60) {
             sampled = Instant::now();
             let level = MIC_PEAK.swap(0, Ordering::Relaxed).max(meter.saturating_sub(2));
-            if level != meter && let Some(panel) = controls.as_mut()
+            phase = if level==0 {0.} else {(phase+0.14+0.019*f32::from(level)) % std::f32::consts::TAU};
+            if (level != meter || level>0) && let Some(panel) = controls.as_mut()
                 && let Some((_,dpi)) = display && let Some((_,image)) = panel.frame.as_mut()
-                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level)
+                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level, phase)
             {
                 *image = next;
                 panel.last = None;
