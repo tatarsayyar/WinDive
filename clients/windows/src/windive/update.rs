@@ -1,4 +1,4 @@
-//! Stable channel. Freefall revisions are reviewed in CI, never executed here.
+//! Stable channel. Upstream revisions are reviewed in CI, never executed here.
 use super::settings::{digest, sha256};
 use serde_json::Value;
 use std::{

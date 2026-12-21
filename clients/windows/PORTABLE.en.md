@@ -103,4 +103,4 @@ WinDive checks stable GitHub releases in the background by default. After a succ
 
 Quit fully to apply an update in a writable portable folder. For Program Files choose **Update and restart** in the tray and approve the Windows prompt. One recognized `.previous` file is retained. Old signed packages are cleaned up and stale partial downloads are removed on a subsequent launch after 24 hours. To roll back, disable automatic updates, quit, back up the current EXE and rename the previous copy to `WinDive.exe`.
 
-WinDive is an independent Windows project based on [Freefall](https://github.com/walidboulanouar/freefall). Upstream changes are reviewed separately. [MIT license](../../LICENSE) · [Component notices](../../docs/THIRD_PARTY.md) · [Security](../../.github/SECURITY.md)
+[MIT license](../../LICENSE) · [Component notices](../../docs/THIRD_PARTY.md) · [Security](../../.github/SECURITY.md)

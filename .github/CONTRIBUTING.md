@@ -7,7 +7,7 @@ The **main** branch contains the current Windows app. Each public release points
 Install the stable Rust MSVC toolchain, Visual Studio Build Tools with C++ and the Windows SDK. From the repository root in PowerShell run
 
 ```powershell
-cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows
+cargo test --locked --manifest-path clients/windows/Cargo.toml
 ./clients/windows/packaging/build-portable.ps1
 ```
 
@@ -33,6 +33,6 @@ The ignored Rust test renders the actual native controls and paint code at 200% 
 
 Both READMEs, the user guides and the site use stable image paths. Publish the same reviewed static files to the official site and confirm they match GitHub Pages. Check the [Skydive availability statement](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) before each release and revise both comparisons if support changes.
 
-## Freefall
+## Upstream review
 
 [The upstream review](workflows/upstream.yml) checks the pinned revision daily. Review compatible patches manually, run the tests and advance the pin only after review. The scheduled job records a summary. Use the manual workflow to request a temporary patch archive.

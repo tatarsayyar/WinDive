@@ -1,6 +1,6 @@
 [package]
 name = "freefall-windows"
-description = "Freefall client for Windows"
+description = "WinDive for Windows and the legacy command-line client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

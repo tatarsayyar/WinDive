@@ -23,7 +23,7 @@ fail() {
     echo "::error::$1" >&2
     exit 1
 }
-note "# Freefall upstream review" ""
+note "# Upstream review" ""
 trap 'fail "Command failed at line $LINENO. Check the job log before using any output."' ERR
 root=$(git rev-parse --show-toplevel)
 # CI always checks its exact HEAD. A local maintainer can compare a different
@@ -32,7 +32,7 @@ snapshot=$(git rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
 old=$(git show "$snapshot:$pin")
 old=${old%$'\r'}
 [[ $old =~ ^[0-9a-f]{40}$ ]] || fail "The reviewed revision must be one full commit ID."
-note "WinDive snapshot $snapshot" "" "Reviewed Freefall commit [$old]($url/commit/$old)" ""
+note "WinDive snapshot $snapshot" "" "Reviewed upstream commit [$old]($url/commit/$old)" ""
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -49,7 +49,7 @@ fetch() {
 fetch refs/heads/main:refs/heads/main
 new=$(upstream rev-parse --verify 'refs/heads/main^{commit}')
 [[ $new =~ ^[0-9a-f]{40}$ ]] || fail "Invalid upstream main revision."
-note "Fetched Freefall main [$new]($url/commit/$new)" "" \
+note "Fetched upstream main [$new]($url/commit/$new)" "" \
     "No upstream checkout, code execution, merge or release. Inspect patches before porting changes." ""
 if ! upstream cat-file -e "$old^{commit}" 2>/dev/null; then
     # A force push may have removed the old object from the history of main.
@@ -96,7 +96,7 @@ compare() {
     if [[ ! -s "$dir/full.patch" ]]; then
         note "The two trees are identical." ""
     else
-        note "The full binary-capable patch passed git apply --check on the Freefall base." ""
+        note "The full binary-capable patch passed git apply --check on the upstream base." ""
     fi
     if [[ ! -s "$dir/shared.patch" ]]; then
         note "No changes to the shared Windows library, core, protocol or build files." ""
@@ -122,12 +122,12 @@ if [[ $old == "$new" ]]; then
     note "Already reviewed. No new commits or patches." ""
 else
     if upstream merge-base --is-ancestor "$old" "$new"; then
-        echo "::warning::New Freefall commits downloaded. See the job summary. Run manually with patches enabled for an archive."
+        echo "::warning::New upstream commits downloaded. See the job summary. Run manually with patches enabled for an archive."
     else
         status=$?
         [[ $status == 1 ]] || fail "Could not determine upstream ancestry."
         rewritten=true
-        note "**Freefall main was rewound or diverged. Treat the endpoint diff as diagnostic only.**" ""
+        note "**Upstream main was rewound or diverged. Treat the endpoint diff as diagnostic only.**" ""
     fi
     compare "$old" "$new" pending
 fi
@@ -136,4 +136,4 @@ if [[ ${DEMONSTRATE:-false} == true ]]; then
     note "The following replay uses a historical pair. It is not a pending update." ""
     compare "$parent" "$old" historical-replay
 fi
-[[ $rewritten == false ]] || fail "Non-fast-forward Freefall history. Verify the pinned commit manually."
+[[ $rewritten == false ]] || fail "Non-fast-forward upstream history. Verify the pinned commit manually."

@@ -71,5 +71,3 @@ Cloud tasks can send your request, a screenshot and control labels to the select
 Select **Check for updates**. For an installed copy, choose **Update and restart** from the tray. WinDive checks the manifest signature and SHA-256. The EXE has no Windows Authenticode signature.
 
 [Guide](clients/windows/PORTABLE.en.md) · [History](docs/HISTORY.md) · [Source](clients/windows/src/windive/) · [Security](.github/SECURITY.md) · [MIT](LICENSE) · [Notices](docs/THIRD_PARTY.md)
-
-WinDive builds on [Freefall](https://github.com/walidboulanouar/freefall).

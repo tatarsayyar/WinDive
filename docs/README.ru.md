@@ -69,5 +69,3 @@ WinDive написан на Rust. Windows UI Automation помогает нах�
 Для обновления нажмите **Проверить обновления**. Установленная версия предлагает **Обновить и перезапустить** в трее. WinDive проверяет подпись манифеста и SHA-256. EXE не подписан Windows Authenticode.
 
 [Руководство](../clients/windows/PORTABLE.ru.md) · [История](HISTORY.md) · [Исходный код](../clients/windows/src/windive/) · [Безопасность](../.github/SECURITY.md) · [MIT](../LICENSE) · [Компоненты](THIRD_PARTY.md)
-
-WinDive создан на основе [Freefall](https://github.com/walidboulanouar/freefall).

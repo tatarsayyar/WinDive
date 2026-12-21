@@ -1,4 +1,4 @@
-name: Review Freefall updates
+name: Review upstream changes
 on:
   workflow_dispatch:
     inputs:
@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       demonstrate:
-        description: Also replay the reviewed Freefall commit against its first parent
+        description: Also replay the reviewed upstream commit against its first parent
         type: boolean
         default: false
   schedule:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download Freefall and check proposed patches
+      - name: Fetch upstream changes and check proposed patches
         id: review
         shell: bash
         env:
