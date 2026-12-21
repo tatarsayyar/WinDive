@@ -6,6 +6,7 @@ mod feedback;
 mod arithmetic;
 mod browsing;
 mod sketch;
+mod scroll;
 pub(super) mod qa;
 use super::*;
 use crate::{navigator, panorama, scene};
@@ -818,7 +819,7 @@ impl Targets {
             _ => return Err(STALE.into()),
         })
     }
-    fn indicate(&self, a:&Value, focused:Option<&LiveControl>) {
+    fn indicate(&self, a:&Value, _focused:Option<&LiveControl>) {
         use crate::{i18n::{bi,hint,Key}, overlay::{self,Mark}};
         let action=a["action"].as_str().unwrap_or_default();
         let value=a["value"].as_str().unwrap_or_default();
@@ -840,15 +841,8 @@ impl Targets {
         };
         // Never carry a task, UIA name, URL, path or typed data to the action caption.
         let mark=match action {
-            "drag" => self.point(a,false).ok().zip(self.point(a,true).ok()).map(|((x,y),(u,v))| {
-                Mark::Drag((x,y),(u,v))
-            }),
-            "type" => focused.or_else(||self.nodes.iter().find(|n|n.focus)).map(|n|Mark::Rect(n.rect)),
-            "click" | "double_click" | "right_click" | "ax" | "move" | "scroll" => {
-                self.get(&a["id"]).ok().map(|n|Mark::Rect(n.rect))
-                    .or_else(||self.point(a,false).ok().map(|(x,y)|Mark::Ring(x,y)))
-            }
-            // Shell launches and shortcuts have no physical hit target.
+            "click" | "double_click" | "right_click" | "ax" =>
+                self.point(a,false).ok().map(|(x,y)|Mark::Ring(x,y)),
             _ => None,
         };
         overlay::show(self.window,label,mark);
@@ -922,6 +916,7 @@ impl Targets {
                 self.point(a, false)?;
                 self.point(a, true)?;
             }
+            "scroll" => { scroll::count(a)?; if a.get("id").is_some() || a.get("x").is_some() { self.point(a, false)?; } }
             "wait_for" => return Ok(()),
             "highlight" => return self.annotation(a).map(|_| ()),
             "done" | "say" | "answer" | "error" | "wait" | "switch" => return Ok(()),
@@ -1394,7 +1389,7 @@ impl Drive {
             crate::overlay::answer(
                 g.window,
                 a["value"].as_str().filter(|s| !s.is_empty()).unwrap_or(crate::i18n::hint(crate::i18n::Key::Here)),
-                Some(targets.annotation(hint)?),
+                if guidance(task) {Some(targets.annotation(hint)?)} else {None},
             );
             return Ok(());
         }
@@ -1491,7 +1486,7 @@ impl Drive {
                         return Err(STALE.into());
                     }
                 }
-                self.execute(a, targets.bounds)
+                self.scroll_gesture(a, targets, g)
             }
             "wait" => self.wait(value.parse().map_err(|_| "Неверное время ожидания")?),
             "type" if field.is_some() => {
@@ -1607,6 +1602,7 @@ impl Drive {
         let mut paper_owner = None;
         let mut ink_layers=0usize;
         let mut ink_review_retry=false;
+        let mut last_wheel = None;
         let mut refresh_if_same = None;
         let guide_only = guidance(task);
         'observe: loop {
@@ -1842,6 +1838,24 @@ impl Drive {
             paper_owner=Some((ax.window,ax.bounds));
             if tools.is_some() {paper=tools;}
             if jpeg.is_empty() && strokes.is_empty(){continue 'observe;}
+            if let Some((owner, before)) = last_wheel.take()
+                && owner == window
+                && let Some(last) = history.last_mut().filter(|a| a["action"] == "scroll") {
+                let changed = before != hash;
+                if changed && last["finish"]==true && last.get("until").is_none()
+                    && !require_navigation && !browsing::visible_read(task,false) && !transfer && !guide_only
+                    && required_drags==0 && !requested_write(&request)
+                    && guard.valid() && scene.current() {
+                    if self.trace {println!("wheel_view_changed=true");}
+                    self.result=Some(crate::i18n::bi("Scrolled.", "Страница прокручена.").into());
+                    return Ok(());
+                }
+                last["effect"] = json!(if changed {
+                    "Viewport changed. The entire wheel gesture was sent. For simple scrolling return done now. Continue only for another requested step or an unseen destination. Do not undo the scroll."
+                } else {
+                    "Wheel sent, no visible change. Possible page boundary. Do not repeat. Verify target or report that scrolling stopped."
+                });
+            }
             let mut context=history[history.len().saturating_sub(10)..].to_vec();
             context.extend(notes.iter().rev().take(3).rev().cloned());
             let mut missing_parts=Vec::new();
@@ -1863,6 +1877,9 @@ impl Drive {
                 feedback::note(&mut context,"read_details","Use the current file list, not a tooltip. Once Details is visible, answer with the visible file name and numeric size including its unit on one line. Never guess or open the file.");
             }
             let saved_edit=saved_in==Some(window) && written_to==Some(window);
+            if is_browser && !require_navigation {
+                feedback::note(&mut context,"page","Use the actual page controls. Never substitute browser address bar or Find for an in-page field. Preserve literal words exactly. If opening a search field, activate the page search control alone, then reobserve.");
+            }
             if saved_edit {
                 feedback::note(&mut context,"saved_edit","Save was sent after typing. Inspect the document and title for the modified marker. If complete, finish. Do not retype or resave. Never claim to have checked the disk.");
             }
@@ -2637,6 +2654,14 @@ impl Drive {
                 // A fallback can repeat Ctrl+L after the first planner already
                 // focused the address bar. Skip only this non-editing step and
                 // still require the normal focused-field and URL checks.
+                if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"))
+                    && !address_batch && !require_navigation && !task.contains("://")
+                    && !request.contains("адресн") && !request.contains("address bar") && !request.contains("omnibox")
+                    && !request.contains(a["value"].as_str().unwrap_or("")) {
+                    feedback::note(&mut notes, "page_focus", "Use a page field, not the browser toolbar.");
+                    cascade.rejected(slot);
+                    continue 'observe;
+                }
                 if is_browser && a["action"]=="press" && a["value"]=="ctrl+l"
                     && history.iter().rev().find(|v| v["action"]!="unavailable")
                         .is_some_and(|prev|prev["action"]=="press" && prev["value"]=="ctrl+l")
@@ -2735,7 +2760,7 @@ impl Drive {
                             continue 'observe;
                         }
                         let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
-                        let mark = hint.map(|h| ax.annotation(h)).transpose()?;
+                        let mark = hint.filter(|_|guide_only).map(|h| ax.annotation(h)).transpose()?;
                         if !guard.valid() || !scene.current() {
                             continue 'observe;
                         }
@@ -2906,6 +2931,13 @@ impl Drive {
                 if edit && a["finish"]==true && self.verified_note && !address_batch && steps.peek().is_none() && required_drags==0 {
                     self.result=Some(self.text_result().to_string());
                     return Ok(());
+                }
+                if kind=="scroll" {
+                    last_wheel = Some((window, hash));
+                    if browsing::viewport_task(task) { navigation.navigated = true; }
+                    history.push(a);
+                    transition=Some(Transition::new(window,hash,170));
+                    continue 'observe;
                 }
                 history.push(a);
                 if toggle.is_some() {

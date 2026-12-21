@@ -62,7 +62,7 @@ fn valid_policy(d: &Value) -> bool {
             })
         })
     });
-    bound("hedge_ms",300,10000) && bound("timeout_ms",1500,60000) &&
+    valid_adapters(d.get("realtime_adapters")) && bound("hedge_ms",300,10000) && bound("timeout_ms",1500,60000) &&
         d["hedge_ms"].as_u64()<d["timeout_ms"].as_u64() && bound("artwork_timeout_ms",5000,90000)
         && valid_chain("planner") && valid_chain("live")
         && d["transcription"].as_str().is_some_and(|id| !id.is_empty() && id.len()<=96
@@ -482,4 +482,43 @@ fn v2_policy_rejects_confused_roles_and_unbounded_limits() {
         *x.pointer_mut(path).unwrap()=bad;
         assert!(!valid(&x,0,now()));
     }
+}
+
+// This capability manifest cannot set a credential destination. Only compiled
+// transports can be enabled. Reserved codecs have neither a URL nor a key.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum VoiceAdapter { Cascade, YandexRealtime, GigaChatVoice }
+impl VoiceAdapter {
+    fn name(self)->&'static str {
+        match self { Self::Cascade=>"local", Self::YandexRealtime=>"yandex",Self::GigaChatVoice=>"sber" }
+    }
+    fn contract(self)->Value{
+        match self {
+            Self::Cascade=>serde_json::json!({"transport":"cascade","recognizer":"gigaam-v4","speaker":"gigaedge","enabled":true}),
+            Self::YandexRealtime=>serde_json::json!({"transport":"speech-realtime","enabled":false}),
+            Self::GigaChatVoice=>serde_json::json!({"transport":"gigachat-voice","enabled":false}),
+        }
+    }
+    pub(crate) fn enabled(self)->bool{
+        let s=state();
+        let row=&policy(&s)["realtime_adapters"][self.name()];
+        if row.is_null(){self==Self::Cascade}else{row==&self.contract() && row["enabled"]==true}
+    }
+}
+fn valid_adapters(adapters:Option<&Value>)->bool{
+    let Some(doc)=adapters else{return true};
+    doc.as_object().is_some_and(|m|m.len()==3) &&
+    [VoiceAdapter::Cascade,VoiceAdapter::YandexRealtime,VoiceAdapter::GigaChatVoice]
+        .iter().all(|a|doc[a.name()]==a.contract())
+}
+#[test]
+fn reserved_transports_cannot_silently_become_key_destinations(){
+    let mut d:Value=serde_json::from_slice(include_bytes!("models-routes.payload.json")).unwrap();
+    let row=&mut d["realtime_adapters"];
+    assert!(valid_adapters(Some(row)));
+    row["sber"]["enabled"]=Value::Bool(true);
+    assert!(!valid_adapters(Some(row)));
+    row["sber"]["enabled"]=Value::Bool(false);
+    row["yandex"]["url"]=Value::from("wss://invalid.invalid/");
+    assert!(!valid_adapters(Some(row)));
 }

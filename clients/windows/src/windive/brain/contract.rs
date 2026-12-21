@@ -18,7 +18,9 @@ pub(super) fn schema() -> &'static Value {
         let string=json!({"type":"string"});
         let coord=json!({"type":"integer","minimum":0,"maximum":1000});
         let step=json!({"anyOf":[
-            object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","press","answer","done","error","say","wait","wait_for","scroll","browser_read","media","objects"]},"value":string})),
+            object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","press","answer","done","error","say","wait","wait_for","browser_read","media","objects"]},"value":string})),
+            object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll"]},"value":string,"finish":{"type":"boolean"}})),
+        object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
             object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"exe":string})),
@@ -236,6 +238,9 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
     }
     for step in steps {
         let a = step.as_object_mut().ok_or("bad_field")?;
+        if matches!(a.get("action").and_then(Value::as_str),Some("scroll"|"smooth_scroll")) {
+            a.entry("finish").or_insert(json!(false));
+        }
         match a.get("action").and_then(Value::as_str) {
             Some("type" | "type_text") => {
                 a.insert("action".into(), json!("type_text"));
@@ -275,7 +280,7 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.insert("hwnd".into(), json!(id));
                 }
             }
-            Some("wait" | "press" | "scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
+            Some("wait" | "press" | "scroll" | "smooth_scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
                 let value = a["value"].to_string();
                 a.insert("value".into(), json!(value));
             }
@@ -326,4 +331,20 @@ fn sketch_requests_an_adapter_not_arbitrary_ink() {
     assert!(canonical(r#"{"action":"sketch"}"#).is_ok());
     assert!(canonical(r#"{"action":"sketch","paths":[]}"#).is_err());
     assert!(canonical(r#"{"steps":[{"action":"sketch"},{"action":"press","value":"enter"}]}"#).is_err());
+}
+
+#[test]
+fn wheel_tools_validate_before_dispatch() {
+    for action in [
+        json!({"action":"smooth_scroll","value":"-30"}),
+        json!({"action":"scroll_to","value":"Overview","direction":"up"}),
+    ] {
+        let plan=canonical(&action.to_string()).unwrap();
+        let steps=super::normalize_plan(&plan).unwrap();
+        assert_eq!(steps[0]["action"],"scroll");
+        assert_eq!(steps[0]["smooth"],true);
+    }
+    let done=canonical(r#"{"action":"smooth_scroll","value":-24,"finish":true}"#).unwrap();
+    assert_eq!(super::normalize_plan(&done).unwrap()[0]["finish"],true);
+    assert!(canonical(r#"{"action":"scroll_to","value":"x","direction":"sideways"}"#).is_err());
 }

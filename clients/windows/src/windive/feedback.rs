@@ -69,7 +69,7 @@ pub(super) fn playing(at: Instant, remote: bool) -> bool {
 }
 
 pub fn reject_echo(end: Instant, addressed: bool, heard: &str) -> bool {
-    if playing(end, super::voice::session_rdp()) {
+    if playing(end, super::voice::session_rdp()) && !barge_window(end) {
         return true;
     }
     let words = sketch(heard);
@@ -110,6 +110,7 @@ struct Request {
     ticket: u64,
     message: String,
     reply: mpsc::Sender<Result<(), String>>,
+    streaming: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,7 +257,7 @@ impl Audio {
         if !self.confirmed && self.started && self.sent > pending {
             self.confirmed = true;
             mark(req.ticket, |v| v.started = Some(Instant::now()));
-            req.reply.send(Ok(())).map_err(|_| STOPPED)?;
+            if !req.streaming { req.reply.send(Ok(())).map_err(|_| STOPPED)?; }
         }
         Ok(pending)
     }
@@ -272,6 +273,12 @@ impl Audio {
                 let dest = self.render.GetBuffer(n as u32).map_err(|_| FAILED)?;
                 std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dest, n * 2);
                 self.render.ReleaseBuffer(n as u32, 0).map_err(|_| FAILED)?;
+                if FAST.load(Ordering::Acquire) && let Ok(mut tape)=RENDER.lock(){
+                    // Only the synthesizer output is buffered. No microphone history.
+                    tape.extend(&data[..n]);
+                    let excess=tape.len().saturating_sub(edge::RATE as usize);
+                    tape.drain(..excess);
+                }
                 self.sent += n as u32;
                 if !self.started {
                     valid(req)?;
@@ -279,6 +286,10 @@ impl Audio {
                         return Err(STOPPED);
                     }
                     self.client.Start().map_err(|_| FAILED)?;
+                    if FAST.load(Ordering::Acquire) && let Ok(mut detector) = BARGE.lock() {
+                        detector.interrupted = None;
+                        detector.hot = 0;
+                    }
                     begin(&req.message);
                     self.started = true;
                 }
@@ -400,7 +411,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
     let mut held: Option<Held> = None;
     let mut last_use = Instant::now();
     loop {
-        let job = if let Some(last) = &held {
+        let mut job = if let Some(last) = &held {
             match rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(job) => job,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -428,6 +439,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
             let Ok(job) = rx.recv() else { break };
             job
         };
+        if let Job::Say(req) = &mut job && req.streaming { req.issued = Instant::now(); }
         if let Job::Say(req) = &job
             && valid(req).is_err()
         {
@@ -459,7 +471,8 @@ fn worker(rx: mpsc::Receiver<Job>) {
             Job::Warm(tx) => {
                 let _ = tx.send(Ok(v.cache[0].1.clone()));
             }
-            Job::Say(req) => {
+            Job::Say(mut req) => {
+                if req.streaming { req.issued = Instant::now(); }
                 if valid(&req).is_err() {
                     let _ = req.reply.send(Err(STOPPED.into()));
                     continue;
@@ -574,7 +587,7 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
         message: text,
         issued: Instant::now(),
         start_budget,
-        reply,
+        reply, streaming: false,
     };
     if let Err(e) = submit(Job::Say(req)) {
         mark(ticket, |v| v.error = Some(FAILED));
@@ -685,4 +698,120 @@ fn playback_rejects_accidental_wake_and_own_speech_until_tail_expires() {
     assert!(!playing(Instant::now() + Duration::from_millis(400), true));
     assert!(reject_echo(middle, true, ""));
     assert!(reject_echo(middle, false, ""));
+}
+
+// Fast Live retains one generation for all sentences of an answer. A takeover
+// cancels the current device and every queued sentence without touching ASR.
+static FAST: AtomicBool = AtomicBool::new(false);
+static RENDER: Mutex<VecDeque<i16>> = Mutex::new(VecDeque::new());
+
+// Before interrupting the speaker, reject a delayed copy of that speaker.
+// Compare at 4 kHz for an unknown (including RDP) delay and unknown gain.
+// This is an echo veto, not a general acoustic echo canceller.
+fn echo_match(output:&[i16],mic:&[i16])->bool{
+    if mic.len()!=320 || output.len()<480{return false}
+    let energy=mic.iter().step_by(4).map(|s|f32::from(*s).powi(2)).sum::<f32>();
+    output.windows(480).step_by(2).any(|part|{
+        let mut dot=0f32;
+        let mut power=0f32;
+        for (x,y) in mic.iter().step_by(4).zip(part.iter().step_by(6)){
+            dot+=f32::from(*x)*f32::from(*y);
+            power+=f32::from(*y).powi(2);
+        }
+        power>0. && dot*dot > 0.48*power*energy
+    })
+}
+static BARGE: Mutex<NearSpeech> = Mutex::new(NearSpeech { hot:0, floor:0., interrupted:None });
+struct NearSpeech {
+    hot: u8,
+    floor: f32,
+    interrupted: Option<Instant>,
+}
+impl NearSpeech {
+    fn detect(&mut self, energy:f32)->bool {
+        // Require sustained near speech above both the noise floor and the
+        // current acoustic return. Ignore isolated peaks from the loudspeaker.
+        let near=energy >= (self.floor * 3.8).max(1050.);
+        self.hot = if near {self.hot.saturating_add(1)} else {0};
+        if !near {self.floor=0.89*self.floor+0.11*energy;}
+        self.hot>=3
+    }
+}
+
+pub(crate) fn fast_session(enabled:bool){
+    FAST.store(enabled,Ordering::Release);
+    if let Ok(mut tape)=RENDER.lock(){tape.clear()}
+    if let Ok(mut s)=BARGE.lock(){*s=NearSpeech{hot:0,floor:0.,interrupted:None};}
+}
+fn barge_window(at:Instant)->bool{
+    FAST.load(Ordering::Acquire) && BARGE.lock().is_ok_and(|s|s.interrupted.is_some_and(|t|at>=t))
+}
+pub(crate) fn suppress(at:Instant,remote:bool,pcm:&[i16])->bool{
+    let muted=playing(at,remote);
+    if !FAST.load(Ordering::Acquire){return muted}
+    let Ok(mut s)=BARGE.lock() else{return muted};
+    if !muted {
+        s.hot=0;
+        return false
+    }
+    if s.interrupted.is_some_and(|t|at>=t){return false}
+    // No barge-in on trailing acoustic echoes, only an active render stream.
+    if !PLAYED.lock().is_ok_and(|p|p.back().is_some_and(|x|x.end.is_none() && at>=x.start)){
+        return true
+    }
+    let energy=(pcm.iter().map(|x|f32::from(*x).powi(2)).sum::<f32>()/pcm.len().max(1) as f32).sqrt();
+    if !s.detect(energy){return true}
+    if RENDER.lock().is_ok_and(|mut tape|echo_match(tape.make_contiguous(),pcm)){
+        s.hot=0;
+        s.floor=s.floor.max(energy*0.40);
+        return true
+    }
+    s.interrupted=Some(at);
+    drop(s);
+    quiet();
+    crate::health(format_args!("barge_in=near_speech"));
+    false
+}
+pub(crate) fn user_speaking(){
+    if FAST.load(Ordering::Acquire){quiet();}
+}
+
+pub(crate) struct Sentences(u64);
+impl Sentences {
+    pub(crate) fn new()->Self {
+        quiet();
+        Self(GENERATION.load(Ordering::Acquire))
+    }
+    pub(crate) fn canceled(&self)->bool{GENERATION.load(Ordering::Acquire)!=self.0}
+    pub(crate) fn push(&self,text:&str)->Result<(),String>{
+        if self.canceled(){return Err(STOPPED.into())}
+        let text=plain(text);
+        if text.is_empty(){return Ok(())}
+        let mut slot=LAST.lock().map_err(|_|FAILED)?;
+        if self.canceled(){return Err(STOPPED.into())}
+        if !slot.is_some_and(|v|v.ticket==self.0) {
+            *slot=Some(Playback{ticket:self.0,requested:Instant::now(),started:None,ended:None,error:None});
+            REQUESTED.set(Some(self.0));
+        }
+        drop(slot);
+        let (reply,_)=mpsc::channel();
+        submit(Job::Say(Request{ticket:self.0,message:text,issued:Instant::now(),
+            start_budget:Duration::from_secs(10),reply,streaming:true}))
+    }
+}
+#[test]
+fn barge_in_ignores_spikes_then_cancels_after_three_hot_frames(){
+    let mut detector=NearSpeech{floor:100.,hot:0,interrupted:None};
+    for rms in [200.,1800.,110.,350.,1600.,2000.] {assert!(!detector.detect(rms));}
+    assert!(detector.detect(1600.));
+}
+
+#[test]
+fn amplified_delayed_tts_is_not_barge_in(){
+    let mut tape=vec![0;34];
+    let src:Vec<i16>=(0..480).map(|x|(((x*13+x*x*37)%4093)-2046) as i16).collect();
+    tape.extend_from_slice(&src);
+    let mic:Vec<_>=(0..320).map(|i|2*src[i*3/2]).collect();
+    assert!(echo_match(&tape,&mic));
+    assert!(!echo_match(&tape,&[1165;320]));
 }

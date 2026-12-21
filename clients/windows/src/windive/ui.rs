@@ -89,6 +89,23 @@ const VOICE_FOLDER: i32 = 113;
 const DICTATE: i32 = 146;
 const ROUTES: i32 = 150;
 const CONVERSE: i32 = 151;
+const QUIET: i32 = 172;
+// The current worker drains text and releases its microphone and held keys.
+// Only finish() on the owning UI thread can start the next mode.
+static NEXT_VOICE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) fn switch_voice(mode: crate::addressed::Control) {
+    use crate::addressed::Control::*;
+    NEXT_VOICE.store(match mode {
+        Dictate => DICTATE, Command => LIVE, Live => CONVERSE, Stop => 0,
+    }, std::sync::atomic::Ordering::SeqCst);
+}
+fn quiet_label() -> &'static str {
+    if crate::settings::quiet() {
+        bi("✓ Quiet mode · no frames", "✓ Тихий режим · без рамок")
+    } else {
+        bi("Show on-screen hints", "Подсказки на экране")
+    }
+}
 const LANGUAGE: i32 = 152;
 const HOTKEY: i32 = 0x5744;
 const EM_SETLIMITTEXT: u32 = 0x00c5;
@@ -127,6 +144,7 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (CHOOSE, "Provider", [32, 145, 258, 34]),
     (ROUTES, "Live", [298, 145, 268, 34]),
     (CONVERSE, "Живой разговор", [45, 435, 252, 32]),
+    (QUIET, "Тихий режим", [304, 357, 262, 29]),
     (ENDPOINT, "", [32, 201, 534, 35]),
     (KEY, "", [32, 259, 534, 35]),
     (MODEL, "", [32, 317, 340, 35]),
@@ -301,7 +319,7 @@ fn visible(id: i32, settings: bool) -> bool {
     if settings {
         return matches!(id, ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES
             | PREF_MODE | OFFLINE_TOGGLE | LANGUAGE | GO_TAB | GOOGLE_TAB | OPENAI_TAB
-            | ROUTER_TAB | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE);
+            | ROUTER_TAB | QUIET | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE);
     }
     matches!(
         id,
@@ -649,12 +667,8 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 line([32, y, 534, 22], name, 0, p.muted);
             }
             line(
-                [32, 358, 534, 27],
-                if i18n::hints() == Lang::Ru {
-                    bi("Local speech models", "Голосовые модели на этом компьютере · папки создаются автоматически")
-                } else {
-                    bi("GigaAM is Russian only. For other languages use Live WS.", "GigaAM только для русского языка. Для остальных используйте Live WS.")
-                },
+            [32, 358, 262, 27],
+            bi("Local speech models", "Голосовые модели"),
                 0,
                 p.muted,
             );
@@ -1211,6 +1225,11 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     OFFLINE.set(false);
     modes::update_label(hwnd);
     mode(hwnd, Mode::Idle);
+    let next_voice = NEXT_VOICE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if next_voice != 0 && previous == Mode::Live && result.is_ok() {
+        command(hwnd, next_voice);
+        return;
+    }
     if job.downloading {
         if result.is_ok() && !VOICE_DOWNLOAD.get() {
             let cfg = load();
@@ -1258,8 +1277,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     } else if let Err(error) = result {
         status(hwnd, &scrub(&error, &job.key), true);
         if job.hotkey || previous == Mode::Download {
-            tray::show(hwnd);
-            let _ = unsafe { UpdateWindow(hwnd) };
+            if previous == Mode::Download { tray::show(hwnd); }
             // Do not put provider messages, user commands or screen content in a popup.
             let label = match error_code(&error) {
                 "API_KEY" | "HTTP_401" | "HTTP_403" => i18n::hint(Key::BadKey),
@@ -1408,6 +1426,12 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         };
     }
     let local_only=local_only || use_route && (modes::offline() || next==Mode::Live && !crate::drive::ai_configured(&cfg));
+    if task == "::fast-live" && local_only {
+        let hint = bi("Add a model API key to start Fast Live.", "Для быстрого разговора нужен ключ модели в настройках.");
+        status(hwnd,hint,true);
+        crate::overlay::answer(crate::scene::window(),hint,None);
+        return;
+    }
     if local_only {
         cfg.provider = Provider::Api;
         cfg.key.clear();
@@ -1473,7 +1497,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     JOB.replace(Some(Job {
-        conversation: task == "::conversation",
+        conversation: matches!(task.as_str(), "::conversation" | "::fast-live"),
         models: None,
         progress: std::time::Instant::now(),
         warned: false,
@@ -1734,6 +1758,13 @@ fn command(hwnd: HWND, id: i32) {
         }
         CHOOSE => choose(hwnd),
         GO_TAB | GOOGLE_TAB | OPENAI_TAB | ROUTER_TAB => modes::select(hwnd, id),
+        QUIET => {
+            let mut pref = crate::settings::audio();
+            pref.hints = !pref.hints;
+            if let Err(e) = crate::settings::save_audio(&pref) {return status(hwnd,&e,true)}
+            set(child(hwnd, QUIET),quiet_label());
+            status(hwnd,quiet_label(),false);
+        }
         ROUTES => modes::conversation(hwnd),
         CONVERSE => {
             if modes::offline() {
@@ -1742,8 +1773,11 @@ fn command(hwnd: HWND, id: i32) {
                 return;
             }
             let cfg = settings(hwnd);
-            if let Err(e) = crate::settings::routes::Routes::load(&cfg)
-                .and_then(|r| r.live.resolved(&cfg))
+            let ws = crate::settings::routes::Routes::load(&cfg).and_then(|r| r.live.resolved(&cfg));
+            if crate::settings::audio().fast_live || (ws.is_err() && crate::drive::ai_configured(&cfg)) {
+                ACTION.set("live_fast");
+                start_session(hwnd, Mode::Live, "::fast-live".into(), false);
+            } else if let Err(e) = ws
             {
                 page(hwnd, true);
                 let why = scrub(&e, &cfg.key);
@@ -1995,6 +2029,7 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
         RUN => i18n::tr(i18n::ui(), Key::Run),
         CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
+        QUIET => quiet_label(),
         CONVERSE => i18n::tr(i18n::ui(), Key::Live),
         MODELS => i18n::tr(i18n::ui(), Key::Find),
         PREVIOUS => i18n::tr(i18n::ui(), Key::Back),

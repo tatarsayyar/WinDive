@@ -42,6 +42,24 @@ impl WinInput {
             self.held.remove(index);
         }
     }
+    /// One third of a standard wheel notch. Guard against inactive-window
+    /// scrolling and foreign input even between consecutive wheel frames.
+    pub fn wheel_frame(&mut self, owner: isize, physical: u64, sign: i64) -> Result<(), String> {
+        if !matches!(sign, -1 | 1) { return Err("Прокрутка вне диапазона".into()); }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        // SAFETY: no window is activated here. The host under the pointer
+        // must belong to the foreground root on each individual dispatch.
+        unsafe {
+            GetCursorPos(&mut p).map_err(|_| "Нет позиции курсора")?;
+            let front = GetForegroundWindow();
+            if front.is_invalid() || front.0 as isize != owner || GetAncestor(WindowFromPoint(p), GA_ROOT) != front {
+                return Err("Курсор вне активного окна".into());
+            }
+        }
+        unchanged(physical)?;
+        self.post(&[PlannedEvent::Scroll { dx: 0, dy: sign }])
+    }
+
     pub fn pencil_move(&mut self, x: i32, y: i32) -> Result<(), String> {
         self.post(&[PlannedEvent::MouseMove {
             x: x.into(),

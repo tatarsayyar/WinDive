@@ -469,7 +469,7 @@ impl Surface {
                 (x.min(u)-gap,y.min(v)-gap,(x-u).abs()+2*gap,(y-v).abs()+2*gap)
             }
             Mark::Ring(x, y) => {
-                let r = (14. * s).round() as i32;
+                let r = ((if label.is_empty() { 6. } else { 14. }) * s).round() as i32;
                 (x - r, y - r, 2 * r, 2 * r)
             }
             Mark::Arrow(x, y) => {

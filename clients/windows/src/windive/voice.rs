@@ -134,6 +134,7 @@ fn voice_detection_respects_pauses_and_silence() {
 #[derive(Default)]
 struct Gate<V = AdaptiveVad> {
     hotkey: bool,
+    pending_stop: Option<(String, Instant, super::addressed::Focus)>,
     vad: V,
     addressed: bool,
     wake: Option<super::addressed::Wake>,
@@ -155,6 +156,25 @@ impl Gate {
     }
 }
 impl<V: VoiceActivity> Gate<V> {
+    // Only the isolated stop prefix is held. Ordinary prose is never delayed.
+    // Join across a brief acoustic boundary, never across a change of focus.
+    fn flush_prefix(&mut self) -> Option<(String, Instant)> {
+        let (text, end, focus)=self.pending_stop.take()?;
+        self.onset=Some(focus);
+        Some((text,end))
+    }
+
+    fn dictate_segment(&mut self, text:String, end:Instant)->Option<(String,Instant)> {
+        let Some(focus)=self.onset else {return Some((text,end));};
+        if let Some((first,_,owner))=self.pending_stop.take() && owner==focus {
+            return Some((format!("{first} {text}"), end));
+        }
+        if super::addressed::bare_stop(&text) {
+            self.pending_stop=Some((text,end,focus));
+            return None;
+        }
+        Some((text,end))
+    }
     // Keep short leading consonants and require a complete utterance before dispatch.
     fn feed(
         &mut self,
@@ -192,6 +212,9 @@ impl<V: VoiceActivity> Gate<V> {
             self.pre.push_back(frame.to_vec());
             if !talking {
                 self.voiced = 0;
+                if self.pending_stop.as_ref().is_some_and(|(_, end, _)|at.saturating_duration_since(*end)>=Duration::from_millis(1350)) {
+                    return Ok(self.flush_prefix());
+                }
                 return Ok(None);
             }
             if self.voiced == 0 {
@@ -251,6 +274,9 @@ impl<V: VoiceActivity> Gate<V> {
         // Dictation is literal, including a standalone "Компьютер".
         // Only the mode controller may interpret the explicit stop chord.
         if decoder.dictation {
+            if keep && !text.is_empty() && self.hotkey {
+                return Ok(self.dictate_segment(text,end));
+            }
             return Ok((keep && !text.is_empty()).then_some((text, end)));
         }
         let wake = self.wake.take();
@@ -487,16 +513,26 @@ fn synthesized_named_stops() {
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
     let speaker = crate::giga::edge::Edge::new().unwrap();
     let mut weights = prepared(&pack, true).unwrap();
-    for (dictate, words) in [(true,"Стоп диктовка."), (false,"Стоп управление."), (true,"Стоп живой.")] {
+    use crate::addressed::Control::*;
+    let mut misses=0;
+    for (dictate, words, expected) in [
+        (true,"Стоп диктовка.",Some(Stop)), (false,"Стоп управление.",Some(Stop)),
+        (true,"Стоп живой.",Some(Stop)), (true,"Управление.",Some(Command)),
+        (true,"Включи управление.",Some(Command)), (true,"Живой разговор.",Some(Live)),
+        (true,"Напиши стоп диктовка.",None), (true,"Стоп.|Диктовка.",Some(Stop)),
+    ] {
         let (got, _) = synthetic_clip(&speaker, &mut weights, dictate, words);
-        // The only source here is the fixed, in-memory synthesized clip above.
-        assert_eq!(got.len(), 1, "{words}");
-        assert!(crate::addressed::mode_stop(&got[0]), "{words} decoded as {:?}", got[0]);
-        let event = if dictate { crate::duplex::dictated(&got[0]) }
-            else { crate::duplex::recognize(&got[0], false, false) };
-        assert_eq!(event, Some(crate::duplex::Speech::Command("стоп".into())));
-        println!("synthetic control={words} accepted");
+        // Only fixed, in-memory GigaEdge utterances, never microphone input.
+        let ok = got.len() == 1 && crate::addressed::control(&got[0]) == expected
+            && match expected {
+                Some(Stop) => crate::duplex::dictated(&got[0])==Some(crate::duplex::Speech::Command("стоп".into())),
+                Some(_) => crate::duplex::dictated(&got[0]).is_none(),
+                None => matches!(crate::duplex::dictated(&got[0]), Some(crate::duplex::Speech::Literal(_))),
+            };
+        println!("synthetic control={words} decoded={got:?} accepted={ok}");
+        misses+=usize::from(!ok);
     }
+    assert_eq!(misses,0);
 }
 
 #[cfg(feature = "desktop-lab")]
@@ -519,7 +555,11 @@ fn warm_command_round_trip() {
 
 #[cfg(all(test, feature = "desktop-lab"))]
 fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate: bool, words: &str) -> (Vec<String>, u128) {
-    let pcm = speaker.render(words).unwrap();
+    let mut pcm=Vec::new();
+    for part in words.split('|') {
+        if !pcm.is_empty() {pcm.extend(std::iter::repeat_n(0,FRAME*27));}
+        pcm.extend(speaker.render(part).unwrap());
+    }
     let switch = Instant::now();
     decoder.dictation = dictate;
     decoder.reset();
@@ -535,6 +575,7 @@ fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate
             got.push(text);
         }
     }
+    if let Some((text,_))=gate.flush_prefix(){got.push(text);}
     (got, reset_ms)
 }
 
@@ -943,7 +984,7 @@ fn stream(
             }
             // Drop actual speaker frames before recognition. No microphone
             // restart and no timer running from the start of synthesis.
-            if super::feedback::playing(at, remote) {
+            if super::feedback::suppress(at, remote, &pcm) {
                 if !muted {
                     gate = Gate::new(required);
                     decoder.reset();
@@ -960,6 +1001,7 @@ fn stream(
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
                 if !gate.addressed
                     && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(decoder.partial()) {
+                    crate::feedback::user_speaking();
                     PARTIAL.fetch_add(1,Ordering::Release);
                     pulse=Some(Instant::now());
                 }
@@ -985,6 +1027,9 @@ fn stream(
                     }
                     break;
                 }
+            }
+            if can_flush(stop,epoch,generation) && let Some((text,last_voice))=gate.flush_prefix() {
+                emit(generation,text,last_voice,gate.onset,gate.addressed);
             }
         }
         drop(guard);
@@ -1291,6 +1336,9 @@ fn play_frames(
             }
             if let Some((text, end)) = gate.feed(decoder, &frame, at)? {
                 let elapsed_ms = end.elapsed().as_millis();
+                if dictate && let Some(control) = crate::addressed::control(&text) {
+                    println!("mode_control={control:?}");
+                }
                 accept(file, &text, end, gate.onset)?;
                 count += 1;
                 println!(
@@ -1300,6 +1348,10 @@ fn play_frames(
                     })
                 );
             }
+        }
+        if let Some((text,end))=gate.flush_prefix() {
+            accept(file,&text,end,gate.onset)?;
+            count+=1;
         }
         if count == 0 {
             println!(
@@ -1403,4 +1455,19 @@ pub fn compare_asr(pack:&Path,paths:&[std::ffi::OsString])->Result<(),String>{
         }
     }
     Ok(())
+}
+
+#[test]
+fn dictation_joins_only_isolated_stop_at_same_focus(){
+    let mut gate=Gate::new(true);
+    gate.onset=Some((5,12));
+    let now=Instant::now();
+    assert!(gate.dictate_segment("Стоп.".into(),now).is_none());
+    let (joined,_)=gate.dictate_segment("Диктовка.".into(),now+Duration::from_millis(800)).unwrap();
+    assert_eq!(crate::addressed::control(&joined),Some(crate::addressed::Control::Stop));
+    assert!(gate.dictate_segment("стоп".into(),now).is_none());
+    assert_eq!(gate.flush_prefix().unwrap().0,"стоп");
+    assert!(gate.dictate_segment("стоп".into(),now).is_none());
+    gate.onset=Some((6,12));
+    assert_eq!(gate.dictate_segment("другой текст".into(),now).unwrap().0,"другой текст");
 }

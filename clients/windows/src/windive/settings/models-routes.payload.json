@@ -1,7 +1,7 @@
 {
   "schema": "WinDive-Routes-v2",
-  "revision": 3,
-  "min_app_version": "3.0.0",
+  "revision": 4,
+  "min_app_version": "3.1.0",
   "not_after": 1893456000,
   "roles": {
     "planner.fast": {
@@ -224,6 +224,11 @@
       "live.google_fallback",
       "live.openai"
     ]
+  },
+  "realtime_adapters": {
+    "local": {"transport":"cascade", "recognizer":"gigaam-v4", "speaker":"gigaedge", "enabled":true},
+    "yandex": {"transport":"speech-realtime", "enabled":false},
+    "sber": {"transport":"gigachat-voice", "enabled":false}
   },
   "transcription": "gpt-4o-mini-transcribe",
   "hedge_ms": 3200,

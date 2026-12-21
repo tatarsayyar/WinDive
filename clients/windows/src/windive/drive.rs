@@ -651,3 +651,13 @@ impl Drive {
         result.and(release.map(|_| ()))
     }
 }
+
+impl Drive {
+    pub(crate) fn clear_requested(&self, task: &str) -> bool { session::reset(task) }
+    pub(crate) fn recent_facts(&self) -> Vec<serde_json::Value> {
+        self.session_memory.snapshot()
+    }
+    pub(crate) fn remember_reply(&mut self, task: &str, cfg: &Settings, answer: &str) {
+        self.session_memory.remember(task, &cfg.key, answer);
+    }
+}

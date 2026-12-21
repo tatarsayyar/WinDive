@@ -12,6 +12,7 @@ mod platform;
 mod duplex;
 mod excel;
 mod feedback;
+mod live_fast;
 mod giga;
 mod giga_source;
 mod hints;
@@ -54,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "3.0.0";
+const VERSION: &str = "3.1.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -123,6 +124,7 @@ fn health(args: std::fmt::Arguments<'_>) {
 #[derive(Clone, Copy, PartialEq)]
 enum Listening {
     Commands,
+    Fast,
     Dictate,
 }
 
@@ -226,7 +228,9 @@ fn live(
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
-    let dictate = mode != Listening::Commands;
+    let dictate = mode == Listening::Dictate;
+    let fast = mode == Listening::Fast;
+    let mut fast_session = live_fast::Session::new(fast);
     if !dictate && trial.is_some() && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
@@ -294,9 +298,25 @@ fn live(
                     });
                     return;
                 }
-                let finish_dictation = dictate && matches!(addressed::control_words(&text).as_str(), "стоп диктовка"|"стоп диктовку"|"stop dictation");
+                use addressed::Control;
+                let command = addressed::control(&text);
+                if let Some(next) = command.filter(|v| *v != Control::Stop) {
+                    if feedback::reject_echo(end, false, &text) {return;}
+                    if matches!((mode,next), (Listening::Dictate,Control::Dictate)
+                        | (Listening::Commands,Control::Command) | (Listening::Fast,Control::Live)) {return;}
+                    if trial.is_none() { ui::switch_voice(next); }
+                    finished.store(true, SeqCst);
+                    if dictate {
+                        let _ = tx.send(Event::FinishDictation);
+                    } else {
+                        flag.store(true, SeqCst);
+                        win::monitor::interrupt_typing();
+                    }
+                    return;
+                }
+                let finish_dictation = dictate && command == Some(Control::Stop);
                 let addressed = addressed::addressed(&text).is_some();
-                let speech = if finish_dictation {
+                let speech = if command == Some(Control::Stop) {
                     Some(duplex::Speech::Command("стоп".into()))
                 } else if dictate {
                     Some(duplex::Speech::Literal(text.clone()))
@@ -602,13 +622,14 @@ fn live(
                             duplex.boundary()
                         }
                         emit(i18n::bi("Running command…", "Выполняю команду…").into());
-                        engine.execute_task(cfg, &task, emit)
+                        if fast { fast_session.run(&mut engine, cfg, &task, emit) }
+                        else { engine.execute_task(cfg, &task, emit) }
                     };
                     match outcome {
                         Ok(()) => {
                             if dictate && duplex.clipboard.active() {
                                 if ui::coaching() { break Err("coach_no_field".into()); }
-                                let caption = i18n::bi("Clipboard · stop to copy", "Диктовка в буфер · остановите для копирования");
+                                let caption = i18n::bi("No field · stop to copy", "Нет поля · остановите для копирования");
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
                                 continue;
@@ -737,7 +758,9 @@ fn live(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
             if finished_by_toggle || copied || dictate && spoken_finish.load(SeqCst) {
-                let (code, message) = dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed);
+                let (code, message) = if spoken_finish.load(SeqCst) && inputs == 0 && !copied && !missed_dictation && errors == 0 {
+                    ("stopped", i18n::bi("Dictation stopped.", "Диктовка остановлена."))
+                } else { dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed) };
                 diagnostic::step("dictate", code);
                 overlay::answer(scene::window(), message, None);
                 emit(message.into());
@@ -801,13 +824,14 @@ pub fn work(
     }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
+        "::fast-live" => Some(Listening::Fast),
         "::dictate" => Some(Listening::Dictate),
         _ => None,
     };
     if let Some(mode) = mode {
         emit(i18n::bi("Checking the microphone…", "Проверяю микрофон…").into());
         voice::check_input(&stop)?;
-        engine.local_only = local_only || mode != Listening::Commands;
+        engine.local_only = local_only || mode == Listening::Dictate;
         engine.nav.restore_speech();
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);

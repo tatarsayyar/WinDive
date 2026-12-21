@@ -102,6 +102,8 @@ fn local() -> Result<PathBuf, String> {
 #[derive(Default)]
 pub(crate) struct AudioPrefs {
     pub spoken: bool,
+    pub hints: bool,
+    pub fast_live: bool,
     pub mic: String,
 }
 
@@ -111,14 +113,25 @@ pub(crate) fn audio() -> AudioPrefs {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .unwrap_or_default();
     AudioPrefs {
+        hints: parsed["hints"].as_bool().unwrap_or(false),
+        fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
         spoken: parsed["spoken"].as_bool().unwrap_or_default(),
         mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
     }
 }
 
+// The overlay reads an atomic on the hot path. Load defaults once, publish
+// changes only after the preferences have been persisted.
+static QUIET: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+pub(crate) fn quiet() -> bool {
+    QUIET.get_or_init(|| std::sync::atomic::AtomicBool::new(!audio().hints))
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
 pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
-    let bytes = serde_json::json!({"spoken": p.spoken, "mic": p.mic}).to_string().into_bytes();
-    write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)
+    let bytes = serde_json::json!({"spoken": p.spoken, "mic": p.mic,"hints":p.hints,"fast_live":p.fast_live}).to_string().into_bytes();
+    write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)?;
+    QUIET.get_or_init(Default::default).store(!p.hints, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 fn speech() -> PathBuf {

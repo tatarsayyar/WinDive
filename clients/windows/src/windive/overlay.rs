@@ -106,6 +106,7 @@ pub fn hide() {
 }
 pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
     let label = label.into();
+    let target = target.and_then(|mark| action_mark(mark, crate::settings::quiet()));
     let kind = if target.is_some() {
         Kind::Status
     } else if label.is_empty() {
@@ -176,6 +177,8 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
     if owner == 0 || owner != crate::scene::window() {
         return;
     }
+    let anchor = owner_rect(owner);
+    let target = target.and_then(|m| bounded_mark(m, anchor));
     let status = Status {
         owner,
         physical: user_input_count(),
@@ -184,7 +187,7 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         target,
         at: Instant::now(),
         kind,
-        anchor: owner_rect(owner),
+        anchor,
     };
     // Never wait for a graphics thread. Recreate it after a lost display
     // or a failed affinity check instead of caching a dead sender forever.
@@ -214,9 +217,39 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
 }
 // Screen control names may contain user data. Use a closed set of verbs instead.
 pub fn target(owner: isize, _name: &str, bounds: BoxPx, focus: bool) {
-    show(owner, i18n::hint(if focus { Key::Focus } else { Key::Click }), Some(Mark::Rect(bounds)));
+    let [l,t,r,b]=bounds;
+    let at=Mark::Ring(l.midpoint(r), t.midpoint(b));
+    show(owner, i18n::hint(if focus { Key::Focus } else { Key::Click }), Some(at));
 }
 
+// Actions never draw boxes or labels, even when the optional click cue is on.
+// Only a requested guide goes through answer() with a full target.
+fn action_mark(mark: Mark, quiet: bool) -> Option<Mark> {
+    if quiet { return None; }
+    let p = mark.origin();
+    Some(Mark::Ring(p.x, p.y))
+}
+fn bounded_mark(mark: Mark, owner: Option<RECT>) -> Option<Mark> {
+    let Mark::Rect([l,t,r,b]) = mark else { return Some(mark); };
+    let outer = owner?;
+    if r<=l || b<=t || outer.right<=outer.left || outer.bottom<=outer.top { return None; }
+    let (w,h)=(l.abs_diff(r),t.abs_diff(b));
+    let area=u64::from(outer.right.abs_diff(outer.left))*u64::from(outer.bottom.abs_diff(outer.top));
+    Some(if w>320 || h>120 || u64::from(w*h)*100>area.saturating_mul(12) {
+        Mark::Ring(l.midpoint(r), t.midpoint(b))
+    } else {mark})
+}
+#[test]
+fn action_mark_is_quiet_and_guides_have_area_limits() {
+    let window = Some(RECT{left:-900,top:0,right:100,bottom:500});
+    let rect=Mark::Rect([-890,10,0,450]);
+    assert_eq!(action_mark(rect,true),None);
+    assert_eq!(action_mark(rect,false),Some(Mark::Ring(-445,230)));
+    assert_eq!(bounded_mark(rect, window),Some(Mark::Ring(-445,230)));
+    let small=Mark::Rect([-200,90,-50,190]);
+    assert_eq!(bounded_mark(small,window), Some(small));
+    assert!(matches!(bounded_mark(small,Some(RECT{left:-250,top:0,right:0,bottom:250})),Some(Mark::Ring(..))));
+}
 struct Indicator {
     owner: isize,
     anchor: RECT,
@@ -242,11 +275,11 @@ impl Indicator {
                 let short=text.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
                 format!("{here} · {}",short.chars().take(21).collect::<String>())
             } else {here.to_owned()}
-        } else {status.label.clone()};
+        } else {String::new()};
         Some(Self {
             owner: status.owner, anchor: status.anchor?, mark, label, at:status.at, last:None,
             flight: None,
-            duration_ms: if answer {answer_ms(&status.label).into()} else {STATUS_MS.into()},
+            duration_ms: if answer {answer_ms(&status.label).into()} else {360},
         })
     }
 
@@ -654,7 +687,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                         let target=next.mark.origin();
                         next.flight=from.filter(|p|p.x.abs_diff(target.x).max(p.y.abs_diff(target.y))>18);
                     }
-                } else if matches!(s.kind,Kind::Listening|Kind::Idle) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
+                } else if matches!(s.kind,Kind::Listening|Kind::Idle|Kind::Status|Kind::Answer|Kind::Thinking|Kind::Topic(_)) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
                     indicator=None;
                 }
                 if indicator.is_none() {highlight.clear();}

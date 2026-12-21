@@ -53,7 +53,7 @@ pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<S
 }
 
 // In text-only mode even "Компьютер, открой почту" is prose.
-// Rebind with the hotkey, not an ambiguous spoken command.
+// Explicit mode selections are handled before prose is committed.
 pub(super) fn dictated(raw: &str) -> Option<Speech> {
     let text = raw.trim();
     if text.is_empty() || raw.chars().any(char::is_control) {
@@ -61,22 +61,24 @@ pub(super) fn dictated(raw: &str) -> Option<Speech> {
     }
     // Do not feed prose into mode inference, phonetic correction or the
     // command parser. Only a complete, named stop can end dictation.
-    if addressed::MODE_STOPS.contains(&addressed::control_words(text).as_str()) || addressed::stop_request(text) {
+    if addressed::mode_stop(text) || addressed::stop_request(text) {
         return Some(Speech::Command("стоп".into()));
     }
+    if addressed::control(text).is_some() {return None;}
     Some(Speech::Literal(text.into()))
 }
 
 #[test]
 fn named_voice_stops_never_become_text_or_plans() {
     for raw in ["Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
-                "Компьютер, стоп диктовку", "STOP LIVE"] {
+                "Компьютер, стоп диктовку", "STOP LIVE", "stop dictoka"] {
         let stop = Some(Speech::Command("стоп".into()));
         assert_eq!(dictated(raw), stop);
         assert_eq!(recognize(raw, false, false), stop);
         assert_eq!(recognize(raw, true, true), stop);
     }
-    for raw in ["стоп", "stop dictoka", "Компьютер, включи диктовку", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
+    for mode in ["управление","включи управление","Компьютер, включи диктовку","живой разговор"] {assert_eq!(dictated(mode),None);}
+    for raw in ["стоп", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
         assert_eq!(dictated(raw), Some(Speech::Literal(raw.into())));
     }
 }
@@ -103,9 +105,7 @@ pub(super) fn passive(intent: Option<&Intent>) -> bool {
 }
 
 fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
-    native_target(pid, false)
-}
-fn native_target(pid:u32, clipboard:bool) -> Result<Option<isize>, ()> {
+
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -116,7 +116,7 @@ fn native_target(pid:u32, clipboard:bool) -> Result<Option<isize>, ()> {
         let h = gui.hwndFocus;
         if h.is_invalid()
             || gui.hwndActive != GetForegroundWindow()
-            || probe::pid_of(h) != pid
+            || (probe::pid_of(h) != pid && windows::Win32::UI::WindowsAndMessaging::GetAncestor(h, windows::Win32::UI::WindowsAndMessaging::GA_ROOT) != gui.hwndActive)
             || !IsWindowVisible(h).as_bool()
         {
             return Ok(None);
@@ -135,7 +135,7 @@ fn native_target(pid:u32, clipboard:bool) -> Result<Option<isize>, ()> {
         }
         // ES_PASSWORD | ES_READONLY | WS_DISABLED. Do not allow a provider to obscure a protected edit.
         let style = GetWindowLongPtrW(h, GWL_STYLE);
-        if style == 0 || style & 0x20 != 0 || (!clipboard && style & (0x800 | 0x08000000) != 0) || !witness::unmasked(h.0 as isize) {
+        if style == 0 || style & 0x20 != 0 || style & (0x800 | 0x08000000) != 0 || !witness::unmasked(h.0 as isize) {
             return Err(());
         }
         Ok(Some(h.0 as isize))
@@ -268,23 +268,25 @@ pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
         && Field::bind(pid, true).is_some_and(|f| f.current(pid) && f.equals(value) && f.current(pid))
 }
 
+// No field is a positive observation, never the negation of successful UIA.
+// Never copy on a timeout, a protected control, a WebView host or an unknown pane.
 fn clipboard_safe()->bool {
     let owner=unsafe{GetForegroundWindow()};
     let pid=probe::pid_of(owner);
-    if pid==0 || native_target(pid,true).is_err() {return false;}
-    let mut class = [0u16;64];
-    let len=unsafe{GetClassNameW(owner,&mut class)};
-    if len>0 && matches!(String::from_utf16_lossy(&class[..len as usize]).as_str(),"WorkerW"|"Progman")
-        && pid == probe::pid_of(unsafe{GetShellWindow()}) && unsafe{GetForegroundWindow()}==owner {return true;}
+    if pid==0 || native_edit(pid)!=Ok(None) {return false;}
+    let shell=unsafe{GetShellWindow()};
+    if owner == unsafe{GetDesktopWindow()} || owner==shell {return true;}
+    if matches!(probe::class_name(owner).as_str(),"WorkerW"|"Progman")
+        && pid==probe::pid_of(shell) && unsafe{GetForegroundWindow()}==owner {return true;}
     let Some(api)=focus_api() else{return false;};
     unsafe {
-        if owner == GetDesktopWindow() || owner==GetShellWindow() {return true;}
-        let Ok(el)=api.GetFocusedElement().or_else(|_| {
-            std::thread::sleep(Duration::from_millis(35));
-            api.GetFocusedElement()
-        }) else{return false;};
-        if el.CurrentProcessId().ok()!=Some(pid as i32){return false;}
-        el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
+        use windows::Win32::UI::Accessibility::*;
+        let Ok(el)=api.GetFocusedElement() else{return false;};
+        if el.CurrentProcessId().ok()!=Some(pid as i32) {return false;}
+        let Ok(role)=el.CurrentControlType() else{return false;};
+        [UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId, UIA_CheckBoxControlTypeId,
+            UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId].contains(&role)
+            && el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
             && el.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
             && owner==GetForegroundWindow()
     }
@@ -359,12 +361,43 @@ fn verify_codex_dictation_without_submit() {
 // A focused Edit or Document need not implement ValuePattern, nor expose a
 // Boolean IsReadOnly TextPattern attribute (common in contenteditable). Only
 // an explicit read-only indication is decisive. Password state must be known.
+// Some WebView2 providers live in a renderer process. Require a native ancestor
+// rooted in this exact foreground window, never an exe/class/title heuristic.
+fn same_owner(api:&IUIAutomation, el:&IUIAutomationElement, pid:u32, provider:u32)->bool {
+    if provider==pid {return true;}
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    unsafe {
+        let owner=GetForegroundWindow();
+        if provider==0 || probe::owner_of(owner).0!=pid {return false;}
+        let Ok(walker)=api.RawViewWalker() else{return false;};
+        let mut node=el.clone();
+        for _ in 0..12 {
+            if let Ok(h)=node.CurrentNativeWindowHandle() && !h.is_invalid() {
+                return GetAncestor(h,GA_ROOT)==owner && GetForegroundWindow()==owner;
+            }
+            let Ok(parent)=walker.GetParentElement(&node) else{return false;};
+            node=parent;
+        }
+        false
+    }
+}
+
+// A Chromium custom editor can expose a text caret without claiming Edit.
+fn active_caret(el:&IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern2,UIA_TextPattern2Id};
+    unsafe {
+        let mut active=windows::core::BOOL::default();
+        el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            .and_then(|p|p.GetCaretRange(&mut active)).is_ok() && active.as_bool()
+    }
+}
+
 fn writable(el:&IUIAutomationElement, editor:bool) -> bool {
     let value=unsafe{el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
          .and_then(|p| p.CurrentIsReadOnly()).ok().map(|v|v.as_bool())};
     match value {
         Some(ro) => !ro,
-        None => editor && !witness::read_only_selection(el),
+        None => (editor || active_caret(el)) && !witness::read_only_selection(el),
     }
 }
 
@@ -374,7 +407,7 @@ enum Field {
     Automation(IUIAutomation, IUIAutomationElement, bool),
 }
 impl Field {
-    fn focused(api: &IUIAutomation, pid: u32, continuous: bool) -> Option<IUIAutomationElement> {
+    fn focused(api: &IUIAutomation, pid: u32, _continuous: bool) -> Option<IUIAutomationElement> {
         use windows::Win32::UI::Accessibility::*;
         // One focused-element snapshot replaces six cross-process calls.
         // No element, name, text or Value is cached across verifications.
@@ -393,11 +426,11 @@ impl Field {
                     api.GetFocusedElementBuildCache(&cache)
                 } else { Err(e) }
             }).ok()?;
-            if el.CachedProcessId().ok()? as u32!=pid || !el.CachedHasKeyboardFocus().ok()?.as_bool()
+            if !same_owner(api,&el,pid,el.CachedProcessId().ok()? as u32) || !el.CachedHasKeyboardFocus().ok()?.as_bool()
                 || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool()
                 || el.CachedIsOffscreen().ok()?.as_bool(){return None;}
             let kind=el.CachedControlType().ok()?;
-            if continuous && kind!=UIA_EditControlTypeId && kind!=UIA_DocumentControlTypeId {return None;}
+
             if !writable(&el,kind==UIA_EditControlTypeId || kind==UIA_DocumentControlTypeId) {
                 return None;
             }
@@ -434,7 +467,7 @@ impl Field {
             System::Variant::VARIANT,
             UI::Accessibility::{TreeScope_Element, UIA_ValueValuePropertyId},
         };
-        let Self::Automation(api, el, true) = self else {
+        let Self::Automation(api, el, _) = self else {
             return false;
         };
         // SAFETY: read-only UIA calls on the owning apartment and this element only.
@@ -661,6 +694,8 @@ impl Session {
                 if !self.active && origin.hotkey && origin.valid()
                     && dictation::idle_since().is_some() && clipboard_safe()
                     && engine.origin.as_ref().is_some_and(Origin::valid) {
+                    crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
+                        "No field · will copy on stop", "Нет поля · при остановке скопирую"),None);
                     return self.clipboard.append(text);
                 }
                 return Err(FIELD_UNAVAILABLE.into());

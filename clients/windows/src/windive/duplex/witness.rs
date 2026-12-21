@@ -251,6 +251,7 @@ enum Expectation {
     Native(Range),
     Automation(Place),
     Address,
+    EmptyEdit,
     Unsupported,
 }
 
@@ -258,6 +259,10 @@ impl Expectation {
     fn new(field: &Field, text: &str) -> Self {
         match field {
             Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Self::Native),
+            // Chromium search suggestions can rebase the document range.
+            // Verify the entire value only when this same Edit was empty.
+            // equals performs a provider-side comparison, without fetching text.
+            Field::Automation(..) if field.equals("") => Some(Self::EmptyEdit),
             Field::Automation(_, el, _) => place(el).map(Self::Automation),
         }
         .unwrap_or(Self::Unsupported)
@@ -393,7 +398,7 @@ impl TextWitness {
             let observed = match (&self.field, &self.expected) {
                 (Field::Native(h), Expectation::Native(want)) => Range::native(*h).map(|now| now == *want),
                 (Field::Automation(_, el, _), Expectation::Automation(pos)) => inserted(el, *pos, text, until),
-                (_, Expectation::Address) => Some(self.field.equals(text)),
+                (_, Expectation::Address | Expectation::EmptyEdit) => Some(self.field.equals(text)),
                 _ => None,
             };
             if observed == Some(true) || Instant::now() >= until {

@@ -146,7 +146,7 @@ pub(super) fn labels(hwnd: HWND) {
         let saved = !settings::for_endpoint(url).key.is_empty();
         set(child(hwnd, id), &format!("{name}{}", if saved { " ✓" } else { "" }));
     }
-    let live = Routes::load(&cfg)
+    let live = if settings::audio().fast_live { bi("Fast cascade", "Быстрый каскад") } else { Routes::load(&cfg)
         .map(|r| {
             if r.live.protocol == "google-live" {
                 "Gemini"
@@ -154,7 +154,7 @@ pub(super) fn labels(hwnd: HWND) {
                 "OpenAI"
             }
         })
-        .unwrap_or("—");
+        .unwrap_or("—") };
     set(
         child(hwnd, ROUTES),
         &format!("{} · {live}  ▾", bi("Conversation", "Разговор")),
@@ -205,13 +205,21 @@ pub(super) fn conversation(hwnd: HWND) {
             let title = format!("{name} · {}", service(url, saved));
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(wide(&title).as_ptr()));
         }
+        let title=wide(bi("Fast cascade · GigaAM + AI + GigaEdge","Быстрый каскад · GigaAM + ИИ + GigaEdge"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(title.as_ptr()));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, ROUTES), &mut r);
         let n = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
         let _ = DestroyMenu(menu);
         n
     };
-    if !matches!(item, 1 | 2) {
+    if !matches!(item, 1..=3) {return;}
+    let mut prefs = settings::audio();
+    prefs.fast_live = item == 3;
+    if item==3 {
+        if let Err(e) = settings::save_audio(&prefs){return status(hwnd,&e,true)}
+        labels(hwnd);
+        status(hwnd,bi("Local speech and your selected AI.", "Речь на компьютере, ответы через выбранную модель ИИ."),false);
         return;
     }
     let google = item == 1;
@@ -219,6 +227,7 @@ pub(super) fn conversation(hwnd: HWND) {
         status(hwnd, &e, true);
         return;
     }
+    if let Err(e)=settings::save_audio(&prefs){return status(hwnd,&e,true)}
     labels(hwnd);
     let missing = settings::for_endpoint(if google { GOOGLE } else { OPENAI })
         .key

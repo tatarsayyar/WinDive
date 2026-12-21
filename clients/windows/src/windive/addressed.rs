@@ -1,4 +1,4 @@
-//! In dictation mode only a leading, separate wake name is addressed to us.
+//! Only complete mode requests and explicit wake names are addressed to us.
 
 fn space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
@@ -88,14 +88,11 @@ fn trim_marks(s: &str) -> &str {
     })
 }
 
-// Only complete, isolated mode controls are reserved. In dictation a bare
-// "стоп" and instructions such as "напиши стоп диктовка" remain prose.
-pub(crate) const MODE_STOPS: &[&str] = &[
-    "стоп диктовка", "стоп диктовку", "стоп управление", "стоп живой",
-    "стоп живой разговор", "стоп лайв", "стоп live",
-    "stop dictation", "stop voice control", "stop live", "stop живой", "стоп live conversation",
-];
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Control { Stop, Dictate, Command, Live }
 
+// Compare entire command words, never replace substrings in the transcript.
+// A Russian decoder sometimes emits one English word inside a Russian phrase.
 pub(crate) fn control_words(raw: &str) -> String {
     let text = trim_marks(raw);
     let body = addressed(text).unwrap_or(text);
@@ -103,9 +100,71 @@ pub(crate) fn control_words(raw: &str) -> String {
         .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-pub(crate) fn mode_stop(raw:&str)->bool {
-    MODE_STOPS.contains(&control_words(raw).as_str())
+fn key(word:&str)->String {
+    // In the stop prefix, Cyrillic р and с may be visual Latin p and c.
+    let (first, rest)=word.split_once(' ').unwrap_or((word,""));
+    let mixed=first.chars().any(|c|c.is_ascii_alphabetic());
+    let normalized;
+    let word=if mixed {
+        normalized = format!("{} {}",first.replace('р',"p").replace('с',"s"),rest);
+        normalized.trim_end()
+    } else {word};
+    word.replace('ю', "yu").replace('ч', "ch").replace('ж', "zh").chars().map(|c| match c {
+        'а'=>'a','б'=>'b','в'=>'v','г'=>'g','д'=>'d','е'|'ё'=>'e',
+        'з'=>'z','и'|'й'=>'i','к'=>'k','л'=>'l','м'=>'m','н'=>'n','о'=>'o',
+        'п'=>'p','р'=>'r','с'=>'s','т'=>'t','у'=>'u','ф'=>'f',
+        _=>c,
+    }).collect()
 }
+
+pub(crate) fn bare_stop(s:&str)->bool {
+    matches!(key(&control_words(s)).as_str(),"stop"|"ctop")
+}
+
+pub(crate) fn control(raw:&str) -> Option<Control> {
+    use Control::*;
+    if raw.len()>128 || raw.chars().any(char::is_control) {return None;}
+    let normalized=key(&control_words(raw));
+    let (stop,mode)=match normalized.split_once(' ') {
+        Some(("stop"|"ctop",tail))=>(true,tail),
+        Some(("vklyuchi"|"start"|"enable",tail))=>(false,tail),
+        _=>(false,normalized.as_str()),
+    };
+    // Normalize graphemes only after an explicit stop word. GigaAM can
+    // produce English “ck” for /k/ and confuse unstressed Russian vowels.
+    let folded;
+    let mode = if stop {
+        folded = mode.replace("ck","k").replace("ct","kt").replace("ei","oi");
+        folded.as_str()
+    } else {mode};
+    let selected = match mode {
+        "diktovka"|"diktovku"|"dictovka"|"dictoka"|"diktoka"|"dictation"|"diktation"=>Dictate,
+        "upravlenie"|"voice control"|"control"=>Command,
+        "zhivoi"|"zhivoi razgovor"|"zhivoy"|"laiv"|"live"|"live conversation"=>Live,
+        _=>return None,
+    };
+    Some(if stop {Stop} else {selected})
+}
+
+pub(crate) fn mode_stop(raw:&str)->bool {control(raw)==Some(Control::Stop)}
+
+#[test]
+fn control_requires_a_complete_utterance(){
+    use Control::*;
+    for s in ["Управление", "включи управление!", "Компьютер, включи управление", "Voice control"] {
+        assert_eq!(control(s),Some(Command));
+    }
+    for s in ["стоп диктовка","stop dictoka","СТОП, live", "stор диктовка", "Стоп живей.", "Stop Dickтовка", "stop управление", "стоп живой разговор"] {
+        assert_eq!(control(s),Some(Stop),"{s}");
+    }
+    for s in ["стоп","не надо управление","напиши стоп диктовка","управление проектом","напиши живой разговор"] {
+        assert_eq!(control(s),None);
+    }
+    assert_eq!(control("живой разговор"),Some(Live));
+    assert_eq!(control("включи живой разговор"),Some(Live));
+    assert_eq!(control("включи диктовку"),Some(Dictate));
+}
+
 pub(super) fn stop_word(raw: &str) -> bool {
     matches!(
         trim_marks(raw).to_lowercase().as_str(),

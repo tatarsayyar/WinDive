@@ -137,7 +137,7 @@ impl StopPrefix {
             let normalized = crate::addressed::control_words(prefix);
             if STOP_WORDS.iter().any(|cmd| cmd.starts_with(prefix))
                 || (!normalized.is_empty() && prefix.len() <= 64 &&
-                    (crate::addressed::MODE_STOPS.iter().any(|cmd| cmd.starts_with(&normalized))
+                    (crate::addressed::bare_stop(&normalized)
                     || normalized.split_once(' ').is_some_and(|(v, tail)| matches!(v,"стоп"|"stop")
                         && ["живой разговор","live","zhivoy","диктовка","управление","dictoka"]
                             .iter().any(|name| name.starts_with(tail))))) {
@@ -147,6 +147,35 @@ impl StopPrefix {
         }
         false
     }
+}
+
+
+// Wait for the user's entire transcription before switching mode. A partial
+// "управление" can still become "управление проектом".
+#[derive(Default)]
+struct ModeTranscript { words:String, overflow:bool }
+impl ModeTranscript {
+    fn push(&mut self, delta:&str) {
+        if self.overflow {return;}
+        if self.words.len()+delta.len()>128 {
+            self.words.clear();
+            self.overflow=true;
+        } else {self.words.push_str(delta);}
+    }
+    fn take(&mut self)->Option<crate::addressed::Control>{
+        let text=std::mem::take(self);
+        crate::addressed::control(&text.words)
+    }
+}
+#[test]
+fn mode_waits_for_end_of_transcription(){
+    let mut m=ModeTranscript::default();
+    m.push("управление");m.push(" проектом");
+    assert_eq!(m.take(),None);
+    m.push("Упра");m.push("вление.");
+    assert_eq!(m.take(),Some(crate::addressed::Control::Command));
+    m.push(&"x".repeat(130));m.push("диктовка");
+    assert_eq!(m.take(),None);
 }
 
 #[test]
@@ -1031,6 +1060,7 @@ fn loop_io(
     let mut transcript = String::new();
     let mut response_turn = None;
     let mut stop_prefix = StopPrefix::default();
+    let mut voice_mode = ModeTranscript::default();
     let mut gemini_turns = GeminiTurns::default();
     let mut pulse=None::<Instant>;
     let send = |event| {
@@ -1084,6 +1114,7 @@ fn loop_io(
             out.clear();
             transcript.clear();
             stop_prefix.0.clear();
+            voice_mode=ModeTranscript::default();
         }
         if content["inputTranscription"]["text"].as_str().or_else(||
             (kind=="conversation.item.input_audio_transcription.delta").then(||msg["delta"].as_str()).flatten()
@@ -1096,7 +1127,8 @@ fn loop_io(
                 .then(|| msg["transcript"].as_str())
                 .flatten()
         }) {
-            if stop_prefix.feed(text) {
+            voice_mode.push(text);
+            if stop_prefix.feed(text) && voice_stop(&voice_mode.words) {
                 turn.fetch_add(1, SeqCst);
                 if trace { println!("live voice_stop ms={}",clock.elapsed().as_millis()); }
                 out.clear();
@@ -1106,6 +1138,12 @@ fn loop_io(
         if content["turnComplete"] == true || content["inputTranscription"]["finished"] == true
             || kind == "conversation.item.input_audio_transcription.completed" {
             stop_prefix.0.clear();
+            if let Some(mode)=voice_mode.take() && task.is_none() && mode!=crate::addressed::Control::Live {
+                turn.fetch_add(1, SeqCst);
+                out.clear();
+                if mode!=crate::addressed::Control::Stop {crate::ui::switch_voice(mode);}
+                return Ok("voice_stop");
+            }
         }
         if interrupted {
             continue;

@@ -17,7 +17,7 @@ pub(super) fn thinking<'a>(model: &str, level: &'a str) -> &'a str {
     }
 }
 
-fn post(
+pub(super) fn post(
     base: &str,
     path: &str,
     key: &str,
@@ -39,7 +39,7 @@ fn post(
     Ok(doc)
 }
 
-fn beta(url: &str) -> String {
+pub(super) fn beta(url: &str) -> String {
     let base = url
         .trim_end_matches('/')
         .trim_end_matches("/v1beta/openai")

@@ -138,7 +138,42 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
     }
     let start = Instant::now();
     engine.trace = true;
-    let result = if task=="::app-name" {
+    let result = if let Some(clip)=task.strip_prefix("::spoken-draft ").or_else(||task.strip_prefix("::spoken-fast ")) {
+        let hwnd=crate::scene::window();
+        let bound=|| bound_pid()==Some(crate::platform::win::probe::pid_of(crate::platform::win::probe::hwnd(hwnd))) && crate::scene::window()==hwnd;
+        if !bound() || !Path::new(clip).is_file() || MEASURE.get().is_none(){return Err("No foreground fixture".into());}
+        let fast=task.starts_with("::spoken-fast ");
+        engine.local_only = !fast;
+        let mut conversation=crate::live_fast::Session::new(fast);
+        let mut draft=crate::duplex::Session::default();
+        let cancel=engine.stop.clone();
+        let mut hits=0;
+        let path=speech_pack(&cfg)?;
+        let replay=voice::replay_dictation(&path,&[OsString::from(clip)],&cancel,|_,sentence,end,origin|{
+            if !bound() || !origin.as_ref().is_some_and(voice::Origin::valid) || hits!=0 {return Err("Focus or utterance changed".into());}
+            hits+=1;
+            if let Some(mode)=crate::addressed::control(sentence){
+                println!("control={mode:?}");
+                return Ok(());
+            }
+            engine.origin=origin;
+            if fast {
+                conversation.run(&mut engine,&cfg,sentence,&mut |_|{})?;
+                println!("fast_response_ms={}",end.elapsed().as_millis());
+                if engine.result.is_some() && let Ok((a,b))=crate::feedback::playback_after(end,std::time::Duration::from_secs(10)){
+                    println!("fast_audio_ms={} fast_duration_ms={}",a.as_millis(),b.as_millis());
+                }
+            } else {
+                draft.dictate(&mut engine,sentence,end,start)?;
+                println!("dictation_verified={} fast_input_ms={}",engine.verified_note,end.elapsed().as_millis());
+                if !engine.sent_text || draft.clipboard.active(){return Err("Direct input not confirmed".into());}
+            }
+            Ok(())
+        });
+        draft.cancel();
+        println!("held={}",engine.release_for_lab()?);
+        replay.and_then(|_|if hits==1{Ok(())}else{Err("No input".into())})
+    } else if task=="::app-name" {
         use crate::platform::win::probe;
         let h=crate::scene::window();
         let pid=probe::pid_of(probe::hwnd(h));
@@ -278,7 +313,7 @@ fn overlay_check() -> Result<(), String> {
         let y = (r.top + r.bottom) / 2;
         let point = POINT { x, y: r.top + 25 };
         let under = WindowFromPoint(point);
-        overlay::show(
+        overlay::answer(
             front.0 as isize,
             "Проверка…",
             Some(overlay::Mark::Rect([x - 100, y - 60, x + 100, y + 60])),
