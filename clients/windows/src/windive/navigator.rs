@@ -286,9 +286,10 @@ fn verify(before: &Frame, after: &Frame, n: &Node, desired: Option<bool>, focus:
     None
 }
 impl Navigator {
-    pub(crate) fn restore_speech(&mut self) {
+    pub(crate) fn restore_speech(&mut self) -> bool {
         self.spoken = crate::settings::audio().spoken;
         self.persist_speech = true;
+        self.spoken
     }
     pub fn start(&mut self) {
         self.watcher.get_or_insert_with(Watcher::new);

@@ -270,8 +270,8 @@ pub(super) fn hint() -> String {
             "{}  ·  {}",
             key.label(),
             bi(
-                "Dictate now. Press again to stop. No field? Paste with Ctrl+V.",
-                "Говорите. Нажмите снова для остановки. Без поля вставьте через Ctrl+V."
+                "Dictate now. Press again to finish.",
+                "Говорите. Чтобы закончить, нажмите ещё раз."
             )
         ),
     }

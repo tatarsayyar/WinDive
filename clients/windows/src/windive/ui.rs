@@ -557,7 +557,8 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
     Borrowed(match message {
         super::READY_LOCAL => "Listening · local only. AI is not configured.",
         super::READY_AI => "Listening · local commands and AI",
-        super::READY_DICTATE => "Speak now · no field? Finish and paste with Ctrl+V",
+        super::READY_DICTATE => "Microphone ready",
+        super::READY_LIVE => "Live conversation · speak now",
         "Пауза · жду микрофон или подключение RDP" => "Paused · waiting for microphone or RDP",
         "Отменено · слушаю" => "Canceled · listening",
         "Слушаю продолжение команды…" => "Listening for the rest of the command…",
@@ -895,6 +896,7 @@ fn enabled(id: i32, next: Mode) -> bool {
 const RESTORE_HOTKEY:i32=0x45b;
 fn mode(hwnd: HWND, next: Mode) {
     MODE.set(next);
+    tips::enabled(next == Mode::Idle);
     crate::overlay::controls(hwnd,match next {
         Mode::Live=>1, Mode::Task=>4,
         Mode::Stopping if DICTATING.get()=>5,
@@ -1298,12 +1300,12 @@ fn receive(hwnd: HWND) {
                     Ok(Event::Status(value)) => {
                         if matches!(
                             value.as_str(),
-                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL
+                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL | super::READY_LIVE
                         ) {
                             ready = true;
                         }
                         // A quiet, connected session is healthy. Only watch its startup.
-                        if ready || value.contains(" · HTTP 101 · ") || job.listening && job.choice.as_deref()
+                        if ready || job.listening && job.choice.as_deref()
                             .is_some_and(|c| c.get() == Some(&super::VoiceMode::Dictate)) {
                             job.listening = true;
                             if MODE.get()==Mode::Live {
@@ -1551,7 +1553,7 @@ fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_vo
                 "connecting"
             } else { "executing" });
             let mut emit = |value: String| {
-                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE) {
+                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_LIVE) {
                     crate::diagnostic::step(stage, "listening");
                 }
                 let _ = tx.send(Event::Status(value));

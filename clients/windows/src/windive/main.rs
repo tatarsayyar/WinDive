@@ -50,7 +50,8 @@ use windows::Win32::{
 use windows::core::{PCWSTR, w};
 
 const VERSION: &str = "2.0.3";
-const READY_DICTATE: &str = "Говорите · без поля после завершения вставьте текст через Ctrl+V";
+const READY_DICTATE: &str = "Микрофон готов";
+const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
 const LOADING: &str = "Загружаю распознавание речи…";
@@ -275,9 +276,30 @@ fn dictation_requires_proof_for_every_phrase() {
     assert_eq!(dictation_result(false, false, false, 0, 0).0, "not_ready");
 }
 
-fn dictation_hint() -> &'static str {
-    i18n::bi("Could not verify the field. Repeat the phrase once the cursor is in place.",
-        "Не удалось подтвердить поле. Когда курсор в поле, повторите фразу.")
+fn dictation_hint(reason: &str) -> (&'static str, &'static str) {
+    use i18n::bi;
+    match reason {
+        "Отпустите горячие клавиши и повторите фразу." =>
+            ("modifiers_held", bi("Release the shortcut keys.", "Отпустите клавиши сочетания.")),
+        duplex::FIELD_UNAVAILABLE =>
+            ("field_unavailable", bi("Couldn't verify the editor. No text was sent.",
+                "Редактор не подтвердил доступ. Текст не вводился.")),
+        duplex::LEASE_CHANGED =>
+            ("audio_changed", bi("Audio interrupted. Repeat the last phrase.",
+                "Захват звука прервался. Повторите последнюю фразу.")),
+        "input: Windows interrupted typing" | "Ввод прерван. Проверьте поле." =>
+            ("send_interrupted", bi("Typing stopped. Check the end of the text before continuing.",
+                "Ввод остановлен. Проверьте конец текста перед продолжением.")),
+        _ => ("input_changed", bi("Input interrupted. Check the last phrase.",
+            "Ввод прерван. Проверьте последнюю фразу.")),
+    }
+}
+
+#[test]
+fn interrupted_input_does_not_ask_to_retype_or_reselect() {
+    assert_eq!(dictation_hint("input: Windows interrupted typing").0, "send_interrupted");
+    assert_eq!(dictation_hint(duplex::LEASE_CHANGED).0, "audio_changed");
+    assert_eq!(dictation_hint(duplex::FIELD_UNAVAILABLE).0, "field_unavailable");
 }
 
 fn live(
@@ -290,8 +312,11 @@ fn live(
     let _health = HealthRun::begin();
     let dictate = mode != Listening::Commands;
     let mut choosing = matches!(mode, Listening::Shortcut(_));
-    if !dictate && trial.is_none() { engine.nav.restore_speech(); }
-    if !dictate && let Err(e) = feedback::prepare(&engine.stop) {
+    if !dictate && trial.is_none() && engine.nav.restore_speech() && giga::edge::present() {
+        // The speaker owns its own queue. Never delay opening the microphone for TTS.
+        let _ = feedback::warm();
+    }
+    if !dictate && trial.is_some() && let Err(e) = feedback::prepare(&engine.stop) {
         emit(format!("Озвучка недоступна · {e}"));
     }
     health(format_args!(
@@ -601,6 +626,9 @@ fn live(
                             }
                             VoiceRoute::Select(_) => {
                                 choosing = false;
+                                // Failed attempts to choose a mode are not lost dictation.
+                                errors = 0;
+                                missed_dictation = false;
                                 let _ = choice.set(VoiceMode::Dictate);
                                 diagnostic::step("dictate", "mode_dictation");
                                 let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
@@ -724,7 +752,7 @@ fn live(
                         Ok(()) => {
                             if dictate && duplex.clipboard.active() {
                                 if ui::coach::active() { break Err("coach_no_field".into()); }
-                                let caption = i18n::bi("No field · stop to copy", "Нет поля · при остановке скопирую");
+                                let caption = i18n::bi("Clipboard · stop to copy", "Диктовка в буфер · остановите для копирования");
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
                                 continue;
@@ -796,14 +824,19 @@ fn live(
                             println!("live interrupted {route} reason={class} heard_ms={heard}");
                             if literal {
                                 missed_dictation |= dictate;
+                                let (tag, message) = dictation_hint(&e);
+                                if dictate {
+                                    diagnostic::record("dictate", tag);
+                                    diagnostic::step("dictate", tag);
+                                }
                                 if trial.is_none() {
-                                    overlay::answer(scene::window(), if dictate { dictation_hint() } else {
+                                    overlay::answer(scene::window(), if dictate { message } else {
                                         i18n::bi("Select an editable field and enable dictation again.",
                                             "Выберите поле и включите диктовку заново.")
                                     }, None);
                                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
-                                emit(e)
+                                emit(if dictate { message.into() } else { e })
                             } else {
                                 if trial.is_none() && !engine.redirected {
                                     overlay::answer(scene::window(),
@@ -937,7 +970,6 @@ fn work_with_choice(
     }
     let mut engine = drive::Drive::new(stop.clone())?;
     if task == "::conversation" {
-        voice::check_input(&stop)?;
         return engine.conversation(&cfg, None, &mut emit);
     }
     let mode = match task.trim() {

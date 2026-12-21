@@ -535,6 +535,35 @@ fn message_position(work:RECT, strip:RECT, w:i32,h:i32)->POINT {
     let y=if strip.bottom+h>work.bottom && strip.top-h>=work.top {strip.top-h} else {strip.bottom};
     bounded(work,w,h,POINT{x:(strip.left+strip.right-w)/2,y})
 }
+
+fn main_caption() -> Option<RECT> {
+    let owner = CONTROL_OWNER.load(Ordering::Acquire);
+    let hwnd = probe::hwnd(owner);
+    let mut client = POINT::default();
+    unsafe {
+        if owner == 0 || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+            || !ClientToScreen(hwnd, &mut client).as_bool() { return None; }
+    }
+    let mut r = owner_rect(owner)?;
+    r.bottom = client.y;
+    Some(r)
+}
+
+// A wide message can extend past the strip into the window's close button.
+// Prefer a vertical offset so the message stays aligned with the controls.
+fn avoid_caption(work: RECT, p: POINT, w: i32, h: i32, title: RECT, strip: Option<RECT>) -> POINT {
+    let overlaps = |q: POINT, r: RECT| q.x < r.right && q.x+w > r.left && q.y < r.bottom && q.y+h > r.top;
+    if !overlaps(p, title) { return p; }
+    [
+        POINT { y: title.bottom, ..p }, POINT { y: title.top-h, ..p },
+        POINT { x: title.left-w, ..p }, POINT { x: title.right, ..p },
+    ].into_iter().find(|&q| q == bounded(work,w,h,q) && !strip.is_some_and(|r| overlaps(q,r))).unwrap_or(p)
+}
+
+fn refresh_strip(state: u32, rendered: u32, pressed: bool) -> bool {
+    state != rendered && (state == 0 || !pressed)
+}
+
 #[cfg(test)]
 fn capsule(s:&Status,reveal:f32,pulse:f32)->Option<(POINT,Surface)>{
     with_progress(s,reveal,pulse,"",0.)
@@ -650,24 +679,27 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             Err(_) => (),
         }
         let state=CONTROL_STATE.load(Ordering::Acquire);
-        if state!=rendered && let Some(panel)=controls.as_mut() {
+        if refresh_strip(state,rendered,PRESS.get().is_some()) && let Some(panel)=controls.as_mut() {
             rendered=state;
             meter=0;
             MIC_PEAK.store(0, Ordering::Relaxed);
-            if state==0 { pinned=None; PRESS.set(None); released=false; }
-            panel.clear();
-            crate::platform::win::monitor::dictation_panel(0);
+            if state==0 {
+                pinned=None; PRESS.set(None); released=false;
+                panel.clear();
+                crate::platform::win::monitor::dictation_panel(0);
+            }
             display=monitor(POINT::default());
             if state!=0 && let Some((work,dpi))=display
                 && let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
-                let pos=auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi);
+                let pos=panel.frame.as_ref().map(|(p,_)| *p).unwrap_or_else(||
+                    auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi));
                 panel.replace(Some((pos,image)));
             }
             last_frame=None;
         }
         // Replace only the bitmap. Hiding the HWND or moving it between
         // down and up loses a click and also invalidates the editor lease.
-        if matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(60) {
+        if rendered==state && matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(60) {
             sampled = Instant::now();
             let level = MIC_PEAK.swap(0, Ordering::Relaxed).max(meter.saturating_sub(2));
             phase = if level==0 {0.} else {(phase+0.14+0.019*f32::from(level)) % std::f32::consts::TAU};
@@ -692,7 +724,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     let (press,pos)=press.drag(cursor,*origin,(4.*dpi) as i32);
                     PRESS.set(Some(press));
                     if let Some(pos)=pos { pinned=Some(bounded(work,w,h,pos)); }
-                } else if !released || press.action != crate::ui::RESTORE_MAIN {
+                } else if !released {
                     // Release may have arrived during recv_timeout. Pump WM_LBUTTONUP
                     // once before discarding a gesture that ended outside the strip.
                     PRESS.set(Some(press));
@@ -705,6 +737,9 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 }
             }
             if let Some(pos)=pinned { *origin=bounded(work,w,h,pos); }
+            if PRESS.get().is_none() && let Some(title)=main_caption() {
+                *origin=avoid_caption(work,*origin,w,h,title,None);
+            }
             let POINT{x,y}=*origin;
             let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
@@ -774,8 +809,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let alpha = (255. * ease(progress)) as u8;
         if strip.is_some() && s.kind.compact(){bar.clear();}
         else {
-            if let Some((work,r))=strip && let Some((pos,image))=bar.frame.as_mut() {
-                *pos=message_position(work,r,image.size.cx,image.size.cy);
+            if let Some((pos,image))=bar.frame.as_mut() {
+                let (w,h)=(image.size.cx,image.size.cy);
+                if let Some((work,r))=strip { *pos=message_position(work,r,w,h); }
+                if let Some(title)=main_caption()
+                    && let Some(work)=strip.map(|(work,_)|work).or_else(||monitor(POINT::default()).map(|m|m.0)) {
+                    *pos=avoid_caption(work,*pos,w,h,title,strip.map(|(_,r)|r));
+                }
             }
             bar.present(0,0,alpha)?;
         }

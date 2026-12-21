@@ -23,6 +23,30 @@ fn strip_drag_never_fires_restore_stop_or_quit() {
 }
 
 #[test]
+fn mode_changes_wait_for_the_button_release_but_shutdown_never_waits() {
+    for (old,new) in [(1,7),(7,2),(7,3),(7,8),(3,5)] {
+        assert!(!refresh_strip(new,old,true));
+        assert!(refresh_strip(new,old,false));
+        assert!(refresh_strip(0,old,true));
+    }
+}
+
+#[test]
+fn expanded_hint_clears_main_caption_and_stop_strip_at_125_percent() {
+    let work=RECT{left:0,top:0,right:1920,bottom:1140};
+    let title=RECT{left:577,top:177,right:1343,bottom:215};
+    let strip=RECT{left:1473,top:15,right:1791,bottom:110};
+    let p=message_position(work,strip,598,148);
+    assert!(p.x<title.right && p.y+148>title.top);
+    let safe=avoid_caption(work,p,598,148,title,Some(strip));
+    assert_eq!(safe.y,title.bottom);
+    assert!(safe.y>=strip.bottom && safe.x+598<=work.right);
+    assert_eq!(avoid_caption(work,p,598,45,title,Some(strip)),p);
+    let over=POINT{x:820,y:154};
+    assert_eq!(avoid_caption(work,over,318,95,title,None).y,title.bottom);
+}
+
+#[test]
 fn strip_and_message_avoid_calculator_and_fit_after_drag() {
     for scale in [1.,1.25,1.5,2.] {
         let px=|v:f32|(v*scale) as i32;

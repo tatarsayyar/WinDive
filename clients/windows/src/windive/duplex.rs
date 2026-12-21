@@ -26,6 +26,8 @@ pub(crate) use recipient::draft_field;
 pub(super) use witness::TextWitness;
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
+pub(super) const FIELD_UNAVAILABLE: &str = "Не удалось подтвердить доступ к редактору.";
+pub(super) const LEASE_CHANGED: &str = "Сменился поток звука во время фразы.";
 /// Text is never parsed as a command after this decision, even if it begins
 /// with an action like “открой блокнот” or consists solely of “стоп”.
 #[derive(Debug, PartialEq)]
@@ -280,6 +282,31 @@ fn clipboard_safe()->bool {
 }
 
 #[test]
+#[ignore = "requires a focused, empty Codex draft; no input is injected"]
+fn keep_codex_focus_without_typing() {
+    let _apt = crate::Apartment::new().unwrap();
+    let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
+    let pid = probe::pid_of(probe::hwnd(owner));
+    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\chatgpt.exe"));
+    let birth = probe::start_time(pid).unwrap();
+    assert_eq!(crate::scene::window(), owner);
+    let field = Field::bind(pid, true).expect("could not bind the focused edit");
+    assert!(field.equals("") || field.equals("\n"));
+    let mut timings = Vec::new();
+    for _ in 0..20 {
+        assert_eq!(crate::scene::window(), owner);
+        assert_eq!(probe::start_time(pid), Some(birth));
+        let start = Instant::now();
+        assert!(field.current(pid));
+        timings.push(start.elapsed().as_micros());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(field.equals("") || field.equals("\n"));
+    timings.sort_unstable();
+    println!("checks=20 p50_us={} max_us={}", timings[9], timings[19]);
+}
+
+#[test]
 #[ignore = "requires an explicitly selected empty Codex test draft and a synthetic GigaEdge WAV"]
 fn verify_codex_dictation_without_submit() {
     let _apt = crate::Apartment::new().unwrap();
@@ -335,7 +362,14 @@ impl Field {
                         UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId] {
                 cache.AddProperty(key).ok()?;
             }
-            let el=api.GetFocusedElementBuildCache(&cache).ok()?;
+            let el=api.GetFocusedElementBuildCache(&cache).or_else(|e| {
+                // Chromium can briefly time out while rebuilding its accessibility tree.
+                // Query again once, never retry input or relax any field checks.
+                if continuous && matches!(e.code().0 as u32, 0x80131505 | 0x800705b4 | 0x8001010a) {
+                    std::thread::sleep(Duration::from_millis(16));
+                    api.GetFocusedElementBuildCache(&cache)
+                } else { Err(e) }
+            }).ok()?;
             if el.CachedProcessId().ok()? as u32!=pid || !el.CachedHasKeyboardFocus().ok()?.as_bool()
                 || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool()
                 || el.CachedIsOffscreen().ok()?.as_bool(){return None;}
@@ -372,6 +406,12 @@ impl Field {
     fn bind(pid: u32, continuous: bool) -> Option<Self> {
         if let Some(h) = native_edit(pid).ok()? {
             return Some(Self::Native(h));
+        }
+        // Reuse only the apartment's client, never the previous focused element.
+        if continuous {
+            let api = focus_api()?;
+            let el = Self::focused(&api, pid, true)?;
+            return Some(Self::Automation(api, el, true));
         }
         // SAFETY: a private read-only UIA client, never shared across threads.
         unsafe {
@@ -615,13 +655,18 @@ impl Session {
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             let Some(mut recipient) = bound else {
+                if !origin.valid() { return Err(CHANGED.into()); }
+                if dictation::idle_since().is_none_or(|idle| idle >= end) {
+                    return Err(LEASE_CHANGED.into());
+                }
                 if !self.active && origin.hotkey && origin.valid()
                     && dictation::idle_since().is_some() && clipboard_safe()
                     && engine.origin.as_ref().is_some_and(Origin::valid) {
                     return self.clipboard.append(text);
                 }
-                return Err("Не удалось проверить поле. Выберите обычное поле ввода и повторите фразу.".into());
+                return Err(FIELD_UNAVAILABLE.into());
             };
+            if recipient.stream.idle >= end { return Err(LEASE_CHANGED.into()); }
             if origin.hotkey {
                 crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
@@ -637,6 +682,10 @@ impl Session {
         let Some(recipient) = self.recipient.as_mut() else {
             return Err(CHANGED.into());
         };
+        if dictation::idle_since() != Some(recipient.stream.idle) {
+            self.suspend();
+            return Err(LEASE_CHANGED.into());
+        }
         if !recipient.current() {
             let reason = self.pause_reason();
             self.suspend();

@@ -542,6 +542,54 @@ fn submit(request: Request) -> Result<(), String> {
     Ok(())
 }
 
+// A primed RNN-T can decode commands with the command VAD and punctuation
+// rules. The reverse is not true: CTC must not replace enhanced dictation.
+fn reusable_model(same_pack: bool, enhanced: bool, want_enhanced: bool) -> bool {
+    same_pack && (enhanced || !want_enhanced)
+}
+
+#[test]
+fn mode_switch_reuses_only_compatible_weights() {
+    assert!(reusable_model(true, true, false));
+    assert!(reusable_model(true, true, true));
+    assert!(!reusable_model(true, false, true));
+    assert!(!reusable_model(false, true, false));
+}
+
+#[test]
+#[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
+fn warm_command_round_trip() {
+    let _apt = crate::Apartment::new().unwrap();
+    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
+    let speaker = crate::giga::edge::Edge::new().unwrap();
+    let mut weights = Weights::prepared(&pack, true).unwrap();
+    for (dictate, words) in [(true,"Управление"), (false,"Покажи себя"),
+        (false,"Стоп"), (true,"Диктовка"), (true,"Сегодня хорошая погода")] {
+        let pcm = speaker.render(words).unwrap();
+        let switch = Instant::now();
+        let Weights::Giga(g) = &mut weights else { panic!("expected GigaAM") };
+        g.dictation = dictate;
+        let mut decoder = weights.decoder(RATE).unwrap();
+        decoder.reset().unwrap();
+        let mut gate = Gate::new(dictate);
+        gate.hotkey = dictate;
+        let reset_ms = switch.elapsed().as_millis();
+        let mut got = Vec::new();
+        let silence = [0i16; FRAME * 24];
+        for (i, chunk) in silence.chunks(FRAME).chain(pcm.chunks(FRAME)).chain(silence.chunks(FRAME)).enumerate() {
+            let mut block = [0i16; FRAME];
+            block[..chunk.len()].copy_from_slice(chunk);
+            if let Some((text,_)) = gate.feed(&mut decoder,&block,switch+Duration::from_millis(20*i as u64)).unwrap() {
+                got.push(text);
+            }
+        }
+        assert_eq!(got.len(), 1);
+        // This ignored fixture contains only the fixed synthetic utterances above.
+        assert_eq!(got[0].trim().trim_end_matches(['.', '!', '?']).to_lowercase(), words.to_lowercase());
+        println!("dictation={dictate} reset_ms={reset_ms} matched=true");
+    }
+}
+
 // Only this thread owns the cached speech model and its native handles.
 // Warm-up cannot open a microphone. A cancelled request cannot start a late session.
 fn owner(rx: mpsc::Receiver<Request>) {
@@ -565,7 +613,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         // evict a ready model after the user has selected a different mode.
         if req.live.is_none() && cached.as_ref().is_some_and(|(p,_,_)|p==&req.pack){continue;}
         let enhanced=req.live.as_ref().is_none_or(|l|l.dictate)&&req.pack.join("dictation").is_dir();
-        if cached.as_ref().is_none_or(|(path, mode,_)| path != &req.pack || enhanced!=*mode) {
+        if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
             cached = None;
             // Only throttle silent background warm-up; if the user already pressed
             // Live, load at normal priority so startup is immediate.
@@ -689,21 +737,25 @@ fn forward_event(
     }
 }
 
-pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
+pub(super) fn begin_input_check() -> Result<mpsc::Receiver<Result<(), String>>, String> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new().name("WinDive-MicrophoneCheck".into()).spawn(move || {
         let _ = tx.send(capture::check_input());
     }).map_err(|_| NO_WORKER)?;
-    await_input(stop, rx, Duration::from_secs(4))
+    Ok(rx)
 }
 
-fn await_input(stop: &AtomicBool, rx: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Result<(), String> {
+pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
+    await_input(stop, begin_input_check()?, Duration::from_secs(4))
+}
+
+pub(super) fn await_input(stop: &AtomicBool, rx: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Result<(), String> {
     let start = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
             return Err("Остановлено".into());
         }
-        match rx.recv_timeout(Duration::from_millis(40)) {
+        match rx.recv_timeout(Duration::from_millis(40).min(limit.saturating_sub(start.elapsed()))) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
             Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() >= limit => {

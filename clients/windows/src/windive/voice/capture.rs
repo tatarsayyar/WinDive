@@ -828,7 +828,8 @@ pub(super) fn run_draining(
                 };
                 w_sample.store(stamp | u64::from(code), Ordering::Release);
                 let fast = w_fast.load(Ordering::Acquire);
-                let cadence = if fast { 75 } else { 200 };
+                // Leave room for AudioSrv jitter without extending the 350 ms lease.
+                let cadence = if fast { 75 } else { 100 };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
                 while Instant::now() < deadline
                     && (fast || !w_fast.load(Ordering::Acquire))

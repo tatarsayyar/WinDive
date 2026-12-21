@@ -14,7 +14,7 @@ pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); }
 pub fn accepted() { STEER.store(true, Relaxed); }
 pub fn released(count: usize) { HELD.store(count, Relaxed); }
 
-fn line(stage: &'static str, code: &'static str) -> Option<String> {
+fn line(stage: &'static str, code: &str) -> Option<String> {
     let safe =
         |s: &str| !s.is_empty() && s.len() <= 48 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
     if !safe(stage) || !safe(code) {
@@ -30,7 +30,7 @@ fn line(stage: &'static str, code: &'static str) -> Option<String> {
         crate::VERSION, STEER.load(Relaxed)
     ))
 }
-fn write(file: &str, stage: &'static str, code: &'static str) {
+fn write(file: &str, stage: &'static str, code: &str) {
     let Some(text) = line(stage, code) else { return };
     let Some(local) = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -48,6 +48,10 @@ pub fn record(stage: &'static str, code: &'static str) {
 }
 pub fn step(stage: &'static str, code: &'static str) {
     write("last-step.txt", stage, code)
+}
+// Store only the normalized terminal tag. GUI transitions overwrite last-step.
+pub fn live(stage: &'static str, tag: &str) {
+    write("last-live.txt", stage, tag)
 }
 #[test]
 fn metadata_only() {

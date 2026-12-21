@@ -1,7 +1,19 @@
 //! A single native tooltip window. Resolve descriptions at hover time.
 use super::*;
 use windows::{Win32::UI::Controls::*, core::PWSTR};
-thread_local! {static BUFFER:RefCell<Vec<u16>>=const{RefCell::new(Vec::new())};}
+thread_local! {
+    static BUFFER:RefCell<Vec<u16>>=const{RefCell::new(Vec::new())};
+    static TIP:Cell<Option<HWND>>=const{Cell::new(None)};
+}
+
+pub fn enabled(active: bool) {
+    if let Some(tip) = TIP.get() {
+        unsafe {
+            if !active { SendMessageW(tip, TTM_POP, None, None); }
+            SendMessageW(tip, TTM_ACTIVATE, Some(WPARAM(active as usize)), None);
+        }
+    }
+}
 
 fn description(id: i32) -> String {
     if crate::STORE && matches!(id, HOME_MODE | UPDATE | INSTALL) {
@@ -160,6 +172,7 @@ pub fn attach(hwnd: HWND) {
         ) else {
             return;
         };
+        TIP.set(Some(tip));
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(px(350) as isize)));
         SendMessageW(
             tip,

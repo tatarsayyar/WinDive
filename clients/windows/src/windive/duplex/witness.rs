@@ -239,6 +239,18 @@ enum Expectation {
     Unsupported,
 }
 
+fn batch_proof(hotkey: bool, continuous: bool, has_range: bool) -> bool {
+    has_range || (hotkey && continuous)
+}
+
+#[test]
+fn missing_range_only_allows_packets_in_a_bound_hotkey_editor() {
+    assert!(batch_proof(true, true, false));
+    assert!(!batch_proof(false, true, false));
+    assert!(!batch_proof(true, false, false));
+    assert!(batch_proof(false, false, true));
+}
+
 pub(crate) struct TextWitness {
     focus: addressed::Focus,
     lease: Option<Instant>,
@@ -344,9 +356,12 @@ impl TextWitness {
     }
 
     pub fn can_batch(&self) -> bool {
-        let (Field::Automation(_, el, _), Expectation::Automation(_)) = (&self.field, &self.expected) else {
+        let Field::Automation(_, el, continuous) = &self.field else { return false; };
+        // Contenteditable fields can expose a writable ValuePattern without
+        // a TextPattern range. This allows short packets, never a fake receipt.
+        if !batch_proof(self.hotkey, *continuous, matches!(self.expected, Expectation::Automation(_))) {
             return false;
-        };
+        }
         // The caller must still revalidate focus and the audio lease before sending.
         unsafe {
             el.CurrentControlType().ok() == Some(super::UIA_EditControlTypeId)

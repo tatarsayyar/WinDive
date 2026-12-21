@@ -357,7 +357,7 @@ impl Session {
         emit(format!(
             "{} · HTTP 101 · {} {} {}",
             live.model,
-            crate::i18n::bi("Live ready in", "Live готов за"),
+            crate::i18n::bi("Connected in", "Подключение за"),
             now.elapsed().as_millis(),
             crate::i18n::bi("ms", "мс")
         ));
@@ -711,6 +711,7 @@ fn realtime_tools_wait_for_final_response_and_use_call_ids() {
 }
 
 enum Event {
+    MicReady,
     Prefetch,
     Listening,
     Text(String),
@@ -728,7 +729,9 @@ fn desktop(
     emit: &mut impl FnMut(String),
 ) -> ResultOf<&'static str> {
     let mut cap = WinCapture::new()?;
-    crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+    if task.is_some() {
+        crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+    }
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
     let mut last = Instant::now();
     let mut progress = Progress::default();
@@ -762,6 +765,11 @@ fn desktop(
             last = Instant::now();
         }
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
+            Ok(Event::MicReady) => {
+                crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                emit(crate::READY_LIVE.into());
+                continue;
+            }
             Ok(Event::Listening) => {
                 crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
                 emit(crate::i18n::bi("Listening for the next command", "Слушаю следующую команду").into());
@@ -990,10 +998,12 @@ fn live_follow_up_gets_new_revision_without_requiring_barge_in() {
     assert!(!turns.advance(&transcript, false));
 }
 
+enum MicNotice { Ready, Paused }
+
 fn loop_io(
     live: &Session,
     task: Option<&str>,
-    notices: mpsc::Receiver<ResultOf<()>>,
+    notices: mpsc::Receiver<ResultOf<MicNotice>>,
     turn: &AtomicU64,
     quit: &AtomicBool,
     events: mpsc::SyncSender<Event>,
@@ -1017,7 +1027,8 @@ fn loop_io(
         out.pump()?;
         if task.is_none() {
             match notices.try_recv() {
-                Ok(Ok(())) => {
+                Ok(Ok(MicNotice::Ready)) => send(Event::MicReady)?,
+                Ok(Ok(MicNotice::Paused)) => {
                     out.clear();
                     send(Event::Text("Микрофон занят. Поток приостановлен.".into()))?;
                 }
@@ -1220,7 +1231,15 @@ impl Drive {
             self.remote = true;
             let _moves = monitor::watch_motion();
             stage = "setup";
+            // Enumerate the endpoint while negotiating the connection. No
+            // capture or screen upload until both checks have succeeded.
+            let checking = Instant::now();
+            let check = (task.is_none() && crate::lab::LIVE_WAV.get().is_none())
+                .then(voice::begin_input_check).transpose()?;
             let live = Session::open(cfg, &self.stop, emit)?;
+            if let Some(rx) = check {
+                voice::await_input(&self.stop, rx, Duration::from_secs(4).saturating_sub(checking.elapsed()))?;
+            }
             stage = "connected";
             self.active()?;
             let (tx, rx) = mpsc::sync_channel(24);
@@ -1248,10 +1267,16 @@ impl Drive {
                     scope.spawn(move || {
                         let pause = || {
                             turn.fetch_add(1, SeqCst);
-                            notice.try_send(Ok(())).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
+                            notice.try_send(Ok(MicNotice::Paused)).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
                         };
                         let trace = crate::lab::LIVE_WAV.get().is_some();
-                        if let Err(e) = upload_audio(rx, epoch, quit, trace, |s| live.pcm(s), pause) {
+                        let mut notified = false;
+                        let mut upload = |s: &[i16]| {
+                            live.pcm(s)?;
+                            if !notified { notified = notice.try_send(Ok(MicNotice::Ready)).is_ok(); }
+                            Ok(())
+                        };
+                        if let Err(e) = upload_audio(rx, epoch, quit, trace, &mut upload, pause) {
                             let _ = notice.try_send(Err(e));
                         }
                     })
@@ -1285,12 +1310,14 @@ impl Drive {
         self.remote = false;
         crate::overlay::hide();
         let release = self.input.release_all();
+        crate::diagnostic::released(self.input.held().len());
+        let tag = match &result {
+            Err(e) => failure_tag(e),
+            Ok(_) if release.is_err() => "release_failed".to_string(),
+            Ok(done) => done.to_string(),
+        };
+        if task.is_none() { crate::diagnostic::live(stage, &tag); }
         if self.trace {
-            let tag = match &result {
-                Err(e) => failure_tag(e),
-                Ok(_) if release.is_err() => "release_failed".to_string(),
-                Ok(done) => done.to_string(),
-            };
             println!("live_exit_reason={tag} stage={stage}");
             println!("live release_all={} held={}", release.is_ok(), self.input.held().len());
         }
