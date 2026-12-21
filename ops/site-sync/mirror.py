@@ -29,6 +29,7 @@ API = "https://api.github.com/repos/" + REPO + "/releases/latest"
 SITE_REVISIONS = {
     "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
     "v2.0.2": "bb1952138bd04b91f62b9dc7d9a1f9ef0c25545a",
+    "v2.0.3": "c24d8a47006cc12bed07b2e5f9c21a5796945ab7",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
@@ -197,7 +198,12 @@ def render(stage, tag, size, revision, body, source):
         # Pre-loop tags have no shared score. Abort staging if newer markup and assets disagree.
         needs_score = b'orbit.js?' in asset("index.html")
         if needs_score:
-            put(stage, "orbit.js", asset("orbit.js"))
+            score = asset("orbit.js")
+            put(stage, "orbit.js", score)
+            if b"/orbit-link.html" in score:
+                relay = asset("orbit-link.html")
+                check(b'src="/orbit.js?' in relay, "missing companion script")
+                put(stage, "orbit-link.html", re.sub(rb'orbit\.js\?[^"]*', b"orbit.js?v=" + revision[:12].encode(), relay))
         for name in STATIC:
             data = asset(name)
             if name == "site.css" and b".release-help" not in data:

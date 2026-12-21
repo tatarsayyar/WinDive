@@ -44,6 +44,19 @@ class MirrorTests(unittest.TestCase):
         self.assertNotIn("Панель", en)
         self.assertNotIn("script", en)
 
+    def test_orbit_control_channel_and_bilingual_updates(self):
+        raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+m.SITE_REVISIONS["v2.0.3"], 48*m.MIB)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = "### WinDive 2.0.3\nДлинные ответы\n### English\nLong replies"
+            m.render(root, "v2.0.3", 11753472, "a"*16, notes, raw)
+            self.assertIn('src="/orbit.js?v=aaaaaaaaaaaa"', (root/"orbit-link.html").read_text())
+            for lang, text in (("ru", "Длинные ответы"), ("en", "Long replies")):
+                page = (root/lang/"index.html").read_text(encoding="utf8")
+                self.assertIn("orbit.js?v=aaaaaaaaaaaa", page)
+                self.assertIn("/downloads/v2.0.3/WinDive.exe", page)
+                self.assertIn(text, page)
+
     def test_orbit_and_localized_notes_survive_refresh(self):
         raw = m.get("https://codeload.github.com/"+m.REPO+"/zip/"+m.SITE_REVISIONS["v2.0.2"], 48*m.MIB)
         body = ("### Что нового\n- Наша версия\n### Первый запуск\nОткройте программу.\n"
