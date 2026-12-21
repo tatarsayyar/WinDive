@@ -88,6 +88,26 @@ fn trim_marks(s: &str) -> &str {
     })
 }
 
+// Only complete, isolated mode controls are reserved. In dictation a bare
+// "стоп" and instructions such as "напиши стоп диктовка" remain prose.
+pub(crate) const MODE_STOPS: &[&str] = &[
+    "стоп диктовка", "стоп диктовку", "стоп управление", "стоп живой",
+    "стоп живой разговор", "стоп лайв", "стоп live",
+    "stop dictation", "stop voice control", "stop live",
+];
+
+pub(crate) fn control_words(raw: &str) -> String {
+    let text = trim_marks(raw);
+    let body = addressed(text).unwrap_or(text);
+    body.split(|c: char| space(c) || ",.!?:;…—–-".contains(c))
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+pub(crate) fn mode_stop(raw: &str) -> bool {
+    raw.len() <= 128 && !raw.chars().any(char::is_control)
+        && MODE_STOPS.contains(&control_words(raw).as_str())
+}
+
 pub(super) fn stop_word(raw: &str) -> bool {
     matches!(
         trim_marks(raw).to_lowercase().as_str(),

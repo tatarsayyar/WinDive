@@ -49,7 +49,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "2.0.4";
+const VERSION: &str = "2.0.5";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -119,7 +119,7 @@ fn health(args: std::fmt::Arguments<'_>) {
 enum Listening<'a> {
     Commands,
     Dictate,
-    Shortcut(&'a std::sync::OnceLock<VoiceMode>),
+    Interactive(&'a VoiceChoice),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,13 +129,34 @@ impl VoiceMode {
     fn switches_worker(self) -> bool { matches!(self, Self::Commands | Self::Conversation) }
 }
 
+// Dictation stays in the local worker. Its selection must not consume the
+// one handoff that starts control or Live after this worker releases the mic.
+#[derive(Default, PartialEq)]
+struct VoiceChoice {
+    dictate: std::sync::OnceLock<()>,
+    handoff: std::sync::OnceLock<VoiceMode>,
+}
+impl VoiceChoice {
+    fn new(choose: bool) -> Self {
+        let choice = Self::default();
+        if !choose { choice.select(VoiceMode::Dictate); }
+        choice
+    }
+    fn get(&self) -> Option<&VoiceMode> {
+        self.handoff.get().or_else(|| self.dictate.get().map(|_| &VoiceMode::Dictate))
+    }
+    fn select(&self, mode: VoiceMode) {
+        if mode.switches_worker() { let _ = self.handoff.set(mode); }
+        else { let _ = self.dictate.set(()); }
+    }
+}
+
 // Ctrl+Win never assumes dictation. Only the dedicated Dictate button
 // accepts free text immediately. A refused choice stays entirely local.
 #[derive(Debug, PartialEq)]
 enum VoiceRoute {
     Select(VoiceMode),
     Repeat,
-    Reserved,
     Text,
 }
 
@@ -143,18 +164,14 @@ fn route_voice(choosing: bool, text: &str) -> VoiceRoute {
     match (choosing, first_mode(text)) {
         (true, Some(mode)) => VoiceRoute::Select(mode),
         (true, None) => VoiceRoute::Repeat,
-        (false, Some(VoiceMode::Commands | VoiceMode::Conversation)) => VoiceRoute::Reserved,
+        (false, Some(mode @ (VoiceMode::Commands | VoiceMode::Conversation))) => VoiceRoute::Select(mode),
         (false, _) => VoiceRoute::Text,
     }
 }
 
 fn first_mode(text: &str) -> Option<VoiceMode> {
-    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation()
-        || "«»“”„…—–".contains(c)).to_lowercase();
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name = normalized.strip_prefix("компьютер, ").or_else(|| normalized.strip_prefix("компьютер "))
-        .unwrap_or(&normalized);
-    match name {
+    if text.len() > 160 || text.chars().any(char::is_control) { return None; }
+    match addressed::control_words(text).as_str() {
         "диктовка" | "включи диктовку" | "режим диктовки" | "dictation" => Some(VoiceMode::Dictate),
         "управление" | "управление голосом" | "голосовое управление" | "режим управления"
             | "включи управление" | "voice control" => Some(VoiceMode::Commands),
@@ -171,10 +188,25 @@ fn noise_and_merged_labels_cannot_arm_dictation() {
     }
     for sample in ["«Управление».", "Управление!", "Компьютер, управление", "Управление   голосом"] {
         assert_eq!(route_voice(true, sample), VoiceRoute::Select(VoiceMode::Commands));
-        assert_eq!(route_voice(false, sample), VoiceRoute::Reserved);
+        assert_eq!(route_voice(false, sample), VoiceRoute::Select(VoiceMode::Commands));
     }
     assert_eq!(route_voice(false, "Управление проектом"), VoiceRoute::Text);
-    assert_eq!(route_voice(false, "Живой разговор"), VoiceRoute::Reserved);
+    assert_eq!(route_voice(false, "Живой разговор"), VoiceRoute::Select(VoiceMode::Conversation));
+}
+
+#[test]
+fn direct_and_shortcut_dictation_hand_off_once_without_inserting_the_mode() {
+    for choose in [false, true] {
+        let c = VoiceChoice::new(choose);
+        assert_eq!(c.get().is_none(), choose);
+        if choose { c.select(VoiceMode::Dictate); }
+        assert_eq!(c.get(), Some(&VoiceMode::Dictate));
+        let VoiceRoute::Select(mode) = route_voice(false, "Виндайв, управление!") else { panic!() };
+        c.select(mode);
+        c.select(VoiceMode::Conversation);
+        assert_eq!(c.get(), Some(&VoiceMode::Commands));
+        assert_eq!(route_voice(false, "Сегодня обсуждаем управление."), VoiceRoute::Text);
+    }
 }
 
 #[test]
@@ -311,7 +343,7 @@ fn live(
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
     let dictate = mode != Listening::Commands;
-    let mut choosing = matches!(mode, Listening::Shortcut(_));
+    let mut choosing = matches!(mode, Listening::Interactive(c) if c.get().is_none());
     if !dictate && trial.is_none() && engine.nav.restore_speech() && giga::edge::present() {
         // The speaker owns its own queue. Never delay opening the microphone for TTS.
         let _ = feedback::warm();
@@ -354,6 +386,7 @@ fn live(
     enum Event {
         Ready,
         Paused,
+        FinishDictation,
         Text(
             u64,
             u64,
@@ -371,6 +404,7 @@ fn live(
         scope.spawn(move || {
             let mut correction: Option<drive::steer::VoicePause> = None;
             let process = |text: String, end: Instant, origin: Option<voice::Origin>| {
+                if finished.load(SeqCst) { return; }
                 if text.trim().is_empty() {
                     correction = None;
                     let _ = tx.send(if text.is_empty() {
@@ -382,6 +416,7 @@ fn live(
                     });
                     return;
                 }
+                let finish_dictation = dictate && addressed::mode_stop(&text);
                 let addressed = addressed::addressed(&text).is_some();
                 let speech = if dictate {
                     duplex::dictated(&text)
@@ -414,6 +449,12 @@ fn live(
                     }
                     health(format_args!("voice_stop ms={}", end.elapsed().as_millis()));
                     finished.store(true, SeqCst);
+                    if finish_dictation {
+                        // Finish after any already queued text, just like the square
+                        // button. Never type the stop phrase or accept another line.
+                        let _ = tx.send(Event::FinishDictation);
+                        return;
+                    }
                     flag.store(true, SeqCst);
                     win::monitor::interrupt_typing();
                     return;
@@ -519,6 +560,7 @@ fn live(
                 emit(hint.into());
             }
             match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(Event::FinishDictation) => break Ok(()),
                 Ok(Event::Ready) => {
                     if paused && heard_pcm {
                         resumes += 1;
@@ -616,11 +658,11 @@ fn live(
                         emit(hint.into());
                         continue;
                     }
-                    if let Listening::Shortcut(choice) = mode {
+                    if let Listening::Interactive(choice) = mode {
                         match route_voice(choosing, &task) {
                             VoiceRoute::Select(selected) if selected.switches_worker() => {
                                 if !voice::finishing(start) && !stop.load(SeqCst) {
-                                    let _ = choice.set(selected);
+                                    choice.select(selected);
                                 }
                                 break Ok(());
                             }
@@ -629,9 +671,9 @@ fn live(
                                 // Failed attempts to choose a mode are not lost dictation.
                                 errors = 0;
                                 missed_dictation = false;
-                                let _ = choice.set(VoiceMode::Dictate);
+                                choice.select(VoiceMode::Dictate);
                                 diagnostic::step("dictate", "mode_dictation");
-                                let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
+                                let hint = i18n::bi("Dictation · say “Stop dictation” to finish", "Диктовка · для завершения скажите «Стоп диктовка»");
                                 overlay::coach(scene::window(), hint);
                                 emit(hint.into());
                                 continue;
@@ -640,13 +682,6 @@ fn live(
                                 // Keep the same instructions visible. No redisplay, no
                                 // clipboard fallback and no action on a partial match.
                                 diagnostic::step("dictate", "select_mode");
-                                continue;
-                            }
-                            VoiceRoute::Reserved => {
-                                let hint = i18n::bi("Finish dictation and press the shortcut again to switch modes.",
-                                    "Для смены режима завершите диктовку и снова нажмите сочетание клавиш.");
-                                overlay::coach(scene::window(), hint);
-                                emit(hint.into());
                                 continue;
                             }
                             VoiceRoute::Text => {}
@@ -889,7 +924,7 @@ fn live(
         engine.nav.cancel();
         released?;
         published?;
-        if matches!(mode, Listening::Shortcut(choice) if choice.get().is_some_and(|v| v.switches_worker())) {
+        if matches!(mode, Listening::Interactive(choice) if choice.get().is_some_and(|v| v.switches_worker())) {
             return outcome;
         }
         if outcome.is_ok() {
@@ -940,7 +975,7 @@ fn work_with_choice(
     stop: Arc<AtomicBool>,
     local_only: bool,
     mut emit: impl FnMut(String),
-    choice: Option<&std::sync::OnceLock<VoiceMode>>,
+    choice: Option<&VoiceChoice>,
 ) -> Result<(), String> {
     let _com = Apartment::new()?;
     if task == "Проверить речь в Блокноте и Калькуляторе" {
@@ -974,7 +1009,7 @@ fn work_with_choice(
     }
     let mode = match task.trim() {
         "" => Some(Listening::Commands),
-        "::dictate" => Some(choice.map_or(Listening::Dictate, Listening::Shortcut)),
+        "::dictate" => Some(choice.map_or(Listening::Dictate, Listening::Interactive)),
         _ => None,
     };
     if let Some(mode) = mode {

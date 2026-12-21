@@ -225,7 +225,7 @@ enum Event {
     Finished(Result<(), String>),
 }
 struct Job {
-    choice: Option<Arc<std::sync::OnceLock<super::VoiceMode>>>,
+    choice: Option<Arc<super::VoiceChoice>>,
     conversation: bool,
     models: Option<Vec<String>>,
     progress: std::time::Instant,
@@ -1386,8 +1386,10 @@ fn receive(hwnd: HWND) {
         }
         let prompt = if DICTATING.get() {
             hotkey::hint()
+        } else if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
+            bi("Live · say «Стоп живой» to finish.", "Живой разговор · для завершения скажите «Стоп живой».").to_owned()
         } else {
-            bi("Speak now. Say “Stop” to finish.", "Скажите команду. Для завершения скажите «Стоп».").to_owned()
+            bi("Voice control · say «Стоп управление» to finish.", "Управление · для завершения скажите «Стоп управление».").to_owned()
         };
         crate::overlay::answer(crate::scene::window(), &prompt, None);
     }
@@ -1413,7 +1415,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     run_session(hwnd, next, task, local_only, false)
 }
 fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_voice: bool) {
-    let choice = select_voice.then(|| Arc::new(std::sync::OnceLock::new()));
+    let choice = (task == "::dictate").then(|| Arc::new(super::VoiceChoice::new(select_voice)));
     if MODE.get() != Mode::Idle {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;

@@ -262,16 +262,16 @@ pub(super) fn shortcut() -> Option<&'static str> {
 pub(super) fn hint() -> String {
     match ACTIVE.get() {
         Choice::Off => bi(
-            "Dictate now. Click the red stop button to finish.",
-            "Говорите. Для завершения нажмите красную кнопку стоп.",
+            "Dictate now. Say «Стоп диктовка» or click the square to finish.",
+            "Говорите. Для завершения скажите «Стоп диктовка» или нажмите квадрат.",
         )
         .into(),
         key => format!(
             "{}  ·  {}",
             key.label(),
             bi(
-                "Dictate now. Press again to finish.",
-                "Говорите. Чтобы закончить, нажмите ещё раз."
+                "Press again or say «Стоп диктовка» to finish.",
+                "Для завершения нажмите ещё раз или скажите «Стоп диктовка»."
             )
         ),
     }

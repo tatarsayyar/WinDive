@@ -102,14 +102,14 @@ fn lesson(index: usize) -> Lesson {
         _ => (
             bi("Stop and return", "Как остановиться и вернуться"),
             bi(
-                "Press the square to finish. In voice control or live conversation, you can also say «Стоп». The × on the bubble cancels the session.",
-                "Нажмите квадрат, чтобы завершить сеанс. В управлении и живом разговоре можно сказать «Стоп». Крестик вверху отменяет сеанс.",
+                "Say «Стоп диктовка», «Стоп управление» or «Стоп живой» separately. The square finishes the session. The × cancels it.",
+                "Скажите отдельно «Стоп диктовка», «Стоп управление» или «Стоп живой». Квадрат завершает сеанс, крестик отменяет.",
             ),
             bi(
                 "Open WinDive with Ctrl+Alt+W or its icon near the clock. If hidden, expand the arrow near the clock.",
                 "Вернитесь в WinDive через Ctrl+Alt+W или значок рядом с часами. Если значка не видно, раскройте стрелку у часов.",
             ),
-            "Квадрат завершает сеанс. В управлении и живом разговоре можно сказать стоп. Чтобы вернуться в программу, нажмите на значок у часов.",
+            "Скажите отдельной фразой: стоп диктовка, стоп управление или стоп живой. Квадрат завершает сеанс, крестик отменяет.",
         ),
     };
     Lesson { title, body, tip, narration }

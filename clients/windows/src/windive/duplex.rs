@@ -37,6 +37,9 @@ pub(super) enum Speech {
 }
 
 pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<Speech> {
+    if addressed::mode_stop(raw) {
+        return Some(Speech::Command("стоп".into()));
+    }
     if let Some(cmd) = addressed::command(raw, require_name) {
         return Some(Speech::Command(cmd));
     }
@@ -58,7 +61,7 @@ pub(super) fn dictated(raw: &str) -> Option<Speech> {
     if text.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    if addressed::stop_request(text) {
+    if addressed::mode_stop(text) || addressed::stop_request(text) {
         return Some(Speech::Command("стоп".into()));
     }
     if let Some(command) = addressed::addressed(text) {
@@ -70,6 +73,20 @@ pub(super) fn dictated(raw: &str) -> Option<Speech> {
         }
     }
     Some(Speech::Literal(text.into()))
+}
+
+#[test]
+fn named_voice_stops_never_become_text_or_plans() {
+    for raw in ["Стоп диктовка.", "Стоп, управление!", "Стоп. Живой.", "Стоп — живой разговор",
+                "Компьютер, стоп диктовку", "STOP LIVE"] {
+        let stop = Some(Speech::Command("стоп".into()));
+        assert_eq!(dictated(raw), stop);
+        assert_eq!(recognize(raw, false, false), stop);
+        assert_eq!(recognize(raw, true, true), stop);
+    }
+    for raw in ["стоп", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
+        assert_eq!(dictated(raw), Some(Speech::Literal(raw.into())));
+    }
 }
 
 pub(super) fn passive(intent: Option<&Intent>) -> bool {

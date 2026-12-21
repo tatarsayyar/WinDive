@@ -558,6 +558,25 @@ fn mode_switch_reuses_only_compatible_weights() {
 
 #[test]
 #[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
+fn synthesized_named_stops() {
+    let _apt = crate::Apartment::new().unwrap();
+    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
+    let speaker = crate::giga::edge::Edge::new().unwrap();
+    let mut weights = Weights::prepared(&pack, true).unwrap();
+    for (dictate, words) in [(true,"Стоп диктовка."), (false,"Стоп управление."), (true,"Стоп живой.")] {
+        let (got, _) = synthetic_clip(&speaker, &mut weights, dictate, words);
+        // The only source here is the fixed, in-memory synthesized clip above.
+        assert_eq!(got.len(), 1, "{words}");
+        assert!(crate::addressed::mode_stop(&got[0]), "{words} decoded as {:?}", got[0]);
+        let event = if dictate { crate::duplex::dictated(&got[0]) }
+            else { crate::duplex::recognize(&got[0], false, false) };
+        assert_eq!(event, Some(crate::duplex::Speech::Command("стоп".into())));
+        println!("synthetic control={words} accepted");
+    }
+}
+
+#[test]
+#[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
 fn warm_command_round_trip() {
     let _apt = crate::Apartment::new().unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -565,29 +584,35 @@ fn warm_command_round_trip() {
     let mut weights = Weights::prepared(&pack, true).unwrap();
     for (dictate, words) in [(true,"Управление"), (false,"Покажи себя"),
         (false,"Стоп"), (true,"Диктовка"), (true,"Сегодня хорошая погода")] {
-        let pcm = speaker.render(words).unwrap();
-        let switch = Instant::now();
-        let Weights::Giga(g) = &mut weights else { panic!("expected GigaAM") };
-        g.dictation = dictate;
-        let mut decoder = weights.decoder(RATE).unwrap();
-        decoder.reset().unwrap();
-        let mut gate = Gate::new(dictate);
-        gate.hotkey = dictate;
-        let reset_ms = switch.elapsed().as_millis();
-        let mut got = Vec::new();
-        let silence = [0i16; FRAME * 24];
-        for (i, chunk) in silence.chunks(FRAME).chain(pcm.chunks(FRAME)).chain(silence.chunks(FRAME)).enumerate() {
-            let mut block = [0i16; FRAME];
-            block[..chunk.len()].copy_from_slice(chunk);
-            if let Some((text,_)) = gate.feed(&mut decoder,&block,switch+Duration::from_millis(20*i as u64)).unwrap() {
-                got.push(text);
-            }
-        }
+        let (got, reset_ms) = synthetic_clip(&speaker, &mut weights, dictate, words);
         assert_eq!(got.len(), 1);
         // This ignored fixture contains only the fixed synthetic utterances above.
         assert_eq!(got[0].trim().trim_end_matches(['.', '!', '?']).to_lowercase(), words.to_lowercase());
         println!("dictation={dictate} reset_ms={reset_ms} matched=true");
     }
+}
+
+#[cfg(test)]
+fn synthetic_clip(speaker: &crate::giga::edge::Edge, weights: &mut Weights, dictate: bool, words: &str) -> (Vec<String>, u128) {
+    let pcm = speaker.render(words).unwrap();
+    let switch = Instant::now();
+    let Weights::Giga(g) = weights else { panic!("expected GigaAM") };
+    g.dictation = dictate;
+    let mut decoder = weights.decoder(RATE).unwrap();
+    decoder.reset().unwrap();
+    let mut gate = Gate::new(dictate);
+    gate.hotkey = dictate;
+    let reset_ms = switch.elapsed().as_millis();
+    let mut got = Vec::new();
+    let silence = [0i16; FRAME * 24];
+    for (i, chunk) in silence.chunks(FRAME).chain(pcm.chunks(FRAME)).chain(silence.chunks(FRAME)).enumerate() {
+        let mut block = [0i16; FRAME];
+        block[..chunk.len()].copy_from_slice(chunk);
+        if let Some((text,_)) = gate.feed(&mut decoder,&block,switch+Duration::from_millis(20*i as u64)).unwrap() {
+            got.push(text);
+        }
+    }
+    (got, reset_ms)
 }
 
 // Only this thread owns the cached speech model and its native handles.

@@ -117,7 +117,8 @@ const STOP_WORDS: &[&str] = &[
     "stop", "cancel", "stop now", "abort",
 ];
 fn voice_stop(text: &str) -> bool {
-    STOP_WORDS.contains(&text.trim().trim_end_matches(['.', '!', '?']).trim_end().to_lowercase().as_str())
+    crate::addressed::mode_stop(text) ||
+        STOP_WORDS.contains(&text.trim().trim_end_matches(['.', '!', '?']).trim_end().to_lowercase().as_str())
 }
 
 // Gemini may split input transcription even within a word. Retain only
@@ -133,7 +134,10 @@ impl StopPrefix {
         if voice_stop(&combined) { return true; }
         self.0.clear();
         for prefix in [combined.trim_start(), word.trim_start()] {
-            if STOP_WORDS.iter().any(|cmd| cmd.starts_with(prefix)) {
+            let normalized = crate::addressed::control_words(prefix);
+            if STOP_WORDS.iter().any(|cmd| cmd.starts_with(prefix))
+                || (!normalized.is_empty() && prefix.len() <= 64 &&
+                    crate::addressed::MODE_STOPS.iter().any(|cmd| cmd.starts_with(&normalized))) {
                 self.0.push_str(prefix);
                 break;
             }
@@ -144,6 +148,12 @@ impl StopPrefix {
 
 #[test]
 fn stop_handles_streamed_fragments_without_retaining_dictation() {
+    assert!(voice_stop("Стоп, живой!"));
+    assert!(voice_stop("Стоп живой разговор."));
+    assert!(!voice_stop("Скажи стоп живой"));
+    let mut named = StopPrefix::default();
+    assert!(!named.feed("Стоп, жи"));
+    assert!(named.feed("вой."));
     let mut stop = StopPrefix::default();
     assert!(!stop.feed(" Сто"));
     assert!(stop.feed("п!"));
