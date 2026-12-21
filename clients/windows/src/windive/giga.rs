@@ -249,6 +249,7 @@ macro_rules! ort {
     }}
 }
 pub(crate) mod edge;
+mod endpoint;
 impl Api {
     fn load(path: &Path, verified: &std::fs::File) -> R<Rc<Self>> {
         let _parents = stamp::pin_parents(path, verified).ok_or(INVALID)?;
@@ -645,6 +646,7 @@ struct Checkpoint {
 }
 
 pub struct Giga {
+    endpoint: Option<Option<endpoint::Detector>>,
     speculative: Option<Checkpoint>,
     pub dictation: bool,
     chunk: usize,
@@ -745,6 +747,7 @@ impl Giga {
         };
         let vocab = serde_json::from_slice(&load(&format!("{prefix}/raw.json"), 65536)?.1).map_err(|_| INVALID)?;
         Ok(Self {
+            endpoint: None,
             _manifest: manifest,
             speculative: None,
             dictation,
@@ -776,7 +779,19 @@ impl Giga {
         self.reset();
         Ok(())
     }
+    pub(crate) fn phrase_ended(&mut self, pcm:&[i16]) -> Option<bool> {
+        if self.endpoint.is_none() {
+            self.endpoint=Some(endpoint::Detector::load(&self.env).ok());
+        }
+        let detector=self.endpoint.as_mut()?.as_mut()?;
+        match detector.feed(&crate::voice::resample(pcm)) {
+            Ok(status)=>status,
+            Err(_)=>{self.endpoint=Some(None);None}
+        }
+    }
+
     pub fn reset(&mut self) {
+        if let Some(Some(endpoint))=self.endpoint.as_mut() {endpoint.reset();}
         self.speculative = None;
         self.prediction.clear();
         self.front.clear();

@@ -374,6 +374,32 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}
     match (args[0].to_str(), &args[1..]) {
         (Some("--edge-audit"), []) => edge_audit(false)?,
+        (Some("--edge-comparison"), [voice]) => {
+            let speaker=match voice.to_str() {
+                Some("voice_1")=>0,
+                Some("voice_2")=>1,
+                _=>return Err("Use voice_1 or voice_2".into()),
+            };
+            edge_samples_for(speaker,&[
+                "Вечером над рекой поднялся тёплый ветер. Ты слышишь, как шумят деревья?",
+                "В 2026 году мы обработали 408 заявок.",
+                "Открой Chrome, найди WinDive на GitHub.",
+            ])?;
+        }
+        (Some("--edge-asr-corpus"), []) => edge_samples_for(1,&[
+            "Открой новое окно.",
+            "Покажи окно браузера и найди заголовок статьи.",
+            "Стоп. Диктовка.",
+            "Сегодня вечером мы встретимся у станции метро.",
+            "В две тысячи двадцать шестом году обработали четыреста восемь заявок.",
+            "Мне удобно, когда программа читает текст вслух.",
+            "Сверни Chrome и переключись на окно GitHub.",
+            "Как узнать, где находится поиск по странице?",
+            "Проверь второй абзац и запиши результат в документ.",
+            "Температура понизилась, но на улице всё ещё тепло.",
+            "После паузы продолжи dictation с того же места.",
+            "Тридцать первого декабря мы подведём итоги.",
+        ])?,
         (Some("--edge-v320"), []) => edge_samples(&[
             "Расскажи, что такое радуга?",
             "Медленно прокрути вниз.",
@@ -1231,6 +1257,10 @@ fn edge_audit(commands: bool) -> Result<(), String> {
 }
 
 fn edge_samples(phrases: &[&str]) -> Result<(), String> {
+    edge_samples_for(1,phrases)
+}
+
+fn edge_samples_for(speaker:i32,phrases: &[&str]) -> Result<(), String> {
     let began = Instant::now();
     let v = super::giga::edge::Edge::new()?;
     println!("edge_load_ms={}", began.elapsed().as_millis());
@@ -1238,7 +1268,7 @@ fn edge_samples(phrases: &[&str]) -> Result<(), String> {
         let start = Instant::now();
         let mut first = None;
         let mut bytes = Vec::new();
-        v.stream(phrase, |pcm| {
+        v.stream_with_speaker(phrase,speaker,|pcm| {
             first.get_or_insert_with(|| start.elapsed().as_millis());
             bytes.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
             Ok(())

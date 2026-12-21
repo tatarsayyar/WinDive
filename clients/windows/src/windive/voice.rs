@@ -60,6 +60,7 @@ fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
+const EOU_TAIL_FRAMES: u32 = 10;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
 const DRAIN_QUIET: u32 = 10;
 const DICTATION_END: u32 = 18;
@@ -252,7 +253,11 @@ impl<V: VoiceActivity> Gate<V> {
             if self.quiet == DRAIN_QUIET { decoder.drain_quiet()?; }
             DICTATION_END
         } else { END_FRAMES };
-        if self.quiet < end_frames && self.voiced < MAX_UTTERANCE_FRAMES {
+        // EOU is advisory within a bounded silence window. A missing or
+        // invalid model retains the established VAD behavior.
+        let endpoint = (self.voiced >= 2).then(||decoder.phrase_ended(frame)).flatten();
+        let silence_limit = end_frames + if endpoint == Some(false) { EOU_TAIL_FRAMES } else { 0 };
+        if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
         let keep = self.voiced >= 5;
@@ -1019,7 +1024,7 @@ fn stream(
         if let Some(end) = cutoff.and_then(Cutoff::get)
             && let Some(generation) = current
         {
-            for _ in 0..DICTATION_END.max(END_FRAMES) {
+            for _ in 0..DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES {
                 if gate.voiced < 2 || !can_flush(stop, epoch, generation) { break; }
                 if let Some((text, last_voice)) = gate.feed(decoder, &[0; FRAME], *end)? {
                     if can_flush(stop, epoch, generation) {
@@ -1320,7 +1325,7 @@ fn play_frames(
         let start = Instant::now();
         let frames = raw
             .chunks(FRAME * 2)
-            .chain(std::iter::repeat_n(&[][..], DICTATION_END.max(END_FRAMES) as usize));
+            .chain(std::iter::repeat_n(&[][..], (DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES) as usize));
         for (index, data) in frames.enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("Остановлено".into());

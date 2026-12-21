@@ -294,7 +294,7 @@ pub fn voice_file(
     emit: &mut impl FnMut(String),
 ) -> Result<(), String> {
     // This path is exclusively from the embedded, hash-pinned file list.
-    let remote = if file == "LICENSE.txt" {
+    let remote = if file == "LICENSE.txt" || file.starts_with("eou/model/") {
         file.to_owned()
     } else {
         format!("tts/{file}")

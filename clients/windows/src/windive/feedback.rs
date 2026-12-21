@@ -1,5 +1,6 @@
 //! Opt-in speech via GigaEdge TTS. The ONNX session never leaves its worker.
 //! Only short status messages are accepted. Never interpret phrases as XML.
+mod resample;
 use super::giga::edge;
 use std::{
     collections::VecDeque,
@@ -13,7 +14,7 @@ use std::{
 };
 use windows::Win32::{
     Media::Audio::*,
-    System::Com::{CLSCTX_ALL, CoCreateInstance},
+    System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
 };
 // The last mixer read precedes playback on the RDP client. Keep an
 // acoustic tail after drain, not after enqueue. Explicit stop stays first.
@@ -191,6 +192,7 @@ struct Audio {
     sent: u32,
     started: bool,
     confirmed: bool,
+    resampler: Option<resample::Sinc>,
 }
 impl Drop for Audio {
     fn drop(&mut self) {
@@ -219,18 +221,24 @@ impl Audio {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let rate = client.GetMixFormat().map(|mix| {
+                let rate = (*mix).nSamplesPerSec;
+                CoTaskMemFree(Some(mix.cast()));
+                rate
+            }).unwrap_or(edge::RATE);
+            let rate = if (8000..=192000).contains(&rate) {rate} else {edge::RATE};
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 1,
-                nSamplesPerSec: edge::RATE,
-                nAvgBytesPerSec: edge::RATE * 2,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * 2,
                 nBlockAlign: 2,
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                 // Queue the complete activation phrase before starting. A
                 // smaller device buffer still works via partial writes.
                 22_000_000,
@@ -247,6 +255,7 @@ impl Audio {
                 sent: 0,
                 started: false,
                 confirmed: false,
+                resampler: resample::Sinc::new(edge::RATE,rate),
             })
         }
     }
@@ -261,7 +270,23 @@ impl Audio {
         }
         Ok(pending)
     }
-    fn write(&mut self, mut data: &[i16], req: &Request) -> Result<(), &'static str> {
+    fn write(&mut self, data: &[i16], req: &Request) -> Result<(), &'static str> {
+        valid(req)?;
+        if FAST.load(Ordering::Acquire) && let Ok(mut tape)=RENDER.lock() {
+            // Echo correlation uses the original 24 kHz stream.
+            tape.extend(data);
+            let excess=tape.len().saturating_sub(edge::RATE as usize);
+            tape.drain(..excess);
+        }
+        if let Some(resampler)=self.resampler.as_mut() {
+            let output=resampler.push(data);
+            self.write_device(&output,req)
+        } else {
+            self.write_device(data,req)
+        }
+    }
+
+    fn write_device(&mut self, mut data: &[i16], req: &Request) -> Result<(), &'static str> {
         while !data.is_empty() {
             let n = (self.capacity.saturating_sub(self.pending(req)?) as usize).min(data.len());
             if n == 0 {
@@ -273,12 +298,6 @@ impl Audio {
                 let dest = self.render.GetBuffer(n as u32).map_err(|_| FAILED)?;
                 std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dest, n * 2);
                 self.render.ReleaseBuffer(n as u32, 0).map_err(|_| FAILED)?;
-                if FAST.load(Ordering::Acquire) && let Ok(mut tape)=RENDER.lock(){
-                    // Only the synthesizer output is buffered. No microphone history.
-                    tape.extend(&data[..n]);
-                    let excess=tape.len().saturating_sub(edge::RATE as usize);
-                    tape.drain(..excess);
-                }
                 self.sent += n as u32;
                 if !self.started {
                     valid(req)?;

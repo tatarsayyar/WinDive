@@ -354,7 +354,16 @@ pub fn voice(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), Str
     let target = models.join("gigaedge-tts");
     let next = scratch.path().join("gigaedge-tts");
     fs::create_dir(&next).map_err(|_| DISK)?;
-    let list = edge::assets()?;
+    let mut list = edge::assets()?;
+    let registry = super::giga::registry::Registry::bundled()?;
+    for name in ["config.yaml","eou.onnx"] {
+        let key=format!("model/{name}");
+        let file = &registry.data["gigaedge"]["eou"]["files"][&key];
+        let size=file["size"].as_u64().filter(|n|(1..=4_000_000).contains(n)).ok_or(DISK)?;
+        let hash=file["sha256"].as_str()
+            .filter(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())).ok_or(DISK)?;
+        list.insert(format!("eou/{key}"),(size,hash.into()));
+    }
     let count = list.len();
     let mut changed = false;
     for (i, (name, (size, hash))) in list.into_iter().enumerate() {
