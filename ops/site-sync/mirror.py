@@ -28,7 +28,7 @@ API = "https://api.github.com/repos/" + REPO + "/releases/latest"
 # Use the tagged docs for every subsequent release.
 SITE_REVISIONS = {
     "v2.0.1": "a201ff1cafbf44fa09cc40615c9c0d526fadec33",
-    "v2.0.2": "37ba069ac5b3502e9e4507f14f3e3a6caf27c8cc",
+    "v2.0.2": "9b7234802aa5a1aab1214ad4f60a18d12a933ad0",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
@@ -175,7 +175,7 @@ def page(text, tag, size, revision, body, ru):
     text = re.sub(r'<details id="release" class="release-help">.*?</details>\s*', '', text, flags=re.S)
     text = text.replace('/screens/', '/walkthrough/')
     text = text.replace('<div class="steps">',release_help(body, tag, ru)+'\n<div class="steps">',1)
-    text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|site\.(?:css|js))(?:\?[^"]*)?"',
+    text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|site\.(?:css|js)|orbit\.js)(?:\?[^"]*)?"',
                   lambda m: m[1]+'?v='+revision[:12]+'"', text)
     return text
 
@@ -194,6 +194,10 @@ def render(stage, tag, size, revision, body, source):
             check(bundle.getinfo(path).file_size <= 5*MIB, "oversized site asset")
             return bundle.read(path)
 
+        # Pre-loop tags have no shared score. Abort staging if newer markup and assets disagree.
+        needs_score = b'orbit.js?' in asset("index.html")
+        if needs_score:
+            put(stage, "orbit.js", asset("orbit.js"))
         for name in STATIC:
             data = asset(name)
             if name == "site.css" and b".release-help" not in data:
@@ -207,6 +211,7 @@ def render(stage, tag, size, revision, body, source):
             put(stage, name, data)
         for name in PAGES:
             page_html = page(asset(name).decode("utf-8"), tag, size, revision, body, name.startswith("ru/"))
+            check(('orbit.js?' in page_html) == needs_score, "inconsistent audio bundle")
             put(stage, name, page_html.encode())
         images = "walkthrough" if tag == "v2.0.1" else "screens"
         if images == "screens":
