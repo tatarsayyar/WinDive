@@ -187,7 +187,17 @@
         notify('idle');
       },390);
     }
-    return {play,pause};
+    // Retry a blocked autoplay synchronously inside a real user gesture.
+    // Exclude the transport buttons: their own click must toggle exactly once.
+    function unlock(e){
+      if(!e.isTrusted||!desired||last!=='blocked'||e.ctrlKey||e.altKey||e.metaKey)return;
+      if(e.type==='keydown'&&(e.repeat||e.key==='Escape'))return;
+      if(e.target.closest?.('#motion,.sound-box,[data-orbit],.mix'))return;
+      play(desired);
+    }
+    for(const event of ['pointerdown','pointerup','touchend','keydown','click'])
+      document.addEventListener(event,unlock,{capture:true,passive:true});
+    return {play,pause,get pending(){return desired>0&&last==='blocked'}};
   }
   // Warm only the sample buffer. This does not create or resume a live audio context.
   create.preload=()=>{
@@ -235,9 +245,12 @@
       close(){removeEventListener('message',message);port.remove()}
     };
   }
-  create.pair=function({link,playing,level,set,display,readMeter,onMeter,local}) {
+  create.pair=function({link,playing,level,set,display,readMeter,onMeter,local,pending}) {
     const apex=location.origin===hub;
     const enabled=(apex||location.origin===product)&&top===window&&window.BroadcastChannel&&crypto.randomUUID;
+    // A deliberate pause follows only the next normal link, not future visits.
+    const quiet=location.hash.match(/^#orbit-quiet-([1-9]\d?|100)$/);
+    if(quiet)history.replaceState(history.state,'',location.pathname+location.search);
     const incoming=location.hash.startsWith('#orbit-')?location.hash.slice(7):history.state?.orbit;
     let guest=!!enabled&&valid(incoming);
     let bus,id,pulse,watch,deadline=0,connected=false,visible=false,last=null;
@@ -319,13 +332,18 @@
         send({type:'leave'});
         window.close();
         setTimeout(()=>location.replace(link.href),250);
-      } else if(playing()){
+      } else if(playing()||pending()){
         e.preventDefault();
         disconnect();
         join(crypto.randomUUID().replaceAll('-',''));
         const url=new URL(link.href);
         url.hash='orbit-'+id;
         window.open(url.href,'_blank','noopener');
+      } else {
+        e.preventDefault();
+        const url=new URL(link.href);
+        url.hash='orbit-quiet-'+Math.round(level()*100);
+        location.assign(url.href);
       }
     });
     if(!apex)document.querySelectorAll('.langs a').forEach(a=>a.addEventListener('click',e=>{
@@ -348,6 +366,7 @@
     });
     document.addEventListener('visibilitychange',()=>{if(guest){deadline=Date.now()+12000;hello()}});
     return {
+      quiet:quiet?Number(quiet[1])/100:0,
       get guest(){return guest},
       get sharing(){return !!bus},
       state,

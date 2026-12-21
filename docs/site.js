@@ -207,7 +207,7 @@ function setupOrbit() {
   const bars=buttons.map(b=>[...b.querySelectorAll('line')]);
   const bins=new Uint8Array(512);
   const levelKey='windive-orbit-volume';
-  let volume=1, meter, active=false, frame=0, visible=true, paint, time=0;
+  let volume=.36, meter, active=false, frame=0, visible=true, paint, time=0;
   let levels=[0,0,0], bass=0, middle=0, air=0;
   const volumeLabel=ru?'Громкость «Орбиты»':'Orbit volume';
   const strip=document.createElement('label');
@@ -222,7 +222,7 @@ function setupOrbit() {
     slider.value=Math.round(volume*100);
     try{localStorage.setItem(levelKey,String(volume))}catch{}
   }
-  try { volume=Number(localStorage.getItem(levelKey))||1; } catch {}
+  try { volume=Number(localStorage.getItem(levelKey))||volume; } catch {}
   gain(volume);
   function change(state, analyser) {
     meter=analyser;
@@ -241,32 +241,39 @@ function setupOrbit() {
     caption.textContent=state==='error'?(ru?'Не удалось включить звук':'Audio unavailable'):original;
   }
   const player=window.createOrbit?.(change);
-  if(!player)return;
+  if(!player)buttons.forEach(b=>b.disabled=true);
   const link=document.querySelector('.maker');
   link.href='https://sayyar.space/'+(ru?'ru/':'en/');
-  pair=window.createOrbit.pair({
-    link,playing:()=>active,level:()=>volume,
-    set(on,v){gain(v);if(on)player.play(.72*v);else player.pause()},
-    display(on,v){gain(v);change(on?'playing':'idle')},
-    onMeter(bands){if(active)levels=bands},
-    local(){change('idle')}
-  });
-  change('idle');
-  if(!pair.guest && 'requestIdleCallback' in window)
-    requestIdleCallback(window.createOrbit.preload,{timeout:1500});
-  window.addEventListener('pagehide',()=>{if(active)player.pause()});
-  function toggle() {
-    if(pair.guest)pair.control(!active,volume);
-    else if(active)player.pause();
-    else player.play(.72*volume);
+  if(player){
+    pair=window.createOrbit.pair({
+      link,pending:()=>player.pending,playing:()=>active,level:()=>volume,
+      set(on,v){gain(v);if(on)player.play(.72*v);else player.pause()},
+      display(on,v){gain(v);change(on?'playing':'idle')},
+      onMeter(bands){if(active)levels=bands},
+      local(last){if(last)change('idle');else player.play(.72*volume)}
+    });
+    change('idle');
+    if(pair.quiet)gain(pair.quiet);
+    else if(!pair.guest)player.play(.72*volume);
+    if(player.pending&&'requestIdleCallback' in window)
+      requestIdleCallback(window.createOrbit.preload,{timeout:1500});
+    window.addEventListener('pageshow',e=>{
+      if(e.persisted&&!pair.guest&&!pair.quiet&&!history.state?.orbit)player.play(.72*volume);
+    });
+    window.addEventListener('pagehide',()=>{if(active)player.pause()});
+    function toggle() {
+      if(pair.guest)pair.control(!active,volume);
+      else if(active)player.pause();
+      else player.play(.72*volume);
+    }
+    slider.oninput=()=>{
+      gain(Number(slider.value)/100);
+      if(pair.guest)pair.control(true,volume);
+      else if(active){player.play(.72*volume);pair.state()}
+    };
+    buttons.forEach(b=>b.addEventListener('click',toggle));
+    document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()});
   }
-  slider.oninput=()=>{
-    gain(Number(slider.value)/100);
-    if(pair.guest)pair.control(true,volume);
-    else if(active){player.play(.72*volume);pair.state()}
-  };
-  buttons.forEach(b=>b.addEventListener('click',toggle));
-  document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()});
 
   const canvas=document.createElement('canvas');
   canvas.setAttribute('aria-hidden','true');
@@ -286,7 +293,7 @@ function setupOrbit() {
   const glow=ring.querySelector('.core');
   function draw(t) {
     const dt=Math.min(65,t-last);
-    if(dt>=16) {
+    if(dt>=(motion.matches?48:16)) {
       last=t;
       time+=dt*.001;
       if(meter && active)levels=spectrum(meter,volume,bins);
@@ -294,14 +301,20 @@ function setupOrbit() {
       bass=smooth(bass,levels[0],180,640);
       middle=smooth(middle,levels[1],78,380);
       air=smooth(air,levels[2],55,300);
-      const breath=.5-.5*Math.cos(time*.91);
+      const breath=.5-.5*Math.cos(time*(motion.matches ? .98:1.15));
       const drive=.56*bass+.34*middle+.10*air;
       const shine=.56*middle+.44*air;
-      if(paint)paint(time,drive,shine);
-      image.style.scale=(.988+.033*breath+.044*drive).toFixed(4);
-      image.style.opacity=((paint ? .69 : .89)+.07*breath+.18*shine).toFixed(3);
-      glow.style.setProperty('--halo',(.12+.16*breath+.52*drive).toFixed(3));
-      if(active||middle>.008||bass>.008){
+      // Reduced motion keeps a slow change of light without zooming or rotation.
+      if(motion.matches){
+        image.style.opacity=(.68+.21*breath+.10*shine).toFixed(3);
+        glow.style.setProperty('--halo',(.12+.28*breath+.35*drive).toFixed(3));
+      } else {
+        if(paint)paint(time*1.38,drive,shine);
+        image.style.scale=(.974+.055*breath+.052*drive).toFixed(4);
+        image.style.opacity=((paint ? .66 : .76)+.14*breath+.18*shine).toFixed(3);
+        glow.style.setProperty('--halo',(.12+.20*breath+.52*drive).toFixed(3));
+      }
+      if(!motion.matches&&(active||middle>.008||bass>.008)){
         for(let i=0;i<6;i++){
           const strength=i===0||i===4?bass:i===1||i===3?middle:air;
           const h=Math.min(10,Number(bars[0][i].dataset.h)*(1-.69*drive)+strength*(4.5+2.9*Math.sin(time*3.4+i*1.7)));
@@ -316,20 +329,16 @@ function setupOrbit() {
   }
   function refresh() {
     cancelAnimationFrame(frame);
-    const run=visible&&!document.hidden&&!motion.matches;
+    const run=visible&&!document.hidden;
     ring.classList.toggle('resting',!run);
-    if(!run) {
-      if(motion.matches) {
-        image.style.removeProperty('scale');
-        image.style.removeProperty('opacity');
-        for(const group of bars)for(const b of group) {
-          b.setAttribute('y1',12-Number(b.dataset.h));
-          b.setAttribute('y2',12+Number(b.dataset.h));
-        }
+    if(!run)return;
+    if(motion.matches){
+      image.style.removeProperty('scale');
+      for(const group of bars)for(const b of group) {
+        b.setAttribute('y1',12-Number(b.dataset.h));
+        b.setAttribute('y2',12+Number(b.dataset.h));
       }
-      return;
-    }
-    if(paint===undefined)init();
+    } else if(paint===undefined)init();
     last=performance.now();
     frame=requestAnimationFrame(draw);
   }
