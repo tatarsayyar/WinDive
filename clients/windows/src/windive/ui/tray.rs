@@ -220,7 +220,13 @@ fn tip(mode: Mode, backup: bool) -> String {
         return if i18n::ui() == Lang::Ru { format!("WinDive · {current} · Остановить Ctrl + Shift + {key}") } else { format!("WinDive · {current} · Stop Ctrl + Shift + {key}") };
     }
     match mode {
-        Mode::Idle => bi("WinDive · Ctrl+Win dictate · Ctrl+Alt+W open", "WinDive · Ctrl+Win диктовка · Ctrl+Alt+W открыть"),
+        Mode::Idle => {
+            let open = bi("Ctrl+Alt+W open", "Ctrl+Alt+W открыть");
+            return match hotkey::shortcut() {
+                Some(keys) => format!("WinDive · {keys} {} · {open}", bi("choose mode", "выбор режима")),
+                None => format!("WinDive · {open}"),
+            };
+        }
         Mode::Live | Mode::Task => "WinDive",
         Mode::Probe => bi("WinDive · Testing", "WinDive · Проверка"),
         Mode::Update => bi("WinDive · Updating", "WinDive · Обновление"),

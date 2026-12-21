@@ -1,14 +1,6 @@
 //! First-run walkthrough. Only the user's Next button advances the lesson.
 //! Narration is local and uses fixed phrases, never window or profile text.
 use super::*;
-use windows::Win32::{
-    Foundation::WAIT_TIMEOUT,
-    Media::Speech::*,
-    System::{
-        Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-        Threading::WaitForSingleObject,
-    },
-};
 
 pub(super) const START: i32 = 166;
 pub(super) const BACK: i32 = 167;
@@ -21,7 +13,7 @@ const COUNT: usize = 5;
 
 thread_local! {
     static STEP: Cell<Option<usize>> = const { Cell::new(None) };
-    static MUTED: Cell<bool> = const { Cell::new(false) };
+    static MUTED: Cell<bool> = const { Cell::new(true) };
     static AUDIO: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
     static SERIAL: Cell<usize> = const { Cell::new(0) };
 }
@@ -38,122 +30,89 @@ struct Lesson {
 }
 fn lesson(index: usize) -> Lesson {
     let (title, body, tip, narration) = match index {
-        0 if crate::STORE => (
-            bi("WinDive is installed", "WinDive уже установлен"),
-            bi("Open WinDive from Start or click W near the clock.", "Откройте WinDive через «Пуск» или нажмите W у часов."),
-            bi("Microsoft Store manages app updates.", "Приложение обновляется через Microsoft Store."),
-            "Программа установлена. Откройте её через Пуск или нажмите на значок рядом с часами. Когда будете готовы, нажмите Далее.",
-        ),
-        0 if crate::install::machine_here() => (
-            bi("WinDive is installed", "WinDive уже установлен"),
-            bi(
-                "The app is in Program Files. Open it from Start or click W near the clock.",
-                "Программа в Program Files. Откройте её из меню «Пуск» или нажмите W рядом с часами.",
-            ),
-            bi(
-                "If W is hidden, expand the arrow near the clock. Your settings and voice packs stay in your profile.",
-                "Если W не видно, раскройте стрелку у часов. Настройки и модели речи хранятся в вашем профиле.",
-            ),
-            "Программа установлена. Откройте её через Пуск или нажмите на значок рядом с часами. Когда будете готовы, нажмите Далее.",
-        ),
         0 => (
-            bi("Install or try it first", "Установка или пробный запуск"),
-            bi(
-                "Choose Install in Program Files and confirm the Windows prompt. You can also continue without installing.",
-                "В разделе «Установка и значок» нажмите «Установить в Program Files». Подтвердите запрос Windows или продолжите без установки.",
-            ),
-            bi(
-                "After installation, use Start to open WinDive. You can reopen this tour at any time.",
-                "После установки запустите WinDive через «Пуск». Урок можно открыть снова кнопкой «Как начать».",
-            ),
-            "В разделе Установка и значок выберите установку и подтвердите запрос системы. Можно продолжить и без установки. Нажмите Далее, когда будете готовы.",
-        ),
-        1 => (
-            bi("Prepare your microphone", "Подготовьте микрофон"),
-            if setup::speech_ready() {
-                bi(
-                    "Speech recognition is ready. Use Settings → Sound and shortcuts to choose your microphone.",
-                    "Распознавание речи подключено. Чтобы выбрать микрофон, откройте «Настройки» → «Звук и клавиши».",
-                )
-            } else {
-                bi(
-                    "Download GigaAM under Speech recognition, or select an existing folder on the setup page. Wait for the download to finish.",
-                    "Скачайте GigaAM в строке «Распознавание речи» или выберите готовую папку в разделе установки. Дождитесь окончания загрузки.",
-                )
-            },
-            bi(
-                "GigaAM handles Russian offline. GigaEdge is optional and reads replies aloud.",
-                "Для русской диктовки интернет и ключи не нужны. GigaEdge нужен только для голосовых ответов.",
-            ),
-            if setup::speech_ready() {
-                "Распознавание готово. Выбрать микрофон можно в настройках, в разделе Звук и клавиши."
-            } else {
-                "Скачайте модель в строке Распознавание речи. Если модель уже есть, выберите её папку. Дождитесь окончания загрузки."
-            },
-        ),
-        2 => (
-            bi("Dictate a sentence", "Продиктуйте фразу"),
+            bi("Choose a mode", "Как выбрать режим"),
             match hotkey::shortcut() {
                 Some("Ctrl+Win") => bi(
-                    "Click in Notepad. Press and release Ctrl+Win. Wait for the listening indicator, say «Завтра встреча» and press Ctrl+Win again.",
-                    "Поставьте курсор в Блокноте. Нажмите и отпустите Ctrl+Win. Дождитесь сигнала, скажите «Завтра встреча» и ещё раз нажмите Ctrl+Win.",
+                    "Press and release Ctrl+Win. Say «Управление», «Диктовка» or «Живой разговор» in Russian. Pause until the mode appears at the top.",
+                    "Нажмите и отпустите Ctrl+Win. Скажите «Управление», «Диктовка» или «Живой разговор». Сделайте паузу, пока название не появится вверху.",
                 ),
                 Some(_) => bi(
-                    "Click in Notepad. Press Ctrl+Alt+D, wait for the listening indicator and dictate in Russian. Press Ctrl+Alt+D again to finish.",
-                    "В Блокноте нажмите Ctrl+Alt+D, дождитесь сигнала, скажите «Завтра встреча». Нажмите Ctrl+Alt+D ещё раз.",
+                    "Press Ctrl+Alt+D. Say «Управление», «Диктовка» or «Живой разговор» in Russian. Wait for the mode to appear at the top.",
+                    "Нажмите Ctrl+Alt+D. Скажите «Управление», «Диктовка» или «Живой разговор». Дождитесь названия режима вверху.",
                 ),
                 None => bi(
-                    "Place the cursor in a text field. Choose Dictate text, wait for the indicator, speak in Russian and press the stop square.",
-                    "Поставьте курсор в текстовое поле. Нажмите «Диктовать текст», дождитесь сигнала и скажите «Завтра встреча». Нажмите квадрат для остановки.",
+                    "Choose Voice control, Dictate text or Live conversation on the main screen. To enable Ctrl+Win, go to Settings → Sound and shortcuts.",
+                    "На главном экране выберите управление, диктовку или живой разговор. Включить Ctrl+Win можно в «Настройки» → «Звук и клавиши».",
                 ),
             },
-            bi(
-                "No text field selected? After you stop, paste with Ctrl+V.",
-                "Если курсора в поле не было, после остановки вставьте текст из буфера через Ctrl+V.",
-            ),
+            if setup::speech_ready() {
+                bi(
+                    "The tour does not use your mic. Press Next for examples. A shortcut ends the tour and starts listening.",
+                    "В уроке микрофон выключен. Нажмите «Далее» для примеров. Сочетание клавиш завершит урок и включит микрофон.",
+                )
+            } else {
+                bi(
+                    "To choose a mode by voice, first download GigaAM under Speech recognition. The tour does not use your mic.",
+                    "Для голосового выбора скачайте GigaAM в разделе «Распознавание речи». В уроке микрофон выключен.",
+                )
+            },
             match hotkey::shortcut() {
-                Some("Ctrl+Win") => {
-                    "В Блокноте нажмите и отпустите контрол и вин. Дождитесь сигнала и продиктуйте фразу. Нажмите сочетание ещё раз. Без поля текст попадёт в буфер обмена."
-                }
-                Some(_) => {
-                    "В Блокноте нажмите контрол, альт и ди. Дождитесь сигнала и продиктуйте фразу. Нажмите сочетание ещё раз для остановки."
-                }
-                None => {
-                    "Нажмите Диктовать текст. Дождитесь сигнала и скажите Завтра встреча. Для остановки нажмите на квадрат."
-                }
+                Some("Ctrl+Win") => "Нажмите и отпустите контрол и вин. Скажите управление, диктовка или живой разговор. Дождитесь названия режима вверху.",
+                Some(_) => "Нажмите контрол, альт и ди. Скажите управление, диктовка или живой разговор. Дождитесь названия режима вверху.",
+                None => "Выберите на главном экране управление, диктовку или живой разговор. Включить сочетание клавиш можно в настройках.",
             },
         ),
+        1 => (
+            bi("Voice control", "Управление"),
+            bi(
+                "Say «Управление» when asked for a mode. Pause, then say «Открой калькулятор». When it opens, try «Сверни окно».",
+                "При выборе режима скажите «Управление». Дождитесь готовности и скажите «Открой калькулятор». Когда он откроется, скажите «Сверни окно».",
+            ),
+            bi(
+                "To skip mode selection, choose Voice control on the main screen. Keep speaking in the same session.",
+                "Кнопка «Управлять голосом» сразу включает этот режим. Можно давать несколько команд подряд.",
+            ),
+            "Скажите управление. Дождитесь готовности и скажите открой калькулятор. Когда он откроется, скажите сверни окно. Можно давать несколько команд подряд.",
+        ),
+        2 => (
+            bi("Dictation", "Диктовка"),
+            bi(
+                "Place your cursor in Notepad. When asked for a mode, say «Диктовка». Wait for confirmation, then say «Завтра встреча». Press the shortcut again to finish.",
+                "Поставьте курсор в Блокнот. При выборе режима скажите «Диктовка». После подтверждения скажите «Завтра встреча». Повторите сочетание клавиш для остановки.",
+            ),
+            bi(
+                "The Dictate text button skips mode selection. If no field is focused, use Ctrl+V after stopping.",
+                "Кнопка «Диктовать текст» сразу включает диктовку. Если поле не выбрано, после остановки вставьте текст через Ctrl+V.",
+            ),
+            "Поставьте курсор в Блокнот. Скажите диктовка. После подтверждения скажите завтра встреча. Для остановки нажмите квадрат вверху.",
+        ),
         3 => (
-            bi("Give a voice command", "Дайте голосовую команду"),
+            bi("Live conversation", "Живой разговор"),
             bi(
-                "Choose Voice control, wait for the listening indicator and say «Открой калькулятор». You can give another command in the same session.",
-                "Нажмите «Управлять голосом». Дождитесь «Слушаю» и скажите «Открой калькулятор». Следующую команду можно дать в том же сеансе.",
+                "Say «Живой разговор». Wait for the connection, then ask «Какая программа открыта?» You can interrupt and ask a follow-up question.",
+                "Скажите «Живой разговор». Дождитесь подключения и спросите «Какая программа открыта?». Ответ можно прервать и задать уточняющий вопрос.",
             ),
             bi(
-                "To redirect an ongoing task, say «Поправка, открой Блокнот».",
-                "Чтобы сменить цель во время работы, скажите «Поправка, открой Блокнот».",
+                "Set up a live connection in Settings first. Your AI provider receives microphone audio and screen images.",
+                "Сначала подключите разговор в настройках. Провайдер ИИ получает звук микрофона и изображение экрана.",
             ),
-            "Нажмите Управлять голосом. Дождитесь готовности и скажите Открой калькулятор. Чтобы поменять задачу на лету, скажите Поправка, открой Блокнот.",
+            "Скажите живой разговор. Дождитесь подключения и спросите, какая программа открыта. Для ответа сервис получает звук и изображение экрана.",
         ),
         _ => (
-            bi("Stay in control", "Как остановить работу"),
+            bi("Stop and return", "Как остановиться и вернуться"),
             bi(
-                "Say «Стоп» or click the square to end this session. The × in the bubble asks before quitting WinDive.",
-                "Скажите «Стоп» или нажмите квадрат, чтобы завершить сеанс. Крестик в бабле предложит выйти из WinDive.",
+                "Press the square to finish. In voice control or live conversation, you can also say «Стоп». The × on the bubble cancels the session.",
+                "Нажмите квадрат, чтобы завершить сеанс. В управлении и живом разговоре можно сказать «Стоп». Крестик вверху отменяет сеанс.",
             ),
             bi(
-                "This tour never turns on the microphone. Choose Finish to try the steps yourself.",
-                "Во время урока микрофон не включается. Нажмите «Готово», чтобы попробовать самостоятельно.",
+                "Open WinDive with Ctrl+Alt+W or its icon near the clock. If hidden, expand the arrow near the clock.",
+                "Вернитесь в WinDive через Ctrl+Alt+W или значок рядом с часами. Если значка не видно, раскройте стрелку у часов.",
             ),
-            "Скажите Стоп или нажмите квадрат. Крестик предложит выйти из программы. Нажмите Готово, чтобы попробовать самостоятельно.",
+            "Квадрат завершает сеанс. В управлении и живом разговоре можно сказать стоп. Чтобы вернуться в программу, нажмите на значок у часов.",
         ),
     };
-    Lesson {
-        title,
-        body,
-        tip,
-        narration,
-    }
+    Lesson { title, body, tip, narration }
 }
 
 pub(super) fn paint(dc: HDC, p: Palette) {
@@ -188,51 +147,18 @@ pub(super) fn stop_audio() {
     }
 }
 
-fn english_voice(text: &str, stop: &AtomicBool) -> windows::core::Result<()> {
-    // SAFETY: COM is local to this worker. SAPI owns its completion event.
-    unsafe {
-        let category: ISpObjectTokenCategory = CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)?;
-        category.SetId(SPCAT_VOICES, false)?;
-        let token = category
-            .EnumTokens(w!("Language=409"), PCWSTR::null())?
-            .Item(0)?;
-        let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_INPROC_SERVER)?;
-        voice.SetVoice(&token)?;
-        if !stop.load(Ordering::Acquire) {
-            voice.Speak(
-                PCWSTR(wide(text).as_ptr()),
-                (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32,
-                None,
-            )?;
-            let done = voice.SpeakCompleteEvent();
-            while WaitForSingleObject(done, 30) == WAIT_TIMEOUT {
-                if stop.load(Ordering::Acquire) {
-                    voice.Speak(PCWSTR::null(), SPF_PURGEBEFORESPEAK.0 as u32, None)?;
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn narrate(hwnd: HWND, l: Lesson) {
     let stop = Arc::new(AtomicBool::new(false));
     AUDIO.set(Some(stop.clone()));
-    let ru = i18n::ui() == Lang::Ru;
     let id = SERIAL.get();
     let owner = hwnd.0 as isize;
     let job = thread::Builder::new().name("WinDive tour".into()).spawn(move || {
         let Ok(_apt) = crate::Apartment::new() else {
             return unavailable(owner, id);
         };
-        let spoken = if ru {
-            crate::giga::edge::present()
-                && crate::feedback::prepare(&stop).is_ok()
-                && crate::feedback::narrate(l.narration, &stop).is_ok()
-        } else {
-            english_voice(l.body, &stop).is_ok()
-        };
+        let spoken = crate::giga::edge::present()
+            && crate::feedback::prepare(&stop).is_ok()
+            && crate::feedback::narrate(l.narration, &stop).is_ok();
         if !spoken && !stop.load(Ordering::Acquire) {
             unavailable(owner, id)
         }
@@ -249,10 +175,12 @@ fn unavailable(owner: isize, id: usize) {
 }
 pub(super) fn failed(hwnd: HWND, id: usize) {
     if active() && SERIAL.get() == id {
+        MUTED.set(true);
+        set(child(hwnd, MUTE), bi("Auto RU", "Автозвук"));
         status(
             hwnd,
             bi(
-                "Local voice unavailable. You can continue reading.",
+                "Russian narration unavailable. Install GigaEdge or continue reading.",
                 "Озвучка недоступна. Можно продолжить по тексту или установить GigaEdge.",
             ),
             false,
@@ -278,16 +206,13 @@ pub(super) fn action(hwnd: HWND, id: i32) {
     let i = STEP.get().unwrap_or(0);
     let next = match id {
         START => {
-            MUTED.set(false);
+            MUTED.set(true);
             0
         }
         BACK => i.saturating_sub(1),
         FORWARD if i + 1 < COUNT => i + 1,
         FORWARD | CLOSE => return close(hwnd),
-        REPLAY => {
-            MUTED.set(false);
-            i
-        }
+        REPLAY => i,
         MUTE => {
             MUTED.set(!MUTED.get());
             i
@@ -300,6 +225,7 @@ pub(super) fn action(hwnd: HWND, id: i32) {
     };
     stop_audio();
     STEP.set(Some(next));
+    set(child(hwnd, REPLAY), bi("Listen in RU", "Озвучить"));
     set(
         child(hwnd, FORWARD),
         if next + 1 == COUNT {
@@ -311,7 +237,7 @@ pub(super) fn action(hwnd: HWND, id: i32) {
     set(
         child(hwnd, MUTE),
         if MUTED.get() {
-            bi("Sound on", "Со звуком")
+            bi("Auto RU", "Автозвук")
         } else {
             bi("Mute", "Без звука")
         },
@@ -323,13 +249,21 @@ pub(super) fn action(hwnd: HWND, id: i32) {
     status(
         hwnd,
         bi(
-            "Take your time. Press Next when ready, Esc to close.",
-            "Листайте в своём темпе. Esc закрывает урок.",
+            "Listen in RU reads this step aloud. Esc closes the tour.",
+            "«Озвучить» читает шаг вслух. Esc закрывает урок.",
         ),
         false,
     );
-    if !MUTED.get() && !cfg!(test) {
+    if (id == REPLAY || !MUTED.get()) && !cfg!(test) {
         narrate(hwnd, lesson(next));
+    }
+}
+
+#[test]
+fn tour_teaches_all_three_modes_before_the_examples() {
+    for name in ["управление", "диктовк", "живой разговор"] {
+        assert!(lesson(0).narration.contains(name));
+        assert!((1..4).any(|i| lesson(i).narration.contains(name)));
     }
 }
 
