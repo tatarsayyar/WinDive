@@ -87,7 +87,8 @@ impl Surface {
         let (en, ru) = match state {
             1 => ("Starting…", "Запуск…"),
             2 => ("Dictation", "Диктовка"),
-            3 => ("Listening", "Слушаю"),
+            3 => ("Voice control", "Управление"),
+            8 => ("Live", "Живой\nразговор"),
             4 => ("Working", "Выполняю"),
             5 => ("Finishing", "Завершаю"),
             7 => ("Choose mode", "Выбор режима"),
@@ -124,7 +125,7 @@ impl Surface {
                         Width: 89. * s,
                         Height: 50. * s,
                     },
-                    if state == 7 { 11.5 * s } else { 14. * s },
+                    if matches!(state, 3 | 7 | 8) { 12. * s } else { 14. * s },
                     255,
                 )?;
                 let (stop, close) = (STOP as f32, CLOSE as f32);

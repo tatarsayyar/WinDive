@@ -128,43 +128,52 @@ impl VoiceMode {
     fn switches_worker(self) -> bool { matches!(self, Self::Commands | Self::Conversation) }
 }
 
-// GigaAM can merge consecutive mode names into one sentence. Ask again
-// instead of typing the labels or granting control based on a substring.
-fn conflicting_modes(text: &str) -> bool {
-    let normalized = text.to_lowercase();
-    let mut words = normalized.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
-    let kind = |w: &str| match w {
-        "диктовка" | "диктовку" | "диктовки" | "dictation" => 1,
-        "управление" | "управления" => 2,
-        "лайв" | "live" => 3,
-        _ => 0,
-    };
-    let first = kind(words.next().unwrap_or_default());
-    let second = words.next().unwrap_or_default();
-    let mut next = kind(second);
-    if second == "живой" && words.next() == Some("разговор") { next = 3; }
-    first != 0 && next != 0 && first != next
+// Ctrl+Win never assumes dictation. Only the dedicated Dictate button
+// accepts free text immediately. A refused choice stays entirely local.
+#[derive(Debug, PartialEq)]
+enum VoiceRoute {
+    Select(VoiceMode),
+    Repeat,
+    Reserved,
+    Text,
 }
 
-#[test]
-fn competing_mode_names_do_not_become_commands_or_input() {
-    for sample in ["Диктовка управления", "Диктовка. Управление!", "Управление, диктовка", "Диктовка, живой разговор"] {
-        assert!(conflicting_modes(sample));
-    }
-    for sample in ["Диктовка", "Управление проектом", "Порядок управления", "Нужна диктовка и управление"] {
-        assert!(!conflicting_modes(sample));
+fn route_voice(choosing: bool, text: &str) -> VoiceRoute {
+    match (choosing, first_mode(text)) {
+        (true, Some(mode)) => VoiceRoute::Select(mode),
+        (true, None) => VoiceRoute::Repeat,
+        (false, Some(VoiceMode::Commands | VoiceMode::Conversation)) => VoiceRoute::Reserved,
+        (false, _) => VoiceRoute::Text,
     }
 }
 
-// Only a complete, standalone first utterance can opt into desktop control.
 fn first_mode(text: &str) -> Option<VoiceMode> {
-    match text.trim().trim_end_matches(['.', '!', '?', ',', ':', '…']).trim().to_lowercase().as_str() {
-        "диктовка" | "режим диктовки" | "dictation" => Some(VoiceMode::Dictate),
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation()
+        || "«»“”„…—–".contains(c)).to_lowercase();
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = normalized.strip_prefix("компьютер, ").or_else(|| normalized.strip_prefix("компьютер "))
+        .unwrap_or(&normalized);
+    match name {
+        "диктовка" | "включи диктовку" | "режим диктовки" | "dictation" => Some(VoiceMode::Dictate),
         "управление" | "управление голосом" | "голосовое управление" | "режим управления"
-            | "voice control" => Some(VoiceMode::Commands),
+            | "включи управление" | "voice control" => Some(VoiceMode::Commands),
         "живой разговор" | "режим лайв" | "лайв" | "live" => Some(VoiceMode::Conversation),
         _ => None,
     }
+}
+
+#[test]
+fn noise_and_merged_labels_cannot_arm_dictation() {
+    for sample in ["", "Ага.", "Диктовка управления", "Диктовка. Управление!", "Управление, диктовка",
+                   "Живой разговор, диктовка", "Диктовка, живой разговор", "Управление проектом"] {
+        assert_eq!(route_voice(true, sample), VoiceRoute::Repeat);
+    }
+    for sample in ["«Управление».", "Управление!", "Компьютер, управление", "Управление   голосом"] {
+        assert_eq!(route_voice(true, sample), VoiceRoute::Select(VoiceMode::Commands));
+        assert_eq!(route_voice(false, sample), VoiceRoute::Reserved);
+    }
+    assert_eq!(route_voice(false, "Управление проектом"), VoiceRoute::Text);
+    assert_eq!(route_voice(false, "Живой разговор"), VoiceRoute::Reserved);
 }
 
 #[test]
@@ -193,7 +202,10 @@ fn synthesized_voice_modes() {
             decoder.accept(&voice::resample(block)).unwrap();
         }
         let heard = decoder.finish().unwrap();
-        assert_eq!(first_mode(&heard), Some(expected), "mode: {expected:?}");
+        let Some(duplex::Speech::Literal(heard)) = duplex::dictated(&heard) else {
+            panic!("unexpected voice event for {expected:?}");
+        };
+        assert_eq!(route_voice(true, &heard), VoiceRoute::Select(expected), "mode: {expected:?}");
     }
 }
 
@@ -579,25 +591,16 @@ fn live(
                         emit(hint.into());
                         continue;
                     }
-                    if choosing && literal && conflicting_modes(&task) {
-                        let hint = i18n::bi("Heard two modes. Say just one, then pause.",
-                            "Услышал два режима. Скажите одно слово и сделайте паузу.");
-                        diagnostic::step("dictate", "mode_ambiguous");
-                        overlay::coach(scene::window(), hint);
-                        emit(hint.into());
-                        continue;
-                    }
-                    if std::mem::take(&mut choosing) && literal
-                        && let Listening::Shortcut(choice) = mode
-                    {
-                        match first_mode(&task) {
-                            Some(selected @ (VoiceMode::Commands | VoiceMode::Conversation)) => {
+                    if let Listening::Shortcut(choice) = mode {
+                        match route_voice(choosing, &task) {
+                            VoiceRoute::Select(selected) if selected.switches_worker() => {
                                 if !voice::finishing(start) && !stop.load(SeqCst) {
                                     let _ = choice.set(selected);
                                 }
                                 break Ok(());
                             }
-                            Some(VoiceMode::Dictate) => {
+                            VoiceRoute::Select(_) => {
+                                choosing = false;
                                 let _ = choice.set(VoiceMode::Dictate);
                                 diagnostic::step("dictate", "mode_dictation");
                                 let hint = i18n::bi("Dictation · speak now", "Диктовка · говорите");
@@ -605,7 +608,20 @@ fn live(
                                 emit(hint.into());
                                 continue;
                             }
-                            None => { let _ = choice.set(VoiceMode::Dictate); }
+                            VoiceRoute::Repeat => {
+                                // Keep the same instructions visible. No redisplay, no
+                                // clipboard fallback and no action on a partial match.
+                                diagnostic::step("dictate", "select_mode");
+                                continue;
+                            }
+                            VoiceRoute::Reserved => {
+                                let hint = i18n::bi("Finish dictation and press the shortcut again to switch modes.",
+                                    "Для смены режима завершите диктовку и снова нажмите сочетание клавиш.");
+                                overlay::coach(scene::window(), hint);
+                                emit(hint.into());
+                                continue;
+                            }
+                            VoiceRoute::Text => {}
                         }
                     }
                     if dictate && literal && !ui::coach::active() {
@@ -850,6 +866,11 @@ fn live(
             health(format_args!(
                 "stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}"
             ));
+            if choosing {
+                diagnostic::step("dictate", "selection_closed");
+                emit(i18n::bi("Mode selection closed.", "Выбор режима закрыт.").into());
+                return Ok(());
+            }
             if finished_by_toggle || copied || dictate && spoken_finish.load(SeqCst) {
                 let (code, message) = dictation_result(heard_pcm, copied, missed_dictation || errors != 0, inputs, confirmed);
                 diagnostic::step("dictate", code);

@@ -294,7 +294,7 @@ fn mic_level(samples: &[i16]) -> u8 {
     if rms < 85. { 0 } else { (1. + (rms / 85.).log2() * 1.5).min(10.) as u8 }
 }
 pub(super) fn microphone(samples: &[i16]) {
-    if matches!(CONTROL_STATE.load(Ordering::Relaxed), 2 | 3 | 7) {
+    if matches!(CONTROL_STATE.load(Ordering::Relaxed), 2 | 3 | 7 | 8) {
         MIC_PEAK.fetch_max(mic_level(samples), Ordering::Relaxed);
     }
 }
@@ -667,7 +667,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         }
         // Replace only the bitmap. Hiding the HWND or moving it between
         // down and up loses a click and also invalidates the editor lease.
-        if matches!(state, 2 | 3 | 7) && sampled.elapsed() >= Duration::from_millis(60) {
+        if matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(60) {
             sampled = Instant::now();
             let level = MIC_PEAK.swap(0, Ordering::Relaxed).max(meter.saturating_sub(2));
             phase = if level==0 {0.} else {(phase+0.14+0.019*f32::from(level)) % std::f32::consts::TAU};

@@ -68,6 +68,10 @@ fn premultiplied_surfaces() {
         let s = dpi as f32 / 100.;
         for (name, frame) in [
             ("controls", Surface::controls(2,Lang::Ru,s).unwrap()),
+            ("commands", Surface::controls(3,Lang::Ru,s).unwrap()),
+            ("live", Surface::controls(8,Lang::Ru,s).unwrap()),
+            ("choose", Surface::controls(7,Lang::Ru,s).unwrap()),
+            ("choosehint", Surface::bubble("Скажите один режим и сделайте паузу.\nДиктовка   ·   Управление   ·   Живой разговор",Kind::Coach,Lang::Ru,s,2000,1.,0.).unwrap()),
             ("speaking", Surface::meter(2,Lang::Ru,s,10,0.8).unwrap()),
             (
                 "idle",

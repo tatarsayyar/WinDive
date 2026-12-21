@@ -226,6 +226,7 @@ enum Event {
 }
 struct Job {
     choice: Option<Arc<std::sync::OnceLock<super::VoiceMode>>>,
+    conversation: bool,
     models: Option<Vec<String>>,
     progress: std::time::Instant,
     warned: bool,
@@ -1307,7 +1308,8 @@ fn receive(hwnd: HWND) {
                             job.listening = true;
                             if MODE.get()==Mode::Live {
                                 let picking = job.choice.as_deref().is_some_and(|c| c.get().is_none());
-                                crate::overlay::controls(hwnd, if picking {7} else if DICTATING.get() {2} else {3});
+                                crate::overlay::controls(hwnd, if picking {7} else if job.conversation {8}
+                                    else if DICTATING.get() {2} else {3});
                             }
                         }
                         if value.starts_with("Пауза ·") {
@@ -1376,8 +1378,8 @@ fn receive(hwnd: HWND) {
         // Use the multiline surface. The short status pill cuts off the stop gesture.
         if JOB.with_borrow(|j| j.as_ref().and_then(|job| job.choice.as_deref()).is_some_and(|c| c.get().is_none())) {
             crate::overlay::coach(crate::scene::window(), bi(
-                "Say “Dictation”, “Voice control” or “Live”. Or start dictating.",
-                "Скажите «Диктовка», «Управление» или «Живой разговор». Можно сразу диктовать."));
+                "Say one mode, then pause.\nDictation   ·   Voice control   ·   Live",
+                "Скажите один режим и сделайте паузу.\nДиктовка   ·   Управление   ·   Живой разговор"));
             return;
         }
         let prompt = if DICTATING.get() {
@@ -1491,6 +1493,7 @@ fn run_session(hwnd: HWND, next: Mode, task: String, local_only: bool, select_vo
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     JOB.replace(Some(Job {
+        conversation: task == "::conversation",
         choice: choice.clone(),
         models: None,
         progress: std::time::Instant::now(),

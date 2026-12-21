@@ -488,6 +488,16 @@ fn callback(wp: WPARAM, lp: LPARAM) -> Option<(u32, bool)> {
     }
 }
 
+fn minimize_requested(msg: u32, wp: WPARAM, registered: bool) -> bool {
+    match msg {
+        WM_SYSCOMMAND => wp.0 & 0xfff0 == SC_MINIMIZE as usize,
+        // The fallback ShowWindow after a failed sync can synchronously send
+        // WM_SIZE. Keep the taskbar button and leave recovery to the timer.
+        WM_SIZE => registered && wp.0 == SIZE_MINIMIZED as usize,
+        _ => false,
+    }
+}
+
 fn open_menu(hwnd: HWND, wp: WPARAM, modern: bool) {
     PENDING_MENU.set(false);
     unsafe {
@@ -524,8 +534,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
-        WM_SIZE if wp.0 == SIZE_MINIMIZED as usize && sync(hwnd) => hide(hwnd),
-        WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize && sync(hwnd) => hide(hwnd),
+        WM_SIZE | WM_SYSCOMMAND if minimize_requested(msg, wp, available()) && sync(hwnd) => hide(hwnd),
         WM_TIMER if wp.0 == RETRY && enabled() => {
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY
             // distinguishes that case from a genuinely missing registration.
@@ -538,7 +547,9 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             PRESENT.set(false);
             sync(hwnd);
         }
-        EVENT if PRESENT.get() => {
+        // A failed update does not invalidate callbacks from a surviving icon.
+        // Accept clicks during retry, but never after remove().
+        EVENT if enabled() => {
             if let Some((event, modern)) = callback(wp, lp) {
                 match event {
                     shell::NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hwnd),
@@ -581,6 +592,27 @@ mod tests {
         assert_eq!(identity(true, true), Some(MACHINE_ICON));
         assert_eq!(identity(false, true), Some(USER_ICON));
         assert_ne!(MACHINE_ICON, USER_ICON);
+    }
+
+    #[test]
+    fn fallback_minimize_does_not_reenter_registration() {
+        let minimized = WPARAM(SIZE_MINIMIZED as usize);
+        assert!(!minimize_requested(WM_SIZE, minimized, false));
+        assert!(minimize_requested(WM_SIZE, minimized, true));
+        assert!(!minimize_requested(WM_SIZE, WPARAM(SIZE_RESTORED as usize), true));
+        assert!(minimize_requested(WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), false));
+    }
+
+    #[test]
+    fn surviving_icon_callbacks_are_received_during_retry_only_while_enabled() {
+        let event = || handle(HWND::default(), EVENT, WPARAM(ICON_ID as usize), LPARAM(WM_MOUSEMOVE as isize));
+        assert!(!available());
+        assert!(!event());
+        ENABLED.set(true);
+        let received = event();
+        ENABLED.set(false);
+        assert!(received);
+        assert!(!event());
     }
 
     #[test]
