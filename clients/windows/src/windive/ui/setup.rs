@@ -210,6 +210,9 @@ pub(super) fn refresh_devices() {
     BROWSER.set(crate::drive::browser_path().map(|p| if p.ends_with("msedge.exe") { "Edge" } else { "Chrome" }));
 }
 
+pub(super) fn store_updates(hwnd: HWND) {
+    open_system(hwnd, w!("ms-windows-store://downloadsandupdates"));
+}
 fn open_system(hwnd: HWND, target: PCWSTR) {
     let opened = unsafe { windows::Win32::UI::Shell::ShellExecuteW(
         Some(hwnd), w!("open"), target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
@@ -289,7 +292,7 @@ pub(super) fn buttons(hwnd: HWND) {
 }
 
 pub(super) fn installed() -> bool {
-    INSTALLED.with(|v| *v)
+    crate::STORE || INSTALLED.with(|v| *v)
 }
 pub(super) fn restart_pending() -> bool {
     RESTART.get()
@@ -331,7 +334,9 @@ pub(super) fn labels(hwnd: HWND) {
     refresh_voice();
     set(
         child(hwnd, INSTALL),
-        if super::super::install::machine_here() {
+        if crate::STORE {
+            "Microsoft Store"
+        } else if super::super::install::machine_here() {
             bi("Refresh Start shortcut", "Обновить ярлык в «Пуске»")
         } else {
             bi("Install in Program Files", "Установить в Program Files")
@@ -489,7 +494,9 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     );
     line(
         [32, 114, 534, 26],
-        if super::super::install::machine_here() {
+        if crate::STORE {
+            bi("Microsoft Store manages app updates.", "Приложение обновляется через Microsoft Store.")
+        } else if super::super::install::machine_here() {
             bi("App in Program Files. Models and settings in your profile.", "Программа в Program Files. Модели и настройки в вашем профиле.")
         } else {
             bi("Windows will ask you to confirm installation in Program Files.", "Установка в Program Files требует подтверждения Windows.")

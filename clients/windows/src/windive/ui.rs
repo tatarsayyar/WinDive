@@ -984,6 +984,7 @@ fn languages(hwnd: HWND) {
 }
 
 fn updates(hwnd: HWND) {
+    if crate::STORE { return setup::store_updates(hwnd); }
     let enabled = super::update::auto_enabled();
     let option = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -1638,6 +1639,7 @@ fn command(hwnd: HWND, id: i32) {
         return catalog::action(hwnd, id);
     }
     match id {
+        HOME_MODE | UPDATE | INSTALL if crate::STORE => setup::store_updates(hwnd),
         HOME_MODE | UPDATE if super::update::pending_version().is_some() => restart_update(hwnd),
         HOME_MODE | UPDATE => start(hwnd, Mode::Update, "::update".into()),
         PREF_MODE => hotkey::choose(hwnd),
@@ -2067,7 +2069,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
         tray::prepare(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 5000, None);
         setup::home(hwnd);
-        if let Err(e) = crate::install::apps::refresh() {
+        if !crate::STORE && let Err(e) = crate::install::apps::refresh() {
             status(hwnd, &e, true);
         }
         if let Some(warning) = crate::settings::profile_warning() {

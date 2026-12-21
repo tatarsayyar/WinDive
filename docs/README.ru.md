@@ -10,6 +10,8 @@
 
 **[Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · Windows x64 · Бесплатно · [Открыть пошаговое обучение](https://windive.sayyar.space/ru/#guide)
 
+[Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
+
 ## Первый запуск
 
 1. Откройте **WinDive.exe** из «Загрузок». На странице выпуска нужен только этот файл. JSON, SHA256SUMS и архивы Source code для запуска не нужны.

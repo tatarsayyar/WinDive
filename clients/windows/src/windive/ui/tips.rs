@@ -4,6 +4,9 @@ use windows::{Win32::UI::Controls::*, core::PWSTR};
 thread_local! {static BUFFER:RefCell<Vec<u16>>=const{RefCell::new(Vec::new())};}
 
 fn description(id: i32) -> String {
+    if crate::STORE && matches!(id, HOME_MODE | UPDATE | INSTALL) {
+        return bi("Open updates in Microsoft Store.", "Открыть обновления в Microsoft Store.").into();
+    }
     if (FIRST..=LAST).contains(&id) {
         return catalog::row(id).unwrap_or_default();
     }

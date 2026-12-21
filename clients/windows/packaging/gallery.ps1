@@ -1,12 +1,18 @@
 # Run from PowerShell 7 with the Windows SDK and Rust MSVC toolchain.
 [CmdletBinding()]
-param([switch]$Check)
+param([switch]$Check, [switch]$Store)
+if ($Check -and $Store) {throw 'Use -Check for the portable gallery or -Store for the listing.'}
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath "$PSScriptRoot/../../..").Path
 $dest=Join-Path $root 'docs/screens'
 $ui=Join-Path $root 'clients/windows/src/windive'
 $version=[regex]::Match([IO.File]::ReadAllText("$ui/main.rs"),'const VERSION: &str = "([^"]+)";').Groups[1].Value
 if (!$version) { throw 'Missing WinDive version' }
+$features=@()
+if ($Store) {
+    $dest=Join-Path $PSScriptRoot "out/Store-$version/Listing"
+    $features=@('--features','microsoft-store')
+}
 $paths=@('ui.rs','i18n.rs')+@(Get-ChildItem "$ui/ui/*.rs" -File | Sort-Object Name | ForEach-Object { "ui/$($_.Name)" })
 $source=($paths | ForEach-Object { [IO.File]::ReadAllText("$ui/$_").Replace("`r`n","`n") }) -join "`n"
 $stamp=$version+' '+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
@@ -31,7 +37,7 @@ $scratch=[IO.Directory]::CreateTempSubdirectory('windive-gallery-').FullName
 try {
     $env:LOCALAPPDATA=Join-Path $scratch 'empty'
     $env:WINDIVE_GALLERY=$scratch
-    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p freefall-windows --bin WinDive ui::gallery::release_gallery -- --exact --ignored
+    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p freefall-windows --bin WinDive @features ui::gallery::release_gallery -- --exact --ignored
     if ($LASTEXITCODE) { throw 'Native UI render failed' }
     [IO.Directory]::CreateDirectory($dest) | Out-Null
     Add-Type -AssemblyName System.Drawing
@@ -46,10 +52,21 @@ try {
                 $lock=$bitmap.LockBits([Drawing.Rectangle]::new(0,0,1196,1180),[Drawing.Imaging.ImageLockMode]::WriteOnly,$format)
                 try { [Runtime.InteropServices.Marshal]::Copy($raw,0,$lock.Scan0,$raw.Length) }
                 finally { $bitmap.UnlockBits($lock) }
-                $bitmap.Save((Join-Path $dest "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
+                $png=Join-Path $dest "$name.png"
+                if ($Store) {
+                    # Center the original native render without stretching it or including any desktop pixels.
+                    $screen=[Drawing.Bitmap]::new(1800,1260,$format)
+                    $graphics=[Drawing.Graphics]::FromImage($screen)
+                    try {
+                        $graphics.Clear([Drawing.Color]::FromArgb(232,235,240))
+                        $graphics.DrawImageUnscaled($bitmap,302,40)
+                        $screen.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $graphics.Dispose();$screen.Dispose() }
+                } else { $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png) }
             } finally { $bitmap.Dispose() }
         }
     }
+    if ($Store) { Write-Host "Store listing screenshots in $dest"; return }
     $sums=foreach ($file in Get-ChildItem -Path "$dest/*.png" -File | Sort-Object Name) {
         "$((Get-FileHash -LiteralPath $file.FullName).Hash)  $($file.Name)"
     }

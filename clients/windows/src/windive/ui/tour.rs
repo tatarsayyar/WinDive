@@ -38,6 +38,12 @@ struct Lesson {
 }
 fn lesson(index: usize) -> Lesson {
     let (title, body, tip, narration) = match index {
+        0 if crate::STORE => (
+            bi("WinDive is installed", "WinDive уже установлен"),
+            bi("Open WinDive from Start or click W near the clock.", "Откройте WinDive через «Пуск» или нажмите W у часов."),
+            bi("Microsoft Store manages app updates.", "Приложение обновляется через Microsoft Store."),
+            "Программа установлена. Откройте её через Пуск или нажмите на значок рядом с часами. Когда будете готовы, нажмите Далее.",
+        ),
         0 if crate::install::machine_here() => (
             bi("WinDive is installed", "WinDive уже установлен"),
             bi(

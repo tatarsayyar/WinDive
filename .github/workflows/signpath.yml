@@ -1,0 +1,80 @@
+name: WinDive Authenticode request
+on:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Request manual approval from SignPath Foundation
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && github.repository == 'tatarsayyar/WinDive'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pack
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'unsigned'
+          ./clients/windows/packaging/build-portable.ps1 -OutputDirectory $dir
+          $exe = Get-Item -LiteralPath "$dir/WinDive.exe"
+          $version = $exe.VersionInfo.ProductVersion
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or $exe.VersionInfo.ProductName -cne 'WinDive' -or
+              $exe.Length -gt 15MB -or (Get-AuthenticodeSignature $exe.FullName).Status -ne 'NotSigned') {
+            throw 'Unexpected signing input'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: WinDive-unsigned
+          path: ${{ runner.temp }}/unsigned/WinDive.exe
+          if-no-files-found: error
+          retention-days: 2
+  sign:
+    needs: build
+    if: inputs.sign && vars.SIGNPATH_ENABLED == 'true'
+    runs-on: windows-2025
+    environment: signpath
+    timeout-minutes: 65
+    steps:
+      - uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact }}
+          parameters: |
+            version: "${{ needs.build.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signed
+      - name: Verify the signed file before archiving
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $file = Get-Item -LiteralPath "$env:RUNNER_TEMP/signed/WinDive.exe"
+          $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+              $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)(?:CN|O)=\"?SignPath Foundation\"?(?:,|$)' -or
+              $file.VersionInfo.ProductName -cne 'WinDive' -or
+              $file.VersionInfo.ProductVersion -cne $env:EXPECTED_VERSION) { throw 'Publisher, timestamp or product mismatch' }
+          Get-FileHash -LiteralPath $file.FullName
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: WinDive-Authenticode
+          path: ${{ runner.temp }}/signed/WinDive.exe
+          if-no-files-found: error
+          retention-days: 7

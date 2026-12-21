@@ -112,7 +112,9 @@ pub(super) fn select(hwnd: HWND, id: i32) {
 pub(super) fn update_label(hwnd: HWND) {
     let pending = crate::update::pending_version();
     for id in [UPDATE, HOME_MODE] {
-        let title = if let Some(ref v) = pending {
+        let title = if crate::STORE {
+            String::from("Microsoft Store")
+        } else if let Some(ref v) = pending {
             format!("{} {v}", bi("Install", "Обновить до"))
         } else if id == UPDATE {
             bi("Check updates", "Обновления").into()

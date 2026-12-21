@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Keep the optional desktop fixtures out of the regular executable.
 desktop-lab = []
+# A separate binary. Only Windows may install, update or remove it.
+microsoft-store = []
 
 [[bin]]
 name = "freefall-windows"

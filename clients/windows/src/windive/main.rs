@@ -798,10 +798,22 @@ pub fn work(
         Ok(())
     }
 }
+const STORE: bool = cfg!(feature = "microsoft-store");
+
 fn main() {
     runtime_tmp::sweep();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
+        if args.len() == 1 && args[0] == "--distribution" {
+            println!("{}", if STORE { "microsoft-store" } else { "portable" });
+            return;
+        }
+        if STORE && ["--install", "--install-user", "--copy-program", "--apply-signed-update", "--uninstall"]
+            .iter().any(|arg| args[0] == *arg)
+        {
+            eprintln!("Microsoft Store manages WinDive installation and updates.");
+            std::process::exit(2);
+        }
         if args.len() == 1 && args[0] == "--uninstall" {
             use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
             let status = unsafe { OleInitialize(None) }.map_err(|e| e.to_string()).and_then(|_| {

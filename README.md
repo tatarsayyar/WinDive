@@ -10,6 +10,8 @@ Turn Excel data into a chart and put the total on a PowerPoint slide. Ask a foll
 
 **[Download WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
 
+[Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
+
 **На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция](docs/README.ru.md)
 
 ## First launch

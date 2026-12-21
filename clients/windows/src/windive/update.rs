@@ -297,6 +297,7 @@ fn restore(root: &Path, current: &str) {
     }
 }
 pub fn background() {
+    if crate::STORE { return; }
     {
         let Ok(mut next) = NEXT.lock() else { return };
         if next.is_some_and(|t| t > Instant::now()) {
@@ -318,6 +319,7 @@ pub fn background() {
     });
 }
 pub fn check(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    if crate::STORE { return Err("Microsoft Store".into()); }
     stage(stop, emit, false, super::VERSION).map(|_| ())
 }
 
@@ -430,6 +432,7 @@ pub fn apply_machine() -> Result<(), String> {
 }
 
 pub fn on_exit(requested: bool) -> Result<bool, String> {
+    if crate::STORE { return Ok(false); }
     // A restart can happen before the first timer fires.
     if let Some(dir) = profile() {
         restore(&dir, super::VERSION);
