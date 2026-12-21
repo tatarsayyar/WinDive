@@ -223,8 +223,10 @@ fn live(
         let flag = stop.clone();
         let wake_required = addressed_only.clone();
         scope.spawn(move || {
+            let mut correction: Option<drive::steer::VoicePause> = None;
             let process = |text: String, end: Instant, origin: Option<voice::Origin>| {
                 if text.trim().is_empty() {
+                    correction = None;
                     let _ = tx.send(if text.is_empty() {
                         Event::Ready
                     } else {
@@ -240,13 +242,22 @@ fn live(
                 } else {
                     duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
                 };
-                let Some(text) = speech else {
+                let Some(mut text) = speech else {
                     if trial.is_some() {
                         println!("ignored_unaddressed")
                     }
                     health(format_args!("ignored_unaddressed"));
                     return;
                 };
+                // A correction can itself be a stop or cancellation. Handle
+                // those locally even if the old task has just finished.
+                if !dictate && let duplex::Speech::Command(cmd) = &mut text
+                    && let Some(goal) = drive::steer::explicit(cmd)
+                    && matches!(goal.trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+                        "стоп" | "остановись" | "стоп виндайв" | "отмена" | "отмени")
+                {
+                    *cmd = goal.to_owned();
+                }
                 let control = match &text {
                     duplex::Speech::Command(cmd) => cmd.trim().trim_end_matches(['.', '!', '?']).to_lowercase(),
                     duplex::Speech::Literal(_) => String::new(),
@@ -262,6 +273,7 @@ fn live(
                     return;
                 }
                 if matches!(control.as_str(), "отмена" | "отмени") {
+                    correction = None;
                     generation.fetch_add(1, SeqCst);
                     typing.store(false, SeqCst);
                     win::monitor::interrupt_typing();
@@ -275,9 +287,35 @@ fn live(
                     health(format_args!("ignored_voice_feedback"));
                     return;
                 }
-                if !dictate && let duplex::Speech::Command(cmd)=&text
-                    && let Some(goal)=drive::steer::correction(cmd)
-                    && drive::steer::submit(goal){return;}
+                if !dictate && trial.is_none() && let duplex::Speech::Command(cmd) = &mut text {
+                    let pending = correction.take().filter(|p| !p.expired());
+                    if drive::steer::prefix(cmd) {
+                        if !wake_required.load(SeqCst) {
+                            correction = origin.and_then(drive::steer::VoicePause::begin);
+                        }
+                        health(format_args!("steer_waiting={}", correction.is_some()));
+                        return;
+                    }
+                    if let Some(goal) = drive::steer::correction(cmd) && !drive::steer::idle() {
+                        if !origin.is_some_and(|o| drive::steer::voice(goal, o)) {
+                            health(format_args!("steer_rejected reason=unavailable"));
+                        }
+                        return;
+                    }
+                    if let Some(goal) = drive::steer::explicit(cmd) {
+                        if origin.is_none() || !drive::steer::allowed(goal) { return; }
+                        *cmd = drive::spoken(goal);
+                    }
+                    if let Some(pause) = pending
+                        && !wake_required.load(SeqCst)
+                        && !matches!(commands::parse(cmd), Some(commands::Intent::Dictate(_)))
+                    {
+                        if drive::partial(cmd) || !pause.finish(cmd) {
+                            health(format_args!("steer_rejected reason=continuation"));
+                        }
+                        return;
+                    }
+                }
                 let id = sequence.fetch_add(1, SeqCst) + 1;
                 let _ = tx.send(Event::Text(
                     generation.load(SeqCst),
@@ -410,12 +448,13 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    if ((dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid))
-                        || physical != voice::speech_input(dictate) {
+                    let invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
+                    let changed_input = physical != voice::speech_input(dictate);
+                    if invalid_origin || changed_input {
                         errors += 1;
                         pending = None;
                         missed_dictation |= dictate;
-                        health(format_args!("skipped changed_origin"));
+                        health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
                         let hint = if dictate { dictation_hint() } else {
                             i18n::bi("Input changed. Repeat the command in the target window.",
                                 "Окно или ввод изменились. Повторите команду в нужном окне.")

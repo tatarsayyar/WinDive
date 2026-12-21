@@ -501,6 +501,10 @@ fn plain(s: &str) -> String {
 }
 
 pub fn say(message: &str) -> Result<(), String> {
+    say_unless_canceled(message, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub(crate) fn say_unless_canceled(message: &str, canceled: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     REQUESTED.set(None);
     if message.chars().count() > 180
         || message
@@ -515,6 +519,9 @@ pub fn say(message: &str) -> Result<(), String> {
     }
     let (reply, result) = mpsc::channel();
     let mut slot = LAST.lock().map_err(|_| FAILED)?;
+    // Serialize with quiet() so leaving a lesson during model startup cannot
+    // start stale audio after the next lesson or microphone session begins.
+    if canceled.load(Ordering::Acquire) { return Err(STOPPED.into()); }
     let ticket = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     *slot = Some(Playback {
         ticket,

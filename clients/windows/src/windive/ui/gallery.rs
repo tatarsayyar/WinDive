@@ -53,7 +53,25 @@ fn release_gallery() {
             frame(h, &dir.join(format!("{}-home.bgr", lang.code())));
             command(h, SETUP_BTN);
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
+            // Exercise the same commands as mouse/Enter on a fresh installation.
+            // The gallery runs silently, with no microphone, profiles or network.
+            command(h, tour::START);
+            assert!(tour::active());
+            assert!(visible(tour::FORWARD,false) && !visible(INSTALL,false));
+            command(h, tour::MUTE);
+            command(h, tour::FORWARD);
+            command(h, tour::BACK);
+            command(h, tour::REPLAY);
+            for i in 0..5 {
+                assert!(tour::active());
+                if i==2 { assert!(!pixels(h).is_empty()); }
+                command(h,tour::FORWARD);
+            }
+            assert!(!tour::active() && SETUP.get());
             command(h, OPEN_HOME);
+            command(h,tour::START);
+            command(h,tour::CLOSE);
+            assert!(!tour::active() && !SETUP.get());
             command(h, TAB);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));

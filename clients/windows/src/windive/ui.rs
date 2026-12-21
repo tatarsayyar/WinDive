@@ -10,6 +10,7 @@ pub(crate) fn hybrid_route() -> bool { modes::hybrid() }
 pub(crate) fn manual_route() -> bool { modes::manual() }
 mod setup;
 mod tips;
+mod tour;
 mod tray;
 use crate::i18n::{self, Key, Lang, bi};
 use super::{Settings, load, settings::Provider, work};
@@ -89,6 +90,12 @@ const ODS_FOCUS: u32 = 16;
 
 type Area = [i32; 4];
 const CONTROLS: &[(i32, &str, Area)] = &[
+    (tour::START, "Как начать", [408, 75, 158, 34]),
+    (tour::BACK, "Назад", [32, 441, 110, 44]),
+    (tour::REPLAY, "Повторить", [150, 441, 128, 44]),
+    (tour::MUTE, "Без звука", [286, 441, 130, 44]),
+    (tour::FORWARD, "Далее", [424, 441, 142, 44]),
+    (tour::CLOSE, "Закрыть урок", [365, 19, 201, 38]),
     (HOME_MODE,"Updates",[305,435,248,32]),
     (PREF_MODE,"Dictation",[334,432,232,27]),
     (OFFLINE_TOGGLE,"Offline",[161,432,165,27]),
@@ -265,6 +272,10 @@ fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
 fn visible(id: i32, settings: bool) -> bool {
+    if tour::active() {
+        return matches!(id, tour::BACK | tour::FORWARD | tour::REPLAY | tour::MUTE | tour::CLOSE);
+    }
+    if id == tour::START { return !catalog::open() && !settings; }
     if catalog::open() {
         return matches!(id, THEME_BTN | TAB | SEARCH | NEXT | PREVIOUS)
             || ((FIRST..=LAST).contains(&id) && catalog::row(id).is_some());
@@ -427,7 +438,7 @@ fn paint_button(item: &DrawItem) {
         (p.stop_bg, p.on_red, p.red)
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)
-    } else if matches!(id, LIVE | SAVE)
+    } else if matches!(id, LIVE | SAVE | tour::FORWARD)
         || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga()
         || id == INSTALL && !setup::installed()
     {
@@ -591,7 +602,9 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 rounded(dc, rect([x + 1, y + 1, w - 2, h - 2]), 6, p.input);
             }
         }
-        if catalog::open() {
+        if tour::active() {
+            tour::paint(dc,p);
+        } else if catalog::open() {
             line(
                 [32, 78, 534, 36],
                 bi("Search by model ID or provider", "Поиск по ID модели или названию провайдера"),
@@ -787,7 +800,9 @@ fn render_page(hwnd: HWND, prefs: bool) {
         }
         let _ = SetFocus(Some(child(
             hwnd,
-            if catalog::open() {
+            if tour::active() {
+                tour::FORWARD
+            } else if catalog::open() {
                 SEARCH
             } else if SETUP.get() {
                 if setup::installed() { DOWNLOAD } else { INSTALL }
@@ -1573,6 +1588,7 @@ fn pick(hwnd: HWND) {
 }
 
 fn toggle_dictation(hwnd: HWND) {
+    tour::close(hwnd);
     if MODE.get() == Mode::Live && DICTATING.get() {
         if crate::voice::finish_dictation() {
             mode(hwnd, Mode::Stopping);
@@ -1592,6 +1608,9 @@ fn toggle_dictation(hwnd: HWND) {
 }
 
 fn command(hwnd: HWND, id: i32) {
+    if MODE.get() == Mode::Idle && (tour::active() || id == tour::START && visible(id,PREFS.get())) {
+        return tour::action(hwnd,id);
+    }
     if id == DICTATE && !catalog::open() {
         toggle_dictation(hwnd);
         return;
@@ -1728,10 +1747,14 @@ fn command(hwnd: HWND, id: i32) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: Win32 invokes this procedure for our own registered window.
     unsafe {
+        if msg == WM_CLOSE || msg == WM_SIZE && wp.0 == SIZE_MINIMIZED as usize {
+            tour::stop_audio();
+        }
         if tray::handle(hwnd, msg, wp, lp) {
             return LRESULT(0);
         }
         match msg {
+            tour::UNAVAILABLE => tour::failed(hwnd,wp.0),
             WM_PAINT => paint(hwnd),
             WM_NOTIFY => tips::notify(lp),
             WM_CONTEXTMENU if wp.0 == child(hwnd, UPDATE).0 as usize && MODE.get() == Mode::Idle => updates(hwnd),
@@ -1792,6 +1815,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                tour::stop_audio();
                 crate::drive::steer::expire_browser(true);
                 crate::overlay::controls(hwnd,0);
                 let _=UnregisterHotKey(Some(hwnd),RESTORE_HOTKEY);
@@ -1885,6 +1909,10 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
 
 fn caption_for(id: i32, original: &'static str) -> &'static str {
     match id {
+        tour::START => bi("Quick tour", "Как начать"),
+        tour::BACK => bi("Back","Назад"),
+        tour::REPLAY => bi("Replay","Повторить"),
+        tour::CLOSE => bi("Close tour","Закрыть урок"),
         LANGUAGE => bi("Language    ▾", "Язык    ▾"),
         SETUP_BTN => i18n::tr(i18n::ui(), Key::Setup),
         TAB => i18n::tr(i18n::ui(), Key::Settings),
@@ -2085,7 +2113,7 @@ fn window(class: PCWSTR) -> windows::core::Result<()> {
                     continue;
                 }
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
-                    if MODE.get() != Mode::Idle {
+                    if tour::active() { tour::close(hwnd); } else if MODE.get() != Mode::Idle {
                         stop(hwnd)
                     } else if catalog::open() {
                         catalog::action(hwnd, TAB)

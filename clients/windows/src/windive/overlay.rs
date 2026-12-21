@@ -1,5 +1,5 @@
-//! Two click-through layers. The capsule stays on the primary display;
-//! only the target follows the foreground owner. Both require capture exclusion.
+//! The message and target are click-through. Only the session strip is interactive.
+//! All three layers require capture exclusion.
 use crate::i18n::{self, Key, Lang};
 use freefall_windows::win::{monitor::user_input_count, probe};
 use std::{
@@ -14,7 +14,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_ESCAPE},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_ESCAPE, VK_LBUTTON},
             WindowsAndMessaging::*,
         },
     },
@@ -293,6 +293,7 @@ pub(super) fn controls(hwnd:HWND,state:u32) {
     if state == 0 { freefall_windows::win::monitor::dictation_panel(0); }
 }
 fn control_action(x:i32,width:i32)->u32 {
+    if !(0..width).contains(&x) { return 0; }
     let x=x*182/width.max(1);
     if x<100 {crate::ui::RESTORE_MAIN} else if x<138 {END_SESSION} else {POWER}
 }
@@ -304,15 +305,42 @@ fn controls_scale_without_overlapping() {
         assert_eq!(control_action(w*156/182,w),POWER);
     }
 }
+#[derive(Clone,Copy)]
+struct Press {
+    offset: POINT,
+    action: u32,
+    dragged: bool,
+}
+thread_local! {
+    static PRESS: std::cell::Cell<Option<Press>> = const { std::cell::Cell::new(None) };
+}
+impl Press {
+    fn released(self, action:u32)->bool {
+        !self.dragged && action!=0 && action==self.action
+    }
+    fn drag(mut self, cursor:POINT, origin:POINT, threshold:i32)->(Self,Option<POINT>) {
+        let pos=POINT{x:cursor.x-self.offset.x,y:cursor.y-self.offset.y};
+        self.dragged |= self.action==crate::ui::RESTORE_MAIN
+            && (pos.x-origin.x).abs().max((pos.y-origin.y).abs())>=threshold;
+        (self,self.dragged.then_some(pos))
+    }
+}
 unsafe extern "system" fn action_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     match msg{
         WM_MOUSEACTIVATE=>LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP=>unsafe {
+        WM_CANCELMODE | WM_CAPTURECHANGED=>{ PRESS.set(None); LRESULT(0) }
+        WM_LBUTTONDOWN | WM_LBUTTONUP=>unsafe {
+            let previous=PRESS.take();
             let mut r=RECT::default();
             let owner=HWND(CONTROL_OWNER.load(Ordering::Acquire) as *mut _);
             if !owner.is_invalid() && CONTROL_STATE.load(Ordering::Acquire)!=0 && GetClientRect(h,&mut r).is_ok(){
-                let action=control_action(lp.0 as i16 as i32,r.right);
-                let _=PostMessageW(Some(owner),action,WPARAM(0),LPARAM(0));
+                let offset=POINT{x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32};
+                let action=control_action(offset.x,r.right);
+                if msg==WM_LBUTTONDOWN {
+                    PRESS.set(Some(Press{offset,action,dragged:false}));
+                } else if (0..r.bottom).contains(&offset.y) && previous.is_some_and(|p|p.released(action)) {
+                    let _=PostMessageW(Some(owner),action,WPARAM(0),LPARAM(0));
+                }
             }
             LRESULT(0)
         },
@@ -451,6 +479,34 @@ fn monitor(pt: POINT) -> Option<(RECT, f32)> {
         Some((info.rcWork, x.clamp(96, 384) as f32 / 96.))
     }
 }
+fn bounded(work:RECT,w:i32,h:i32,pos:POINT)->POINT {
+    POINT{x:pos.x.clamp(work.left,(work.right-w).max(work.left)),
+          y:pos.y.clamp(work.top,(work.bottom-h).max(work.top))}
+}
+
+// Reserve space for expanding text so the buttons don't move during a reply.
+fn auto_position(work:RECT, owner:Option<RECT>, w:i32, h:i32, dpi:f32)->POINT {
+    let gap=(12.*dpi) as i32;
+    let home=bounded(work,w,h,POINT{x:(work.left+work.right-w)/2,y:work.top+gap});
+    let Some(r)=owner else {return home};
+    if r.bottom<=work.top || r.top>=home.y+(174.*dpi) as i32 {return home;}
+    for width in [w.max((460.*dpi) as i32),w] {
+        let mid=home.x+w/2;
+        if mid+width/2+gap<=r.left || mid-width/2-gap>=r.right {return home;}
+        let left=r.left-work.left;
+        let right=work.right-r.right;
+        if left.max(right)>=width+2*gap {
+            let center=if left>right {work.left+left/2} else {work.right-right/2};
+            return bounded(work,w,h,POINT{x:center-w/2,y:home.y});
+        }
+    }
+    home
+}
+
+fn message_position(work:RECT, strip:RECT, w:i32,h:i32)->POINT {
+    let y=if strip.bottom+h>work.bottom && strip.top-h>=work.top {strip.top-h} else {strip.bottom};
+    bounded(work,w,h,POINT{x:(strip.left+strip.right-w)/2,y})
+}
 #[cfg(test)]
 fn capsule(s:&Status,reveal:f32,pulse:f32)->Option<(POINT,Surface)>{
     with_progress(s,reveal,pulse,"",0.)
@@ -483,6 +539,9 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
     let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
     let mut rendered=0;
+    let mut pinned=None;
+    let mut display=None;
+    let mut released=false;
     let mut active: Option<Status> = None;
     let mut indicator: Option<Indicator> = None;
     let mut since = Instant::now();
@@ -502,7 +561,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 let _ = DispatchMessageW(&msg);
             }
         }
-        match rx.recv_timeout(Duration::from_millis(if active.is_some() { 16 } else { 80 })) {
+        match rx.recv_timeout(Duration::from_millis(if active.is_some() || PRESS.get().is_some() { 16 } else { 80 })) {
             Ok(Event::Clear) => {
                 listening = false;
                 topic.clear();
@@ -562,17 +621,48 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let state=CONTROL_STATE.load(Ordering::Acquire);
         if state!=rendered && let Some(panel)=controls.as_mut() {
             rendered=state;
+            if state==0 { pinned=None; PRESS.set(None); released=false; }
             panel.clear();
             freefall_windows::win::monitor::dictation_panel(0);
-            if state!=0 && let Some((work,dpi))=monitor(POINT::default())
+            display=monitor(POINT::default());
+            if state!=0 && let Some((work,dpi))=display
                 && let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
-                let pos=POINT{x:work.left+(work.right-work.left-image.size.cx)/2,y:work.top+(12.*dpi) as i32};
+                let pos=auto_position(work,owner_rect(crate::scene::window()),image.size.cx,image.size.cy,dpi);
                 panel.replace(Some((pos,image)));
-                if panel.present(0,0,255).is_some(){
-                    freefall_windows::win::monitor::dictation_panel(panel.h.0 as isize);
-                }
             }
             last_frame=None;
+        }
+        let mut strip=None;
+        if let Some(panel)=controls.as_mut() && let Some((work,dpi))=display
+            && let Some((origin,image))=panel.frame.as_mut() {
+            let (w,h)=(image.size.cx,image.size.cy);
+            // A NOACTIVATE background window can't capture the pointer outside its bounds.
+            if let Some(press)=PRESS.take() {
+                let mut cursor=POINT::default();
+                let held=unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32)<0 };
+                if held && unsafe { GetCursorPos(&mut cursor).is_ok() } {
+                    let (press,pos)=press.drag(cursor,*origin,(4.*dpi) as i32);
+                    PRESS.set(Some(press));
+                    if let Some(pos)=pos { pinned=Some(bounded(work,w,h,pos)); }
+                } else if !released {
+                    // Release may have arrived during recv_timeout. Pump WM_LBUTTONUP
+                    // once before discarding a gesture that ended outside the strip.
+                    PRESS.set(Some(press));
+                }
+                released=!held;
+            } else {
+                released=false;
+                if pinned.is_none() && last_frame.is_none() && let Some(s)=active.as_ref() {
+                    *origin=auto_position(work,s.anchor,w,h,dpi);
+                }
+            }
+            if let Some(pos)=pinned { *origin=bounded(work,w,h,pos); }
+            let POINT{x,y}=*origin;
+            let first=panel.last.is_none();
+            if panel.present(0,0,255).is_some() {
+                if first { freefall_windows::win::monitor::dictation_panel(panel.h.0 as isize); }
+                strip=Some((work,RECT{left:x,top:y,right:x+w,bottom:y+h}));
+            }
         }
         let Some(s) = active.as_mut() else { continue };
         let age = s.at.elapsed().as_millis();
@@ -626,7 +716,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let frame = ((reveal * 255.).round() as u8, tick,(line_alpha*255.) as u8);
         if last_frame != Some(frame) {
             let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
-            if state==0 || !s.kind.compact(){
+            if strip.is_none() || !s.kind.compact(){
                 bar.replace(with_progress(s,reveal,pulse,&progress,line_alpha));
             }
             last_frame = Some(frame);
@@ -634,11 +724,12 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let fade = if listening { 1. } else { remaining / 175. };
         let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
         let alpha = (255. * ease(progress)) as u8;
-        let strip=state!=0 && controls.as_ref().is_some_and(|c|c.last.is_some());
-        if strip && s.kind.compact(){bar.clear();}
+        if strip.is_some() && s.kind.compact(){bar.clear();}
         else {
-            let offset=if strip {monitor(POINT::default()).map_or(54,|(_,dpi)|(40.*dpi) as i32)}else{0};
-            bar.present(0,offset,alpha)?;
+            if let Some((work,r))=strip && let Some((pos,image))=bar.frame.as_mut() {
+                *pos=message_position(work,r,image.size.cx,image.size.cy);
+            }
+            bar.present(0,0,alpha)?;
         }
         if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
             highlight.clear();

@@ -254,16 +254,21 @@ impl Surface {
             let base=Path::rounded(s,s,180.*s,38.*s,19.*s)?;
             g.fill(&base,0xfc141519)?;
             g.stroke(&base,0x68ffffff,s)?;
-            g.fill(&Path::rounded(11.*s,16.*s,8.*s,8.*s,4.*s)?,
-                if matches!(state,2|3){0xffff3648}else{0xffaaaaaf})?;
+            let ink=if matches!(state,2|3){0xffff4658}else{0xffaaaaaf};
+            for x in [10.,15.] {
+                for y in [13.,18.5,24.] {
+                    g.fill(&Path::rounded(x*s,y*s,3.*s,3.*s,1.5*s)?,ink)?;
+                }
+            }
             g.label(lang,label,gp::RectF{X:19.*s,Y:s,Width:81.*s,Height:38.*s},13.*s,255)?;
-            let stop=Path::rounded(103.*s,4.*s,32.*s,32.*s,16.*s)?;
+            let stop=Path::rounded(104.*s,5.*s,30.*s,30.*s,7.*s)?;
             g.fill(&stop,0xffe7172f)?;
             g.fill(&Path::rounded(113.*s,14.*s,12.*s,12.*s,2.*s)?,0xffffffff)?;
-            let power=Path::new()?;
-            unsafe{ check(gp::GdipAddPathArc(power.0,148.*s,12.*s,16.*s,16.*s,-55.,290.))?; }
-            g.stroke(&power,0xfff4f4f6,1.85*s)?;
-            g.fill(&Path::rounded(155.*s,9.*s,2.*s,11.*s,s)?,0xfffafafa)?;
+            for (top,bottom) in [(150.,162.),(162.,150.)] {
+                let line=Path::new()?;
+                unsafe {check(gp::GdipAddPathLine(line.0,top*s,14.*s,bottom*s,26.*s))?;}
+                g.stroke(&line,0xfff4f4f6,2.*s)?;
+            }
             Some(())
         })
     }

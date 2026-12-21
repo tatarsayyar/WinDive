@@ -848,6 +848,32 @@ pub fn dispatch(input: &mut dyn Input, a: &Value, bounds: [f64; 4]) -> Result<()
 fn superseded(remote: bool, id: u64, latest: u64, epoch: u64, active: u64) -> bool {
     epoch != active || (remote && id != latest)
 }
+
+// A newer speech event already owns its input snapshot. Explicit cancel,
+// microphone handoff and steering interrupt typing at the source. A second
+// increment here would invalidate the replacement while it waits in the queue.
+fn interruption(stop: bool, takeover: bool, stale: bool) -> Option<(&'static str, bool)> {
+    if stop {
+        Some(("stop", true))
+    } else if takeover {
+        Some(("takeover", true))
+    } else if stale {
+        Some(("superseded", false))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn supersession_preserves_next_input_but_never_masks_takeover() {
+    assert!(!superseded(false, 1, 2, 4, 4));
+    for stale in [superseded(true, 1, 2, 4, 4), superseded(false, 1, 1, 4, 5)] {
+        assert_eq!(interruption(false, false, stale), Some(("superseded", false)));
+        assert_eq!(interruption(false, true, stale), Some(("takeover", true)));
+        assert_eq!(interruption(true, true, stale), Some(("stop", true)));
+    }
+    assert_eq!(interruption(false, false, false), None);
+}
 pub struct Drive {
     pub stop: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
@@ -931,11 +957,19 @@ impl Drive {
                 _ => (),
             }
         }
-        if busy
-            && self.remote
-            && (self.physical == u64::MAX || freefall_windows::win::monitor::user_input_count() != self.physical)
-        {
-            interrupted = true;
+        // A steering interrupt also changes the counter. Hook events and Esc
+        // still take priority, even when a newer command has already arrived.
+        let input_changed = busy && self.remote
+            && (self.physical == u64::MAX || freefall_windows::win::monitor::user_input_count() != self.physical);
+        let stale = busy && superseded(
+            self.remote, self.current, self.sequence.load(SeqCst),
+            self.epoch, self.generation.load(SeqCst),
+        );
+        let takeover = (busy && interrupted) || (input_changed && !stale);
+        if let Some((reason, interrupt)) = interruption(self.stop.load(SeqCst), takeover, stale) {
+            if interrupt { interrupt_typing(); }
+            crate::health(format_args!("interrupted reason={reason}"));
+            return Err("Действие прервано".into());
         }
         if busy
             && self.origin.as_ref().is_some_and(|origin| {
@@ -946,21 +980,8 @@ impl Drive {
                 }
             })
         {
+            crate::health(format_args!("interrupted reason=origin"));
             return Err("Окно, ввод или микрофон изменились. Повторите команду в нужном окне.".into());
-        }
-        if self.stop.load(SeqCst)
-            || busy
-                && (interrupted
-                    || superseded(
-                        self.remote,
-                        self.current,
-                        self.sequence.load(SeqCst),
-                        self.epoch,
-                        self.generation.load(SeqCst),
-                    ))
-        {
-            interrupt_typing();
-            return Err("Действие прервано".into());
         }
         Ok(())
     }

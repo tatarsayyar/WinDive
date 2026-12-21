@@ -455,6 +455,15 @@ impl Origin {
         self.matches(speech_focus(self.hotkey))
     }
 
+    // Only steering may carry a command through its own typing interrupt.
+    // Advance by exactly one, never resnapshot a possibly unrelated event.
+    pub(super) fn interrupt_for_steer(&mut self) -> bool {
+        if self.hotkey || !self.valid() { return false; }
+        freefall_windows::win::monitor::interrupt_typing();
+        self.focus.1 = self.focus.1.saturating_add(1);
+        self.valid()
+    }
+
     pub(super) fn input_valid(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation
             && self.focus.1 != u64::MAX
@@ -715,12 +724,28 @@ fn microphone_status_is_never_a_silent_success() {
 }
 
 fn bind_origin(addressed: bool, text: &str) -> bool {
-    // Enabling dictation itself must be tied to the editor at speech onset.
+    let task = super::drive::spoken(text);
     addressed
+        || super::drive::steer::prefix(&task)
+        || super::drive::steer::correction(&task).is_some()
         || matches!(
-            super::commands::parse(&super::drive::spoken(text)),
+            super::commands::parse(&task),
             Some(super::commands::Intent::Dictate(true))
         )
+}
+
+#[test]
+fn correction_keeps_the_original_window_input_and_microphone() {
+    assert!(bind_origin(false, "Поправка, открой Блокнот"));
+    assert!(bind_origin(false, "Поправка…"));
+    assert!(!bind_origin(false, "открой блокнот"));
+    let epoch = Arc::new(AtomicU64::new(3));
+    let origin = Origin { hotkey: false, focus: (7, 19), epoch: epoch.clone(), generation: 3 };
+    assert!(origin.matches((7, 19)));
+    assert!(!origin.matches((7, 20)));
+    assert!(!origin.matches((8, 19)));
+    epoch.fetch_add(1, Ordering::SeqCst);
+    assert!(!origin.matches((7, 19)));
 }
 
 pub fn timed_with_wake(

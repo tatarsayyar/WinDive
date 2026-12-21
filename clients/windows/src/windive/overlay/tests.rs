@@ -2,11 +2,55 @@ use super::*;
 use windows::Win32::{Graphics::Dwm::DwmFlush, System::Threading::*};
 
 #[test]
+fn strip_drag_never_fires_restore_stop_or_quit() {
+    let origin=POINT{x:300,y:20};
+    let press=Press{offset:POINT{x:15,y:18},action:crate::ui::RESTORE_MAIN,dragged:false};
+    let (click,pos)=press.drag(POINT{x:317,y:40},origin,4);
+    assert!(pos.is_none() && click.released(crate::ui::RESTORE_MAIN));
+    let (drag,pos)=press.drag(POINT{x:90,y:240},origin,4);
+    assert_eq!(pos,Some(POINT{x:75,y:222}));
+    for action in [crate::ui::RESTORE_MAIN,END_SESSION,POWER] {
+        assert!(!drag.released(action));
+    }
+    for action in [END_SESSION,POWER] {
+        let button=Press{action,..press};
+        assert!(button.drag(POINT::default(),origin,4).1.is_none());
+        assert!(button.released(action));
+        assert!(!button.released(control_action(-1,182)));
+        assert!(!button.released(control_action(182,182)));
+        assert!(!button.released(if action==END_SESSION {POWER} else {END_SESSION}));
+    }
+}
+
+#[test]
+fn strip_and_message_avoid_calculator_and_fit_after_drag() {
+    for scale in [1.,1.25,1.5,2.] {
+        let px=|v:f32|(v*scale) as i32;
+        let work=RECT{left:-px(1500.),top:-px(900.),right:0,bottom:0};
+        let calc=RECT{left:-px(940.),top:work.top,right:-px(560.),bottom:-px(180.)};
+        let (w,h)=(px(182.),px(40.));
+        let (mw,mh)=(px(460.),px(134.));
+        let strip=|p:POINT|RECT{left:p.x,top:p.y,right:p.x+w,bottom:p.y+h};
+        let panel=strip(auto_position(work,Some(calc),w,h,scale));
+        let p=message_position(work,panel,mw,mh);
+        assert!(panel.right<calc.left || panel.left>calc.right);
+        assert!(p.x+mw<calc.left || p.x>calc.right);
+        assert_eq!(p.y,panel.bottom);
+        let bottom=strip(bounded(work,w,h,POINT{x:100,y:100}));
+        let p=message_position(work,bottom,mw,mh);
+        assert_eq!(p.y+mh,bottom.top);
+        assert_eq!(p.x+mw,work.right);
+        assert_eq!(auto_position(work,Some(work),w,h,scale),auto_position(work,None,w,h,scale));
+    }
+}
+
+#[test]
 fn premultiplied_surfaces() {
     let _runtime = render::Runtime::start().unwrap();
     for dpi in [100, 125, 150, 175, 200, 225, 250] {
         let s = dpi as f32 / 100.;
         for (name, frame) in [
+            ("controls", Surface::controls(2,Lang::Ru,s).unwrap()),
             (
                 "idle",
                 Surface::bubble("", Kind::Idle, Lang::Ru, s, 2000, 0., 0.).unwrap(),

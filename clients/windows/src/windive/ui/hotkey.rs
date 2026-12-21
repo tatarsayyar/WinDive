@@ -1,5 +1,5 @@
 //! A modifier-only chord cannot be registered with RegisterHotKey. Track it
-//! on the window thread, pass every key through and post only on full release.
+//! on the window thread and post only on full release.
 use super::*;
 use std::{fs, io, path::PathBuf};
 use windows::Win32::Foundation::HINSTANCE;
@@ -40,9 +40,18 @@ struct Chord {
     others: [u64; 4],
 }
 impl Chord {
-    fn lone_win_release(&self, vk: u32, down: bool) -> bool {
-        !down && self.armed && !self.blocked && self.modifiers & 12 != 0
-            && matches!(VIRTUAL_KEY(vk as u16), VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
+    fn transition(&mut self, vk: u32, down: bool, tag: usize) -> (bool, Option<VIRTUAL_KEY>) {
+        let clean = self.armed && !self.blocked;
+        let held = self.modifiers;
+        let fire = self.event(vk, down, tag);
+        // Match only the real held -> released edge, in either release order.
+        // Tagged echoes and duplicate ups leave the bits unchanged.
+        let mask = match held & !self.modifiers & 12 {
+            4 if clean => Some(VK_LWIN),
+            8 if clean => Some(VK_RWIN),
+            _ => None,
+        };
+        (fire, mask)
     }
 
     fn event(&mut self, vk: u32, down: bool, tag: usize) -> bool {
@@ -93,36 +102,56 @@ thread_local! {
     static CHORD: Cell<Chord> = Cell::new(Chord::default());
 }
 
+fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bool {
+    let key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                dwExtraInfo: freefall_windows::keys::EXTRA_INFO,
+                ..Default::default()
+            },
+        },
+    };
+    // Queue the unassigned key and matching Win-up together so a fast
+    // release (including buffered RDP input) cannot overtake the mask.
+    let mask = VIRTUAL_KEY(0xE8);
+    let batch = [
+        key(mask, KEYBD_EVENT_FLAGS::default()),
+        key(mask, KEYEVENTF_KEYUP),
+        key(win, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let sent = send(&batch);
+    if sent == 1 {
+        send(&batch[1..2]); // best effort to balance the mask on a partial write
+    }
+    sent == batch.len() as u32
+}
+
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && ACTIVE.get() == Choice::CtrlWin {
         // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let mut chord = CHORD.get();
-        let armed=chord.armed;
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let mask_release = chord.lone_win_release(event.vkCode, down);
         if super::coach::active() && event.flags.contains(LLKHF_INJECTED) {
             return unsafe { CallNextHookEx(None, code, wp, lp) };
         }
-        let fire = chord.event(
-            event.vkCode,
-            down,
-            event.dwExtraInfo,
-        );
+        let (fire, mask) = chord.transition(event.vkCode, down, event.dwExtraInfo);
         CHORD.set(chord);
-        // Do not consume either physical modifier: every down must see
-        // its up. Mask the lone Win release using an unassigned key.
-        if mask_release || !armed && chord.armed && !chord.blocked {
-            use windows::Win32::UI::Input::KeyboardAndMouse::keybd_event;
-            unsafe {
-                keybd_event(0xE8,0,Default::default(),freefall_windows::keys::EXTRA_INFO);
-                keybd_event(0xE8,0,windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,freefall_windows::keys::EXTRA_INFO);
-            }
-        }
+        // Publish state before SendInput can re-enter this hook. On failure
+        // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
+        let replaced = mask.is_some_and(|win| {
+            replace_win_up(win, |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) })
+        });
         if fire && super::coach::active() {
             super::coach::toggle();
         } else if fire {
             let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(0), LPARAM(0)) };
+        }
+        if replaced {
+            return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
@@ -221,6 +250,13 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
 
 fn save_error() -> &'static str {
     bi("Cannot save the shortcut.", "Не удалось сохранить сочетание клавиш.")
+}
+
+pub(super) fn shortcut() -> Option<&'static str> {
+    match ACTIVE.get() {
+        Choice::Off => None,
+        key => Some(key.label()),
+    }
 }
 
 pub(super) fn hint() -> String {
@@ -365,15 +401,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_ctrl_first_masks_start_menu_and_toggles_once() {
-        let mut c = Chord::default();
-        for _ in 0..2 {
-            c.event(VK_LCONTROL.0.into(), true, 0);
-            c.event(VK_LWIN.0.into(), true, 0);
-            assert!(c.lone_win_release(VK_LCONTROL.0.into(), false));
-            assert!(!c.event(VK_LCONTROL.0.into(), false, 0));
-            assert!(c.event(VK_LWIN.0.into(), false, 0));
-            assert!(!c.lone_win_release(VK_LCONTROL.0.into(), false));
+    fn only_the_matching_win_up_is_replaced_in_every_order() {
+        for win in [VK_LWIN, VK_RWIN] {
+            for ctrl in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
+                let mut c = Chord::default();
+                for [a, b] in [[ctrl, win], [win, ctrl]] {
+                    for [first, last] in [[ctrl, win], [win, ctrl]] {
+                        for key in [a, b, b] {
+                            assert_eq!(c.transition(key.0.into(), true, 0), (false, None));
+                        }
+                        let tag = freefall_windows::keys::EXTRA_INFO;
+                        assert_eq!(c.transition(win.0.into(), false, tag), (false, None));
+                        for (key, fire) in [(first, false), (last, true)] {
+                            let mask = (key == win).then_some(win);
+                            assert_eq!(c.transition(key.0.into(), false, 0), (fire, mask));
+                            assert_eq!(c.transition(key.0.into(), false, 0), (false, None));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forward_original_release_unless_the_entire_tagged_batch_was_accepted() {
+        for accepted in 0..=3 {
+            let mut calls = 0;
+            let replaced = replace_win_up(VK_RWIN, |inputs| {
+                calls += 1;
+                // SAFETY: replace_win_up initializes only the keyboard union arm.
+                let keys: Vec<_> = inputs.iter().map(|input| {
+                    assert_eq!(input.r#type, INPUT_KEYBOARD);
+                    let k = unsafe { input.Anonymous.ki };
+                    assert_eq!(k.dwExtraInfo, freefall_windows::keys::EXTRA_INFO);
+                    (k.wVk, k.dwFlags)
+                }).collect();
+                let mask = VIRTUAL_KEY(0xE8);
+                if calls == 1 {
+                    assert_eq!(keys, [
+                        (mask, KEYBD_EVENT_FLAGS::default()),
+                        (mask, KEYEVENTF_KEYUP),
+                        (VK_RWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                    ]);
+                } else {
+                    assert_eq!(keys, [(mask, KEYEVENTF_KEYUP)]);
+                }
+                accepted
+            });
+            assert_eq!(calls, if accepted == 1 { 2 } else { 1 });
+            assert_eq!(replaced, accepted == 3);
         }
     }
 
@@ -395,17 +471,19 @@ mod tests {
     #[test]
     fn other_shortcuts_and_own_input_do_not_toggle() {
         for keys in [
-            [VK_LCONTROL, VK_LWIN, VK_D],
-            [VK_LSHIFT, VK_LCONTROL, VK_LWIN],
-            [VK_RCONTROL, VK_LEFT, VK_LWIN],
-            [VK_LWIN, VK_RWIN, VK_CONTROL],
+            &[VK_LWIN][..],
+            &[VK_RWIN, VK_D],
+            &[VK_LCONTROL, VK_LWIN, VK_D],
+            &[VK_LSHIFT, VK_LCONTROL, VK_LWIN],
+            &[VK_RCONTROL, VK_LEFT, VK_LWIN],
+            &[VK_LWIN, VK_RWIN, VK_CONTROL],
         ] {
             let mut c = Chord::default();
             for key in keys {
-                assert!(!c.event(key.0.into(), true, 0));
+                assert_eq!(c.transition(key.0.into(), true, 0), (false, None));
             }
-            for key in keys.into_iter().rev() {
-                assert!(!c.event(key.0.into(), false, 0));
+            for key in keys.iter().rev() {
+                assert_eq!(c.transition(key.0.into(), false, 0), (false, None));
             }
         }
         let mut c = Chord::default();
@@ -414,6 +492,20 @@ mod tests {
                 assert!(!c.event(key.0.into(), pressed, freefall_windows::keys::EXTRA_INFO));
             }
         }
+    }
+
+    #[test]
+    fn shortcut_reports_only_the_active_binding() {
+        let saved = ACTIVE.get();
+        for (choice, expected) in [
+            (Choice::Off, None),
+            (Choice::CtrlWin, Some("Ctrl+Win")),
+            (Choice::CtrlAltD, Some("Ctrl+Alt+D")),
+        ] {
+            ACTIVE.set(choice);
+            assert_eq!(shortcut(), expected);
+        }
+        ACTIVE.set(saved);
     }
 
     #[test]
