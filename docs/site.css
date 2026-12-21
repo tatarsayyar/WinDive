@@ -350,12 +350,16 @@ header .small{padding:9px}
 /* Orbit plays only on request. The idle ring remains independent of audio. */
 .orb .core{pointer-events:auto;color:#fff;touch-action:manipulation}
 .orb .core:hover,.sounding .core{box-shadow:inset 0 0 28px #ff182737,0 0 56px #ff001a65,0 0 0 12px #e4343420,0 0 0 13px #ff797960}
-.orb .core svg{width:43%}
-.prompt .orbit-mic{background:transparent;color:#ff535f;margin:-4px -7px;width:36px;height:36px;touch-action:manipulation}
-.prompt .orbit-mic:hover{background:#ff455226;color:#fff}
-[data-orbit] .quiet,.sounding [data-orbit] .note{display:none}
-.sounding [data-orbit] .quiet{display:block}
+.orb .core svg{width:48%}
+.prompt .equalizer{background:transparent;color:#ff535f;margin:-4px -7px;width:36px;height:36px;touch-action:manipulation}
+.prompt .equalizer:hover{background:#ff455226;color:#fff}
+[data-orbit] svg{pointer-events:none}
+[data-orbit]:active svg{transform:scale(.93)}
 .sounding .prompt small{color:#ffccd0;text-shadow:0 1px 5px #080809,0 0 9px #080809}
+@media(prefers-reduced-motion:no-preference){
+ [data-orbit] svg{transition:transform .18s ease}
+ [data-orbit]:hover:not(:active) svg{transform:scale(1.055)}
+}
 .release-help{font-size:16px;margin:26px 0 0;line-height:1.6;max-width:760px;scroll-margin-top:30px}
 .release-help summary{color:#ff6371}
 .release-help p{padding:0;margin:12px 0;color:#dfdfe4}
