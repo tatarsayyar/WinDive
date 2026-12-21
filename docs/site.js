@@ -197,8 +197,7 @@ function spectrum(meter,volume,bins) {
 function setupOrbit() {
   const buttons = [...document.querySelectorAll('[data-orbit]')];
   if(!buttons.length)return;
-  const host='https://sayyar.space';
-  const linked=parent!==window && new URLSearchParams(location.search).get('orbit')==='1';
+  let pair;
   const ru=document.documentElement.lang==='ru';
   const ring=document.querySelector('.orb');
   const visual=document.querySelector('.visual');
@@ -225,14 +224,12 @@ function setupOrbit() {
   }
   try { volume=Number(localStorage.getItem(levelKey))||1; } catch {}
   gain(volume);
-  function send(type,fields={}) {
-    if(linked)parent.postMessage({orbit:type,...fields},host);
-  }
   function change(state, analyser) {
     meter=analyser;
     if(meter){meter.maxDecibels=-14;meter.smoothingTimeConstant=.47}
     active=state==='playing'||state==='loading';
     if(!active)levels=[0,0,0];
+    pair?.state();
     for (const button of buttons) {
       button.disabled=false;
       button.title=active?(ru?'Остановить «Орбиту»':'Stop Orbit'):(ru?'Послушать «Орбиту»':'Play Orbit');
@@ -243,47 +240,30 @@ function setupOrbit() {
     caption.hidden=active;
     caption.textContent=state==='error'?(ru?'Не удалось включить звук':'Audio unavailable'):original;
   }
-  const player=linked?null:window.createOrbit?.(change);
-  if(linked) {
-    window.addEventListener('message',e=>{
-      if(e.origin!==host||e.source!==parent)return;
-      const data=e.data;
-      if(data?.orbit==='state' && typeof data.playing==='boolean' && Number.isFinite(data.volume)) {
-        if(data.volume>0)gain(data.volume);
-        change(data.playing?'playing':'idle');
-      }
-      if(data?.orbit==='meter' && active && Array.isArray(data.values) && data.values.length===3 &&
-         data.values.every(x=>Number.isFinite(x)&&x>=0&&x<=1))levels=data.values;
-    });
-    document.addEventListener('click',e=>{
-      const a=e.target.closest('a');
-      if(!a||e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.defaultPrevented)return;
-      if(a.matches('.maker')){e.preventDefault();send('home')}
-      else if(a.matches('.langs a')){
-        e.preventDefault();
-        const next=new URL(a.href);
-        next.searchParams.set('orbit','1');
-        location.replace(next.href);
-      } else if(a.origin!==location.origin) {
-        a.target='_blank';
-        a.rel='noopener noreferrer';
-      }
-    });
-    send('ready',{lang:ru?'ru':'en'});
-  } else if(player) {
-    change('idle');
-    if('requestIdleCallback' in window)requestIdleCallback(window.createOrbit.preload,{timeout:1500});
-    window.addEventListener('pagehide',()=>{if(active)player.pause()});
-  }
+  const player=window.createOrbit?.(change);
+  if(!player)return;
+  const link=document.querySelector('.maker');
+  link.href='https://sayyar.space/'+(ru?'ru/':'en/');
+  pair=window.createOrbit.pair({
+    link,playing:()=>active,level:()=>volume,
+    set(on,v){gain(v);if(on)player.play(.72*v);else player.pause()},
+    display(on,v){gain(v);change(on?'playing':'idle')},
+    onMeter(bands){if(active)levels=bands},
+    local(){change('idle')}
+  });
+  change('idle');
+  if(!pair.guest && 'requestIdleCallback' in window)
+    requestIdleCallback(window.createOrbit.preload,{timeout:1500});
+  window.addEventListener('pagehide',()=>{if(active)player.pause()});
   function toggle() {
-    if(linked)send('toggle');
+    if(pair.guest)pair.control(!active,volume);
     else if(active)player.pause();
     else player.play(.72*volume);
   }
   slider.oninput=()=>{
     gain(Number(slider.value)/100);
-    if(linked)send('volume',{value:volume});
-    else if(active)player.play(.72*volume);
+    if(pair.guest)pair.control(true,volume);
+    else if(active){player.play(.72*volume);pair.state()}
   };
   buttons.forEach(b=>b.addEventListener('click',toggle));
   document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()});
@@ -338,7 +318,6 @@ function setupOrbit() {
     cancelAnimationFrame(frame);
     const run=visible&&!document.hidden&&!motion.matches;
     ring.classList.toggle('resting',!run);
-    send('visible',{run});
     if(!run) {
       if(motion.matches) {
         image.style.removeProperty('scale');

@@ -194,5 +194,165 @@
     if (!score && window.Worker && window.AudioBuffer && !navigator.connection?.saveData)
       score=prepare().catch(()=>{score=null;return null});
   };
+  // One audio clock in the tab that started the music. The other tab receives
+  // transport state and three normalized levels, never PCM or page content.
+  const hub='https://sayyar.space', product='https://windive.sayyar.space';
+  const valid=id=>typeof id==='string' && /^[a-f0-9]{32}$/.test(id);
+  function openChannel(id,receive) {
+    const bus=new BroadcastChannel('orbit.'+id);
+    bus.onmessage=e=>receive(e.data);
+    return {send:data=>bus.postMessage(data),close:()=>bus.close()};
+  }
+  // BroadcastChannel is origin-scoped. Only the hub embeds this silent adapter.
+  if(location.pathname==='/orbit-link.html' && location.origin===product && parent!==window) {
+    const id=location.hash.slice(1);
+    if(!valid(id))return;
+    const post=packet=>parent.postMessage({id,packet},hub);
+    const bus=openChannel(id,post);
+    addEventListener('message',e=>{
+      if(e.origin===hub && e.source===parent && e.data?.id===id)bus.send(e.data.packet);
+    });
+    post({type:'attached'});
+    return;
+  }
+  function transport(id,receive) {
+    if(location.origin===product)return openChannel(id,receive);
+    const port=document.createElement('iframe');
+    port.hidden=true;
+    port.title='Orbit';
+    let attached=false;
+    function message(e){
+      if(e.origin!==product||e.source!==port.contentWindow||e.data?.id!==id)return;
+      const data=e.data.packet;
+      if(data?.type==='attached')attached=true;
+      receive(data);
+    }
+    addEventListener('message',message);
+    port.src=product+'/orbit-link.html#'+id;
+    document.body.append(port);
+    return {
+      send(packet){if(attached)port.contentWindow?.postMessage({id,packet},product)},
+      close(){removeEventListener('message',message);port.remove()}
+    };
+  }
+  create.pair=function({link,playing,level,set,display,readMeter,onMeter,local}) {
+    const apex=location.origin===hub;
+    const enabled=(apex||location.origin===product)&&top===window&&window.BroadcastChannel&&crypto.randomUUID;
+    const incoming=location.hash.startsWith('#orbit-')?location.hash.slice(7):history.state?.orbit;
+    let guest=!!enabled&&valid(incoming);
+    let bus,id,pulse,watch,deadline=0,connected=false,visible=false,last=null;
+    const validLevel=v=>Number.isFinite(v)&&v>0&&v<=1;
+    const send=packet=>bus?.send(packet);
+    function disconnect(keepHistory=false){
+      clearInterval(pulse);
+      clearInterval(watch);
+      bus?.close();
+      bus=null;
+      if(guest&&!keepHistory&&history.state?.orbit===id)history.replaceState(null,'');
+      guest=connected=false;
+    }
+    function state(){
+      if(!guest && connected)send({type:'state',on:playing(),level:level()});
+    }
+    function hello(){
+      send({type:'hello',visible:!document.hidden});
+    }
+    function receive(data){
+      if(!data)return;
+      if(guest){
+        if(data.type==='attached')hello();
+        if(data.type==='end'){
+          disconnect();
+          local(last);
+        } else if(data.type==='state' && typeof data.on==='boolean' && validLevel(data.level)){
+          connected=true;
+          deadline=Date.now()+12000;
+          if(!last||data.on!==last.on||last.level!==data.level)display(data.on,data.level);
+          last=data;
+        } else if(data.type==='meter' && onMeter && Array.isArray(data.bands) &&
+          data.bands.length===3 && data.bands.every(n=>Number.isFinite(n)&&n>=0&&n<=1)){
+          onMeter(data.bands);
+        }
+        return;
+      }
+      if(data.type==='hello'){
+        connected=true;
+        visible=data.visible===true;
+        deadline=Date.now()+12000;
+        state();
+      } else if(data.type==='control'&&typeof data.on==='boolean'&&validLevel(data.level)){
+        set(data.on,data.level);
+        state();
+      } else if(data.type==='leave'){
+        visible=false;
+        connected=false;
+        deadline=Date.now()+10000;
+      }
+    }
+    function join(key){
+      id=key;
+      bus=transport(id,receive);
+      deadline=Date.now()+(guest?5000:30000);
+      watch=setInterval(()=>{
+        if(Date.now()>deadline){
+          if(connected&&document.hidden)return;
+          const remote=guest;
+          disconnect();
+          if(remote)local(last);
+        } else if(guest)hello();
+      },1500);
+      if(guest)hello();
+      else if(readMeter)pulse=setInterval(()=>{
+        if(connected&&visible&&playing())send({type:'meter',bands:readMeter()});
+      },40);
+    }
+    if(guest){
+      history.replaceState({orbit:incoming},'',location.pathname+location.search);
+      join(incoming);
+    }
+    function ordinary(e){return !e.button&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey&&!e.defaultPrevented}
+    link.addEventListener('click',e=>{
+      if(!enabled||!ordinary(e))return;
+      if(guest){
+        if(!connected)return;
+        e.preventDefault();
+        send({type:'leave'});
+        window.close();
+        setTimeout(()=>location.replace(link.href),250);
+      } else if(playing()){
+        e.preventDefault();
+        disconnect();
+        join(crypto.randomUUID().replaceAll('-',''));
+        const url=new URL(link.href);
+        url.hash='orbit-'+id;
+        window.open(url.href,'_blank','noopener');
+      }
+    });
+    if(!apex)document.querySelectorAll('.langs a').forEach(a=>a.addEventListener('click',e=>{
+      if(!guest||!ordinary(e))return;
+      e.preventDefault();
+      const url=new URL(a.href);
+      url.hash='orbit-'+id;
+      location.replace(url.href);
+    }));
+    addEventListener('pagehide',()=>{
+      send({type:guest?'leave':'end'});
+      disconnect(true); // Keep the session on reload and in the back/forward cache.
+    });
+    addEventListener('pageshow',e=>{
+      if(e.persisted&&valid(history.state?.orbit)&&!bus){
+        guest=true;
+        last=null;
+        join(history.state.orbit);
+      }
+    });
+    document.addEventListener('visibilitychange',()=>{if(guest){deadline=Date.now()+12000;hello()}});
+    return {
+      get guest(){return guest},
+      get sharing(){return !!bus},
+      state,
+      control(on,value){send({type:'control',on,level:value})}
+    };
+  };
   window.createOrbit=create;
 })();
