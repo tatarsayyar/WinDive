@@ -1,14 +1,14 @@
 //! Foreground-only UIA control. No clipboard, pixels or field values in planning.
 use crate::{R, require, speech::audio::Com};
 use serde_json::{Value as V, json};
-use std::{
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
-};
+use std::net::{Ipv4Addr, TcpStream};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use std::{io::Write, thread};
+use windows::Win32::Graphics::Gdi::IntersectRect;
 use windows::Win32::UI::Accessibility::IUIAutomationElement as Element;
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, RECT},
+    Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -63,9 +63,7 @@ fn sensitive(s: &str) -> bool {
 fn valid_text(s: &str) -> bool {
     !s.is_empty() && s.encode_utf16().count() <= 1024 && s.chars().all(|c| !c.is_control())
 }
-// UIA does not reliably expose HTML input types or payment/autofill metadata.
-// An unknown or unlabelled edit is therefore not sufficient authorization.
-// Even this allowlist cannot protect against a deliberately misleading provider.
+// UIA may hide HTML input types: require a known label (not proof against misleading providers).
 fn safe_edit_label(s: &str) -> bool {
     let label = s.trim().to_lowercase();
     "search|search box|search field|find|query|поиск|запрос|поиск по сайту|найти|message|message input|write a message|comment|reply|\
@@ -79,37 +77,31 @@ fn eligible_pid(hwnd: HWND) -> Option<u32> {
     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (tid != 0 && pid != 0 && pid != std::process::id()).then_some(pid)
 }
-// Windows may make the capture unavailable for protected/elevated surfaces.
-// Fail closed instead of interpreting a failed capture as a change.
+// Fail closed on protected, unavailable or offscreen surfaces.
 fn surface(hwnd: HWND) -> R<RECT> {
     let (mut r, mut affinity, mut cloaked) = (RECT::default(), 0u32, 0u32);
-    if unsafe { IsIconic(hwnd) }.as_bool()
-        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-        || unsafe { GetWindowRect(hwnd, &mut r) }.is_err()
-        || unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_err()
-        || affinity != 0
-        || unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4) }.is_err()
-        || cloaked != 0
-    {
-        return Err("foreground capture unavailable".into());
+    unsafe {
+        let visible = !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool();
+        GetWindowRect(hwnd, &mut r)?;
+        GetWindowDisplayAffinity(hwnd, &mut affinity)?;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)?;
+        require(
+            visible && affinity == 0 && cloaked == 0,
+            "foreground capture unavailable",
+        )?;
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        r.left = r.left.max(x);
+        r.top = r.top.max(y);
+        r.right = r.right.min(x.saturating_add(GetSystemMetrics(SM_CXVIRTUALSCREEN)));
+        r.bottom = r.bottom.min(y.saturating_add(GetSystemMetrics(SM_CYVIRTUALSCREEN)));
     }
-    // Clip to the virtual screen, including negative-coordinate monitors.
-    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-    r.left = r.left.max(x);
-    r.top = r.top.max(y);
-    r.right = r.right.min(x.saturating_add(vw));
-    r.bottom = r.bottom.min(y.saturating_add(vh));
     require(r.left < r.right && r.top < r.bottom, "window offscreen")?;
     Ok(r)
 }
-fn fingerprint(hwnd: HWND) -> R<u64> {
+fn frame(hwnd: HWND, r: RECT) -> R<Vec<u32>> {
     let (w_px, h_px) = (240, 135);
     use windows::Win32::Graphics::Gdi::*;
     require(unsafe { GetForegroundWindow() } == hwnd, "focus changed")?;
-    let r = surface(hwnd)?;
     // Capture the visible desktop, not an application's uncomposited window DC.
     let w = r.right.saturating_sub(r.left);
     let h = r.bottom.saturating_sub(r.top);
@@ -126,12 +118,12 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
         require(ok && GetForegroundWindow() == hwnd, "capture or focus lost")?;
         // Protected or unavailable surfaces can produce a uniform black frame.
         require(pixels.iter().any(|p| p & 0x00ffffff != 0), "blank capture")?;
-        let mut hash = 0xcbf29ce484222325u64;
-        for p in pixels {
-            hash = (hash ^ (p & 0x00ffffff) as u64).wrapping_mul(0x100000001b3);
-        }
-        Ok(hash)
+        Ok(pixels)
     }
+}
+fn fingerprint(hwnd: HWND) -> R<u64> {
+    let mix = |hash: u64, p: u32| (hash ^ (p & 0xffffff) as u64).wrapping_mul(0x100000001b3);
+    Ok(frame(hwnd, surface(hwnd)?)?.into_iter().fold(0xcbf29ce484222325, mix))
 }
 
 pub struct Focus {
@@ -164,23 +156,27 @@ fn usable(e: &Element) -> R<bool> {
         Ok(!e.CurrentIsPassword()?.as_bool() && e.CurrentIsEnabled()?.as_bool() && !e.CurrentIsOffscreen()?.as_bool())
     }
 }
+fn release_modifiers() -> R {
+    let held = [0x10, 0x11, 0x12, 0x5b, 0x5c]
+        .into_iter()
+        .any(|k| unsafe { GetAsyncKeyState(k) } < 0);
+    require(!held, "release modifier keys first")
+}
 impl Focus {
-    fn inspect(typing: bool) -> R<Self> {
+    fn capture() -> R<Self> {
         let hwnd = unsafe { GetForegroundWindow() };
         let pid = eligible_pid(hwnd).ok_or("no eligible foreground window")?;
         let _com = Com::new(false)?;
         let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
         let (element, root) = unsafe { (automation.GetFocusedElement()?, automation.ElementFromHandle(hwnd)?) };
-        let f = Self {
+        Ok(Self {
             automation,
             element,
             root,
             pid,
             hwnd,
             _com,
-        };
-        f.check(typing)?;
-        Ok(f)
+        })
     }
     fn check_path(&self, mut node: Element, root: &Element, check: impl Fn(&Element) -> R) -> R {
         let a = &self.automation;
@@ -197,105 +193,87 @@ impl Focus {
         Err("element outside foreground window".into())
     }
     fn active(&self) -> R {
-        crate::check()?;
-        require(unsafe { GetForegroundWindow() } == self.hwnd, "focus changed")
+        pinned((self.hwnd, self.pid))
     }
-    fn check(&self, typing: bool) -> R {
+    fn current(&self, typing: bool) -> R<Element> {
         self.active()?;
         let current = unsafe { self.automation.GetFocusedElement()? };
         let same = unsafe { self.automation.CompareElements(&current, &self.element)? }.as_bool();
         let focused = unsafe { current.CurrentHasKeyboardFocus()? }.as_bool();
+        // Browser documents can briefly clear this flag after navigation.
+        let focused = focused || !typing && unsafe { current.CurrentControlType()? } == UIA_DocumentControlTypeId;
         require(same && focused && usable(&current)?, "unsafe or changed focus")?;
+        Ok(current)
+    }
+    fn check(&self, typing: bool) -> R {
+        let current = self.current(typing)?;
         if typing {
             let name = unsafe { current.CurrentName()? }.to_string();
-            let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) }
-                .unwrap_or_default()
-                .to_string();
+            let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) };
+            let labels = [name, label.unwrap_or_default().to_string()];
             let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
-            let known = safe_edit_label(&name) || safe_edit_label(&label);
-            let safe = known && !sensitive(&name) && !sensitive(&label);
-            require(edit && safe, "unverified edit")?;
+            let known = labels.iter().any(|s| safe_edit_label(s));
+            require(edit && known && !labels.iter().any(|s| sensitive(s)), "unverified edit")?;
             let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
             require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
         }
-        // Renderer PIDs may differ. Revalidate ancestry on every input, including
-        // sensitive metadata on each ancestor, rather than trusting a stale HWND.
+        // Renderer PIDs may differ; always verify ancestry.
         require(safe_window(&self.title()?), "sensitive window")?;
-        self.check_path(current, &self.root, |node| unsafe {
+        self.check_path(current, &self.root, |e| unsafe {
             if typing {
-                require(!node.CurrentIsPassword()?.as_bool(), "sensitive context")?;
-                let labels = [
-                    node.CurrentName()?,
-                    node.CurrentAutomationId()?,
-                    node.CurrentHelpText()?,
-                    node.CurrentAriaProperties()?,
-                ];
-                require(!labels.iter().any(|s| sensitive(&s.to_string())), "sensitive context")?;
+                let bad = "sensitive context";
+                require(!e.CurrentIsPassword()?.as_bool(), bad)?;
+                let id = [e.CurrentName()?, e.CurrentAutomationId()?];
+                let hints = [e.CurrentHelpText()?, e.CurrentAriaProperties()?];
+                require(!id.iter().chain(&hints).any(|s| sensitive(&s.to_string())), bad)?;
             }
             Ok(())
         })?;
-        let held = [0x10, 0x11, 0x12, 0x5b, 0x5c]
-            .into_iter()
-            .any(|k| unsafe { GetAsyncKeyState(k) } < 0);
-        require(!held, "release modifier keys first")?;
-        self.active()?;
-        let focused = unsafe { self.automation.GetFocusedElement()? };
-        let same = unsafe { self.automation.CompareElements(&focused, &self.element)? };
-        require(same.as_bool(), "focus changed")
+        self.revalidate(typing)
+    }
+    fn revalidate(&self, typing: bool) -> R {
+        self.current(typing)?;
+        release_modifiers()?;
+        self.active()
+    }
+}
+fn input(r#type: INPUT_TYPE) -> INPUT {
+    INPUT {
+        r#type,
+        ..Default::default()
     }
 }
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
-    let ki = KEYBDINPUT {
-        wVk: VIRTUAL_KEY(vk),
-        wScan: scan,
-        dwFlags: KEYBD_EVENT_FLAGS(flags),
-        ..Default::default()
-    };
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki },
-    }
+    let mut event = input(INPUT_KEYBOARD);
+    event.Anonymous.ki.wVk = VIRTUAL_KEY(vk);
+    event.Anonymous.ki.wScan = scan;
+    event.Anonymous.ki.dwFlags = KEYBD_EVENT_FLAGS(flags);
+    event
 }
 fn send(inputs: &[INPUT]) -> R {
-    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-    if sent != inputs.len() {
-        // Release only keys actually pressed by the accepted prefix. Never
-        // retry a failed chord or generate additional key-down events.
-        let mut held: Vec<(u16, u16, u32)> = Vec::new();
-        for input in inputs.iter().take(sent) {
-            let k = unsafe { input.Anonymous.ki };
-            let flags = k.dwFlags.0;
-            let id = (k.wVk.0, k.wScan, flags & !2);
-            if flags & 2 == 0 {
-                held.push(id);
-            } else if let Some(i) = held.iter().rposition(|x| *x == id) {
-                held.remove(i);
-            }
+    let inject = |keys: &[INPUT]| unsafe { SendInput(keys, size_of::<INPUT>() as i32) as usize };
+    let sent = inject(inputs);
+    // One nested chord or down/up pairs: finish only outstanding releases on a partial send.
+    if sent > 0 && sent < inputs.len() {
+        let up = |event: &INPUT| unsafe { event.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) };
+        if up(&inputs[sent]) {
+            let releases = inputs[sent..].iter().take_while(|i| up(i)).count();
+            inject(&inputs[sent..sent + releases]);
+        } else if !up(&inputs[sent - 1]) {
+            inject(&inputs[inputs.len() - 1..]); // Only the modifier went down.
         }
-        let ups: Vec<_> = held.into_iter().rev().map(|(v, s, f)| key(v, s, f | 2)).collect();
-        if !ups.is_empty() {
-            unsafe {
-                SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
-            }
-        }
-        return Err("input was not fully accepted".into());
     }
-    Ok(())
+    require(sent == inputs.len(), "input was not fully accepted")
 }
 fn chord(modifier: u16, vk: u16) -> R {
     let flags = u32::from(matches!(vk, 0x21..=0x28));
-    let keys = [
-        key(modifier, 0, 0),
-        key(vk, 0, flags),
-        key(vk, 0, flags | 2),
-        key(modifier, 0, 2),
-    ];
+    let (down, up) = (key(vk, 0, flags), key(vk, 0, flags | 2));
+    let keys = [key(modifier, 0, 0), down, up, key(modifier, 0, 2)];
     send(if modifier == 0 { &keys[1..3] } else { &keys })
 }
 
 struct Guard {
-    hwnd: isize,
-    action: Action,
+    key: (isize, Action),
     states: Vec<u64>,
     at: Instant,
     blocked: bool,
@@ -303,28 +281,24 @@ struct Guard {
 impl Guard {
     fn new(hwnd: isize, action: Action, before: u64, at: Instant) -> Self {
         Self {
-            hwnd,
-            action,
+            key: (hwnd, action),
             states: vec![before],
             at,
             blocked: false,
         }
     }
     fn matches(&self, hwnd: isize, action: Action, before: u64, now: Instant) -> bool {
-        self.hwnd == hwnd
-            && self.action == action
-            && self.states.last() == Some(&before)
-            && now.saturating_duration_since(self.at) < Duration::from_secs(10)
+        let recent = now.saturating_duration_since(self.at) < Duration::from_secs(10);
+        recent && self.key == (hwnd, action) && self.states.last() == Some(&before)
     }
     fn record(&mut self, after: u64, now: Instant) -> bool {
-        let cycle = self.states.contains(&after);
+        self.blocked = self.states.contains(&after);
         if self.states.len() == 16 {
             self.states.remove(0);
         }
         self.states.push(after);
         self.at = now;
-        self.blocked = cycle;
-        cycle
+        self.blocked
     }
 }
 static HISTORY: Mutex<Option<Guard>> = Mutex::new(None);
@@ -367,26 +341,51 @@ fn minimize_command(command: &str) -> bool {
     let cmd = command.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     matches!(cmd.as_str(), "сверни окно" | "сверни текущее окно" | "minimize window")
 }
-fn minimize() -> R {
-    let focus = Focus::inspect(false)?;
-    unsafe { ShowWindowAsync(focus.hwnd, SW_MINIMIZE).ok()? };
-    verify(|| Ok(unsafe { IsIconic(focus.hwnd) }.as_bool()))
-}
-fn dictate(focus: &Focus, text: &str) -> R {
-    require(valid_text(text), "invalid dictation length or control characters")?;
-    for ch in text.chars() {
-        focus.check(true)?;
-        let inputs: Vec<_> = ch
-            .encode_utf16(&mut [0; 2])
-            .iter()
-            .flat_map(|&u| [key(0, u, 4), key(0, u, 6)])
-            .collect();
-        send(&inputs)?;
+fn type_batches(mut text: &str, mut check: impl FnMut() -> R, mut emit: impl FnMut(&[INPUT]) -> R) -> R {
+    // Split on scalar boundaries, never between UTF-16 surrogates.
+    let pair = |u| [key(0, u, 4), key(0, u, 6)];
+    while !text.is_empty() {
+        let end = text.char_indices().nth(32).map_or(text.len(), |(i, _)| i);
+        let (batch, rest) = text.split_at(end);
+        check()?;
+        emit(&batch.encode_utf16().flat_map(pair).collect::<Vec<_>>())?;
+        text = rest;
     }
-    Ok(())
+    check()
+}
+fn dictate(focus: &Focus, text: &str, verify_value: bool) -> R {
+    require(valid_text(text), "invalid dictation length or control characters")?;
+    focus.check(true)?;
+    let revalidate = || focus.revalidate(true);
+    if !verify_value {
+        return type_batches(text, revalidate, send);
+    }
+    let value: IUIAutomationValuePattern = unsafe { focus.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
+    revalidate()?;
+    let before = unsafe { value.CurrentValue()? };
+    type_batches(text, revalidate, send)?;
+    verify(|| {
+        revalidate()?;
+        let now = unsafe { value.CurrentValue()? };
+        Ok(now != before && now.to_string().contains(text))
+    })
 }
 pub fn observe() -> R<Focus> {
-    Focus::inspect(false)
+    let f = Focus::capture()?;
+    f.check(false)?;
+    Ok(f)
+}
+fn pinned((hwnd, pid): (HWND, u32)) -> R {
+    crate::check()?;
+    let active = unsafe { GetForegroundWindow() } == hwnd && eligible_pid(hwnd) == Some(pid);
+    require(active, "focus changed")
+}
+fn navigate_route<T>(id: &str, scroll: impl FnOnce(bool) -> R<T>, keys: impl FnOnce(Action) -> R<T>) -> R<T> {
+    match id {
+        "page_down" | "scroll_down" => scroll(true),
+        "page_up" | "scroll_up" => scroll(false),
+        _ => keys(parse(id).ok_or("unsupported navigation")?),
+    }
 }
 impl Focus {
     pub fn kind(&self) -> R<&'static str> {
@@ -394,7 +393,7 @@ impl Focus {
     }
     pub fn navigate(&self, id: &str) -> R {
         let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
-        act(self, parse(id).ok_or("unsupported navigation")?)
+        navigate_route(id, |down| self.scroll(&self.page()?, down), |a| act(self, a))
     }
     // Defer text names until the input-field ancestry check.
     fn elements(&self, root: &Element, ids: &[UIA_CONTROLTYPE_ID]) -> R<Vec<Element>> {
@@ -457,19 +456,13 @@ impl Focus {
                 require(fields.Length()? == 0, "cannot read form ranges")?;
                 let pattern: IUIAutomationTextPattern = page.GetCurrentPatternAs(UIA_TextPatternId)?;
                 let ranges = pattern.GetVisibleRanges()?;
-                excerpt(
-                    (0..ranges.Length()?.min(32))
-                        .filter_map(|i| Some(ranges.GetElement(i).ok()?.GetText(1500).ok()?.to_string())),
-                )
+                let text = |i| Some(ranges.GetElement(i).ok()?.GetText(1500).ok()?.to_string());
+                excerpt((0..ranges.Length()?.min(32)).filter_map(text))
             }
         } else {
-            excerpt(
-                nodes
-                    .into_iter()
-                    .filter(|e| self.check_path(e.clone(), &page, safe).is_ok())
-                    .take(48)
-                    .filter_map(|e| unsafe { e.CurrentName() }.ok().map(|n| n.to_string())),
-            )
+            let readable = |e: &Element| self.check_path(e.clone(), &page, safe).is_ok();
+            let name = |e: Element| Some(unsafe { e.CurrentName() }.ok()?.to_string());
+            excerpt(nodes.into_iter().filter(readable).take(48).filter_map(name))
         };
         self.check(false)?;
         let stable = current_page(&title, &self.title()?)?;
@@ -485,11 +478,7 @@ impl Focus {
         {
             let percent = || unsafe { pattern.CurrentVerticalScrollPercent() }.unwrap_or(-1.);
             let before = percent();
-            let direction = if down {
-                ScrollAmount_LargeIncrement
-            } else {
-                ScrollAmount_LargeDecrement
-            };
+            let direction = [ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement][down as usize];
             self.check(false)?;
             if (0. ..=100.).contains(&before)
                 && unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction) }.is_ok()
@@ -502,10 +491,50 @@ impl Focus {
                 return Ok(());
             }
         }
-        let before = fingerprint(self.hwnd)?;
+        // Restrict verification to the document, ignoring a blinking caret in browser chrome.
+        let mut r = RECT::default();
+        unsafe { IntersectRect(&mut r, &surface(self.hwnd)?, &doc.CurrentBoundingRectangle()?).ok()? };
+        let before = frame(self.hwnd, r)?;
+        let changed = || {
+            self.active()?;
+            let after = frame(self.hwnd, r)?;
+            let differences = before.iter().zip(after).filter(|(a, b)| (**a ^ b) & 0xffffff != 0);
+            Ok(differences.count() > 12)
+        };
+        self.check(false)?;
+        if self.wheel(r, down)? && poll_change(16, changed)? {
+            return Ok(());
+        }
         self.check(false)?;
         chord(0, if down { 0x22 } else { 0x21 })?;
-        verify(|| Ok(fingerprint(self.hwnd)? != before))
+        verify(changed)
+    }
+    fn wheel(&self, r: RECT, down: bool) -> R<bool> {
+        let center = POINT {
+            x: r.left.midpoint(r.right),
+            y: r.top.midpoint(r.bottom),
+        };
+        let (mut old, mut pos) = (POINT::default(), POINT::default());
+        let mut wheel = input(INPUT_MOUSE);
+        wheel.Anonymous.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        wheel.Anonymous.mi.mouseData = (if down { -480i32 } else { 480 }) as u32;
+        unsafe {
+            GetCursorPos(&mut old)?;
+            SetCursorPos(center.x, center.y)?;
+            let result = (|| {
+                GetCursorPos(&mut pos)?;
+                let hit = pos == center && GetAncestor(WindowFromPoint(pos), GA_ROOT) == self.hwnd;
+                require(hit, "page obscured")?;
+                release_modifiers()?;
+                self.active()?;
+                Ok(SendInput(&[wheel], size_of::<INPUT>() as i32) == 1)
+            })();
+            // Do not undo a concurrent move by the user.
+            if GetCursorPos(&mut pos).is_ok() && pos == center {
+                SetCursorPos(old.x, old.y)?;
+            }
+            result
+        }
     }
     fn open(&self, url: &str, title: &str) -> R {
         browser_pid(self.hwnd)?;
@@ -518,10 +547,8 @@ impl Focus {
             name.as_str(),
             "address and search bar" | "адресная строка и строка поиска" | "адресная строка" | "address bar"
         );
-        require(
-            bar.hwnd == self.hwnd && bar.kind()? == "edit" && address,
-            "address bar unavailable",
-        )?;
+        let valid = bar.hwnd == self.hwnd && bar.kind()? == "edit" && address;
+        require(valid, "address bar unavailable")?;
         let value: IUIAutomationValuePattern = unsafe { bar.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
         bar.check(false)?;
         unsafe { value.SetValue(&windows::core::BSTR::from(url))? };
@@ -549,14 +576,11 @@ fn intersects(a: RECT, b: RECT) -> bool {
 }
 fn excerpt(lines: impl Iterator<Item = String>) -> String {
     let mut out = String::new();
-    for line in lines {
-        let s = line.trim();
+    for line in lines.filter(|s| !s.trim().is_empty() && !sensitive(s.trim())) {
         let left = 1500 - out.chars().count();
-        if left == 0 {
+        out.extend(line.trim().chars().chain(['\n']).take(left));
+        if out.chars().count() == 1500 {
             break;
-        }
-        if !s.is_empty() && !sensitive(s) {
-            out.extend(s.chars().chain(['\n']).take(left));
         }
     }
     out.trim_end().to_owned()
@@ -620,7 +644,16 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     let request = text.to_lowercase();
     let asks = |terms: &str| terms.split_whitespace().any(|s| request.contains(s));
     for _ in 0..8 {
-        let f = observe()?;
+        // Only retry observations, never replay the click. A renderer may retire its UIA tree asynchronously.
+        let transitioning = history.last().is_some_and(|step| step["action"] == "click");
+        let f = match observe() {
+            Err(_) if transitioning => {
+                pinned(target.ok_or("lost window")?)?;
+                thread::sleep(Duration::from_millis(80));
+                continue;
+            }
+            result => result?,
+        };
         let (hwnd, pid) = (f.hwnd, f.pid);
         require(*target.get_or_insert((hwnd, pid)) == (hwnd, pid), "focus changed")?;
         if history.len() == 5 {
@@ -651,23 +684,23 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
         let switching = asks("переключ switch");
         let choices = if switching { windows(&request)? } else { vec![] };
         let titles: Vec<_> = choices.iter().map(|w| &w.2).collect();
-        f.active()?;
-        if !current_page(&title, &f.title()?)? {
+        let ready = |check: R| -> R<bool> {
+            f.active()?;
+            let stable = current_page(&title, &f.title()?)?;
+            match check {
+                Err(_) if transitioning || !stable => Ok(false),
+                result => result.map(|_| stable),
+            }
+        };
+        if !ready(f.revalidate(false))? {
             continue;
         }
-        require(
-            usable(&f.element)? && unsafe { f.element.CurrentHasKeyboardFocus()? }.as_bool(),
-            "focus changed",
-        )?;
         let mut step = plan(
             json!({"task":text,"page":title,"focus":f.kind()?,"controls":controls,"windows":titles,"verified":history}),
         )?;
-        require(eligible_pid(hwnd) == Some(pid), "foreground owner changed")?;
-        f.active()?;
-        if !current_page(&title, &f.title()?)? {
+        if !ready(f.check(false))? {
             continue;
         }
-        f.check(false)?;
         require(step.is_object(), "invalid step")?;
         step["page"] = json!(title);
         let action = step["action"].as_str().ok_or("missing action")?;
@@ -712,15 +745,8 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
                     }
                 }
             }
-            "type" if asks("введи напечатай впиши найди type enter find") && valid_text(arg) => {
-                f.check(true)?;
-                let value: IUIAutomationValuePattern = unsafe { f.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
-                let before = unsafe { value.CurrentValue()? };
-                dictate(&f, arg)?;
-                verify(|| {
-                    let now = unsafe { value.CurrentValue()? };
-                    Ok(now != before && now.to_string().contains(arg))
-                })?;
+            "type" if asks("введи напечатай впиши найди type enter find") => {
+                dictate(&f, arg, true)?
             }
             "scroll" if asks("прокрут пролист вверх вниз scroll") && matches!(arg, "down" | "up") => {
                 f.scroll(&page, arg == "down")?
@@ -741,48 +767,33 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     Err("unstable desktop".into())
 }
 
-/// Execute only a known local action or explicit local dictation. Unknown
-/// commands are not interpreted as keyboard input or URLs.
+/// Only known local actions or explicit dictation; never interpret unknown commands as input or URLs.
 pub fn execute(command: &str, dictation: bool) -> R<bool> {
     let _guard = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
-    if dictation {
-        dictate(&Focus::inspect(true)?, command)?;
-        return Ok(true);
-    }
     crate::check()?;
-    if crate::ui::settings_cmd(command) {
-        return Ok(true);
+    if dictation {
+        dictate(&Focus::capture()?, command, false)?;
+    } else if minimize_command(command) {
+        let hwnd = observe()?.hwnd;
+        unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok()? };
+        verify(|| Ok(unsafe { IsIconic(hwnd) }.as_bool()))?;
+    } else if let Some(action) = parse(command) {
+        act(&observe()?, action)?;
+    } else {
+        return Ok(crate::ui::settings_cmd(command));
     }
-    if minimize_command(command) {
-        minimize()?;
-        return Ok(true);
-    }
-    let Some(action) = parse(command) else {
-        return Ok(false);
-    };
-    act(&observe()?, action)?;
     Ok(true)
 }
 
-// CDP is deliberately not discoverable through `execute`: callers must opt in
-// with a port while the selected Chromium browser is in the foreground.
-// No browser is launched, no ports are scanned, and no hostname is resolved.
+// CDP is opt-in by port, never discovered or launched through `execute`.
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
-    fn GetExtendedTcpTable(
-        table: *mut std::ffi::c_void,
-        size: *mut u32,
-        order: i32,
-        family: u32,
-        class: u32,
-        reserved: u32,
-    ) -> u32;
+    fn GetExtendedTcpTable(rows: *mut u32, size: *mut u32, order: i32, af: u32, class: u32, reserved: u32) -> u32;
 }
 fn browser_pid(hwnd: HWND) -> R<u32> {
-    if unsafe { GetForegroundWindow() } != hwnd {
-        return Err("select a browser window first".into());
-    }
-    let pid = eligible_pid(hwnd).ok_or("select a browser window first")?;
+    let prompt = "select a browser window first";
+    require(unsafe { GetForegroundWindow() } == hwnd, prompt)?;
+    let pid = eligible_pid(hwnd).ok_or(prompt)?;
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .map_err(|_| "cannot inspect selected browser")?;
     let mut path = vec![0u16; 32768];
@@ -793,164 +804,128 @@ fn browser_pid(hwnd: HWND) -> R<u32> {
     result.map_err(|_| "cannot inspect selected browser")?;
     let name = String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase();
     let name = name.rsplit(['\\', '/']).next().unwrap_or("");
-    if !["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe"].contains(&name) {
-        return Err("foreground window is not an eligible browser".into());
-    }
+    let browsers = ["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe"];
+    require(browsers.contains(&name), "foreground window is not an eligible browser")?;
     Ok(pid)
 }
-fn tcp_rows(class: u32) -> R<Vec<[u32; 6]>> {
-    let mut size = 0;
-    let status = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, class, 0) };
-    if status != 122 || !(4..=4 * 1024 * 1024).contains(&size) {
-        return Err("TCP listener table unavailable".into());
+// Check the selected listener or the exact server side of an established loopback connection.
+fn owned(port: u16, pid: u32, stream: Option<&TcpStream>) -> R<bool> {
+    let host = Ipv4Addr::LOCALHOST;
+    let mut client = None;
+    if let Some(s) = stream {
+        let local = s.local_addr()?;
+        let peer = s.peer_addr()?;
+        require(local.ip() == host && peer == (host, port).into(), "not loopback")?;
+        client = Some(local.port());
     }
-    // DWORD aligned, and bounded even if the table grows between calls.
+    let class = if client.is_some() { 5 } else { 3 };
+    let query = |ptr, size| unsafe { GetExtendedTcpTable(ptr, size, 0, 2, class, 0) };
+    let mut size = 0;
+    let unavailable = "TCP listener table unavailable";
+    require(query(std::ptr::null_mut(), &mut size) == 122, unavailable)?;
     for _ in 0..3 {
-        let mut words = vec![0u32; (size as usize).div_ceil(4)];
-        let mut actual = size;
-        let status = unsafe { GetExtendedTcpTable(words.as_mut_ptr().cast(), &mut actual, 0, 2, class, 0) };
-        if status == 122 && actual <= 4 * 1024 * 1024 {
-            size = actual;
+        require((4..=4 * 1024 * 1024).contains(&size), unavailable)?;
+        let mut words = vec![0; (size as usize).div_ceil(4)];
+        let status = query(words.as_mut_ptr(), &mut size);
+        if status == 122 {
             continue;
         }
-        if status != 0 || actual < 4 {
-            return Err("TCP listener table unavailable".into());
-        }
+        require(status == 0 && size >= 4, unavailable)?;
         let count = words[0] as usize;
-        if count > (actual as usize - 4) / 24 || 1 + count * 6 > words.len() {
-            return Err("invalid TCP listener table".into());
-        }
-        return Ok(words[1..1 + count * 6].as_chunks::<6>().0.to_vec());
+        let rows = words[1..].as_chunks::<6>().0;
+        require(count <= (size as usize - 4) / 24, unavailable)?;
+        let host = u32::from_ne_bytes(host.octets());
+        let port_of = |p: u32| u16::from_be(p as u16);
+        return Ok(rows.get(..count).ok_or(unavailable)?.iter().any(|r| {
+            let server = r[5] == pid && r[1] == host && port_of(r[2]) == port;
+            server
+                && match client {
+                    None => r[0] == 2,
+                    Some(p) => r[0] == 5 && r[3] == host && port_of(r[4]) == p,
+                }
+        }));
     }
     Err("TCP listener table changed".into())
-}
-fn owned_listener(port: u16, pid: u32) -> R<bool> {
-    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
-    Ok(tcp_rows(3)?
-        .iter()
-        .any(|r| r[0] == 2 && r[1] == loopback && u16::from_be(r[2] as u16) == port && r[5] == pid))
-}
-fn owned_connection(stream: &std::net::TcpStream, port: u16, pid: u32) -> R<bool> {
-    let local = stream.local_addr()?;
-    let peer = stream.peer_addr()?;
-    if local.ip() != std::net::Ipv4Addr::LOCALHOST || peer.ip() != std::net::Ipv4Addr::LOCALHOST || peer.port() != port
-    {
-        return Ok(false);
-    }
-    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
-    Ok(tcp_rows(5)?.iter().any(|r| {
-        r[0] == 5
-            && r[1] == loopback
-            && r[3] == loopback
-            && u16::from_be(r[2] as u16) == port
-            && u16::from_be(r[4] as u16) == local.port()
-            && r[5] == pid
-    }))
 }
 fn cdp_path(url: &str, port: u16) -> Option<&str> {
     let prefix = format!("ws://127.0.0.1:{port}/devtools/browser/");
     let id = url.strip_prefix(&prefix)?;
-    if id.is_empty() || id.len() > 100 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return None;
-    }
-    Some(id)
+    ((1..=100).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
 }
-fn connect(port: u16, hwnd: HWND, pid: u32) -> R<std::net::TcpStream> {
-    let timeout = Duration::from_secs(2);
-    let stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
-    crate::check()?;
-    require(
-        browser_pid(hwnd)? == pid && owned_connection(&stream, port, pid)?,
-        "browser connection changed",
-    )?;
-    stream.set_write_timeout(Some(timeout))?;
-    stream.set_read_timeout(Some(timeout))?;
-    Ok(stream)
-}
-fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
-    use std::io::Write;
-    let mut stream = connect(port, hwnd, pid)?;
-    stream.write_all(
-        format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
-    )?;
-    read_browser_version(&mut stream, port)
-}
-fn read_browser_version(stream: &mut std::net::TcpStream, port: u16) -> R<String> {
+fn read_browser_version(stream: &mut TcpStream, port: u16) -> R<String> {
     use std::io::Read;
     const MAX_RESPONSE: usize = 32768;
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut data = Vec::new();
-    let mut buf = [0u8; 2048];
-    let mut read_more = |data: &mut Vec<u8>| -> R<bool> {
-        let remain = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or("CDP request timed out")?;
-        stream.set_read_timeout(Some(remain))?;
-        let n = stream.read(&mut buf)?;
-        require(data.len() + n <= MAX_RESPONSE, "CDP response too large")?;
-        data.extend_from_slice(&buf[..n]);
-        Ok(n != 0)
+    let bad = "invalid CDP response";
+    let mut data = vec![0; MAX_RESPONSE + 1];
+    let mut read = |buf: &mut [u8]| -> R<usize> {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let n = stream.read(buf)?;
+        require(n > 0, bad)?;
+        Ok(n)
     };
+    let mut used = 0usize;
     let split = loop {
-        // Include the last three bytes in case the delimiter straddles reads.
-        let start = data.len().saturating_sub(3);
-        require(read_more(&mut data)?, "invalid CDP response")?;
-        if let Some(offset) = data[start..].windows(4).position(|x| x == b"\r\n\r\n") {
+        let start = used.saturating_sub(3);
+        used += read(&mut data[used..])?;
+        require(used <= MAX_RESPONSE, bad)?;
+        if let Some(offset) = data[start..used].windows(4).position(|x| x == b"\r\n\r\n") {
             break start + offset;
         }
     };
     let header = std::str::from_utf8(&data[..split])?;
     let ok = matches!(header.lines().next(), Some("HTTP/1.1 200 OK" | "HTTP/1.0 200 OK"));
-    require(
-        ok && !header.to_ascii_lowercase().contains("transfer-encoding:"),
-        "invalid CDP response",
-    )?;
+    require(ok && !header.to_ascii_lowercase().contains("transfer-encoding:"), bad)?;
     let body_start = split + 4;
     let mut lengths = header.lines().skip(1).filter_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.eq_ignore_ascii_case("content-length").then_some(v.trim())
     });
     let len: usize = lengths.next().ok_or("missing CDP content length")?.parse()?;
-    let bad = "invalid CDP response length";
     require(lengths.next().is_none() && len <= MAX_RESPONSE - body_start, bad)?;
     let end = body_start + len;
-    // Content-Length frames the response even when the socket stays open.
-    while data.len() < end {
-        require(read_more(&mut data)?, bad)?;
+    while used < end {
+        used += read(&mut data[used..])?;
     }
-    require(data.len() == end, bad)?;
-    let json: V = serde_json::from_slice(&data[body_start..])?;
+    require(used == end, bad)?;
+    let json: V = serde_json::from_slice(&data[body_start..end])?;
     let url = json["webSocketDebuggerUrl"].as_str().ok_or("missing CDP endpoint")?;
     require(cdp_path(url, port).is_some(), "invalid CDP endpoint")?;
     Ok(url.to_owned())
 }
-/// Attach only on explicit user request to a debugger owned by the selected
-/// foreground browser. The caller is responsible for separately authorizing
-/// every CDP operation; this helper sends no CDP commands.
-pub fn attach_local_cdp(port: u16) -> R<tungstenite::WebSocket<std::net::TcpStream>> {
+/// Explicit attach to the selected browser only. Each CDP command requires separate authorization.
+pub fn attach_local_cdp(port: u16) -> R<tungstenite::WebSocket<TcpStream>> {
     crate::check()?;
     require(port != 0, "invalid CDP port")?;
     let hwnd = unsafe { GetForegroundWindow() };
     let pid = browser_pid(hwnd)?;
-    let selected = || -> R {
+    let selected = |stream: Option<&TcpStream>| {
         crate::check()?;
-        let same = browser_pid(hwnd)? == pid && owned_listener(port, pid)?;
+        let same = browser_pid(hwnd)? == pid && owned(port, pid, stream)?;
         require(same, "selected browser changed")
     };
-    selected()?;
-    let url = browser_version(port, hwnd, pid)?;
-    selected()?;
-    let stream = connect(port, hwnd, pid)?;
+    let connect = || -> R<TcpStream> {
+        selected(None)?;
+        let timeout = Duration::from_secs(2);
+        let stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
+        selected(Some(&stream))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
+        Ok(stream)
+    };
+    let mut version = connect()?;
+    let request = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    version.write_all(request.as_bytes())?;
+    let url = read_browser_version(&mut version, port)?;
+    drop(version);
+    let stream = connect()?;
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
     let (socket, _) = tungstenite::client::client_with_config(url.as_str(), stream, Some(config))
         .map_err(|_| "CDP handshake failed")?;
-    selected()?;
-    require(
-        owned_connection(socket.get_ref(), port, pid)?,
-        "browser connection changed",
-    )?;
+    selected(None)?;
+    selected(Some(socket.get_ref()))?;
     crate::check()?;
     Ok(socket)
 }
@@ -984,6 +959,15 @@ mod tests {
         assert!(!can_click("открой статью", "button", "Удалить"));
         assert!(!can_click("нажми", "link", "Оплата"));
         assert!(!can_click("введи google", "link", "Далее"));
+    }
+    #[test]
+    fn navigate_scroll_uses_page_not_keys() -> R {
+        for id in ["scroll_down", "scroll_up", "page_down", "page_up"] {
+            let down = navigate_route(id, Ok, |_| panic!("key for {id}"))?;
+            assert_eq!(down, id.ends_with("down"));
+        }
+        assert_eq!(navigate_route("next_tab", |_| panic!(), Ok)?, (0x11, 9, 1));
+        Ok(())
     }
     #[test]
     fn unchanged_scroll_allows_fallback() {
@@ -1063,16 +1047,15 @@ mod tests {
     }
     #[test]
     fn cdp_version_completes_without_eof() {
-        use std::{
-            io::Write,
-            net::{TcpListener, TcpStream},
-        };
-
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let port = addr.port();
+        for socket in [None, Some(&client)] {
+            assert!(owned(port, std::process::id(), socket).unwrap());
+            assert!(!owned(port, 0, socket).unwrap());
+        }
         let url = format!("ws://127.0.0.1:{port}/devtools/browser/a-b7");
         let body = serde_json::json!({"webSocketDebuggerUrl": url}).to_string();
         let size = body.len();
@@ -1083,10 +1066,8 @@ mod tests {
     }
     #[test]
     fn cdp_url_is_strictly_loopback_and_selected_port() {
-        assert_eq!(
-            cdp_path("ws://127.0.0.1:9222/devtools/browser/a-b7", 9222),
-            Some("a-b7")
-        );
+        let url = "ws://127.0.0.1:9222/devtools/browser/a-b7";
+        assert_eq!(cdp_path(url, 9222), Some("a-b7"));
         for url in [
             "ws://localhost:9222/devtools/browser/a",
             "ws://127.0.0.1:9223/devtools/browser/a",
@@ -1096,6 +1077,28 @@ mod tests {
         ] {
             assert!(cdp_path(url, 9222).is_none());
         }
+    }
+    #[test]
+    fn dictation_batches_keep_surrogates_together() -> R {
+        let text = format!("{}🦀{}Z", "я".repeat(31), "b".repeat(31));
+        let (mut sizes, mut events, mut checks) = (vec![], vec![], 0);
+        let check = || {
+            checks += 1;
+            Ok(())
+        };
+        type_batches(&text, check, |batch| {
+            sizes.push(batch.len());
+            for event in batch {
+                assert!(event.r#type == INPUT_KEYBOARD);
+                let k = unsafe { event.Anonymous.ki };
+                events.push((k.wVk.0, k.wScan, k.dwFlags.0));
+            }
+            Ok(())
+        })?;
+        assert_eq!((sizes, checks), (vec![66, 64], 3));
+        let expected = text.encode_utf16().flat_map(|u| [(0, u, 4), (0, u, 6)]);
+        assert!(events.into_iter().eq(expected));
+        Ok(())
     }
     #[test]
     fn sensitive_and_unicode() {
