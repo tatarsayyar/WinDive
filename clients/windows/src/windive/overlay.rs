@@ -227,6 +227,43 @@ impl Drop for Image {
 /// Paint to an opaque 32-bit, top-down DIB in physical pixels, then encode PNG.
 /// The HDC and its selected bitmap are valid only for the duration of `paint`.
 pub fn png(path: &Path, width: i32, height: i32, paint: impl FnOnce(HDC)) -> R {
+    let (surface, _) = surface(width, height, paint)?;
+    unsafe {
+        let mut token = 0;
+        let startup = GdiStartup {
+            version: 1,
+            callback: ptr::null_mut(),
+            suppress_background: 0,
+            suppress_codecs: 0,
+        };
+        let status = GdiplusStartup(&mut token, &startup, ptr::null_mut());
+        if status != 0 {
+            return Err(err(&format!("GDI+ startup failed ({status})")));
+        }
+        let _gdi = GdiPlus(token);
+        let mut image = ptr::null_mut();
+        let status = GdipCreateBitmapFromHBITMAP(surface.bitmap, ptr::null_mut(), &mut image);
+        if status != 0 || image.is_null() {
+            return Err(err(&format!("GDI+ bitmap failed ({status})")));
+        }
+        let _image = Image(image);
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        if name[..name.len() - 1].contains(&0) {
+            return Err(err("invalid PNG path"));
+        }
+        let status = GdipSaveImageToFile(image, name.as_ptr(), &PNG_CODEC, ptr::null_mut());
+        if status != 0 {
+            return Err(err(&format!("PNG save failed ({status})")));
+        }
+        Ok(())
+    }
+}
+
+pub fn pixels(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<Vec<u32>> {
+    let (_surface, bits) = surface(width, height, paint)?;
+    Ok(unsafe { std::slice::from_raw_parts(bits, (width * height) as usize) }.to_vec())
+}
+fn surface(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<(Surface, *const u32)> {
     if width <= 0 || height <= 0 || (width as i64) * (height as i64) > 64 * 1024 * 1024 {
         return Err(err("invalid PNG dimensions"));
     }
@@ -277,33 +314,7 @@ pub fn png(path: &Path, width: i32, height: i32, paint: impl FnOnce(HDC)) -> R {
         GdiFlush();
         SelectObject(dc, surface.old);
         surface.old = ptr::null_mut();
-        let mut token = 0;
-        let startup = GdiStartup {
-            version: 1,
-            callback: ptr::null_mut(),
-            suppress_background: 0,
-            suppress_codecs: 0,
-        };
-        let status = GdiplusStartup(&mut token, &startup, ptr::null_mut());
-        if status != 0 {
-            return Err(err(&format!("GDI+ startup failed ({status})")));
-        }
-        let _gdi = GdiPlus(token);
-        let mut image = ptr::null_mut();
-        let status = GdipCreateBitmapFromHBITMAP(surface.bitmap, ptr::null_mut(), &mut image);
-        if status != 0 || image.is_null() {
-            return Err(err(&format!("GDI+ bitmap failed ({status})")));
-        }
-        let _image = Image(image);
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        if name[..name.len() - 1].contains(&0) {
-            return Err(err("invalid PNG path"));
-        }
-        let status = GdipSaveImageToFile(image, name.as_ptr(), &PNG_CODEC, ptr::null_mut());
-        if status != 0 {
-            return Err(err(&format!("PNG save failed ({status})")));
-        }
-        Ok(())
+        Ok((surface, bits.cast()))
     }
 }
 
@@ -765,13 +776,13 @@ pub fn show(text: &str, quiet: bool) {
         };
         // Do not fight the pointer when the UI timer updates us mid-drag.
         let dragging = STATE.with(|s| s.borrow().drag.is_some());
-        if !dragging {
-            if let Some(work) = monitor_work(Point {
+        if !dragging
+            && let Some(work) = monitor_work(Point {
                 x: p.x.saturating_add(l.width / 2),
                 y: p.y.saturating_add(l.height / 2),
-            }) {
-                p = clamp_position(p, l.width, l.height, work);
-            }
+            })
+        {
+            p = clamp_position(p, l.width, l.height, work);
         }
         SetWindowPos(
             w,
@@ -953,7 +964,7 @@ mod tests {
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(
                 u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
-                (480 * percent / 100) as u32
+                480 * percent / 100
             );
             assert_eq!(
                 u32::from_be_bytes(bytes[20..24].try_into().unwrap()),

@@ -104,7 +104,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
-    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
 }
 
 unsafe extern "system" fn callback(code: i32, wp: usize, lp: isize) -> isize {
@@ -173,7 +173,7 @@ fn hook_loop(start: std::sync::mpsc::SyncSender<Result<u32, String>>) {
     unsafe {
         PeekMessageW(&mut msg, 0, 0, 0, 0);
     }
-    let h = unsafe { SetWindowsHookExW(13, Some(callback), GetModuleHandleW(std::ptr::null()), 0) };
+    let h = unsafe { SetWindowsHookExW(13, Some(callback), GetModuleHandleW(std::ptr::null()) as isize, 0) };
     if h == 0 {
         let _ = start.send(Err("keyboard hook installation failed".into()));
         return;

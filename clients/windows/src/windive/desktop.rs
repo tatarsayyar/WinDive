@@ -140,42 +140,10 @@ fn safe_edit_label(s: &str) -> bool {
     )
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct BitmapInfoHeader {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bits: u16,
-    compression: u32,
-    size_image: u32,
-    xppm: i32,
-    yppm: i32,
-    used: u32,
-    important: u32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct BitmapInfo {
-    header: BitmapInfoHeader,
-    colors: [u32; 1],
-}
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
-    fn GetDC(hwnd: isize) -> isize;
-    fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowDisplayAffinity(hwnd: isize, affinity: *mut u32) -> i32;
@@ -185,49 +153,23 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
 }
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateCompatibleDC(dc: isize) -> isize;
-    fn CreateCompatibleBitmap(dc: isize, width: i32, height: i32) -> isize;
-    fn SelectObject(dc: isize, object: isize) -> isize;
-    fn DeleteObject(object: isize) -> i32;
-    fn DeleteDC(dc: isize) -> i32;
-    fn StretchBlt(
-        dst: isize,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        src: isize,
-        sx: i32,
-        sy: i32,
-        sw: i32,
-        sh: i32,
-        op: u32,
-    ) -> i32;
-    fn GetDIBits(
-        dc: isize,
-        bitmap: isize,
-        start: u32,
-        lines: u32,
-        bits: *mut std::ffi::c_void,
-        info: *mut BitmapInfo,
-        usage: u32,
-    ) -> i32;
-}
-
 // Windows may make the capture unavailable for protected/elevated surfaces.
 // Fail closed instead of interpreting a failed capture as a change.
 fn fingerprint(hwnd: isize) -> R<u64> {
     const W: i32 = 240;
     const H: i32 = 135;
-    let mut r = Rect::default();
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+    let mut r = RECT::default();
     let mut affinity = 0u32;
     let mut cloaked = 0u32;
     if unsafe { GetForegroundWindow() } != hwnd
         || unsafe { IsIconic(hwnd) } != 0
         || unsafe { IsWindowVisible(hwnd) } == 0
-        || unsafe { GetWindowRect(hwnd, &mut r) } == 0
+        || unsafe { GetWindowRect(HWND(hwnd as _), &mut r) }.is_err()
         || unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } == 0
         || affinity != 0
         || unsafe { DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) } < 0
@@ -251,46 +193,15 @@ fn fingerprint(hwnd: isize) -> R<u64> {
         return Err("invalid window bounds".into());
     }
     unsafe {
-        let src = GetDC(0);
-        if src == 0 {
-            return Err("capture unavailable".into());
-        }
-        let dc = CreateCompatibleDC(src);
-        if dc == 0 {
-            ReleaseDC(0, src);
-            return Err("capture unavailable".into());
-        }
-        let bmp = CreateCompatibleBitmap(src, W, H);
-        if bmp == 0 {
-            DeleteDC(dc);
-            ReleaseDC(0, src);
-            return Err("capture unavailable".into());
-        }
-        let old = SelectObject(dc, bmp);
-        if old == 0 || old == -1 {
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            ReleaseDC(0, src);
-            return Err("capture unavailable".into());
-        }
-        let ok = StretchBlt(dc, 0, 0, W, H, src, r.left, r.top, w, h, 0x00cc0020);
-        SelectObject(dc, old);
-        let mut pixels = vec![0u32; (W * H) as usize];
-        let mut info = BitmapInfo::default();
-        info.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
-        info.header.width = W;
-        info.header.height = -H;
-        info.header.planes = 1;
-        info.header.bits = 32;
-        let rows = if ok != 0 {
-            GetDIBits(dc, bmp, 0, H as u32, pixels.as_mut_ptr().cast(), &mut info, 0)
-        } else {
-            0
-        };
-        DeleteObject(bmp);
-        DeleteDC(dc);
-        ReleaseDC(0, src);
-        if rows != H || GetForegroundWindow() != hwnd {
+        let mut ok = false;
+        let pixels = crate::overlay::pixels(W, H, |dc| {
+            let src = GetDC(None);
+            if !src.is_invalid() {
+                ok = StretchBlt(dc, 0, 0, W, H, Some(src), r.left, r.top, w, h, SRCCOPY).as_bool();
+                ReleaseDC(None, src);
+            }
+        })?;
+        if !ok || GetForegroundWindow() != hwnd {
             return Err("capture unavailable or focus changed".into());
         }
         // Protected or unavailable surfaces can produce a uniform black frame.

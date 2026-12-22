@@ -989,8 +989,11 @@ fn emit_audio(data: &str, emit: &mut impl FnMut(&[i16]) -> R) -> R {
         return Err("Invalid native Live PCM framing".into());
     }
     let pcm: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
     if !pcm.is_empty() {
         emit(&pcm)?;

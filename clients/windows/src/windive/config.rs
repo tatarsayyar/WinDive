@@ -625,12 +625,11 @@ fn registry(envelope: &[u8], domain: &str, expected: &[u8], revision: u64, schem
             return Err(err("registry expired"));
         }
     }
-    if let Some(m) = v.get("min_app_version") {
-        if version(m.as_str().unwrap_or("")).ok_or_else(|| err("invalid minimum version"))?
+    if let Some(m) = v.get("min_app_version")
+        && version(m.as_str().unwrap_or("")).ok_or_else(|| err("invalid minimum version"))?
             > version(crate::VERSION).ok_or_else(|| err("invalid app version"))?
-        {
-            return Err(err("registry requires newer application"));
-        }
+    {
+        return Err(err("registry requires newer application"));
     }
     Ok(v)
 }

@@ -477,7 +477,6 @@ enum Item {
     Text(RECT, Face, COLORREF, String),
     Button(RECT, Act, String, bool, bool),
     Input(RECT, Field, String, String),
-    Status(RECT, String),
 }
 struct Scene {
     items: Vec<Item>,
@@ -2220,7 +2219,8 @@ unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn run() -> R {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
+        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
         let cursor = LoadCursorW(None, IDC_ARROW)?;
         let viewport = WNDCLASSW {
             lpfnWndProc: Some(viewport_proc),
