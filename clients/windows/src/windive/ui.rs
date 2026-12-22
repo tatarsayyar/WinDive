@@ -1472,17 +1472,11 @@ impl Window {
             return;
         }
         let mut old = std::mem::take(&mut self.scene.children);
-        self.scene = compose(
-            dc,
-            &self.fonts,
-            &self.p,
-            self.dpi,
-            width(client),
-            View {
-                cfg: &self.cfg,
-                state: self.view,
-            },
-        );
+        let view = View {
+            cfg: &self.cfg,
+            state: self.view,
+        };
+        self.scene = compose(dc, &self.fonts, &self.p, self.dpi, width(client), view);
         let en = english(&self.cfg);
         let s = |n| scale(n, self.dpi);
         let status = tr(en, self.status);
@@ -1600,6 +1594,9 @@ impl Window {
         self.ticks = (self.ticks + 1) % 40;
         if self.ticks == 0 {
             self.tray = self.tray || add_tray(hw, self.icon);
+            if !unsafe { IsWindowVisible(hw) }.as_bool() || unsafe { IsIconic(hw) }.as_bool() {
+                return;
+            }
             let installed = crate::pack().is_ok();
             if self.view.installed != installed {
                 self.view.installed = installed;
@@ -1807,12 +1804,9 @@ fn tray_menu(hw: HWND, en: bool, wp: WPARAM, event: u32) {
     }
 }
 fn drain(hw: HWND) {
-    // A bounded batch leaves room for input and WM_TIMER even with a busy producer.
-    for _ in 0..32 {
-        let request = mailbox().1.lock().ok().and_then(|rx| rx.try_recv().ok());
-        let Some(request) = request else {
-            break;
-        };
+    // Each command posts a wake; leave time for input and paint between layouts.
+    let request = mailbox().1.try_lock().ok().and_then(|rx| rx.try_recv().ok());
+    if let Some(request) = request {
         ui(|s| s.go(hw, request));
     }
 }
@@ -1944,15 +1938,14 @@ unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 _ => (),
             },
             WM_CLOSE => {
-                if ui(|s| {
+                let hide = ui(|s| {
                     s.forget_key_edits();
                     s.tray
-                }) == Some(true)
-                {
-                    let _ = ShowWindow(hw, SW_HIDE);
-                } else {
+                });
+                if hide != Some(true) {
                     return fallback();
                 }
+                let _ = ShowWindow(hw, SW_HIDE);
             }
             WM_DESTROY => {
                 WINDOW.store(0, Ordering::Release);
@@ -1960,19 +1953,10 @@ unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hw));
                 PostQuitMessage(0);
             }
-            _ => {
-                if msg < 0xc000
-                    || ui(|s| {
-                        if msg != s.taskbar {
-                            return false;
-                        }
-                        s.tray = add_tray(hw, s.icon);
-                        true
-                    }) != Some(true)
-                {
-                    return fallback();
-                }
+            _ if msg >= 0xc000 && ui(|s| s.taskbar) == Some(msg) => {
+                ui(|s| s.tray = add_tray(hw, s.icon));
             }
+            _ => return fallback(),
         }
         LRESULT(0)
     }

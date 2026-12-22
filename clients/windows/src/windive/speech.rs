@@ -1840,14 +1840,15 @@ impl Asr {
         }
         Ok(())
     }
-    fn finish(&mut self, rt: &Ort) -> R<String> {
-        let result = if self.pcm.is_empty() {
-            Ok(())
-        } else {
-            let valid = self.pcm.len().div_ceil(HOP).min(STEPS);
-            self.pcm.resize(BLOCK, 0.0);
-            self.step(rt, valid)
-        };
+    fn flush(&mut self, rt: &Ort) -> R {
+        if self.pcm.is_empty() {
+            return Ok(());
+        }
+        let valid = self.pcm.len().div_ceil(HOP).min(STEPS);
+        self.pcm.resize(BLOCK, 0.0);
+        self.step(rt, valid)
+    }
+    fn reset(&mut self) -> String {
         self.pcm.clear();
         self.front_state.clear();
         self.step_state.clear();
@@ -1855,9 +1856,7 @@ impl Asr {
             Decoder::Ctc(_, token) => *token = self.vocab.len(),
             Decoder::Rnnt(rnnt) => rnnt.pred.clear(),
         }
-        let text = std::mem::take(&mut self.text);
-        result?;
-        Ok(text.trim().to_owned())
+        std::mem::take(&mut self.text)
     }
 }
 
@@ -1984,10 +1983,15 @@ impl Engine {
         &self.asr.text
     }
     pub fn finish(&mut self) -> R<String> {
+        let result = self.asr.flush(&self.rt);
+        let text = self.reset();
+        result.map(|_| text.trim().to_owned())
+    }
+    pub fn reset(&mut self) -> String {
         if let Some(eou) = &mut self.eou {
             eou.reset();
         }
-        self.asr.finish(&self.rt)
+        self.asr.reset()
     }
 }
 
@@ -2217,6 +2221,8 @@ mod tests {
                 text.contains("привет") || text.contains("дела"),
                 "Synthetic phrase not recognized: {text:?}"
             );
+            engine.feed(&pcm)?;
+            engine.reset();
             assert!(engine.finish()?.is_empty());
             engine.feed(&pcm)?;
             let reset = engine.finish()?.to_lowercase();

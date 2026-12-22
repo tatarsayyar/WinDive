@@ -137,15 +137,28 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
 pub struct Focus {
     automation: IUIAutomation,
     element: Element,
+    root: Element,
+    pid: u32,
     hwnd: HWND,
     _com: Com,
 }
-const CONTROLS: [(&str, UIA_CONTROLTYPE_ID); 4] = [
-    ("edit", UIA_EditControlTypeId),
-    ("button", UIA_ButtonControlTypeId),
-    ("link", UIA_HyperlinkControlTypeId),
-    ("tab", UIA_TabItemControlTypeId),
+const PAGE_CONTROLS: [UIA_CONTROLTYPE_ID; 3] = [
+    UIA_EditControlTypeId,
+    UIA_ButtonControlTypeId,
+    UIA_HyperlinkControlTypeId,
 ];
+fn kind(id: UIA_CONTROLTYPE_ID) -> &'static str {
+    let extra = [UIA_TabItemControlTypeId, UIA_DocumentControlTypeId];
+    let names = ["edit", "button", "link", "tab", "document"];
+    let mut ids = PAGE_CONTROLS.into_iter().chain(extra);
+    ids.position(|k| k == id).map_or("other", |i| names[i])
+}
+fn types(a: &IUIAutomation, ids: &[UIA_CONTROLTYPE_ID]) -> windows::core::Result<IUIAutomationCondition> {
+    let one = |id: UIA_CONTROLTYPE_ID| unsafe { a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into()) };
+    ids[1..]
+        .iter()
+        .try_fold(one(ids[0])?, |c, &id| unsafe { a.CreateOrCondition(&c, &one(id)?) })
+}
 fn usable(e: &Element) -> R<bool> {
     unsafe {
         Ok(!e.CurrentIsPassword()?.as_bool() && e.CurrentIsEnabled()?.as_bool() && !e.CurrentIsOffscreen()?.as_bool())
@@ -154,13 +167,15 @@ fn usable(e: &Element) -> R<bool> {
 impl Focus {
     fn inspect(typing: bool) -> R<Self> {
         let hwnd = unsafe { GetForegroundWindow() };
-        eligible_pid(hwnd).ok_or("no eligible foreground window")?;
+        let pid = eligible_pid(hwnd).ok_or("no eligible foreground window")?;
         let _com = Com::new(false)?;
         let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-        let element = unsafe { automation.GetFocusedElement()? };
+        let (element, root) = unsafe { (automation.GetFocusedElement()?, automation.ElementFromHandle(hwnd)?) };
         let f = Self {
             automation,
             element,
+            root,
+            pid,
             hwnd,
             _com,
         };
@@ -205,10 +220,8 @@ impl Focus {
         }
         // Renderer PIDs may differ. Revalidate ancestry on every input, including
         // sensitive metadata on each ancestor, rather than trusting a stale HWND.
-        let root = self.root()?;
-        let title = unsafe { root.CurrentName()? }.to_string();
-        require(safe_window(&title), "sensitive window")?;
-        self.check_path(current, &root, |node| unsafe {
+        require(safe_window(&self.title()?), "sensitive window")?;
+        self.check_path(current, &self.root, |node| unsafe {
             if typing {
                 require(!node.CurrentIsPassword()?.as_bool(), "sensitive context")?;
                 let labels = [
@@ -343,7 +356,7 @@ fn act(focus: &Focus, action: Action) -> R {
     }
     // A changed fingerprint is a heuristic: animation can also change it.
     let mut after = before;
-    poll_change(10, || {
+    poll_change(24, || {
         focus.active()?;
         after = fingerprint(focus.hwnd)?;
         Ok(after != before)
@@ -363,12 +376,11 @@ fn dictate(focus: &Focus, text: &str) -> R {
     require(valid_text(text), "invalid dictation length or control characters")?;
     for ch in text.chars() {
         focus.check(true)?;
-        let mut utf16 = [0u16; 2];
-        let mut inputs = Vec::with_capacity(4);
-        for &unit in ch.encode_utf16(&mut utf16).iter() {
-            inputs.push(key(0, unit, 4));
-            inputs.push(key(0, unit, 4 | 2));
-        }
+        let inputs: Vec<_> = ch
+            .encode_utf16(&mut [0; 2])
+            .iter()
+            .flat_map(|&u| [key(0, u, 4), key(0, u, 6)])
+            .collect();
         send(&inputs)?;
     }
     Ok(())
@@ -378,23 +390,20 @@ pub fn observe() -> R<Focus> {
 }
 impl Focus {
     pub fn kind(&self) -> R<&'static str> {
-        let id = unsafe { self.element.CurrentControlType()? };
-        let mut kinds = CONTROLS.into_iter().chain([("document", UIA_DocumentControlTypeId)]);
-        Ok(kinds.find(|c| c.1 == id).map_or("other", |c| c.0))
+        Ok(kind(unsafe { self.element.CurrentControlType()? }))
     }
     pub fn navigate(&self, id: &str) -> R {
         let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
-        self.check(false)?;
         act(self, parse(id).ok_or("unsupported navigation")?)
     }
     // Defer text names until the input-field ancestry check.
-    fn elements(&self, root: &Element, id: UIA_CONTROLTYPE_ID) -> R<Vec<Element>> {
+    fn elements(&self, root: &Element, ids: &[UIA_CONTROLTYPE_ID]) -> R<Vec<Element>> {
         let bounds = surface(self.hwnd)?;
         let page = unsafe { root.CurrentBoundingRectangle()? };
         let visible = |r| intersects(bounds, r) && intersects(page, r);
         unsafe {
             let a = &self.automation;
-            let mut condition = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())?;
+            let mut condition = types(a, ids)?;
             for (property, flag) in [
                 (UIA_IsOffscreenPropertyId, false),
                 (UIA_IsPasswordPropertyId, false),
@@ -403,11 +412,18 @@ impl Focus {
                 condition = a.CreateAndCondition(&condition, &a.CreatePropertyCondition(property, &flag.into())?)?;
             }
             let cache = a.CreateCacheRequest()?;
-            if id != UIA_TextControlTypeId {
-                cache.AddProperty(UIA_NamePropertyId)?;
-            }
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
-            cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
+            if ids == [UIA_DocumentControlTypeId] {
+                if let Ok(doc) = root.FindFirstBuildCache(TreeScope_Descendants, &condition, &cache)
+                    && visible(doc.CachedBoundingRectangle()?)
+                {
+                    return Ok(vec![doc]);
+                }
+            } else if ids != [UIA_TextControlTypeId] {
+                cache.AddProperty(UIA_ControlTypePropertyId)?;
+                cache.AddProperty(UIA_NamePropertyId)?;
+                cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
+            }
             let list = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)?;
             Ok((0..list.Length()?)
                 .filter_map(|i| list.GetElement(i).ok())
@@ -416,30 +432,26 @@ impl Focus {
                 .collect())
         }
     }
-    fn root(&self) -> R<Element> {
-        Ok(unsafe { self.automation.ElementFromHandle(self.hwnd)? })
-    }
-    fn page(&self, root: &Element) -> R<Element> {
-        let docs = self.elements(root, UIA_DocumentControlTypeId)?;
-        Ok(docs.first().unwrap_or(root).clone())
+    fn page(&self) -> R<Element> {
+        let docs = self.elements(&self.root, &[UIA_DocumentControlTypeId])?;
+        Ok(docs.into_iter().next().unwrap_or_else(|| self.root.clone()))
     }
     pub fn read_screen(&self) -> R<String> {
         self.check(false)?;
         let title = self.title()?;
         require(safe_window(&title), "sensitive window")?;
-        let root = self.root()?;
-        let page = self.page(&root)?;
+        let page = self.page()?;
         let safe = |e: &Element| unsafe {
             let edit = e.CurrentControlType()? == UIA_EditControlTypeId;
             require(!edit && !e.CurrentIsPassword()?.as_bool(), "input field")
         };
-        self.check_path(page.clone(), &root, safe)?;
-        let nodes = self.elements(&page, UIA_TextControlTypeId)?;
+        self.check_path(page.clone(), &self.root, safe)?;
+        let nodes = self.elements(&page, &[UIA_TextControlTypeId])?;
         let text = if nodes.is_empty() && unsafe { page.CurrentControlType()? } == UIA_DocumentControlTypeId {
             // Text-only document providers may not expose individual Text nodes. Never read a form range.
             unsafe {
                 let a = &self.automation;
-                let edit = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &UIA_EditControlTypeId.0.into())?;
+                let edit = types(a, &[UIA_EditControlTypeId])?;
                 let password = a.CreatePropertyCondition(UIA_IsPasswordPropertyId, &true.into())?;
                 let fields = page.FindAll(TreeScope_Descendants, &a.CreateOrCondition(&edit, &password)?)?;
                 require(fields.Length()? == 0, "cannot read form ranges")?;
@@ -465,30 +477,28 @@ impl Focus {
         Ok(text)
     }
     fn title(&self) -> R<String> {
-        Ok(unsafe { self.root()?.CurrentName()? }.to_string())
+        Ok(unsafe { self.root.CurrentName()? }.to_string())
     }
-    fn scroll(&self, down: bool) -> R {
-        for doc in self.elements(&self.root()?, UIA_DocumentControlTypeId)? {
-            let Ok(pattern) = (unsafe { doc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) })
-            else {
-                continue;
-            };
+    fn scroll(&self, doc: &Element, down: bool) -> R {
+        if unsafe { doc.CurrentControlType()? } == UIA_DocumentControlTypeId
+            && let Ok(pattern) = unsafe { doc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
+        {
             let percent = || unsafe { pattern.CurrentVerticalScrollPercent() }.unwrap_or(-1.);
             let before = percent();
-            if !(0. ..=100.).contains(&before) {
-                continue;
-            }
+            let direction = if down {
+                ScrollAmount_LargeIncrement
+            } else {
+                ScrollAmount_LargeDecrement
+            };
             self.check(false)?;
-            let directions = [ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement];
-            let direction = directions[usize::from(down)];
-            if unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction) }.is_err() {
-                continue;
-            }
-            if poll_change(15, || {
-                self.active()?;
-                let after = percent();
-                Ok((0. ..=100.).contains(&after) && if down { after > before } else { after < before })
-            })? {
+            if (0. ..=100.).contains(&before)
+                && unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction) }.is_ok()
+                && poll_change(35, || {
+                    self.active()?;
+                    let after = percent();
+                    Ok((0. ..=100.).contains(&after) && if down { after > before } else { after < before })
+                })?
+            {
                 return Ok(());
             }
         }
@@ -522,11 +532,11 @@ impl Focus {
     }
 }
 fn verify(changed: impl FnMut() -> R<bool>) -> R {
-    require(poll_change(15, changed)?, "no verified desktop change")
+    require(poll_change(35, changed)?, "no verified desktop change")
 }
 fn poll_change(attempts: usize, mut changed: impl FnMut() -> R<bool>) -> R<bool> {
     for _ in 0..attempts {
-        thread::sleep(Duration::from_millis(70));
+        thread::sleep(Duration::from_millis(30));
         crate::check()?;
         if changed()? {
             return Ok(true);
@@ -605,34 +615,36 @@ fn can_click(request: &str, kind: &str, name: &str) -> bool {
 // Pin HWND and PID, not page title. A new title invalidates a pending plan, not the whole task.
 pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
-    let hwnd = unsafe { GetForegroundWindow() };
-    let mut target = (hwnd, eligible_pid(hwnd).ok_or("no foreground app")?);
+    let mut target = None;
     let mut history: Vec<V> = vec![];
     let request = text.to_lowercase();
     let asks = |terms: &str| terms.split_whitespace().any(|s| request.contains(s));
     for _ in 0..8 {
         let f = observe()?;
-        let (hwnd, pid) = target;
-        require(f.hwnd == hwnd && eligible_pid(hwnd) == Some(pid), "focus changed")?;
+        let (hwnd, pid) = (f.hwnd, f.pid);
+        require(*target.get_or_insert((hwnd, pid)) == (hwnd, pid), "focus changed")?;
         if history.len() == 5 {
             return Ok((5, f));
         }
         let title = f.title()?;
         require(safe_window(&title), "sensitive window")?;
-        let root = f.root()?;
-        let page = f.page(&root)?;
+        let page = f.page()?;
+        let mut nodes = f.elements(&page, &PAGE_CONTROLS)?;
+        let tabs = types(&f.automation, &[UIA_TabControlTypeId])?;
+        if let Ok(strip) = unsafe { f.root.FindFirst(TreeScope_Descendants, &tabs) } {
+            nodes.extend(f.elements(&strip, &[UIA_TabItemControlTypeId])?);
+        }
         let (mut targets, mut controls) = (vec![], vec![]);
-        'controls: for (kind, id) in CONTROLS {
-            for e in f.elements(if kind == "tab" { &root } else { &page }, id)? {
-                let name = unsafe { e.CachedName()? }.to_string();
-                let name = name.trim();
-                if name.chars().any(char::is_alphanumeric) && name.chars().count() <= 160 && !sensitive(name) {
-                    let focused = unsafe { e.CachedHasKeyboardFocus()? }.as_bool();
-                    controls.push(json!({"id":targets.len(),"kind":kind,"label":name,"focused":focused}));
-                    targets.push((e, kind, id));
-                    if targets.len() == 32 {
-                        break 'controls;
-                    }
+        for e in nodes {
+            let (id, label, focused) =
+                unsafe { (e.CachedControlType()?, e.CachedName()?, e.CachedHasKeyboardFocus()?) };
+            let label = label.to_string();
+            let name = label.trim();
+            if name.chars().any(char::is_alphanumeric) && name.chars().count() <= 160 && !sensitive(name) {
+                controls.push(json!({"id":targets.len(),"kind":kind(id),"label":name,"focused":focused.as_bool()}));
+                targets.push((e, kind(id), id));
+                if targets.len() == 32 {
+                    break;
                 }
             }
         }
@@ -643,7 +655,10 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
         if !current_page(&title, &f.title()?)? {
             continue;
         }
-        f.check(false)?;
+        require(
+            usable(&f.element)? && unsafe { f.element.CurrentHasKeyboardFocus()? }.as_bool(),
+            "focus changed",
+        )?;
         let mut step = plan(
             json!({"task":text,"page":title,"focus":f.kind()?,"controls":controls,"windows":titles,"verified":history}),
         )?;
@@ -666,7 +681,7 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
                 f.active()?;
                 unsafe { SetForegroundWindow(w.0).ok()? };
                 verify(|| Ok(unsafe { GetForegroundWindow() } == w.0))?;
-                target = (w.0, w.1);
+                target = Some((w.0, w.1));
             }
             "click" | "focus" => {
                 let idx = step["id"].as_u64().ok_or("missing target")? as usize;
@@ -692,6 +707,9 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
                         }
                     };
                     verify(|| Ok(f.title()? != title || fingerprint(hwnd)? != before))?;
+                    if *kind == "link" {
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
             "type" if asks("введи напечатай впиши найди type enter find") && valid_text(arg) => {
@@ -705,7 +723,7 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
                 })?;
             }
             "scroll" if asks("прокрут пролист вверх вниз scroll") && matches!(arg, "down" | "up") => {
-                f.scroll(arg == "down")?
+                f.scroll(&page, arg == "down")?
             }
             "hotkey"
                 if asks("вкладк перей переключ назад вперед вперёд начало конец tab back forward top bottom")
@@ -940,6 +958,16 @@ pub fn attach_local_cdp(port: u16) -> R<tungstenite::WebSocket<std::net::TcpStre
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_controls_share_one_uia_or_filter() -> R {
+        use windows::core::Interface;
+        let _com = Com::new(false)?;
+        let a = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+        let filter: IUIAutomationOrCondition = types(&a, &PAGE_CONTROLS)?.cast()?;
+        assert!(unsafe { filter.ChildCount()? } >= 2);
+        assert_eq!(PAGE_CONTROLS.map(kind), ["edit", "button", "link"]);
+        Ok(())
+    }
     #[test]
     fn navigation_replans_only_on_safe_titles() -> R {
         assert!(!current_page("Home", "Article")?);

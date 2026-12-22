@@ -535,7 +535,8 @@ struct Model<T> {
 }
 impl<T: 'static> Model<T> {
     fn start(load: impl FnOnce() -> R<T> + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Option<Request<T>>>(1);
+        // One startup barrier plus the first real request, even during cold load.
+        let (tx, rx) = mpsc::sync_channel::<Option<Request<T>>>(2);
         let owner = thread::spawn(move || {
             if let Ok(mut model) = load() {
                 while let Ok(Some(run)) = rx.recv() {
@@ -574,6 +575,11 @@ fn consume<T>(rx: mpsc::Receiver<T>, mut write: impl FnMut(T) -> R) -> R {
         }
     }
 }
+// None is a clean cancellation; only channel and inference failures poison the owner.
+fn recognized<M, T>(slot: &mut Option<M>, rx: mpsc::Receiver<R<Option<T>>>) -> R<T> {
+    let result = rx.recv().unwrap_or_else(|e| Err(e.into()));
+    result.inspect_err(|_| *slot = None)?.ok_or_else(|| "Stopped".into())
+}
 impl Studio {
     fn select(&mut self, c: &serde_json::Value) -> R {
         let path = c["speech"]
@@ -594,7 +600,11 @@ impl Studio {
         self.voice.take_if(|model| model.owner.as_ref().unwrap().is_finished());
         self.voice.get_or_insert_with(|| {
             let path = self.path.clone();
-            Model::start(move || Voice::new(&path))
+            let ready = self.engine.as_ref().and_then(|(_, m)| m.run(|_| Ok(())).ok());
+            Model::start(move || {
+                let _ = ready.map(|rx| rx.recv());
+                Voice::new(&path)
+            })
         })
     }
     fn engine(&mut self, dictate: bool) -> &Model<Engine> {
@@ -607,8 +617,8 @@ impl Studio {
     fn warm(&mut self) -> R {
         let c = config::load()?;
         self.select(&c)?;
-        self.voice();
         self.engine(c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
+        self.voice();
         Ok(())
     }
     fn pipeline<T: Send>(
@@ -706,7 +716,9 @@ impl Studio {
             let (mut shown, mut last, mut n) = (0, 0, 0);
             let mut pcm = Vec::new();
             for packet in rx {
-                check()?;
+                if CANCEL.load(SeqCst) {
+                    break;
+                }
                 let buf = &packet[..];
                 n += buf.len();
                 if native {
@@ -729,14 +741,17 @@ impl Studio {
                 }
             }
 
-            check()?;
-            Ok((engine.finish()?, pcm))
+            if CANCEL.load(SeqCst) {
+                engine.reset();
+                return Ok(None);
+            }
+            Ok(Some((engine.finish()?, pcm)))
         })?;
         let capture = audio::capture(mic, |buf| {
             Ok(tx.send(buf.to_vec()).is_err() || QUEUE.lock().unwrap().finish)
         });
         drop(tx);
-        let (text, pcm) = result.recv()?.inspect_err(|_| self.engine = None)?;
+        let (text, pcm) = recognized(&mut self.engine, result)?;
         capture?;
         {
             let mut q = QUEUE.lock().unwrap();
@@ -966,6 +981,17 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn cancellation_keeps_warm_owner_but_failure_evicts_it() -> R {
+        let mut slot = Some(Model::start(|| Ok(42)));
+        let stopped = slot.as_ref().unwrap().run(|_| Ok(None::<i32>))?;
+        assert_eq!(recognized(&mut slot, stopped).unwrap_err().to_string(), "Stopped");
+        let next = slot.as_ref().unwrap().run(|n| Ok(Some(*n)))?;
+        assert_eq!(recognized(&mut slot, next)?, 42);
+        let failed = slot.as_ref().unwrap().run::<Option<i32>>(|_| Err("runtime".into()))?;
+        assert!(recognized(&mut slot, failed).is_err() && slot.is_none());
+        Ok(())
+    }
+    #[test]
     fn backpressure_releases_model_on_consumer_exit() -> R {
         let model = Model::start(|| Ok(std::rc::Rc::new(42)));
         let (tx, rx) = mpsc::sync_channel(0);
@@ -992,13 +1018,16 @@ mod tests {
     fn unicode_terminated() {
         assert_eq!(wide("Я🦀"), [1071, 55358, 56704, 0]);
     }
+    fn listening() -> Queue {
+        Queue {
+            running: Some(Job::Listen(false)),
+            ..Queue::default()
+        }
+    }
     #[test]
     fn queued_restart() {
         let t = Instant::now();
-        let mut q = Queue {
-            running: Some(Job::Listen(false)),
-            ..Queue::default()
-        };
+        let mut q = listening();
         q.signal(Trigger::Stop, t);
         q.signal(Trigger::Dictate, t);
         assert!(q.stopping);
@@ -1008,13 +1037,8 @@ mod tests {
     }
     #[test]
     fn stop_dictation_accepts_asr_punctuation_only_for_the_whole_utterance() {
-        for text in [
-            "Стоп-диктовка.",
-            "Стоп, диктовка.",
-            "Стоп — диктовку!",
-            "стоп диктовка",
-            "Stop dictation.",
-        ] {
+        for text in "Стоп-диктовка.|Стоп, диктовка.|Стоп — диктовку!|стоп диктовка|Stop dictation.".split('|')
+        {
             assert!(end_dictation(text));
         }
         assert!(!end_dictation("Напиши стоп-диктовка."));
@@ -1022,10 +1046,7 @@ mod tests {
     }
     #[test]
     fn second_press_during_capture_finishes_without_cancelling() {
-        let mut q = Queue {
-            running: Some(Job::Listen(false)),
-            ..Queue::default()
-        };
+        let mut q = listening();
         q.signal(Trigger::Press, Instant::now());
         assert!(q.finish);
         assert!(!q.stopping);

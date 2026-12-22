@@ -16,35 +16,20 @@ use windows::Win32::{
     },
 };
 
-const LC: u32 = 1;
-const RC: u32 = 2;
-const LA: u32 = 4;
-const RA: u32 = 8;
-const LW: u32 = 16;
-const RW: u32 = 32;
+const CTRL: u32 = 3;
+const ALT: u32 = 12;
+const WIN: u32 = 48;
 const D: u32 = 64;
 const ESC: u32 = 128;
-const CTRL: u32 = LC | RC;
-const ALT: u32 = LA | RA;
-const WIN: u32 = LW | RW;
 const NOTICE: u32 = 0x8001;
 static KEYS: AtomicU32 = AtomicU32::new(0);
 static DISPATCH: AtomicU32 = AtomicU32::new(0);
-static MANAGER: Mutex<Option<Shared>> = Mutex::new(None);
+static MANAGER: Mutex<(usize, Option<[Pump; 2]>)> = Mutex::new((0, None));
 
 // Separate sides prevent releasing one Ctrl/Win while the other is still held.
 fn key_bit(vk: u32) -> u32 {
-    match vk {
-        0xa2 => LC,
-        0xa3 => RC,
-        0xa4 => LA,
-        0xa5 => RA,
-        0x5b => LW,
-        0x5c => RW,
-        0x44 => D,
-        0x1b => ESC,
-        _ => 0,
-    }
+    let keys = [0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c, 0x44, 0x1b];
+    keys.iter().position(|&key| key == vk).map_or(0, |bit| 1 << bit)
 }
 fn control(s: u32) -> bool {
     s & CTRL != 0 && s & WIN != 0
@@ -131,64 +116,46 @@ impl Drop for Pump {
         let _ = self.1.take().unwrap().join();
     }
 }
-struct Shared {
-    users: usize,
-    // Drop order matters: stop posting before shutting down dispatch.
-    _hook: Pump,
-    _dispatcher: Pump,
-}
 pub struct Hook(());
 pub fn install() -> R<Hook> {
     let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(shared) = guard.as_mut() {
-        shared.users += 1;
-    } else {
+    if guard.0 == 0 {
         KEYS.store(0, Relaxed);
         let dispatcher = Pump::start("windive-hotkey-dispatch", false)?;
         DISPATCH.store(dispatcher.0, Relaxed);
         let hook = Pump::start("windive-hotkey", true).inspect_err(|_| DISPATCH.store(0, Relaxed))?;
-        *guard = Some(Shared {
-            users: 1,
-            _hook: hook,
-            _dispatcher: dispatcher,
-        });
+        guard.1 = Some([hook, dispatcher]); // Stop posting before shutting down dispatch.
     }
+    guard.0 += 1;
     Ok(Hook(()))
 }
 impl Drop for Hook {
     fn drop(&mut self) {
-        // Hold the lifecycle lock until both threads exit.
         let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = guard.as_mut() {
-            s.users -= 1;
-            if s.users == 0 {
-                *guard = None;
-                DISPATCH.store(0, Relaxed);
-                KEYS.store(0, Relaxed);
-            }
+        guard.0 -= 1;
+        if guard.0 == 0 {
+            guard.1 = None;
+            DISPATCH.store(0, Relaxed);
+            KEYS.store(0, Relaxed);
         }
     }
 }
 #[cfg(test)]
 mod tests {
+    const LC: u32 = 1;
+    const RC: u32 = 2;
+    const LA: u32 = 4;
+    const RA: u32 = 8;
+    const LW: u32 = 16;
+    const RW: u32 = 32;
     use super::*;
     #[test]
     fn key_mapping_and_mixed_chords() {
-        for (vk, bit) in [
-            (0xa2, LC),
-            (0xa3, RC),
-            (0xa4, LA),
-            (0xa5, RA),
-            (0x5b, LW),
-            (0x5c, RW),
-            (0x44, D),
-            (0x1b, ESC),
-        ] {
+        let keys = [0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c, 0x44, 0x1b];
+        for (vk, bit) in keys.into_iter().zip([LC, RC, LA, RA, LW, RW, D, ESC]) {
             assert_eq!(key_bit(vk), bit);
         }
-        let (s, _) = transition(0, D, true, false);
-        let (s, _) = transition(s, RA, true, false);
-        let (s, signals) = transition(s, RC, true, false);
+        let (s, signals) = transition(D | RA, RC, true, false);
         assert_eq!(signals, 4);
         let (s, signals) = transition(s, RW, true, false);
         assert_eq!(signals, 1);
@@ -196,31 +163,21 @@ mod tests {
         assert_eq!(signals, 2);
         assert_eq!(transition(s, RC, true, false).1, 1 | 4);
     }
+    fn both_sides(first: u32, modifier: u32, second: u32) {
+        let mut state = 0;
+        for (i, key) in [first, modifier, second, first, second].into_iter().enumerate() {
+            let (next, signal) = transition(state, key, i < 3, false);
+            assert_eq!(signal, [0, 1, 0, 0, 2][i]);
+            state = next;
+        }
+    }
     #[test]
     fn control_edges_and_both_sides() {
-        let (s, o) = transition(0, LC, true, false);
-        assert_eq!(o, 0);
-        let (s, o) = transition(s, LW, true, false);
-        assert_eq!(o, 1);
-        let (s, o) = transition(s, RC, true, false);
-        assert_eq!(o, 0);
-        let (s, o) = transition(s, LC, false, false);
-        assert_eq!(o, 0);
-        let (_, o) = transition(s, RC, false, false);
-        assert_eq!(o, 2);
+        both_sides(LC, LW, RC);
     }
     #[test]
     fn win_first_and_both_win_sides() {
-        let (s, o) = transition(0, RW, true, false);
-        assert_eq!(o, 0);
-        let (s, o) = transition(s, RC, true, false);
-        assert_eq!(o, 1);
-        let (s, o) = transition(s, LW, true, false);
-        assert_eq!(o, 0);
-        let (s, o) = transition(s, RW, false, false);
-        assert_eq!(o, 0);
-        let (_, o) = transition(s, LW, false, false);
-        assert_eq!(o, 2);
+        both_sides(RW, RC, LW);
     }
     #[test]
     fn dictate_repeat_and_stop_edges() {
