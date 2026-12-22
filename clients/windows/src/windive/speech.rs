@@ -961,12 +961,10 @@ pub mod installer {
                 .ok_or("Missing signed GigaEdge files")?
             {
                 require(relative(name), "Invalid GigaEdge asset path")?;
-                let dir = if section == "tts" && name == "LICENSE.txt" {
-                    ""
-                } else if section == "tts" {
-                    "tts/"
-                } else {
-                    "eou/"
+                let dir = match (section, name.as_str()) {
+                    ("tts", "LICENSE.txt") => "",
+                    ("tts", _) => "tts/",
+                    _ => "eou/",
                 };
                 put(held, &base, name, &get(&format!("{EDGE}/{rev}/{dir}{name}"), pin)?, pin)?;
             }
