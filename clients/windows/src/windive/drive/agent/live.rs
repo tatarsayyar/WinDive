@@ -62,17 +62,16 @@ fn fixture_action(a: &Value, owner: isize) -> Result<(), &'static str> {
 
 pub(in crate::drive) fn check_switch(a: &Value, owner: isize) -> Result<(), String> {
     if a["action"] == "switch" {
-        fixture_action(a, owner).map_err(str::to_owned)?;
+        fixture_action(a, owner).map_err(str::to_owned)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn switched(owner: isize, actual: Binding, fixture: Option<Option<[Binding; 2]>>) -> bool {
-    if actual.0 == 0 || actual.1 == 0 || actual.1 == owner {return false;}
-    match fixture {
-        None => true,
-        Some(pair) => pair.and_then(|p| expected_peer(p,owner)) == Some(actual),
-    }
+    let (pid, window) = actual;
+    pid != 0 && window != 0 && window != owner
+        && fixture.is_none_or(|pair| pair.and_then(|p| expected_peer(p, owner)) == Some(actual))
 }
 
 pub(super) fn confirm_switch(owner: isize) -> Result<(), String> {
@@ -346,37 +345,44 @@ impl Session {
         let connecting=Instant::now();
         let socket = Socket::connect(s)?;
         if crate::lab::LIVE_WAV.get().is_some() {
-            println!("live upgrade=101 ms={}",connecting.elapsed().as_millis());
+            println!("live upgrade=101 ms={}", connecting.elapsed().as_millis());
         }
-        let google = s.protocol == "google-live";
-        let model = s.model.trim_start_matches("models/").to_string();
+        let live = Self {
+            socket,
+            google: s.protocol == "google-live",
+            creates: Default::default(),
+        };
         let rules = instructions(lang);
-        if google {
-            socket.send(json!({"setup":{
+        live.socket.send(if live.google {
+            let model = s.model.trim_start_matches("models/");
+            json!({"setup":{
                 "model":format!("models/{model}"),"generationConfig":{"responseModalities":["AUDIO"]},
                 "systemInstruction":{"parts":[{"text":rules}]},
                 "inputAudioTranscription":{},"outputAudioTranscription":{},
                 "tools":[{"functionDeclarations":functions(true)}]
-            }}))?;
+            }})
         } else {
-            socket.send(realtime_session(&rules))?;
-        }
-        let t = Instant::now();
-        while !stop.load(SeqCst) && t.elapsed() < Duration::from_secs(12) {
-            match socket.recv(Duration::from_millis(50)) {
-                Ok(reply) => {
-                    let reply = reply?;
-                    provider_error(&reply)?;
-                    if reply.get("setupComplete").is_some() || reply["type"] == "session.updated" {
-                        return Ok(Self { socket, google, creates: Default::default() });
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(_) => return Err("Live WS разорван".into()),
+            realtime_session(&rules)
+        })?;
+        let start = Instant::now();
+        while !stop.load(SeqCst) && start.elapsed() < Duration::from_secs(12) {
+            let Some(reply) = live.receive(Duration::from_millis(50))? else { continue };
+            provider_error(&reply)?;
+            if reply.get("setupComplete").is_some() || reply["type"] == "session.updated" {
+                return Ok(live);
             }
         }
         Err("Live WS не подтвердил подключение.".into())
     }
+
+    fn receive(&self, timeout: Duration) -> ResultOf<Option<Value>> {
+        match self.socket.recv(timeout) {
+            Ok(reply) => reply.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("Live WS разорван".into()),
+        }
+    }
+
     fn open(cfg: &Settings, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> ResultOf<Self> {
         let mut slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
             && crate::lab::MEASURE.get().is_some() {
@@ -384,37 +390,27 @@ impl Session {
                 model:crate::settings::registry::id("live.openai", "gpt-realtime"),key:cfg.key.clone()}
         } else {Routes::load(cfg)?.live.resolved(cfg)?};
         let now = Instant::now();
-        let live = match Self::setup(&slot, cfg.lang, stop) {
-            Ok(s) => s,
-            Err(e) if slot.protocol=="google-live" && !stop.load(SeqCst) && !e.contains("429") => {
-                let fallback=crate::settings::registry::live_fallback(slot.model.trim_start_matches("models/"))
-                    .ok_or(e)?;
-                crate::health(format_args!("live_backup_started"));
-                slot.model=fallback;
-                Self::setup(&slot, cfg.lang, stop)?
+        let live = Self::setup(&slot, cfg.lang, stop).or_else(|e| {
+            if slot.protocol != "google-live" || stop.load(SeqCst) || e.contains("429") {
+                return Err(e);
             }
-            Err(e) => return Err(e),
-        };
+            slot.model = crate::settings::registry::live_fallback(slot.model.trim_start_matches("models/"))
+                .ok_or(e)?;
+            crate::health(format_args!("live_backup_started"));
+            Self::setup(&slot, cfg.lang, stop)
+        })?;
         let connected_ms = now.elapsed().as_millis();
         crate::health(format_args!("live_connected http=101 ms={connected_ms}"));
         println!("live connected HTTP 101 ms={connected_ms}");
         emit(crate::i18n::bi("Connected", "Подключено").into());
         Ok(live)
     }
-    fn send(&self, j: Value) -> ResultOf<()> {
-        self.socket.send(j)
-    }
     fn pcm(&self, frame: &[i16]) -> ResultOf<()> {
         // Google consumes 16 kHz PCM. OpenAI Realtime uses the original 24 kHz format.
-        let small;
-        let samples = if self.google {
-            small = voice::resample(frame);
-            &small[..]
-        } else {
-            frame
-        };
+        let resampled = self.google.then(|| voice::resample(frame));
+        let samples = resampled.as_ref().map_or(frame, |pcm| pcm.as_slice());
         let data = BASE64.encode(&samples.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>());
-        self.send(if self.google {
+        self.socket.send(if self.google {
             json!({"realtimeInput":{"audio":{"data":data,"mimeType":"audio/pcm;rate=16000"}}})
         } else {
             json!({"type":"input_audio_buffer.append","audio":data})
@@ -428,7 +424,7 @@ impl Session {
     fn create_response(&self) -> ResultOf<()> {
         let mut state = self.creates.lock().map_err(|_| "Live WS response_failed")?;
         if let Some(request) = state.next() {
-            self.send(request)?;
+            self.socket.send(request)?;
         } else if crate::lab::LIVE_WAV.get().is_some() {
             println!("live_event=active_response_reused");
         }
@@ -436,25 +432,23 @@ impl Session {
     }
     fn text(&self, task: &str) -> ResultOf<()> {
         if self.google {
-            self.send(json!({"realtimeInput":{"text":task}}))
+            self.socket.send(json!({"realtimeInput":{"text":task}}))
         } else {
-            self.send(json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":task}]}}))?;
+            self.socket.send(json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":task}]}}))?;
             self.create_response()
         }
     }
     fn reply(&self, id: &str, name: &str, out: Value) -> ResultOf<()> {
         if self.google {
-            self.send(json!({"toolResponse":{"functionResponses":[{"id":id,"name":name,"response":out}]}}))
+            self.socket.send(json!({"toolResponse":{"functionResponses":[{"id":id,"name":name,"response":out}]}}))
         } else {
-            self.send(json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":id,"output":out.to_string()}}))
+            self.socket.send(json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":id,"output":out.to_string()}}))
         }
     }
 }
 #[cfg(feature = "desktop-lab")]
 pub(crate) fn probe(cfg: &Settings) -> ResultOf<()> {
-    let session = Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}"))?;
-    drop(session);
-    Ok(())
+    Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}")).map(drop)
 }
 
 struct Snapshot {
@@ -466,6 +460,12 @@ struct Snapshot {
     sent: Instant,
 }
 const RETRY_PLAN: &str = "Invalid Live action schema";
+const FIXTURE_REJECTED: &str = "Live fixture rejected";
+const TARGET_REJECTED: &str = "Live target rejected";
+
+fn stale_scene(error: &str) -> bool {
+    matches!(error, STALE | scene::BUSY | panorama::MOVED)
+}
 
 fn revision_matches(revision: &Value, expected: u32) -> bool {
     revision.as_f64()==Some(f64::from(expected)) ||
@@ -488,12 +488,11 @@ fn live_plan(plan: &str) -> Result<Vec<Value>,String> {
         // Alternatives to the press/value contract may only express select-all.
         let [step]=steps else {return Err(RETRY_PLAN.into())};
         if step.as_object().is_none_or(|o|o.len()!=2) {return Err(RETRY_PLAN.into());}
-        let chord=match step.get("keys").or_else(||step.get("value")) {
-            Some(Value::String(s))=>s.clone(),
-            Some(Value::Array(a)) if a.len()==2=>format!("{}+{}",a[0].as_str().ok_or(RETRY_PLAN)?,a[1].as_str().ok_or(RETRY_PLAN)?),
-            _=>return Err(RETRY_PLAN.into())
+        let (modifier, key) = match step.get("keys").or_else(|| step.get("value")) {
+            Some(Value::String(s)) => s.split_once('+').ok_or(RETRY_PLAN)?,
+            Some(Value::Array(keys)) if keys.len() == 2 => (keys[0].as_str().ok_or(RETRY_PLAN)?, keys[1].as_str().ok_or(RETRY_PLAN)?),
+            _ => return Err(RETRY_PLAN.into()),
         };
-        let Some((modifier,key))=chord.split_once('+') else {return Err(RETRY_PLAN.into())};
         if !matches!(modifier.trim().to_ascii_lowercase().as_str(),"ctrl"|"control") ||
             !key.trim().eq_ignore_ascii_case("a") {
             return Err(RETRY_PLAN.into());
@@ -507,7 +506,7 @@ fn live_plan(plan: &str) -> Result<Vec<Value>,String> {
 // next step must never make the model replay a successful prefix.
 fn completed_prefix(count: usize, result: ResultOf<()>) -> ResultOf<usize> {
     match result {
-        Err(e) if count>0 && (e==STALE || e==scene::BUSY || e==panorama::MOVED) => Ok(count),
+        Err(e) if count > 0 && stale_scene(&e) => Ok(count),
         other => other.map(|_| count),
     }
 }
@@ -590,9 +589,8 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        let window = scene.window;
         let guard = scene::Guard {
-            window,
+            window: scene.window,
             view: Some(view),
             physical: d.physical,
             stop: d.stop.clone(),
@@ -617,6 +615,23 @@ impl Snapshot {
             sent: Instant::now(),
         }))
     }
+    fn refresh(&mut self, d: &mut Drive, cap: &mut WinCapture, live: &Session, force: bool) -> ResultOf<bool> {
+        let Some(new) = Self::read(d, cap, live, Some(self), force)? else { return Ok(false) };
+        *self = new;
+        Ok(true)
+    }
+
+    fn recapture(&mut self, d: &mut Drive, cap: &mut WinCapture, live: &Session, unavailable: &str) -> ResultOf<bool> {
+        if matches!(self.refresh(d, cap, live, true), Ok(true)) {
+            return Ok(true);
+        }
+        d.active()?;
+        if d.trace {
+            println!("live_event={unavailable}");
+        }
+        Ok(false)
+    }
+
     fn context(&self) -> Value {
         json!({"revision":self.revision,"UIA":brain::compact(&self.targets.map())})
     }
@@ -658,9 +673,9 @@ impl Snapshot {
         for a in &steps {
             if let Err(tag) = fixture_action(a, self.scene.window) {
                 if d.trace {println!("live_event={tag}");}
-                return Err("Live fixture rejected".into());
+                return Err(FIXTURE_REJECTED.into());
             }
-            self.targets.check(a).map_err(|_| "Live target rejected")?;
+            self.targets.check(a).map_err(|_| TARGET_REJECTED)?;
         }
         let mut signature = Some(Value::Array(steps.clone()).to_string());
         let mut count = 0;
@@ -724,9 +739,10 @@ impl Snapshot {
 // arguments.done can arrive while the provider is still generating more
 // calls, even on a cancelled turn. Never dispatch that intermediate event.
 fn realtime_calls(msg: &Value) -> impl Iterator<Item=&Value> {
-    let complete = msg["type"] == "response.done" && msg["response"]["status"] == "completed";
-    msg["response"]["output"].as_array().into_iter().flatten().filter(move |v|
-        complete && v["type"]=="function_call" && v.get("status").is_none_or(|s|s=="completed"))
+    let completed = msg["type"] == "response.done" && msg["response"]["status"] == "completed";
+    completed.then(|| msg["response"]["output"].as_array()).flatten()
+        .into_iter().flatten()
+        .filter(|v| v["type"] == "function_call" && v.get("status").is_none_or(|s| s == "completed"))
 }
 
 fn tool_id(call: &Value, google: bool) -> Option<&str> {
@@ -758,6 +774,29 @@ enum Event {
     Call(u64, Value),
 }
 
+fn act_error(d: &mut Drive, error: String) -> ResultOf<Value> {
+    let message = match error.as_str() {
+        // RETRY_PLAN can only originate before any action was dispatched.
+        RETRY_PLAN => {
+            if d.trace {
+                println!("live plan_retry");
+            }
+            "Invalid plan. Nothing executed. Observe again. Send plan as a JSON string using action and value. \
+             For switching use switch and the spoken window title. For select all use press and ctrl+a. No Markdown."
+        }
+        FIXTURE_REJECTED =>
+            "No action taken. Only select-all and switching between the two allowed test windows are permitted. \
+             Observe again. If switching, use action switch with the exact unique window name spoken by the user, without extra words.",
+        TARGET_REJECTED => "Invalid or protected target. No action taken. Observe again. Never bypass restrictions.",
+        e if stale_scene(e) => {
+            d.active()?;
+            "Window changed. Call observe_ui again before acting."
+        }
+        _ => return Err(error),
+    };
+    Ok(json!({"error":message}))
+}
+
 // COM capture, UIA and input stay on the desktop thread. No window or
 // apartment-bound object crosses into the duplex audio thread.
 fn desktop(
@@ -768,9 +807,10 @@ fn desktop(
     turn: &AtomicU64,
     emit: &mut impl FnMut(String),
 ) -> ResultOf<&'static str> {
+    let listening = || crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
     let mut cap = WinCapture::new()?;
     if task.is_some() {
-        crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+        listening();
     }
     let mut snapshot = Snapshot::read(d, &mut cap, live, None, true)?.ok_or(STALE)?;
     let mut last = Instant::now();
@@ -789,38 +829,40 @@ fn desktop(
         }
         // Hold only the explicitly observed snapshot while the tool round trip
         // is pending. All guard, target and pixel validation still runs at act.
-        if last.elapsed() >= Duration::from_millis(900) &&
-            !hold_observation(allow, turn.load(SeqCst), last.elapsed()) {
-            let revision = match Snapshot::read(d, &mut cap, live, Some(&snapshot), false) {
-                Ok(Some(new))=>{snapshot=new; Some(snapshot.revision)}
-                Ok(None)=>Some(snapshot.revision),
-                Err(e) if e==STALE || e==scene::BUSY || e==panorama::MOVED=>{
+        if last.elapsed() >= Duration::from_millis(900)
+            && !hold_observation(allow, turn.load(SeqCst), last.elapsed())
+        {
+            let revision = match snapshot.refresh(d, &mut cap, live, false) {
+                Ok(_) => Some(snapshot.revision),
+                Err(e) if stale_scene(&e) => {
                     d.active()?;
-                    if d.trace {println!("live_event=refresh_stale");}
+                    if d.trace {
+                        println!("live_event=refresh_stale");
+                    }
                     None
                 }
-                Err(e)=>return Err(e),
+                Err(e) => return Err(e),
             };
-            allow=refreshed_allow(allow,revision,turn.load(SeqCst));
+            allow = refreshed_allow(allow, revision, turn.load(SeqCst));
             last = Instant::now();
         }
         let (stamp, msg) = match events.recv_timeout(Duration::from_millis(10)) {
-            Ok(Event::MicReady) => {
-                crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
-                emit(crate::READY_LIVE.into());
-                continue;
-            }
-            Ok(Event::Listening) => {
-                crate::overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
-                emit(crate::i18n::bi("Listening for the next command", "Слушаю следующую команду").into());
+            Ok(event @ (Event::MicReady | Event::Listening)) => {
+                listening();
+                emit(match event {
+                    Event::MicReady => crate::READY_LIVE,
+                    _ => crate::i18n::bi("Listening for the next command", "Слушаю следующую команду"),
+                }.into());
                 continue;
             }
             Ok(Event::Prefetch) => {
-                if last.elapsed()>=Duration::from_millis(300) && allow.is_none() {
-                    let tick=Instant::now();
-                    if let Ok(Some(new))=Snapshot::read(d,&mut cap,live,Some(&snapshot),false){ snapshot=new; }
-                    if d.trace {println!("prefetch_read_ms={} ready={}",tick.elapsed().as_millis(),snapshot.scene.current());}
-                    last=Instant::now();
+                if last.elapsed() >= Duration::from_millis(300) && allow.is_none() {
+                    let tick = Instant::now();
+                    let _ = snapshot.refresh(d, &mut cap, live, false);
+                    if d.trace {
+                        println!("prefetch_read_ms={} ready={}", tick.elapsed().as_millis(), snapshot.scene.current());
+                    }
+                    last = Instant::now();
                 }
                 continue;
             }
@@ -837,118 +879,79 @@ fn desktop(
         } else {
             realtime_calls(&msg).collect()
         };
-        if calls.is_empty() {continue;}
+        if calls.is_empty() {
+            continue;
+        }
         let mut observed_in_batch = false;
         for call in calls {
             d.active()?;
-            if stamp != turn.load(SeqCst) {break;}
-            let id = tool_id(call,live.google).ok_or("Нет ID инструмента")?;
-            let name = call["name"].as_str().ok_or("Нет имени инструмента")?;
-            let args = if live.google {
-                call["args"].clone()
-            } else {
-                serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(Value::Null)
-            };
-            if d.trace {
-                println!(
-                    "tool={} t_ms={}",
-                    match name {
-                        "observe_ui" | "act" | "stop" => name,
-                        _ => "unknown",
-                    },
-                    start.elapsed().as_millis()
-                );
+            if stamp != turn.load(SeqCst) {
+                break;
             }
-            match name {
+            let id = tool_id(call, live.google).ok_or("Нет ID инструмента")?;
+            let name = call["name"].as_str().ok_or("Нет имени инструмента")?;
+            let decoded = (!live.google).then(|| {
+                serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(Value::Null)
+            });
+            let args = decoded.as_ref().unwrap_or_else(|| &call["args"]);
+            if d.trace {
+                let kind = match name { "observe_ui" | "act" | "stop" => name, _ => "unknown" };
+                println!("tool={kind} t_ms={}", start.elapsed().as_millis());
+            }
+            let mut finished = None;
+            let reply = match name {
                 "stop" => {
-                    live.reply(id, name, json!({"stopped":true}))?;
-                    return Ok("tool_stop");
+                    finished = Some("tool_stop");
+                    json!({"stopped":true})
                 }
                 "observe_ui" => {
                     observed_in_batch = true;
                     allow = None;
-                    if !(snapshot.sent.elapsed()<Duration::from_millis(450) && snapshot.guard.valid() && snapshot.scene.current()) {
-                        match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
-                            Ok(Some(new))=>snapshot=new,
-                            _=>{
-                                d.active()?;
-                                if d.trace {println!("live_event=observation_unavailable");}
-                                live.reply(id,name,json!({"error":"Observation unavailable. Call observe_ui again."}))?;
-                                continue;
+                    let recent = snapshot.sent.elapsed() < Duration::from_millis(450)
+                        && snapshot.guard.valid() && snapshot.scene.current();
+                    if recent || snapshot.recapture(d, &mut cap, live, "observation_unavailable")? {
+                        last = Instant::now();
+                        allow = Some((snapshot.revision, stamp));
+                        snapshot.context()
+                    } else {
+                        json!({"error":"Observation unavailable. Call observe_ui again."})
+                    }
+                }
+                "act" if !live.google && observed_in_batch =>
+                    json!({"error":"Read the observe_ui result first. Send act in a separate response with that revision."}),
+                "act" if stamp != turn.load(SeqCst) || allow.take() != Some((snapshot.revision, stamp)) => {
+                    if d.trace {
+                        println!("live stale_observation");
+                    }
+                    json!({"error":"Call observe_ui first. Stale revision."})
+                }
+                "act" => {
+                    if last_turn != Some(stamp) {
+                        progress = Progress::default();
+                        last_turn = Some(stamp);
+                    }
+                    match snapshot.apply(d, &mut cap, args, &mut progress, turn, stamp) {
+                        Err(e) => act_error(d, e)?,
+                        Ok((done, true)) => json!({"executed":done,
+                            "error":"Window switch not confirmed. Observe again. If already on target, continue there. Otherwise check the exact running window name. Do not repeat completed actions."}),
+                        Ok((done, false)) => {
+                            called |= done > 0;
+                            if snapshot.recapture(d, &mut cap, live, "recapture_unavailable")? {
+                                last = Instant::now();
+                                finished = (task.is_some() && called).then_some("task_done");
+                                json!({"executed":done,"current":snapshot.context(),
+                                    "note":"Verify the result. Do not repeat executed actions."})
+                            } else {
+                                json!({"executed":done,"error":"Recapture unavailable. Do not repeat actions. Call observe_ui to verify."})
                             }
                         }
                     }
-                    last=Instant::now();
-                    allow = Some((snapshot.revision, stamp));
-                    live.reply(id, name, snapshot.context())?;
-                }
-                "act" => {
-                    if !live.google && observed_in_batch {
-                        live.reply(id,name,json!({"error":"Read the observe_ui result first. Send act in a separate response with that revision."}))?;
-                        continue;
-                    }
-                    if stamp != turn.load(SeqCst) || allow.take() != Some((snapshot.revision, stamp)) {
-                        if d.trace {
-                            println!("live stale_observation");
-                        }
-                        live.reply(id, name, json!({"error":"Call observe_ui first. Stale revision."}))?;
-                        continue;
-                    }
-                    if last_turn != Some(stamp) {
-                        progress=Progress::default();
-                        last_turn=Some(stamp);
-                    }
-                    let (done, switch_failed) = match snapshot.apply(d, &mut cap, &args, &mut progress, turn, stamp) {
-                        // RETRY_PLAN can only originate before any action was dispatched.
-                        Err(e) if e==RETRY_PLAN => {
-                            if d.trace {println!("live plan_retry");}
-                            live.reply(id,name,json!({"error":"Invalid plan. Nothing executed. Observe again. Send plan as a JSON string using action and value. For switching use switch and the spoken window title. For select all use press and ctrl+a. No Markdown."}))?;
-                            continue;
-                        }
-                        Err(e) if e=="Live fixture rejected" => {
-                            live.reply(id,name,json!({"error":"No action taken. Only select-all and switching between the two allowed test windows are permitted. Observe again. If switching, use action switch with the exact unique window name spoken by the user, without extra words."}))?;
-                            continue;
-                        }
-                        Err(e) if e=="Live target rejected" => {
-                            live.reply(id,name,json!({"error":"Invalid or protected target. No action taken. Observe again. Never bypass restrictions."}))?;
-                            continue;
-                        }
-                        Err(e) if e == STALE || e == scene::BUSY || e==panorama::MOVED => {
-                            d.active()?;
-                            live.reply(
-                                id,
-                                name,
-                                json!({"error":"Window changed. Call observe_ui again before acting."}),
-                            )?;
-                            continue;
-                        }
-                        result => result?,
-                    };
-                    if switch_failed {
-                        live.reply(id,name,json!({"executed":done,
-                            "error":"Window switch not confirmed. Observe again. If already on target, continue there. Otherwise check the exact running window name. Do not repeat completed actions."}))?;
-                        continue;
-                    }
-                    called |= done > 0;
-                    match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
-                        Ok(Some(new))=>{
-                            snapshot=new;
-                            last=Instant::now();
-                            live.reply(id,name,json!({"executed":done,"current":snapshot.context(),
-                                "note":"Verify the result. Do not repeat executed actions."}))?;
-                        }
-                        _=>{
-                            d.active()?;
-                            if d.trace {println!("live_event=recapture_unavailable");}
-                            live.reply(id,name,json!({"executed":done,"error":"Recapture unavailable. Do not repeat actions. Call observe_ui to verify."}))?;
-                            continue;
-                        }
-                    }
-                    if task.is_some() && called {
-                        return Ok("task_done");
-                    }
                 }
                 _ => return Err("Неизвестный инструмент Live".into()),
+            };
+            live.reply(id, name, reply)?;
+            if let Some(reason) = finished {
+                return Ok(reason);
             }
         }
         // All function_call_output items precede one continuation. Never
@@ -984,7 +987,7 @@ fn upload_audio(
             Ok((_, None)) => pause()?,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) if quit.load(SeqCst) => break,
-            Err(_) => return Err("Остановлен микрофон Live".into()),
+            Err(_) => return Err(MIC_CLOSED.into()),
         }
     }
     if trace { println!("live upload_peak_ms={peak_ms}"); }
@@ -1017,8 +1020,7 @@ impl GeminiTurns {
     fn advance(&mut self, content: &Value, interrupted: bool) -> bool {
         let next = interrupted || (self.awaiting_user
             && content["inputTranscription"]["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
-        if next { self.awaiting_user = false; }
-        if !interrupted && content["turnComplete"] == true { self.awaiting_user = true; }
+        self.awaiting_user = !interrupted && (content["turnComplete"] == true || self.awaiting_user && !next);
         next
     }
 }
@@ -1037,6 +1039,9 @@ fn live_follow_up_gets_new_revision_without_requiring_barge_in() {
     assert!(turns.advance(&Value::Null, true));
     assert!(!turns.advance(&transcript, false));
 }
+
+const EVENT_QUEUE: &str = "Live WS · очередь команд недоступна.";
+const MIC_CLOSED: &str = "Остановлен микрофон Live";
 
 enum MicNotice { Ready, Paused }
 
@@ -1059,11 +1064,7 @@ fn loop_io(
     let mut voice_mode = ModeTranscript::default();
     let mut gemini_turns = GeminiTurns::default();
     let mut pulse=None::<Instant>;
-    let send = |event| {
-        events
-            .try_send(event)
-            .map_err(|_| "Live WS · очередь команд недоступна.")
-    };
+    let send = |event| events.try_send(event).map_err(|_| EVENT_QUEUE);
     while !quit.load(SeqCst) {
         out.pump()?;
         if task.is_none() {
@@ -1075,30 +1076,32 @@ fn loop_io(
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(mpsc::TryRecvError::Disconnected) if !quit.load(SeqCst) =>
-                    return Err("Остановлен микрофон Live".into()),
+                    return Err(MIC_CLOSED.into()),
                 Err(_) => (),
             }
         }
-        let msg = match live.socket.recv(Duration::from_millis(6)) {
-            Ok(item) => item?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Err("Live WS разорван".into()),
-        };
-        if !live.google && matches!(msg["type"].as_str(), Some("error" | "response.created" | "response.done"))
+        let Some(msg) = live.receive(Duration::from_millis(6))? else { continue };
+        let kind = msg["type"].as_str().unwrap_or("");
+        let realtime = !live.google;
+        if realtime && matches!(kind, "error" | "response.created" | "response.done")
             && live.creates.lock().map_err(|_| "Live WS response_failed")?.receive(&msg) {
             if trace {println!("live_event=active_response_collision");}
             continue;
         }
         provider_error(&msg)?;
         let content = &msg["serverContent"];
-        let kind = msg["type"].as_str().unwrap_or("");
-        if !live.google && kind=="response.created" {
+        let input = &content["inputTranscription"];
+        let text = input["text"].as_str();
+        let delta = msg["delta"].as_str();
+        let turn_complete = content["turnComplete"] == true;
+        if realtime && kind == "response.created" {
             response_turn=msg["response"]["id"].as_str().map(|id|(turn.load(SeqCst),id.to_owned()));
         }
         let interrupted = content["interrupted"] == true
             || kind == "input_audio_buffer.speech_started"
             || msg.get("toolCallCancellation").is_some();
-        if (live.google && gemini_turns.advance(content, interrupted)) || (!live.google && interrupted) {
+        let new_turn = if live.google { gemini_turns.advance(content, interrupted) } else { interrupted };
+        if new_turn {
             turn.fetch_add(1, SeqCst);
         }
         if interrupted {
@@ -1112,88 +1115,77 @@ fn loop_io(
             stop_prefix.0.clear();
             voice_mode=ModeTranscript::default();
         }
-        if content["inputTranscription"]["text"].as_str().or_else(||
-            (kind=="conversation.item.input_audio_transcription.delta").then(||msg["delta"].as_str()).flatten()
-        ).is_some_and(voice::meaningful) && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(500)){
-            pulse=Some(Instant::now());
-            let _=events.try_send(Event::Prefetch);
+        let prefetch = text.or(delta.filter(|_| kind == "conversation.item.input_audio_transcription.delta"));
+        if prefetch.is_some_and(voice::meaningful) && pulse.is_none_or(|p| p.elapsed() >= Duration::from_millis(500)) {
+            pulse = Some(Instant::now());
+            let _ = events.try_send(Event::Prefetch);
         }
-        if let Some(text) = content["inputTranscription"]["text"].as_str().or_else(|| {
-            (kind == "conversation.item.input_audio_transcription.completed")
-                .then(|| msg["transcript"].as_str())
-                .flatten()
-        }) {
-            voice_mode.push(text);
-            if stop_prefix.feed(text) && voice_stop(&voice_mode.words) {
-                turn.fetch_add(1, SeqCst);
-                if trace { println!("live voice_stop ms={}",clock.elapsed().as_millis()); }
-                out.clear();
-                return Ok("voice_stop");
-            }
-        }
-        if content["turnComplete"] == true || content["inputTranscription"]["finished"] == true
-            || kind == "conversation.item.input_audio_transcription.completed" {
+        // Realtime deltas may trigger prefetch, but only completed text can
+        // trigger stop or a mode change. Gemini feeds its text fragments to both.
+        let input_complete = kind == "conversation.item.input_audio_transcription.completed";
+        let stopped = text.or_else(|| if input_complete { msg["transcript"].as_str() } else { None })
+            .is_some_and(|text| {
+                voice_mode.push(text);
+                stop_prefix.feed(text) && voice_stop(&voice_mode.words)
+            });
+        use crate::addressed::Control;
+        let mode = if stopped {
+            Some(Control::Stop)
+        } else if turn_complete || input["finished"] == true || input_complete {
             stop_prefix.0.clear();
-            if let Some(mode)=voice_mode.take() && task.is_none() && mode!=crate::addressed::Control::Live {
-                turn.fetch_add(1, SeqCst);
-                out.clear();
-                if mode!=crate::addressed::Control::Stop {crate::ui::switch_voice(mode);}
-                return Ok("voice_stop");
+            voice_mode.take().filter(|&mode| task.is_none() && mode != Control::Live)
+        } else {
+            None
+        };
+        if let Some(mode) = mode {
+            turn.fetch_add(1, SeqCst);
+            if trace && stopped {
+                println!("live voice_stop ms={}", clock.elapsed().as_millis());
             }
+            out.clear();
+            if mode != Control::Stop {
+                crate::ui::switch_voice(mode);
+            }
+            return Ok("voice_stop");
         }
         if interrupted {
             continue;
         }
-        if let Some(text) = content["outputTranscription"]["text"].as_str().or_else(|| {
-            if matches!(
-                kind,
-                "response.output_audio_transcript.delta"
-                    | "response.audio_transcript.delta"
-                    | "response.output_text.delta"
-            ) {
-                msg["delta"].as_str()
-            } else {
-                None
-            }
-        }) && transcript.len() < 65536 {
+        let output_delta = matches!(kind, "response.output_audio_transcript.delta"
+            | "response.audio_transcript.delta" | "response.output_text.delta");
+        let output_text = content["outputTranscription"]["text"].as_str().or(delta.filter(|_| output_delta));
+        if let Some(text) = output_text && transcript.len() < 65536 {
             transcript.push_str(text);
         }
         if task.is_none() {
-            let mut pcm = |b64: &str| {
+            let audio = delta.filter(|_| matches!(kind, "response.output_audio.delta" | "response.audio.delta"));
+            let parts = content["modelTurn"]["parts"].as_array().into_iter().flatten();
+            for b64 in audio.into_iter().chain(parts.filter_map(|part| part["inlineData"]["data"].as_str())) {
                 out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?)?;
-                if trace && !audio_active {println!("live audio_out ms={}",clock.elapsed().as_millis());}
-                audio_active=true;
-                Ok::<(),String>(())
-            };
-            if matches!(kind, "response.output_audio.delta" | "response.audio.delta")
-                && let Some(b64) = msg["delta"].as_str()
-            {
-                pcm(b64)?;
-            }
-            for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
-                if let Some(b64) = part["inlineData"]["data"].as_str() {
-                    pcm(b64)?;
+                if trace && !audio_active {
+                    println!("live audio_out ms={}", clock.elapsed().as_millis());
                 }
+                audio_active = true;
             }
         }
-        if content["turnComplete"] == true || kind == "response.done" {
-            audio_active=false;
-            if task.is_none() && msg.get("toolCall").is_none() && realtime_calls(&msg).next().is_none() {
+        let has_calls = realtime_calls(&msg).next().is_some();
+        if turn_complete || kind == "response.done" {
+            audio_active = false;
+            if task.is_none() && msg.get("toolCall").is_none() && !has_calls {
                 let _ = events.try_send(Event::Listening);
             }
-        }
-        if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
-            send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
-        }
-        if !live.google && kind=="response.done" {
-            let has_calls = realtime_calls(&msg).next().is_some();
-            if response_turn.as_ref().is_some_and(|(_,id)| msg["response"]["id"].as_str()==Some(id.as_str()))
-                && let Some((stamp,_)) = response_turn.take()
-                && stamp == turn.load(SeqCst) && has_calls {
-                send(Event::Call(stamp, msg))?;
+            if !transcript.is_empty() {
+                send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
             }
-        } else if live.google && msg.get("toolCall").is_some() {
+        }
+        if live.google && msg.get("toolCall").is_some() {
             send(Event::Call(turn.load(SeqCst), msg))?;
+        } else if realtime && kind == "response.done"
+            && response_turn.as_ref().is_some_and(|(_, id)| msg["response"]["id"].as_str() == Some(id.as_str()))
+            && let Some((stamp, _)) = response_turn.take()
+            && stamp == turn.load(SeqCst) && has_calls
+        {
+            send(Event::Call(stamp, msg))?;
         }
     }
     Ok("canceled")
@@ -1222,23 +1214,25 @@ fn failure_tag(error: &str) -> String {
         RETRY_PLAN => "invalid_plan",
         "Live WS не подтвердил подключение." => "setup_timeout",
         "Live WS · время проверки вышло." => "tool_timeout",
-        "Live WS · очередь команд недоступна." => "event_queue",
+        EVENT_QUEUE => "event_queue",
         "Live WS · очередь отправки переполнена." => "send_backpressure",
         "Live WS разорван" | "Live WS closed" => "ws_closed",
         "Live WS JSON" => "ws_invalid_json",
         "Сервер Live завершает сеанс." => "go_away",
         "Потерян кадр Live" => "audio_frame_lost",
-        "Остановлен микрофон Live" if crate::lab::LIVE_WAV.get().is_some() => "wav_eof",
-        "Остановлен микрофон Live" => "mic_closed",
+        MIC_CLOSED if crate::lab::LIVE_WAV.get().is_some() => "wav_eof",
+        MIC_CLOSED => "mic_closed",
         "Windows не подтвердила воспроизведение речи" => "playback_failed",
         "Live PCM" | "Неверный буфер Live PCM" => "bad_pcm",
         "Нет ID инструмента" | "Нет имени инструмента" | "Неизвестный инструмент Live" => "invalid_tool",
         "Live WS response_failed" => "provider_response_failed",
-        e if e.starts_with("Live WS ") && e.ends_with(" · active_response") => "provider_active_response",
-        e if e.starts_with("Live WS ") && e.ends_with(" · unknown_call") => "provider_unknown_call",
-        e if e.starts_with("Live WS ") && e.ends_with(" · invalid_request") => "provider_invalid_request",
-        e if e.starts_with("Live WS ") && e.ends_with(" · server_error") => "provider_server_error",
-        e if e.starts_with("Live WS ") => "provider_error",
+        e if e.starts_with("Live WS ") => match e.rsplit_once(" · ").map(|(_, reason)| reason) {
+            Some("active_response") => "provider_active_response",
+            Some("unknown_call") => "provider_unknown_call",
+            Some("invalid_request") => "provider_invalid_request",
+            Some("server_error") => "provider_server_error",
+            _ => "provider_error",
+        },
         e if e.starts_with("capture:") => "capture_failure",
         _ => "other",
     }.into()
@@ -1296,11 +1290,7 @@ impl Drive {
             let turn = AtomicU64::new(0);
             let (events, commands) = mpsc::sync_channel(16);
             thread::scope(|scope| {
-                let mic = if task.is_none() {
-                    Some(scope.spawn(|| voice::live_audio(&stop, &quit, &epoch, tx)))
-                } else {
-                    None
-                };
+                let mic = task.is_none().then(|| scope.spawn(|| voice::live_audio(&stop, &quit, &epoch, tx)));
                 struct Finish<'a>(&'a AtomicBool);
                 impl Drop for Finish<'_> {
                     fn drop(&mut self) {
@@ -1314,7 +1304,7 @@ impl Drive {
                     scope.spawn(move || {
                         let pause = || {
                             turn.fetch_add(1, SeqCst);
-                            notice.try_send(Ok(MicNotice::Paused)).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
+                            notice.try_send(Ok(MicNotice::Paused)).map_err(|_| EVENT_QUEUE.to_owned())
                         };
                         let trace = crate::lab::LIVE_WAV.get().is_some();
                         let mut notified = false;
@@ -1340,10 +1330,8 @@ impl Drive {
                 if let Some(upload) = upload {
                     upload.join().map_err(|_| "Сбой отправки Live")?;
                 }
-                let mic = match mic {
-                    Some(mic) => mic.join().map_err(|_| "Сбой микрофона Live")?,
-                    None => Ok(()),
-                };
+                let mic = mic.map(|worker| worker.join().map_err(|_| "Сбой микрофона Live"))
+                    .transpose()?.unwrap_or(Ok(()));
                 stage = match result.as_ref() {
                     Err(_) => "desktop",
                     _ if mic.is_err() => "mic",
