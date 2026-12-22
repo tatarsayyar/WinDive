@@ -397,7 +397,7 @@ pub(super) fn hint() -> String {
 }
 
 pub(super) fn caption() -> String {
-    bi("Sound and shortcuts ▾", "Звук и клавиши ▾").to_owned()
+    bi("Sound & keys ▾", "Звук и клавиши ▾").to_owned()
 }
 
 #[cfg(feature = "desktop-lab")]

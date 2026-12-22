@@ -142,10 +142,10 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (LANGUAGE, "Language", [32, 432, 108, 27]),
     (RESET_MEMORY, "Сбросить память", [427,432,139,27]),
     (DIAGNOSTICS, "Диагностика", [411,72,155,25]),
-    (SETUP_BTN, "Установка и значок", [231, 19, 141, 38]),
-    (GUIDE_BTN, "?", [378, 19, 32, 38]),
-    (THEME_BTN, "◐", [416, 19, 41, 38]),
-    (TAB, "Настройки", [465, 19, 101, 38]),
+    (SETUP_BTN, "Установка и значок", [231, 19, 133, 38]),
+    (GUIDE_BTN, "?", [370, 19, 32, 38]),
+    (THEME_BTN, "◐", [408, 19, 41, 38]),
+    (TAB, "Настройки", [457, 19, 109, 38]),
     (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 249, 200, 27]),
     (VOICE, "Скачать · 201 МБ", [366, 280, 200, 27]),
     (DICTATE, "Диктовать текст", [32, 101, 260, 49]),
@@ -164,8 +164,8 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (CHOOSE, "Provider", [32, 145, 258, 34]),
     (ROUTES, "Live", [298, 145, 268, 34]),
     (CONVERSE, "Живой разговор", [32, 158, 534, 44]),
-    (TTS_VOICE, "Голос озвучки", [32, 357, 226, 29]),
-    (TTS_PREVIEW, "Прослушать", [264, 357, 112, 29]),
+    (TTS_VOICE, "Голос озвучки", [32, 357, 208, 29]),
+    (TTS_PREVIEW, "Прослушать", [246, 357, 130, 29]),
     (QUIET, "Тихий режим", [382, 357, 184, 29]),
     (ENDPOINT, "", [32, 201, 534, 35]),
     (KEY, "", [32, 259, 534, 35]),
@@ -510,24 +510,22 @@ fn paint_button(item: &DrawItem) {
         if keyboard { p.red } else { border },
         if keyboard { px(2) } else { px(1) },
     );
-    let mut area = r;
+    let (area, font, format) = button_text_layout(id, r);
+    label(dc, area, &text(item.hwnd), font, fg, format);
+}
+
+fn button_text_layout(id: i32, mut area: RECT) -> (RECT, usize, DRAW_TEXT_FORMAT) {
     area.left += px(7);
     area.right -= px(7);
     let row = (FIRST..=LAST).contains(&id);
-    label(
-        dc,
-        area,
-        &text(item.hwnd),
-        if matches!(id,HOME_MODE|PREF_MODE|OFFLINE_TOGGLE|GO_TAB|GOOGLE_TAB|OPENAI_TAB|ROUTER_TAB|RESET_MEMORY|DIAGNOSTICS|HOME_DOWNLOAD|VOICE|CONNECT_PROVIDER|CONNECT_LINK|CONNECT_GUIDE|CONNECT_SAVE) { 0 } else if row || id == LANGUAGE {
-            1
-        } else if id == SETUP_BTN {
-            0
-        } else {
-            2
-        },
-        fg,
-        DT_VCENTER | DT_SINGLELINE | if row { DT_LEFT } else { DT_CENTER },
-    );
+    let font = if matches!(id,HOME_MODE|PREF_MODE|OFFLINE_TOGGLE|GO_TAB|GOOGLE_TAB|OPENAI_TAB|ROUTER_TAB|RESET_MEMORY|DIAGNOSTICS|HOME_DOWNLOAD|VOICE|CONNECT_PROVIDER|CONNECT_LINK|CONNECT_GUIDE|CONNECT_SAVE|SETUP_BTN) {
+        0
+    } else if row || id == LANGUAGE {
+        1
+    } else {
+        2
+    };
+    (area, font, DT_VCENTER | DT_SINGLELINE | if row { DT_LEFT } else { DT_CENTER })
 }
 
 // Draw the border and fill in one pass. Only corner pixels need antialiasing.
@@ -1544,8 +1542,8 @@ fn finish(hwnd: HWND, result: Result<(), String>, completion: Option<super::Dict
         let denied = previous == Mode::Live && error.contains("0x80070005");
         if denied {
             let hint = bi(
-                "Allow microphone access from Settings → Sound and shortcuts.",
-                "Разрешите доступ к микрофону через «Настройки» → «Звук и клавиши».",
+                "Allow microphone access from For pros → Sound & keys.",
+                "Разрешите доступ к микрофону через «Для профи» → «Звук и клавиши».",
             );
             status(hwnd, hint, true);
             crate::overlay::answer(crate::scene::window(), hint, None);
@@ -2440,7 +2438,7 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         tour::BACK => bi("Back","Назад"),
         tour::REPLAY => bi("Replay","Повторить"),
         tour::CLOSE => bi("Close tour","Закрыть урок"),
-        LANGUAGE => bi("Language    ▾", "Язык    ▾"),
+        LANGUAGE => bi("Language ▾", "Язык ▾"),
         SETUP_BTN => bi("Setup", "Установка"),
         TAB => bi("For pros", "Для профи"),
         CONNECT_LINK => bi("Open account", "Открыть кабинет"),

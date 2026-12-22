@@ -87,7 +87,6 @@ fn render_gallery(dir: &Path) {
             assert!(!SETUP.get() && !PREFS.get() && !CLOUD.get());
             assert!(visible(CONNECT_PROVIDER, false) && visible(CONNECT_KEY, false));
             assert!(!visible(INSTALL, false));
-            check_layout();
             check_home_accessibility(h);
             assert!(mark::header().is_some(), "Windows SDK icon resource missing");
             frame(h, &dir.join(format!("{}-home.bgr", lang.code())));
@@ -133,13 +132,11 @@ fn render_gallery(dir: &Path) {
             clear_answer(h);
             assert!(text(view).is_empty());
             command(h, SETUP_BTN);
-            check_layout();
             frame(h, &dir.join(format!("{}-setup.bgr", lang.code())));
             // Exercise the same commands as mouse/Enter on a fresh installation.
             // The gallery runs silently, with no microphone, profiles or network.
             command(h, tour::START);
             assert!(tour::active());
-            check_layout();
             assert!(visible(tour::FORWARD,false) && !visible(INSTALL,false));
             command(h, tour::MUTE);
             command(h, tour::FORWARD);
@@ -156,16 +153,15 @@ fn render_gallery(dir: &Path) {
             command(h,tour::CLOSE);
             assert!(!tour::active() && !SETUP.get());
             command(h, TAB);
-            check_layout();
             check_accessibility(h, lang);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
             {
                 let showcase = lang == Lang::Ru;
                 let mut panels = Vec::new();
-                let dpis: &[i32] = if showcase { &[96, 120, 144, 192] } else { &[120] };
-                for &dpi in dpis {
+                for dpi in [96, 120, 144, 192] {
                     DPI.set(dpi);
+                    MoveWindow(h, 0, 0, px(WIDTH), px(HEIGHT), false).unwrap();
                     let old = THEME.replace(Theme::new(palette()));
                     for &(id, _, area) in CONTROLS {
                         let [x, y, w, height] = control_bounds(id, page_bounds(id, area, PREFS.get()));
@@ -183,18 +179,29 @@ fn render_gallery(dir: &Path) {
                         assert!(!PREFS.get() && !SETUP.get() && LIGHT_MODE.get() == light);
                         assert_eq!(text(child(h, TAB)), bi("For pros", "Для профи"));
                         assert!(visible(CONNECT_PROVIDER, false) && !visible(ENDPOINT, false));
-                        let home = pixels(h);
+                        check_buttons(h, "home");
+                        let home = (dpi == 120).then(|| pixels(h));
                         command(h, TAB);
                         assert!(PREFS.get() && !SETUP.get() && LIGHT_MODE.get() == light);
                         assert!(visible(ENDPOINT, true) && visible(MODEL, true) && !visible(CONNECT_PROVIDER, true));
-                        let pro = pixels(h);
-                        if dpi == 120 {
+                        check_buttons(h, "pro");
+                        if let Some(home) = home {
+                            let pro = pixels(h);
                             let theme = if light { "light" } else { "dark" };
                             fs::write(dir.join(format!("ui-home-{}-{theme}.bgr", lang.code())), &home).unwrap();
                             fs::write(dir.join(format!("ui-pro-{}-{theme}.bgr", lang.code())), &pro).unwrap();
                             if showcase { panels.extend([home, pro]); }
                         }
+                        catalog::show(h, vec!["google/gemini-2.5-flash".into(); COUNT]);
+                        check_buttons(h, "catalog");
                         command(h, TAB);
+                        command(h, TAB);
+                        command(h, SETUP_BTN);
+                        check_buttons(h, "setup");
+                        command(h, tour::START);
+                        check_buttons(h, "tour");
+                        command(h, tour::CLOSE);
+                        command(h, OPEN_HOME);
                     }
                 }
                 if showcase {
@@ -208,22 +215,61 @@ fn render_gallery(dir: &Path) {
     }
 }
 
-fn check_layout() {
-    let old = DPI.get();
-    for dpi in [96, 120, 144, 192] {
-        DPI.set(dpi);
+fn check_buttons(hwnd: HWND, page: &str) {
+    let dpi = DPI.get();
+    let lang = i18n::ui().code();
+    let theme = if LIGHT_MODE.get() { "light" } else { "dark" };
+    let prefs = PREFS.get();
+    // Use the private window's real child bounds and the same GDI font and
+    // format as the owner-draw path, but measure the full, unellipsized text.
+    unsafe {
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        let dc = CreateCompatibleDC(None);
+        assert!(!dc.is_invalid());
+        let mut origin = windows::Win32::Foundation::POINT::default();
+        assert!(ClientToScreen(hwnd, &mut origin).as_bool());
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client).unwrap();
         let mut shown = Vec::<(i32, RECT)>::new();
         for &(id, _, area) in CONTROLS {
-            if !visible(id, PREFS.get()) { continue; }
-            let bounds = rect(page_bounds(id, area, PREFS.get()));
-            assert!(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= px(WIDTH) && bounds.bottom <= px(HEIGHT), "clipped control {id} at {dpi} DPI");
-            for (other, b) in &shown {
-                assert!(bounds.right <= b.left || bounds.left >= b.right || bounds.bottom <= b.top || bounds.top >= b.bottom, "controls {id} and {other} overlap at {dpi} DPI");
+            let ctrl = child(hwnd, id);
+            let shown_style = GetWindowLongW(ctrl, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            assert_eq!(shown_style, visible(id, prefs), "{page}/{id} visibility");
+            if !shown_style { continue; }
+            let mut r = RECT::default();
+            GetWindowRect(ctrl, &mut r).unwrap();
+            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, prefs));
+            assert_eq!((r.left - origin.x, r.top - origin.y, r.right - r.left, r.bottom - r.top),
+                (px(x), px(y), px(w), px(h)), "{page}/{id} bounds at {dpi} DPI");
+            assert!(r.left >= origin.x && r.top >= origin.y && r.right <= origin.x + client.right && r.bottom <= origin.y + client.bottom,
+                "{page}/{id} clipped at {dpi} DPI");
+            for &(other, b) in &shown {
+                assert!(r.right <= b.left || r.left >= b.right || r.bottom <= b.top || r.top >= b.bottom,
+                    "{page}/{id} overlaps {other} at {dpi} DPI");
             }
-            shown.push((id, bounds));
+            shown.push((id, r));
+            if is_edit(id) { continue; }
+
+            let (inner, font, format) = button_text_layout(id, r);
+            assert!(inner.left - r.left >= px(7) && r.right - inner.right >= px(7), "{page}/{id} lost inner padding");
+            let caption = text(ctrl);
+            assert!(!caption.is_empty(), "{page}/{id} has no caption");
+            let mut letters: Vec<u16> = caption.encode_utf16().collect();
+            let old = SelectObject(dc, THEME.with_borrow(|t| t.fonts[font]).into());
+            assert!(!old.is_invalid());
+            let mut natural = RECT::default();
+            let height = DrawTextW(dc, &mut letters, &mut natural, format | DT_NOPREFIX | DT_CALCRECT);
+            SelectObject(dc, old);
+            let width = natural.right - natural.left;
+            let available = inner.right - inner.left;
+            let spare = available - width;
+            assert!(width > 0 && height > 0);
+            assert!(spare >= px(1) && height <= inner.bottom - inner.top,
+                "{lang}/{theme}/{page} at {dpi} DPI: {id} {caption:?} measures {width}x{height}px; inner rect is {available}x{}px ({spare}px spare width after padding)",
+                inner.bottom - inner.top);
         }
+        assert!(DeleteDC(dc).as_bool());
     }
-    DPI.set(old);
 }
 
 fn check_home_accessibility(hwnd: HWND) {
