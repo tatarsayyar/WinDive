@@ -8,133 +8,164 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::OnceLock,
+    thread::sleep,
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+type Outcome = Result<(), String>;
+
+// Store only owed releases, in press order. A rejected down owes nothing.
 #[derive(Default)]
-pub struct WinInput {
-    held: Vec<Record>,
-}
-fn unchanged(before: u64) -> Result<(), String> {
-    if before == u64::MAX || before != monitor::user_input_count() {
-        Err("Ввод прерван".into())
-    } else {
-        Ok(())
+struct Held(Vec<Record>);
+
+impl Held {
+    fn accepted(&mut self, op: Record) {
+        if let Some(up) = op.release() {
+            if !self.0.contains(&up) {
+                self.0.push(up);
+            }
+        } else if let Some(index) = self.0.iter().position(|&up| up == op) {
+            self.0.remove(index);
+        }
+    }
+
+    fn deliver(&mut self, batch: &[Record], send: impl FnOnce(&[Record]) -> usize) -> bool {
+        let count = send(batch);
+        for &op in batch.iter().take(count) {
+            self.accepted(op);
+        }
+        count == batch.len()
+    }
+
+    fn release(&mut self, mut send: impl FnMut(&[Record]) -> usize) -> Outcome {
+        self.0.reverse();
+        self.0.retain(|up| send(std::slice::from_ref(up)) != 1);
+        self.0.reverse();
+        require(self.0.is_empty(), "Windows не отпустила ввод")
     }
 }
+
+#[derive(Default)]
+pub struct WinInput {
+    held: Held,
+}
+
+fn require(ok: bool, message: &str) -> Outcome {
+    ok.then_some(()).ok_or_else(|| message.into())
+}
+
+fn unchanged(before: u64) -> Outcome {
+    require(before != u64::MAX && before == monitor::user_input_count(), "Ввод прерван")
+}
+
+fn modifiers(ours: &[u16]) -> Outcome {
+    keys::modifier_guard(&|v| unsafe { GetAsyncKeyState(v.into()) } < 0, ours)
+}
+
 fn send(events: &[Record]) -> usize {
     let batch = events.iter().copied().map(Record::native).collect::<Vec<_>>();
     unsafe { SendInput(&batch, size_of::<INPUT>() as _) as usize }
 }
+
+fn planned_records(batch: &[PlannedEvent], area: [i32; 4]) -> Result<Vec<Record>, String> {
+    // Keep first-error order without allowing raw text past the field witness.
+    if let Some(at) = batch.iter().position(|op| matches!(op, PlannedEvent::Unicode { .. })) {
+        keys::records(&batch[..at], area)?;
+        return Err("Требуется проверка поля ввода.".into());
+    }
+    keys::records(batch, area)
+}
+
 impl WinInput {
     pub fn held(&self) -> &[Record] {
-        &self.held
-    }
-    fn accepted(&mut self, op: Record) {
-        if let Some(release) = op.release() {
-            if !self.held.contains(&release) {
-                self.held.push(release)
-            }
-        } else if let Some(index) = self.held.iter().rposition(|&x| x == op) {
-            self.held.remove(index);
-        }
-    }
-    /// One third of a standard wheel notch. Guard against inactive-window
-    /// scrolling and foreign input even between consecutive wheel frames.
-    pub fn wheel_frame(&mut self, owner: isize, physical: u64, sign: i64) -> Result<(), String> {
-        if !matches!(sign, -1 | 1) { return Err("Прокрутка вне диапазона".into()); }
-        let mut p = windows::Win32::Foundation::POINT::default();
-        // SAFETY: no window is activated here. The host under the pointer
-        // must belong to the foreground root on each individual dispatch.
-        unsafe {
-            GetCursorPos(&mut p).map_err(|_| "Нет позиции курсора")?;
-            let front = GetForegroundWindow();
-            if front.is_invalid() || front.0 as isize != owner || GetAncestor(WindowFromPoint(p), GA_ROOT) != front {
-                return Err("Курсор вне активного окна".into());
-            }
-        }
-        unchanged(physical)?;
-        self.post(&[PlannedEvent::Scroll { dx: 0, dy: sign }])
+        &self.held.0
     }
 
-    pub fn pencil_move(&mut self, x: i32, y: i32) -> Result<(), String> {
+    #[cfg(test)]
+    fn accepted(&mut self, op: Record) {
+        self.held.accepted(op);
+    }
+
+    /// One third of a standard wheel notch, only over the supplied foreground root.
+    pub fn wheel_frame(&mut self, owner: isize, physical: u64, sign: i64) -> Outcome {
+        require(matches!(sign, -1 | 1), "Прокрутка вне диапазона")?;
+        let guard = || {
+            let mut p = POINT::default();
+            // SAFETY: cursor and window queries only; never activate a hovered window.
+            unsafe {
+                GetCursorPos(&mut p).map_err(|_| "Нет позиции курсора")?;
+                let front = GetForegroundWindow();
+                require(
+                    !front.is_invalid() && front.0 as isize == owner && GetAncestor(WindowFromPoint(p), GA_ROOT) == front,
+                    "Курсор вне активного окна",
+                )?;
+            }
+            unchanged(physical)
+        };
+        guard()?;
+        self.post_guarded(&[PlannedEvent::Scroll { dx: 0, dy: sign }], guard)
+    }
+
+    pub fn pencil_move(&mut self, x: i32, y: i32) -> Outcome {
         self.post(&[PlannedEvent::MouseMove {
             x: x.into(),
             y: y.into(),
         }])
     }
-    fn drive(&mut self, batch: &[PlannedEvent]) -> Result<(), String> {
+
+    fn drive(&mut self, batch: &[PlannedEvent], guard: impl FnOnce() -> Outcome) -> Outcome {
         let before = monitor::user_input_count();
         let owner = unsafe { GetForegroundWindow() };
-        if owner.is_invalid() {
-            return Err("Нет активного окна".into());
-        }
-        let area = unsafe {
-            [
-                SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
-                SM_CXVIRTUALSCREEN,
-                SM_CYVIRTUALSCREEN,
-            ]
-            .map(|c| GetSystemMetrics(c))
-        };
-        let mut pending = Vec::new();
-        for op in batch {
-            if matches!(op, PlannedEvent::Unicode { .. }) {
-                // All real text goes through the focused-field witness. A raw
-                // planned event must never bypass password and focus checks.
-                return Err("Требуется проверка поля ввода.".into());
-            }
-            pending.extend(keys::records(std::slice::from_ref(op), area)?);
-        }
+        require(!owner.is_invalid(), "Нет активного окна")?;
+        let metrics = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN];
+        let area = metrics.map(|metric| unsafe { GetSystemMetrics(metric) });
+        let pending = planned_records(batch, area)?;
         if pending.is_empty() {
             return Ok(());
         }
-        let modifiers = self
-            .held
+        let ours = self
+            .held()
             .iter()
-            .filter_map(|r| if let Record::Key(v, _) = r { Some(*v) } else { None })
+            .filter_map(|op| match op {
+                Record::Key(v, _) => Some(*v),
+                _ => None,
+            })
             .collect::<Vec<_>>();
-        keys::modifier_guard(&|v| unsafe { GetAsyncKeyState(v.into()) } < 0, &modifiers)?;
+        guard()?;
+        modifiers(&ours)?;
         unchanged(before)?;
-        if owner != unsafe { GetForegroundWindow() } {
-            return Err("Сменилось окно".into());
-        }
-        let count = send(&pending);
-        for op in pending.iter().take(count) {
-            self.accepted(*op)
-        }
-        if count != pending.len() {
-            return Err("Windows прервала ввод".into());
-        }
-        Ok(())
+        require(owner == unsafe { GetForegroundWindow() }, "Сменилось окно")?;
+        require(self.held.deliver(&pending, send), "Windows прервала ввод")
     }
-}
-impl Input for WinInput {
-    fn post(&mut self, batch: &[PlannedEvent]) -> Result<(), String> {
-        let result = self.drive(batch);
+
+    fn post_guarded(&mut self, batch: &[PlannedEvent], guard: impl FnOnce() -> Outcome) -> Outcome {
+        let result = self.drive(batch, guard);
         if result.is_err() {
-            self.release_all()?
+            self.release_all()?;
         }
         result
     }
-    fn release_all(&mut self) -> Result<(), String> {
-        self.held.reverse();
-        self.held.retain(|record| send(std::slice::from_ref(record)) != 1);
-        self.held.reverse();
-        if self.held.is_empty() {
-            Ok(())
-        } else {
-            Err("Windows не отпустила ввод".into())
-        }
+}
+
+impl Input for WinInput {
+    fn post(&mut self, batch: &[PlannedEvent]) -> Outcome {
+        self.post_guarded(batch, || Ok(()))
     }
+
+    fn release_all(&mut self) -> Outcome {
+        self.held.release(send)
+    }
+
     fn open_app(&self, name: &str) -> Result<String, String> {
         open(name)
     }
 }
+
 impl Drop for WinInput {
     fn drop(&mut self) {
         let _ = self.release_all();
@@ -148,13 +179,12 @@ pub fn activate_window(h: HWND) {
         if GetForegroundWindow() == h || SetForegroundWindow(h).as_bool() {
             return;
         }
-        let us = windows::Win32::System::Threading::GetCurrentThreadId();
+        let us = GetCurrentThreadId();
         let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        if other != 0 && other != us && windows::Win32::System::Threading::AttachThreadInput(us, other, true).as_bool()
-        {
+        if other != 0 && other != us && AttachThreadInput(us, other, true).as_bool() {
             let _ = BringWindowToTop(h);
             let _ = SetForegroundWindow(h);
-            let _ = windows::Win32::System::Threading::AttachThreadInput(us, other, false);
+            let _ = AttachThreadInput(us, other, false);
         }
     }
 }
@@ -166,8 +196,10 @@ pub fn set_apps(apps: Applications) {
 fn open(raw: &str) -> Result<String, String> {
     use std::process::{Command, Stdio};
     let lower = raw.trim().to_lowercase();
-    let switch = lower.strip_prefix("switch to ");
-    let name = switch.unwrap_or(&lower).trim();
+    let (launch, name) = lower
+        .strip_prefix("switch to ")
+        .map_or((true, lower.as_str()), |name| (false, name));
+    let name = name.trim();
     if name.is_empty() || name.contains(['/', ':', '\\', '"', '\0']) {
         return Err("Нужно имя программы".into());
     }
@@ -190,7 +222,7 @@ fn open(raw: &str) -> Result<String, String> {
     unchanged(before)?;
     // A request for a new document must never bind to an existing note,
     // including the interval before the newly launched window appears.
-    let previous = if switch.is_none() && crate::apps::alias(name) == Some("notepad.exe") {
+    let previous = if launch && crate::apps::alias(name) == Some("notepad.exe") {
         probe::raw_windows()
             .into_iter()
             .filter(|w| matches(probe::hwnd(w.hwnd)))
@@ -200,18 +232,17 @@ fn open(raw: &str) -> Result<String, String> {
         Vec::new()
     };
     let matches = |h: HWND| !previous.contains(&(h.0 as isize)) && matches(h);
-    let mut child = None;
-    if switch.is_none() {
-        child = Some(
+    let child = launch
+        .then(|| {
             Command::new(exe)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
-                .map_err(|_| "Не удалось открыть приложение")?,
-        );
-    }
-    let start = Instant::now();
+        })
+        .transpose()
+        .map_err(|_| "Не удалось открыть приложение")?;
+    let deadline = Instant::now() + Duration::from_millis(if launch { 3001 } else { 501 });
     let mut activated = None;
     loop {
         unchanged(before)?;
@@ -235,10 +266,10 @@ fn open(raw: &str) -> Result<String, String> {
             activate_window(probe::hwnd(win.hwnd));
             activated = Some(win.hwnd);
         }
-        if start.elapsed().as_millis() > if switch.is_some() { 500 } else { 3000 } {
+        if Instant::now() >= deadline {
             return Err("Не удалось подтвердить окно приложения.".into());
         }
-        std::thread::sleep(Duration::from_millis(24));
+        sleep(Duration::from_millis(24));
     }
 }
 #[test]
@@ -254,7 +285,6 @@ fn held_only_for_accepted_down_events() {
 // Classic Notepad's multiline Edit accepts bursts. Never use them for RichEdit
 // (including Windows 11 Notepad), app dialogs, shortcuts or control characters.
 fn classic_focus(top: HWND, pid: u32) -> Option<HWND> {
-    use windows::Win32::UI::WindowsAndMessaging::GetParent;
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -281,6 +311,13 @@ enum TypingMode {
     VerifiedEdit,
 }
 
+// Dictation checks the caller's counter and waits for the finishing chord.
+// Explicit insertion also latches physical input and never waits out a chord.
+enum TextSource {
+    Dictation,
+    Explicit,
+}
+
 #[cfg(test)]
 fn classic_packets(
     text: &str,
@@ -295,29 +332,25 @@ fn text_packets(
     mode: TypingMode,
     mut check: impl FnMut() -> Result<(), String>,
     mut post: impl FnMut(&[Record]) -> usize,
-) -> Result<(), String> {
-    let (size, gap) = match mode {
-        TypingMode::Paced => (1, Duration::from_millis(15)),
-        TypingMode::VerifiedEdit => (CLASSIC_PACKET, Duration::from_millis(1)),
+) -> Outcome {
+    let (size, gap_ms) = match mode {
+        TypingMode::Paced => (1, 15),
+        TypingMode::VerifiedEdit => (CLASSIC_PACKET, 1),
     };
+    let mut held = Held::default();
     let mut chars = text.chars().peekable();
     while chars.peek().is_some() {
-        // Split by Unicode scalar, never between a surrogate pair or a down/up
-        // pair. Plain Unicode events do not depend on the screen or layout.
+        // Split by scalar, never inside a surrogate pair or a down/up pair.
         let text = chars.by_ref().take(size).collect();
         let batch = keys::records(&[PlannedEvent::Unicode { text }], [0; 4])?;
         check()?;
-        let accepted = post(&batch);
-        if accepted != batch.len() {
-            if accepted < batch.len() && accepted % 2 == 1 {
-                // Windows accepted the key down but dropped its matching up.
-                post(&batch[accepted..=accepted]);
-            }
-            // Never replay a partial line through the ordinary input path.
+        if !held.deliver(&batch, &mut post) {
+            // Repair only an accepted down, once. Never replay text.
+            let _ = held.release(post);
             return Err("input: Windows interrupted typing".into());
         }
         if chars.peek().is_some() {
-            std::thread::sleep(gap);
+            sleep(Duration::from_millis(gap_ms));
         }
     }
     Ok(())
@@ -325,10 +358,6 @@ fn text_packets(
 
 // Only length and selection positions are queried. Do not retrieve document text.
 fn classic_state(edit: HWND) -> Option<(usize, u32, u32)> {
-    use windows::Win32::{
-        Foundation::{LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXTLENGTH},
-    };
     let query = |id, w: usize, l: isize| {
         let mut result = 0usize;
         // SAFETY: EM_GETSEL is a system-marshalled Edit message. Output pointers
@@ -350,23 +379,17 @@ fn select_once(
     mut observe: impl FnMut() -> Result<(usize, u32, u32), String>,
 ) -> Result<(), String> {
     let (len, _, _) = observe()?;
-    if len == 0 {
-        return Err("Блокнот пуст. Выделять нечего.".into());
-    }
+    require(len != 0, "Блокнот пуст. Выделять нечего.")?;
     send_chord()?;
-    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_millis(200);
     loop {
         let (current, start, end) = observe()?;
-        if current != len {
-            return Err("Текст Блокнота изменился во время выделения.".into());
-        }
+        require(current == len, "Текст Блокнота изменился во время выделения.")?;
         if start == 0 && end as usize == len {
             return Ok(());
         }
-        if std::time::Instant::now() >= deadline {
-            return Err("Блокнот не подтвердил выделение.".into());
-        }
-        std::thread::sleep(Duration::from_millis(4));
+        require(Instant::now() < deadline, "Блокнот не подтвердил выделение.")?;
+        sleep(Duration::from_millis(4));
     }
 }
 #[test]
@@ -415,24 +438,21 @@ impl WinInput {
         let edit = classic_focus(top, pid).ok_or("Поле Блокнота не в фокусе.")?;
         let guard = || {
             unchanged(before)?;
-            if stop() || probe::start_time(pid) != Some(start) || classic_focus(top, pid) != Some(edit) {
-                return Err::<(), String>("Выделение прервано. Проверьте фокус Блокнота.".into());
-            }
-            Ok(())
+            require(
+                !stop() && probe::start_time(pid) == Some(start) && classic_focus(top, pid) == Some(edit),
+                "Выделение прервано. Проверьте фокус Блокнота.",
+            )
         };
         select_once(
             || {
                 guard()?;
-                let sent = self.drive(&[
+                let chord = [
                     KeyDown { key: "ctrl".into() },
                     KeyDown { key: "a".into() },
                     KeyUp { key: "a".into() },
                     KeyUp { key: "ctrl".into() },
-                ]);
-                let released = self.release_all();
-                sent?;
-                released?;
-                Ok(())
+                ];
+                self.drive(&chord, guard).and(self.release_all())
             },
             || {
                 guard()?;
@@ -444,58 +464,47 @@ impl WinInput {
         Ok(true)
     }
 
-    /// Bounded utterances in a verified UIA edit. Never resend a partial packet.
-    /// Only for a bound, writable hotkey editor. The caller checks the
-    /// dictation counter (including Esc, focus takeover and ordinary keys).
-    /// Wait out the finishing chord even between packets; never replay text.
-    pub fn type_dictation(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
-        if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
-            return Err("Нет безопасного ввода для этой фразы".into());
-        }
-        text_packets(
-            text,
-            if batch {
-                TypingMode::VerifiedEdit
-            } else {
-                TypingMode::Paced
-            },
-            || {
-                let start = std::time::Instant::now();
-                loop {
-                    if !valid() {
-                        return Err("Ввод прерван. Проверьте поле.".into());
-                    }
-                    let ready = keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[]);
-                    if ready.is_ok() || start.elapsed() >= Duration::from_millis(650) {
-                        return ready;
-                    }
-                    std::thread::sleep(Duration::from_millis(8));
-                }
-            },
-            send,
-        )
+    /// Bound writable editor; `valid` checks focus, Esc and other dictation takeover.
+    pub fn type_dictation(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Outcome {
+        self.type_witnessed(text, batch, TextSource::Dictation, valid)
     }
 
     /// Explicit insertion: no simulated Return, Tab, clipboard or microphone.
-    pub fn type_text(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
-        if !self.held.is_empty() || text.is_empty() || text.len() > 262144 || text.chars().any(char::is_control) {
+    pub fn type_text(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Outcome {
+        self.type_witnessed(text, batch, TextSource::Explicit, valid)
+    }
+
+    fn type_witnessed(&self, text: &str, batch: bool, source: TextSource, valid: impl Fn() -> bool) -> Outcome {
+        let explicit = matches!(source, TextSource::Explicit);
+        if !self.held().is_empty()
+            || text.is_empty()
+            || explicit && text.len() > 262_144
+            || text.chars().any(char::is_control)
+        {
             return Err("Нет безопасного ввода для этой фразы".into());
         }
-        let before = monitor::user_input_count();
+        let before = explicit.then(monitor::user_input_count);
+        let mode = if batch {
+            TypingMode::VerifiedEdit
+        } else {
+            TypingMode::Paced
+        };
         text_packets(
             text,
-            if batch {
-                TypingMode::VerifiedEdit
-            } else {
-                TypingMode::Paced
-            },
+            mode,
             || {
-                if !valid() {
-                    return Err("Ввод прерван. Проверьте поле.".into());
+                let deadline = Instant::now() + Duration::from_millis(650);
+                loop {
+                    require(valid(), "Ввод прерван. Проверьте поле.")?;
+                    if let Some(before) = before {
+                        unchanged(before)?;
+                    }
+                    let ready = modifiers(&[]);
+                    if before.is_some() || ready.is_ok() || Instant::now() >= deadline {
+                        return ready;
+                    }
+                    sleep(Duration::from_millis(8));
                 }
-                unchanged(before)?;
-                // SAFETY: only query modifier state before each packet.
-                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
             },
             send,
         )
@@ -592,6 +601,72 @@ fn classic_partial_send_only_releases_dangling_key() {
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[1], sends[0][1..2]);
 }
+#[test]
+fn planned_conversion_matches_per_event_validation() {
+    use PlannedEvent::*;
+    let area = [-10, 0, 30, 20];
+    let batch = [
+        MouseMove { x: -2., y: 4. },
+        KeyDown { key: "control".into() },
+        Scroll { dx: 2, dy: -3 },
+        KeyUp { key: "ctrl".into() },
+        KeyDown { key: "not a key".into() },
+        Unicode { text: "😀".into() },
+    ];
+    for plan in [&batch[..4], &batch, &batch[5..], &[]] {
+        let expected = plan.iter().try_fold(Vec::new(), |mut out, op| {
+            if matches!(op, Unicode { .. }) {
+                return Err("Требуется проверка поля ввода.".into());
+            }
+            out.extend(keys::records(std::slice::from_ref(op), area)?);
+            Ok(out)
+        });
+        assert_eq!(planned_records(plan, area), expected);
+    }
+}
+
+#[test]
+fn accepted_prefix_cleanup_is_lifo_and_keeps_failed_releases() {
+    use Record::{Key, Pointer};
+    let (ctrl, alt) = (Key(17, false), Key(18, false));
+    let mouse = Pointer(0, 0, 0, MOUSEEVENTF_LEFTUP.0);
+    let batch = [Key(17, true), Key(17, true), Pointer(0, 0, 0, MOUSEEVENTF_LEFTDOWN.0), ctrl, Key(18, true)];
+    let expected: &[&[Record]] = &[&[], &[ctrl], &[ctrl], &[ctrl, mouse], &[mouse], &[mouse, alt]];
+    for (count, owed) in expected.iter().enumerate() {
+        let mut held = Held::default();
+        assert_eq!(held.deliver(&batch, |_| count), count == batch.len());
+        assert_eq!(held.0, *owed);
+        let mut attempts = Vec::new();
+        let released = held.release(|up| {
+            attempts.push(up[0]);
+            usize::from(up[0] != mouse)
+        });
+        assert_eq!(attempts, owed.iter().rev().copied().collect::<Vec<_>>());
+        assert_eq!(released.is_err(), owed.contains(&mouse));
+        assert_eq!(held.0, owed.iter().copied().filter(|&up| up == mouse).collect::<Vec<_>>());
+        held.release(|up| { assert_eq!(up, [mouse]); 1 }).unwrap();
+        assert!(held.0.is_empty());
+    }
+}
+
+#[test]
+fn unicode_partial_delivery_matches_legacy_repair_for_every_prefix() {
+    let text = "я😀𐐷x";
+    let batch = keys::records(&[PlannedEvent::Unicode { text: text.into() }], [0; 4]).unwrap();
+    for count in 0..=batch.len() {
+        let mut sends = Vec::new();
+        // Fail the recovery send too: it must not replay or retry.
+        let result = classic_packets(text, || Ok(()), |records| {
+            sends.push(records.to_vec());
+            if sends.len() == 1 { count } else { 0 }
+        });
+        assert_eq!(result.is_ok(), count == batch.len());
+        assert_eq!(sends[0], batch);
+        assert_eq!(sends.get(1).map(Vec::as_slice), (count % 2 == 1).then(|| &batch[count..=count]));
+        assert!(sends.len() <= 2);
+    }
+}
+
 /// Trusted fallback while a slow Start Menu shortcut is still being indexed.
 /// No PATH search and no arguments or file names supplied by the caller.
 pub fn system_apps() -> &'static Applications {
