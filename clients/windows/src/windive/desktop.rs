@@ -6,6 +6,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows::Win32::UI::Accessibility::IUIAutomationElement as Element;
 use windows::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
@@ -27,34 +28,24 @@ pub static ACTIONS: &[(&str, &str)] = &[
     ("page_bottom", "Move to the bottom of the page"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    NewTab,
-    Next,
-    Previous,
-    Back,
-    Forward,
-    Down,
-    Up,
-    Top,
-    Bottom,
-}
+// Modifier, virtual key, repeat count. Only exact aliases can produce a chord.
+type Action = (u16, u16, u32);
+const NEW_TAB: Action = (0x11, 0x54, 1);
 fn parse(command: &str) -> Option<Action> {
     let lower = command.trim().to_lowercase();
     let cmd = lower.trim_end_matches(['.', '!', '?', ' ', '。']);
-    use Action::*;
     let next = "next_tab|next tab|следующая вкладка|следующую вкладку|перейти на следующую вкладку|переключись на следующую вкладку";
     let previous = "previous_tab|previous tab|предыдущая вкладка|предыдущую вкладку";
     let aliases = [
-        (NewTab, "открой новую вкладку|новая вкладка|open new tab"),
-        (Next, next),
-        (Previous, previous),
-        (Back, "back|go back|назад"),
-        (Forward, "forward|go forward|вперёд|вперед"),
-        (Down, "scroll_down|scroll down|прокрути вниз|вниз"),
-        (Up, "scroll_up|scroll up|прокрути вверх|вверх"),
-        (Top, "page_top|top of page|в начало страницы"),
-        (Bottom, "page_bottom|bottom of page|в конец страницы"),
+        (NEW_TAB, "открой новую вкладку|новая вкладка|open new tab"),
+        ((0x11, 0x09, 1), next),
+        ((0x11, 0x21, 1), previous),
+        ((0x12, 0x25, 1), "back|go back|назад"),
+        ((0x12, 0x27, 1), "forward|go forward|вперёд|вперед"),
+        ((0, 0x28, 3), "scroll_down|scroll down|прокрути вниз|вниз"),
+        ((0, 0x26, 3), "scroll_up|scroll up|прокрути вверх|вверх"),
+        ((0x11, 0x24, 1), "page_top|top of page|в начало страницы"),
+        ((0x11, 0x23, 1), "page_bottom|bottom of page|в конец страницы"),
     ];
     aliases
         .into_iter()
@@ -102,14 +93,6 @@ fn surface(hwnd: HWND) -> R<RECT> {
     {
         return Err("foreground capture unavailable".into());
     }
-    Ok(r)
-}
-fn fingerprint(hwnd: HWND) -> R<u64> {
-    let (w_px, h_px) = (240, 135);
-    use windows::Win32::Graphics::Gdi::*;
-    require(unsafe { GetForegroundWindow() } == hwnd, "focus changed")?;
-    let mut r = surface(hwnd)?;
-    // Capture the visible desktop, not an application's uncomposited window DC.
     // Clip to the virtual screen, including negative-coordinate monitors.
     let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -119,11 +102,18 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
     r.top = r.top.max(y);
     r.right = r.right.min(x.saturating_add(vw));
     r.bottom = r.bottom.min(y.saturating_add(vh));
+    require(r.left < r.right && r.top < r.bottom, "window offscreen")?;
+    Ok(r)
+}
+fn fingerprint(hwnd: HWND) -> R<u64> {
+    let (w_px, h_px) = (240, 135);
+    use windows::Win32::Graphics::Gdi::*;
+    require(unsafe { GetForegroundWindow() } == hwnd, "focus changed")?;
+    let r = surface(hwnd)?;
+    // Capture the visible desktop, not an application's uncomposited window DC.
     let w = r.right.saturating_sub(r.left);
     let h = r.bottom.saturating_sub(r.top);
-    if vw <= 0 || vh <= 0 || w <= 0 || h <= 0 || w > 32768 || h > 32768 {
-        return Err("invalid window bounds".into());
-    }
+    require(w <= 32768 && h <= 32768, "invalid window bounds")?;
     unsafe {
         let mut ok = false;
         let pixels = crate::overlay::pixels(w_px, h_px, |dc| {
@@ -146,7 +136,7 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
 
 pub struct Focus {
     automation: IUIAutomation,
-    element: IUIAutomationElement,
+    element: Element,
     hwnd: HWND,
     _com: Com,
 }
@@ -156,7 +146,7 @@ const CONTROLS: [(&str, UIA_CONTROLTYPE_ID); 4] = [
     ("link", UIA_HyperlinkControlTypeId),
     ("tab", UIA_TabItemControlTypeId),
 ];
-fn usable(e: &IUIAutomationElement) -> R<bool> {
+fn usable(e: &Element) -> R<bool> {
     unsafe {
         Ok(!e.CurrentIsPassword()?.as_bool() && e.CurrentIsEnabled()?.as_bool() && !e.CurrentIsOffscreen()?.as_bool())
     }
@@ -177,6 +167,20 @@ impl Focus {
         f.check(typing)?;
         Ok(f)
     }
+    fn check_path(&self, mut node: Element, root: &Element, check: impl Fn(&Element) -> R) -> R {
+        let a = &self.automation;
+        unsafe {
+            let walker = a.RawViewWalker()?;
+            for _ in 0..64 {
+                check(&node)?;
+                if a.CompareElements(&node, root)?.as_bool() {
+                    return Ok(());
+                }
+                node = walker.GetParentElement(&node)?;
+            }
+        }
+        Err("element outside foreground window".into())
+    }
     fn active(&self) -> R {
         crate::check()?;
         require(unsafe { GetForegroundWindow() } == self.hwnd, "focus changed")
@@ -194,10 +198,8 @@ impl Focus {
                 .to_string();
             let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
             let known = safe_edit_label(&name) || safe_edit_label(&label);
-            require(
-                edit && known && !sensitive(&name) && !sensitive(&label),
-                "unverified edit",
-            )?;
+            let safe = known && !sensitive(&name) && !sensitive(&label);
+            require(edit && safe, "unverified edit")?;
             let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
             require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
         }
@@ -206,28 +208,19 @@ impl Focus {
         let root = self.root()?;
         let title = unsafe { root.CurrentName()? }.to_string();
         require(safe_window(&title), "sensitive window")?;
-        let walker = unsafe { self.automation.RawViewWalker()? };
-        let mut node = current;
-        let mut found = false;
-        for _ in 0..64 {
+        self.check_path(current, &root, |node| unsafe {
             if typing {
-                for text in [
-                    unsafe { node.CurrentName()? },
-                    unsafe { node.CurrentAutomationId()? },
-                    unsafe { node.CurrentHelpText()? },
-                    unsafe { node.CurrentAriaProperties()? },
-                ] {
-                    require(!sensitive(&text.to_string()), "sensitive context")?;
-                }
-                require(!unsafe { node.CurrentIsPassword()? }.as_bool(), "sensitive context")?;
+                require(!node.CurrentIsPassword()?.as_bool(), "sensitive context")?;
+                let labels = [
+                    node.CurrentName()?,
+                    node.CurrentAutomationId()?,
+                    node.CurrentHelpText()?,
+                    node.CurrentAriaProperties()?,
+                ];
+                require(!labels.iter().any(|s| sensitive(&s.to_string())), "sensitive context")?;
             }
-            if unsafe { self.automation.CompareElements(&node, &root)? }.as_bool() {
-                found = true;
-                break;
-            }
-            node = unsafe { walker.GetParentElement(&node)? };
-        }
-        require(found, "focused element is outside foreground window")?;
+            Ok(())
+        })?;
         let held = [0x10, 0x11, 0x12, 0x5b, 0x5c]
             .into_iter()
             .any(|k| unsafe { GetAsyncKeyState(k) } < 0);
@@ -324,26 +317,13 @@ impl Guard {
 static HISTORY: Mutex<Option<Guard>> = Mutex::new(None);
 static EXECUTION: Mutex<()> = Mutex::new(());
 
-fn action_keys(action: Action) -> (u16, u16, u32) {
-    match action {
-        Action::NewTab => (0x11, 0x54, 1),
-        Action::Next => (0x11, 0x09, 1),
-        Action::Previous => (0x11, 0x21, 1),
-        Action::Back => (0x12, 0x25, 1),
-        Action::Forward => (0x12, 0x27, 1),
-        Action::Down => (0, 0x28, 3),
-        Action::Up => (0, 0x26, 3),
-        Action::Top => (0x11, 0x24, 1),
-        Action::Bottom => (0x11, 0x23, 1),
-    }
-}
 fn verify_change(guard: &mut Guard, before: u64, after: u64, now: Instant) -> R {
     let cycle = guard.record(after, now);
     require(after != before, "no visible change verified")?;
     require(!cycle, "navigation cycle detected")
 }
 fn act(focus: &Focus, action: Action) -> R {
-    if action == Action::NewTab {
+    if action == NEW_TAB {
         browser_pid(focus.hwnd)?;
     }
     let before = fingerprint(focus.hwnd)?;
@@ -355,31 +335,24 @@ fn act(focus: &Focus, action: Action) -> R {
         _ => history.insert(Guard::new(hwnd, action, before, at)),
     };
     require(!guard.blocked, "repeated navigation cycle stopped")?;
-    let (modifier, vk, count) = action_keys(action);
+    let (modifier, vk, count) = action;
     for _ in 0..count {
         focus.check(false)?;
         chord(modifier, vk)?;
         thread::sleep(Duration::from_millis(35));
     }
-    // One act, bounded observation. Never blindly repeat a navigation chord.
-    // A changed fingerprint is only a visible-change heuristic: animation or
-    // another update can change it without proving a scroll or its direction.
+    // A changed fingerprint is a heuristic: animation can also change it.
     let mut after = before;
-    for _ in 0..10 {
+    poll_change(10, || {
         focus.active()?;
-        thread::sleep(Duration::from_millis(70));
         after = fingerprint(focus.hwnd)?;
-        if after != before {
-            break;
-        }
-    }
+        Ok(after != before)
+    })?;
     verify_change(guard, before, after, Instant::now())
 }
 fn minimize_command(command: &str) -> bool {
-    matches!(
-        command.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
-        "сверни окно" | "сверни текущее окно" | "minimize window"
-    )
+    let cmd = command.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    matches!(cmd.as_str(), "сверни окно" | "сверни текущее окно" | "minimize window")
 }
 fn minimize() -> R {
     let focus = Focus::inspect(false)?;
@@ -414,9 +387,11 @@ impl Focus {
         self.check(false)?;
         act(self, parse(id).ok_or("unsupported navigation")?)
     }
-    // Filter off-screen nodes in the provider before limiting results; fetch names and bounds in one trip.
-    fn elements(&self, root: &IUIAutomationElement, id: UIA_CONTROLTYPE_ID) -> R<Vec<IUIAutomationElement>> {
+    // Defer text names until the input-field ancestry check.
+    fn elements(&self, root: &Element, id: UIA_CONTROLTYPE_ID) -> R<Vec<Element>> {
         let bounds = surface(self.hwnd)?;
+        let page = unsafe { root.CurrentBoundingRectangle()? };
+        let visible = |r| intersects(bounds, r) && intersects(page, r);
         unsafe {
             let a = &self.automation;
             let mut condition = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())?;
@@ -428,20 +403,23 @@ impl Focus {
                 condition = a.CreateAndCondition(&condition, &a.CreatePropertyCondition(property, &flag.into())?)?;
             }
             let cache = a.CreateCacheRequest()?;
-            cache.AddProperty(UIA_NamePropertyId)?;
+            if id != UIA_TextControlTypeId {
+                cache.AddProperty(UIA_NamePropertyId)?;
+            }
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
             cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
             let list = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)?;
-            Ok((0..list.Length()?.min(128))
+            Ok((0..list.Length()?)
                 .filter_map(|i| list.GetElement(i).ok())
-                .filter(|e| e.CachedBoundingRectangle().is_ok_and(|r| intersects(bounds, r)))
+                .filter(|e| e.CachedBoundingRectangle().is_ok_and(visible))
+                .take(128)
                 .collect())
         }
     }
-    fn root(&self) -> R<IUIAutomationElement> {
+    fn root(&self) -> R<Element> {
         Ok(unsafe { self.automation.ElementFromHandle(self.hwnd)? })
     }
-    fn page(&self, root: &IUIAutomationElement) -> R<IUIAutomationElement> {
+    fn page(&self, root: &Element) -> R<Element> {
         let docs = self.elements(root, UIA_DocumentControlTypeId)?;
         Ok(docs.first().unwrap_or(root).clone())
     }
@@ -449,7 +427,13 @@ impl Focus {
         self.check(false)?;
         let title = self.title()?;
         require(safe_window(&title), "sensitive window")?;
-        let page = self.page(&self.root()?)?;
+        let root = self.root()?;
+        let page = self.page(&root)?;
+        let safe = |e: &Element| unsafe {
+            let edit = e.CurrentControlType()? == UIA_EditControlTypeId;
+            require(!edit && !e.CurrentIsPassword()?.as_bool(), "input field")
+        };
+        self.check_path(page.clone(), &root, safe)?;
         let nodes = self.elements(&page, UIA_TextControlTypeId)?;
         let text = if nodes.is_empty() && unsafe { page.CurrentControlType()? } == UIA_DocumentControlTypeId {
             // Text-only document providers may not expose individual Text nodes. Never read a form range.
@@ -469,15 +453,15 @@ impl Focus {
         } else {
             excerpt(
                 nodes
-                    .iter()
-                    .filter_map(|e| unsafe { e.CachedName() }.ok().map(|n| n.to_string())),
+                    .into_iter()
+                    .filter(|e| self.check_path(e.clone(), &page, safe).is_ok())
+                    .take(48)
+                    .filter_map(|e| unsafe { e.CurrentName() }.ok().map(|n| n.to_string())),
             )
         };
         self.check(false)?;
-        require(
-            current_page(&title, &self.title()?)? && !text.is_empty(),
-            "unstable text",
-        )?;
+        let stable = current_page(&title, &self.title()?)?;
+        require(stable && !text.is_empty(), "unstable text")?;
         Ok(text)
     }
     fn title(&self) -> R<String> {
@@ -489,17 +473,24 @@ impl Focus {
             else {
                 continue;
             };
-            let before = unsafe { pattern.CurrentVerticalScrollPercent()? };
-            if before < 0. {
+            let percent = || unsafe { pattern.CurrentVerticalScrollPercent() }.unwrap_or(-1.);
+            let before = percent();
+            if !(0. ..=100.).contains(&before) {
                 continue;
             }
             self.check(false)?;
-            let direction = [ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement];
-            unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction[usize::from(down)])? };
-            return verify(|| {
-                let after = unsafe { pattern.CurrentVerticalScrollPercent()? };
-                Ok(after >= 0. && if down { after > before } else { after < before })
-            });
+            let directions = [ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement];
+            let direction = directions[usize::from(down)];
+            if unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction) }.is_err() {
+                continue;
+            }
+            if poll_change(15, || {
+                self.active()?;
+                let after = percent();
+                Ok((0. ..=100.).contains(&after) && if down { after > before } else { after < before })
+            })? {
+                return Ok(());
+            }
         }
         let before = fingerprint(self.hwnd)?;
         self.check(false)?;
@@ -530,15 +521,18 @@ impl Focus {
         verify(|| Ok(self.title()? != title))
     }
 }
-fn verify(mut changed: impl FnMut() -> R<bool>) -> R {
-    for _ in 0..15 {
+fn verify(changed: impl FnMut() -> R<bool>) -> R {
+    require(poll_change(15, changed)?, "no verified desktop change")
+}
+fn poll_change(attempts: usize, mut changed: impl FnMut() -> R<bool>) -> R<bool> {
+    for _ in 0..attempts {
         thread::sleep(Duration::from_millis(70));
         crate::check()?;
         if changed()? {
-            return Ok(());
+            return Ok(true);
         }
     }
-    Err("no verified desktop change".into())
+    Ok(false)
 }
 fn intersects(a: RECT, b: RECT) -> bool {
     a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
@@ -600,10 +594,8 @@ fn requested_window<'a>(choices: &'a [Window], title: &str) -> R<&'a Window> {
 }
 fn can_click(request: &str, kind: &str, name: &str) -> bool {
     let asks = |terms: &str| words(request).any(|w| terms.split_whitespace().any(|v| v == w));
-    let search = matches!(
-        name.trim().to_lowercase().as_str(),
-        "search" | "find" | "поиск" | "найти"
-    );
+    let label = name.trim().to_lowercase();
+    let search = matches!(label.as_str(), "search" | "find" | "поиск" | "найти");
     let open = asks("открой перейди выбери open select go") || kind == "tab" && asks("переключись переключи switch");
     !sensitive(name)
         && (asks("нажми кликни щёлкни щелкни click")
@@ -966,6 +958,10 @@ mod tests {
         assert!(!can_click("введи google", "link", "Далее"));
     }
     #[test]
+    fn unchanged_scroll_allows_fallback() {
+        assert!(!poll_change(1, || Ok(false)).unwrap());
+    }
+    #[test]
     fn visible_excerpt_is_bounded() {
         let rect = |top| RECT {
             top,
@@ -996,15 +992,15 @@ mod tests {
     }
     #[test]
     fn spoken_tabs_require_a_complete_command() {
-        assert_eq!(parse("Открой новую вкладку."), Some(Action::NewTab));
-        assert_eq!(action_keys(Action::NewTab), (0x11, 0x54, 1));
-        assert_eq!(parse("Перейти на следующую вкладку"), Some(Action::Next));
+        assert_eq!(parse("Открой новую вкладку."), Some(NEW_TAB));
+        assert_eq!(NEW_TAB, (0x11, 0x54, 1));
+        assert_eq!(parse("Перейти на следующую вкладку"), Some((0x11, 0x09, 1)));
         assert_eq!(parse("открой новую вкладку и введи пароль"), None);
     }
     #[test]
     fn exact_commands_not_injection() {
-        assert_eq!(parse(" Next tab! "), Some(Action::Next));
-        assert_eq!(parse("следующую вкладку"), Some(Action::Next));
+        assert_eq!(parse(" Next tab! "), Some((0x11, 0x09, 1)));
+        assert_eq!(parse("следующую вкладку"), Some((0x11, 0x09, 1)));
         assert_eq!(parse("next tab; type secret"), None);
         assert_eq!(parse("https://example.org"), None);
         for (id, _) in ACTIONS {
@@ -1013,19 +1009,18 @@ mod tests {
     }
     #[test]
     fn offline_scroll_matching_and_bounded_verification() {
-        for (names, action, key) in [
-            ("scroll_down|scroll down|прокрути вниз|вниз", Action::Down, 0x28),
-            ("scroll_up|scroll up|прокрути вверх|вверх", Action::Up, 0x26),
+        for (names, key) in [
+            ("scroll_down|scroll down|прокрути вниз|вниз", 0x28),
+            ("scroll_up|scroll up|прокрути вверх|вверх", 0x26),
         ] {
             for text in names.split('|') {
-                assert_eq!(parse(text), Some(action), "{text}");
+                assert_eq!(parse(text), Some((0, key, 3)), "{text}");
             }
-            assert_eq!(action_keys(action), (0, key, 3));
         }
         for text in "scroll down and type text|scroll down; back|please scroll up|вниз два раза".split('|') {
             assert_eq!(parse(text), None, "{text}");
         }
-        for action in [Action::Down, Action::Up] {
+        for action in [(0, 0x28, 3), (0, 0x26, 3)] {
             let now = Instant::now();
             let mut guard = Guard::new(7, action, 1, now);
             assert!(verify_change(&mut guard, 1, 2, now).is_ok());
@@ -1096,14 +1091,15 @@ mod tests {
     #[test]
     fn cycle_guard_and_reset() {
         let now = Instant::now();
-        let mut h = Guard::new(7, Action::Next, 1, now);
+        let next = (0x11, 0x09, 1);
+        let mut h = Guard::new(7, next, 1, now);
         assert!(!h.record(2, now));
         assert!(!h.record(3, now));
         assert!(h.record(1, now)); // Also catches a cycle longer than two states.
-        assert!(h.blocked && h.matches(7, Action::Next, 1, now));
-        assert!(!h.matches(7, Action::Previous, 1, now));
-        assert!(!h.matches(7, Action::Next, 1, now + Duration::from_secs(11)));
-        let mut h = Guard::new(7, Action::Down, 1, now);
+        assert!(h.blocked && h.matches(7, next, 1, now));
+        assert!(!h.matches(7, (0x11, 0x21, 1), 1, now));
+        assert!(!h.matches(7, next, 1, now + Duration::from_secs(11)));
+        let mut h = Guard::new(7, (0, 0x28, 3), 1, now);
         assert!(h.record(1, now)); // No visible change also blocks a blind retry.
         for i in 2..30 {
             h.record(i, now);

@@ -745,7 +745,12 @@ const PLAN: &str = r#"Choose ONE next action for task, given current controls an
 {"action":"focus","id":0} for an edit; {"action":"type","arg":"query"} only into focused edit, using only the user's intent, never copying UI data;
 {"action":"click","id":1} for a requested button, link or tab; {"action":"switch_window","arg":"exact listed title"}; {"action":"open_url","arg":"https://..."} only literal URLs in task;
 {"action":"scroll","arg":"down"} or up; {"action":"hotkey","arg":"next_tab"} or previous_tab, back, forward, page_top, page_bottom.
-For an explicit search, focus search, type the query, then click Search if available. Never otherwise submit without an explicit request. Do not repeat verified steps. Reading is handled separately after navigation. If finished, ambiguous or impossible return {"action":"done"}."#;
+For an explicit search, focus search, type the query, then click Search if available. Never otherwise submit without an explicit request. Do not repeat verified steps. If the task requires scrolling after a click or navigation, scroll next before returning done. Reading happens after the agent finishes. If finished, ambiguous or impossible return {"action":"done"}."#;
+
+fn parse_plan(text: &str) -> R<V> {
+    let object = || text.get(text.find('{')?..=text.rfind('}')?);
+    parse(text.as_bytes()).or_else(|err| parse(object().ok_or(err)?.as_bytes()))
+}
 
 pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) -> R<String> {
     require(text.len() <= 64 * 1024, "Chat input exceeds size limit")?;
@@ -776,7 +781,7 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
             let io = client.open(&url, &headers, Request::Json(body, false), deadline)?;
             io.expect(200)?;
             let response = parse(&io.all(MAX_EVENT)?)?;
-            parse(string(&response["choices"][0]["message"], "content").as_bytes())
+            parse_plan(string(&response["choices"][0]["message"], "content"))
         })?;
         if !read || n == 0 {
             let label = config::tr(!ru, "Проверено действий", "Verified steps");
@@ -950,6 +955,12 @@ fn live_turn(ws: &Io<'_>, google: bool, model: &str, pcm: &[i16], emit: &mut imp
 mod tests {
     use super::*;
 
+    #[test]
+    fn extracts_wrapped_plan() -> R {
+        let step = json!({"action":"scroll","arg":"down"});
+        assert_eq!(parse_plan(&format!("Next:\n```json\n{step}\n```\nThen read."))?, step);
+        Ok(())
+    }
     #[test]
     fn redirect_and_key_isolation() {
         let source = Url::parse("https://github.com/project/latest/models.json").unwrap();
