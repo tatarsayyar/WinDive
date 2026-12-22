@@ -142,15 +142,16 @@ fn spawn_at(exe: &Path, visible: bool, flags: &[&str]) -> Result<OwnedBrowser> {
     runtime_tmp::check_space(run.path(), 100 * 1024 * 1024)?;
     let profile = run.path().join("profile");
     std::fs::create_dir(&profile).map_err(|_| BAD)?;
+    let mode = if visible {
+        "--no-startup-window"
+    } else {
+        "--headless=new"
+    };
     let child = Command::new(exe)
         .args(flags)
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([
-            if visible {
-                "--no-startup-window"
-            } else {
-                "--headless=new"
-            },
+            mode,
             "--window-size=1280,850",
             "--no-first-run",
             "--no-default-browser-check",
@@ -175,11 +176,11 @@ fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 fn tcp(port: u16) -> Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&localhost(port), Duration::from_millis(700))
-        .map_err(|_| "CDP: порт браузера недоступен.")?;
+    let timeout = Duration::from_millis(700);
+    let s = TcpStream::connect_timeout(&localhost(port), timeout).map_err(|_| "CDP: порт браузера недоступен.")?;
     s.set_nodelay(true).map_err(|_| BAD)?;
-    s.set_read_timeout(Some(Duration::from_millis(700))).map_err(|_| BAD)?;
-    s.set_write_timeout(Some(Duration::from_millis(700))).map_err(|_| BAD)?;
+    s.set_read_timeout(Some(timeout)).map_err(|_| BAD)?;
+    s.set_write_timeout(Some(timeout)).map_err(|_| BAD)?;
     Ok(s)
 }
 fn endpoint(port: u16, path: &str) -> Result<String> {
@@ -187,16 +188,18 @@ fn endpoint(port: u16, path: &str) -> Result<String> {
     if port == 0 || !(8..=80).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return Err(BAD.into());
     }
-    Ok(format!("ws://127.0.0.1:{port}{path}"))
+    Ok(format!("ws://{}{path}", localhost(port)))
 }
 fn explicit(port: u16) -> Result<String> {
     let mut s = tcp(port)?;
     write!(
         s,
-        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /json/version HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        localhost(port)
     )
     .map_err(|_| BAD)?;
     let mut buf = Vec::new();
+    let authority = format!("ws://{}", localhost(port));
     let until = Instant::now() + Duration::from_secs(2);
     while buf.len() < 16384 && Instant::now() < until {
         let mut add = [0; 4096];
@@ -205,17 +208,15 @@ fn explicit(port: u16) -> Result<String> {
             break;
         }
         buf.extend_from_slice(&add[..n]);
-        if let Some(i) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
-            if !buf.starts_with(b"HTTP/1.1 200 ") {
-                return Err(BAD.into());
-            }
-            if let Ok(v) = serde_json::from_slice::<Value>(&buf[i + 4..]) {
-                let path = v["webSocketDebuggerUrl"]
-                    .as_str()
-                    .and_then(|a| a.strip_prefix(&format!("ws://127.0.0.1:{port}")))
-                    .ok_or(BAD)?;
-                return endpoint(port, path);
-            }
+        let Some(i) = buf.windows(4).position(|b| b == b"\r\n\r\n") else {
+            continue;
+        };
+        if !buf.starts_with(b"HTTP/1.1 200 ") {
+            return Err(BAD.into());
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf[i + 4..]) {
+            let url = v["webSocketDebuggerUrl"].as_str().ok_or(BAD)?;
+            return endpoint(port, url.strip_prefix(&authority).ok_or(BAD)?);
         }
     }
     Err(BAD.into())
@@ -237,6 +238,17 @@ fn started(child: &OwnedBrowser, check: &mut Check) -> Result<(u16, String)> {
     }
     Err("CDP: браузер не открыл локальный порт.".into())
 }
+fn command(id: u64, method: &str, params: Option<Value>, session: Option<&str>) -> Message {
+    let mut cmd = json!({"id":id,"method":method});
+    if let Some(params) = params {
+        cmd["params"] = params;
+    }
+    if let Some(session) = session {
+        cmd["sessionId"] = json!(session);
+    }
+    Message::Text(cmd.to_string().into())
+}
+
 struct Tab {
     ws: WebSocket<TcpStream>,
     session: Option<String>,
@@ -249,16 +261,16 @@ impl Drop for Tab {
         // Disposing this one browser context also closes its target. An attached
         // browser is never shut down. disposeOnDetach covers reset and disconnect.
         if let Some(id) = self.context.take() {
-            let _ = self.ws.send(Message::Text(
-                json!({"id":self.serial+1,"method":"Target.disposeBrowserContext","params":{"browserContextId":id}})
-                    .to_string()
-                    .into(),
+            let params = json!({"browserContextId":id});
+            let _ = self.ws.send(command(
+                self.serial + 1,
+                "Target.disposeBrowserContext",
+                Some(params),
+                None,
             ));
         }
         if self.owned.is_some() {
-            let _ = self.ws.send(Message::Text(
-                json!({"id":self.serial+2,"method":"Browser.close"}).to_string().into(),
-            ));
+            let _ = self.ws.send(command(self.serial + 2, "Browser.close", None, None));
         }
         let _ = self.ws.close(None);
         if let Some(browser) = &self.owned {
@@ -305,12 +317,8 @@ impl Tab {
     }
     fn connect(port: u16, url: &str, owned: Option<OwnedBrowser>, check: &mut Check) -> Result<Self> {
         let mut t = Self::socket(port, url, owned)?;
-        let id =
-            t.browser_call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
-                .as_str()
-                .ok_or(BAD)?
-                .to_owned();
-        t.context = Some(id);
+        let context = t.browser_call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?;
+        t.context = Some(context["browserContextId"].as_str().ok_or(BAD)?.to_owned());
         t.browser_call(
             "Browser.setDownloadBehavior",
             json!({"behavior":"deny","browserContextId":t.context}),
@@ -328,8 +336,7 @@ impl Tab {
         let id = target["targetId"].as_str().ok_or(BAD)?;
         let link = self.browser_call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
         self.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
-        self.call("Page.enable", json!({}), check)?;
-        Ok(())
+        self.call("Page.enable", json!({}), check).map(|_| ())
     }
     fn browser_call(&mut self, method: &'static str, params: Value, check: &mut Check) -> Result<Value> {
         self.exchange(method, params, check, true)
@@ -345,25 +352,14 @@ impl Tab {
             Some(self.session.as_deref().ok_or(BAD)?)
         };
         self.serial += 1;
-        let mut cmd = json!({"id":self.serial,"method":method,"params":params});
-        if let Some(sid) = session {
-            cmd["sessionId"] = json!(sid);
-        }
-        self.ws.send(Message::Text(cmd.to_string().into())).map_err(|_| BAD)?;
+        self.ws
+            .send(command(self.serial, method, Some(params), session))
+            .map_err(|_| BAD)?;
         let until = Instant::now() + Duration::from_secs(9);
         while Instant::now() < until {
             check()?;
-            match self.ws.read() {
-                Ok(Message::Text(m)) => {
-                    let mut v: Value = serde_json::from_str(&m).map_err(|_| BAD)?;
-                    if v["id"].as_u64() != Some(self.serial) {
-                        continue;
-                    }
-                    if v.get("error").is_some() || v["sessionId"].as_str() != session || !v["result"].is_object() {
-                        return Err(BAD.into());
-                    }
-                    return Ok(v["result"].take());
-                }
+            let mut reply: Value = match self.ws.read() {
+                Ok(Message::Text(m)) => serde_json::from_str(&m).map_err(|_| BAD)?,
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 Err(tungstenite::Error::Io(e))
                     if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
@@ -371,6 +367,15 @@ impl Tab {
                     continue;
                 }
                 _ => return Err(BAD.into()),
+            };
+            if reply["id"].as_u64() == Some(self.serial) {
+                if reply.get("error").is_some()
+                    || reply["sessionId"].as_str() != session
+                    || !reply["result"].is_object()
+                {
+                    return Err(BAD.into());
+                }
+                return Ok(reply["result"].take());
             }
         }
         Err(TIMEOUT.into())
@@ -387,22 +392,29 @@ impl Tab {
         }
         Ok(v["result"]["value"].take())
     }
+    fn main_frame(&mut self, check: &mut Check) -> Result<Value> {
+        let mut tree = self.call("Page.getFrameTree", json!({}), check)?;
+        Ok(tree
+            .pointer_mut("/frameTree/frame")
+            .map(Value::take)
+            .unwrap_or_default())
+    }
     fn load(&mut self, url: &str, reload: bool, check: &mut Check) -> Result<Value> {
-        let prev = self.call("Page.getFrameTree", json!({}), check)?["frameTree"]["frame"]["loaderId"].take();
-        if reload {
-            self.call("Page.reload", json!({"ignoreCache":false}), check)?;
+        let before = self.main_frame(check)?;
+        let (method, params) = if reload {
+            ("Page.reload", json!({"ignoreCache":false}))
         } else {
-            let nav = self.call("Page.navigate", json!({"url":url}), check)?;
-            if nav.get("errorText").is_some() || nav["isDownload"] == true {
-                return Err(DENIED.into());
-            }
+            ("Page.navigate", json!({"url":url}))
+        };
+        let nav = self.call(method, params, check)?;
+        if !reload && (nav.get("errorText").is_some() || nav["isDownload"] == true) {
+            return Err(DENIED.into());
         }
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
-            let frames = self.call("Page.getFrameTree", json!({}), check)?;
-            let f = &frames["frameTree"]["frame"];
+            let f = self.main_frame(check)?;
             if f["loaderId"].is_string()
-                && f["loaderId"] != prev
+                && f["loaderId"] != before["loaderId"]
                 && f["url"].as_str().is_some_and(web_url)
                 && f.get("unreachableUrl").is_none()
             {
@@ -438,12 +450,7 @@ impl Tab {
         Ok(jpeg)
     }
     fn search(&mut self, text: &str, check: &mut Check) -> Result<String> {
-        if text.is_empty()
-            || text.len() > 180
-            || text.chars().any(char::is_control)
-            || super::sensitive(text)
-            || super::private_text(text)
-        {
+        if text.is_empty() || text.len() > 180 || text.chars().any(char::is_control) || !public_text(text) {
             return Err(DENIED.into());
         }
         // The only dynamic part is a JSON string literal. Check, focus,
@@ -455,11 +462,28 @@ impl Tab {
         Ok("Ввод в поле поиска подтверждён. Команда отправки формы не выполнялась.".into())
     }
 }
+// These scripts are fixed at compile time. Screenshots exclude more controls
+// than excerpts and search, but all three share the protected-form policy.
+macro_rules! guarded_script {
+    ($prefix:literal, $extra:literal, $suffix:literal) => {
+        concat!(
+            $prefix,
+            "input[type=password],input[autocomplete*=password],",
+            $extra,
+            "input[autocomplete^=cc-],input[autocomplete=one-time-code]",
+            $suffix
+        )
+    };
+}
+
 // The caller cannot pass script, selector, target ID, frame, mouse coordinates,
 // arbitrary headers or a CDP method. Refuse protected forms, even read-only.
-const READ: &str = r#"(()=>{
+const READ: &str = guarded_script!(
+    r#"(()=>{
  if(!document.body||document.readyState!=='complete')return {};
- if(document.querySelector('input[type=password],input[autocomplete*=password],input[autocomplete^=cc-],input[autocomplete=one-time-code]'))return {protected:true};
+ if(document.querySelector('"#,
+    "",
+    r#"'))return {protected:true};
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
  const pre=[...document.querySelectorAll('pre')].find(visible);
  const clip=(s,n)=>{
@@ -483,11 +507,19 @@ const READ: &str = r#"(()=>{
  const dates=[...document.querySelectorAll('time[itemprop="datePublished"]')].filter(visible);
  const date=dates.length===1?text(dates[0]):'';
  return {ready:true,visible:document.visibilityState==='visible',date,title:clip(title,240),body:text(document.body),pre:text(pre)};
-})()"#;
-const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],input[autocomplete*=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
-const SEARCH: &str = r#"(text)=>{
+})()"#
+);
+const SAFE_SCREEN: &str = guarded_script!(
+    "!document.querySelector('",
+    "textarea,[contenteditable],iframe,object,",
+    "')"
+);
+const SEARCH: &str = guarded_script!(
+    r#"(text)=>{
  const selector='input[type=search],input[role=searchbox],form[role=search] input[type=text]';
- const protectedForm='input[type=password],input[autocomplete*=password],input[autocomplete^=cc-],input[autocomplete=one-time-code]';
+ const protectedForm='"#,
+    "",
+    r#"';
  const modal='dialog[open], [role=dialog][aria-modal=true]';
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
  const candidates=()=>{
@@ -509,28 +541,29 @@ const SEARCH: &str = r#"(text)=>{
  if(field.value!==text)return false;
  field.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertText',data:text}));
  return field.isConnected&&field.value===text;
-}"#;
+}"#
+);
 
 fn web_url(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;
     };
     let host = rest.split('/').next().unwrap_or_default();
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
     s.len() <= 1500
         && !s.contains(['\\', '@', '?', '#', '"', '%'])
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-        && host.contains('.')
         && host.split('.').all(|p| {
             !p.is_empty()
                 && !p.starts_with('-')
                 && !p.ends_with('-')
                 && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
-        && host.rsplit('.').next().is_some_and(|v| {
-            v.len() >= 2
-                && v.bytes().all(|b| b.is_ascii_alphabetic())
-                && !matches!(v.to_ascii_lowercase().as_str(), "local" | "localhost" | "internal")
-        })
+        && tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && !matches!(tld.to_ascii_lowercase().as_str(), "local" | "localhost" | "internal")
         && !super::private_text(s)
         && !super::session::blocked(s)
 }
@@ -538,11 +571,10 @@ fn parse(request: &str) -> Result<(Option<u16>, &str, &str)> {
     let r = request.trim();
     let (port, r) = if let Some(p) = r.strip_prefix('@') {
         let (s, t) = p.split_once(' ').ok_or(USAGE)?;
-        let n = s
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0 && p.to_string() == s)
-            .ok_or(USAGE)?;
+        let n = s.parse::<u16>().map_err(|_| USAGE)?;
+        if n == 0 || n.to_string() != s {
+            return Err(USAGE.into());
+        }
         (Some(n), t.trim())
     } else {
         (None, r)
@@ -560,12 +592,17 @@ fn parse(request: &str) -> Result<(Option<u16>, &str, &str)> {
     }
     Ok((port, url, op))
 }
+fn public_text(s: &str) -> bool {
+    !super::sensitive(s) && !super::private_text(s)
+}
+
+fn join_words<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    words.collect::<Vec<_>>().join(" ")
+}
+
 fn plain(v: &str, max: usize) -> String {
-    v.lines()
-        .filter(|s| !super::private_text(s) && !super::sensitive(s) && !super::session::denied(s, ""))
-        .flat_map(|s| s.split_whitespace())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let lines = v.lines().filter(|s| public_text(s) && !super::session::denied(s, ""));
+    join_words(lines.flat_map(str::split_whitespace))
         .chars()
         .filter(|c| !c.is_control())
         .take(max)
@@ -574,27 +611,14 @@ fn plain(v: &str, max: usize) -> String {
 mod session_browser;
 pub(super) use session_browser::{Browser, read_request};
 fn publication(date: &str, q: &str) -> Option<String> {
-    let months = [
-        "january",
-        "february",
-        "march",
-        "april",
-        "may",
-        "june",
-        "july",
-        "august",
-        "september",
-        "october",
-        "november",
-        "december",
-    ];
+    const MONTHS: &str = "january february march april may june july august september october november december";
     let month = q.contains("месяц") || q.contains("month");
     if !month && !q.contains("год") && !q.contains("year") {
         return None;
     }
     let mut parts = date.split(|c: char| !c.is_alphanumeric()).filter(|t| {
         if month {
-            months.iter().any(|m| m.eq_ignore_ascii_case(t))
+            MONTHS.split_ascii_whitespace().any(|m| m.eq_ignore_ascii_case(t))
         } else {
             t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n))
         }
@@ -603,26 +627,22 @@ fn publication(date: &str, q: &str) -> Option<String> {
     parts.next().is_none().then(|| value.to_owned())
 }
 fn public_heading(raw: &str) -> String {
-    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = join_words(raw.split_whitespace());
     // A transfer *amount* matters, a document number or protocol version
     // does not. Always check the intact title for credentials and cards first.
     let mut after_standard = false;
-    let screened = title
-        .split_whitespace()
-        .filter(|word| {
-            let id = word.trim_matches(['(', ')', '[', ']', ',', ':']);
-            let reference = after_standard && id.bytes().all(|b| b.is_ascii_digit());
-            after_standard = matches!(id.to_ascii_lowercase().as_str(), "rfc" | "iso" | "iec");
-            let version = id.split_once('/').is_some_and(|(name, ver)| {
-                !name.is_empty()
-                    && name.bytes().all(|b| b.is_ascii_alphabetic())
-                    && ver.contains('.')
-                    && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            });
-            !reference && !version
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let screened = join_words(title.split_whitespace().filter(|word| {
+        let id = word.trim_matches(['(', ')', '[', ']', ',', ':']);
+        let reference = after_standard && id.bytes().all(|b| b.is_ascii_digit());
+        after_standard = matches!(id.to_ascii_lowercase().as_str(), "rfc" | "iso" | "iec");
+        let version = id.split_once('/').is_some_and(|(name, ver)| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphabetic())
+                && ver.contains('.')
+                && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+        !reference && !version
+    }));
     if super::private_display(&title) || super::session::denied(&screened, "") || title.chars().any(char::is_control) {
         return String::new();
     }
@@ -651,6 +671,7 @@ fn respond(
     mut tab: impl std::ops::DerefMut<Target = Tab>,
 ) -> Result<String> {
     let text = |key: &str, len| plain(document[key].as_str().unwrap_or_default(), len);
+    let contains_key = |text: &str| !cfg.key.is_empty() && text.contains(&cfg.key);
     let title = public_heading(document["title"].as_str().unwrap_or_default());
     if let Some(input) = op.strip_prefix("search ") {
         return tab.search(input, &mut check);
@@ -665,78 +686,72 @@ fn respond(
         }
         _ => {
             let question = op.strip_prefix("ask ").ok_or(USAGE)?;
-            if question.len() > 650
-                || question.is_empty()
-                || super::sensitive(question)
-                || super::private_text(question)
-            {
+            if question.is_empty() || question.len() > 650 || !public_text(question) {
                 return Err(DENIED.into());
             }
             let q = question.to_lowercase();
-            let date = text("date", 60);
-            if (q.contains("публикац") || q.contains("опублик") || q.contains("выпуска") || q.contains("published"))
-                && let Some(value) = publication(&date, &q)
+            if ["публикац", "опублик", "выпуска", "published"]
+                .iter()
+                .any(|term| q.contains(term))
+                && let Some(value) = publication(&text("date", 60), &q)
             {
                 check()?;
-                if stop.load(Ordering::SeqCst) || (!cfg.key.is_empty() && value.contains(&cfg.key)) {
+                value
+            } else {
+                let body = text("body", 3800);
+                if body.is_empty() || [&title, &body].iter().any(|s| contains_key(s)) {
                     return Err(DENIED.into());
                 }
-                return Ok(value);
+                drop(tab);
+                quote(question, [title, body], cfg, &mut check)?
             }
-            let body = text("body", 3800);
-            if body.is_empty() || (!cfg.key.is_empty() && [&body, &title].iter().any(|s| s.contains(&cfg.key))) {
-                return Err(DENIED.into());
-            }
-            drop(tab);
-            check()?;
-            let cascade = brain::Cascade::new(cfg)?;
-            let (_, planner) = cascade.pick().ok_or("Нет модели для чтения.")?;
-            let input = json!({"question":question,"document":{"title":title,"body":body}});
-            let halt = std::sync::Arc::new(AtomicBool::new(false));
-            let cancel = halt.clone();
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .name("cdp-quote".into())
-                .spawn(move || {
-                    let result = brain::quote_document(&planner, &input, &cancel).and_then(|first| {
-                        let rows = [
-                            input["document"]["title"].as_str().unwrap_or("").to_owned(),
-                            input["document"]["body"].as_str().unwrap_or("").to_owned(),
-                        ];
-                        if super::agent::qa::proves(&rows, &plain(&first, 300)) || cancel.load(Ordering::Acquire) {
-                            return Ok(first);
-                        }
-                        // Retry only a non-matching quotation, never a rejected action or HTTP failure.
-                        let mut retry = input;
-                        retry["format"] = json!(
-                            "Use exactly one literal substring of the visible document, including original spelling."
-                        );
-                        brain::quote_document(&planner, &retry, &cancel)
-                    });
-                    let _ = tx.send(result);
-                })
-                .map_err(|_| BAD)?;
-            let answer = loop {
-                if let Err(e) = check() {
-                    halt.store(true, Ordering::SeqCst);
-                    return Err(e);
-                }
-                match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(answer) => break plain(&answer?, 300),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => return Err(BAD.into()),
-                }
-            };
-            if !super::agent::qa::proves(&[title, body], &answer) {
-                return Err(DENIED.into());
-            }
-            answer
         }
     };
-    if reply.trim().is_empty() || stop.load(Ordering::SeqCst) || (!cfg.key.is_empty() && reply.contains(&cfg.key)) {
+    if reply.trim().is_empty() || stop.load(Ordering::SeqCst) || contains_key(&reply) {
         return Err(DENIED.into());
     }
     Ok(reply)
+}
+
+fn quote(question: &str, rows: [String; 2], cfg: &Settings, check: &mut Check) -> Result<String> {
+    use std::sync::{Arc, mpsc};
+    check()?;
+    let cascade = brain::Cascade::new(cfg)?;
+    let (_, planner) = cascade.pick().ok_or("Нет модели для чтения.")?;
+    let mut input = json!({"question":question,"document":{"title":rows[0],"body":rows[1]}});
+    let halt = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&halt);
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("cdp-quote".into())
+        .spawn(move || {
+            let result = (|| {
+                for attempt in 0..2 {
+                    let answer = plain(&brain::quote_document(&planner, &input, &cancel)?, 300);
+                    if super::agent::qa::proves(&rows, &answer) {
+                        return Ok(answer);
+                    }
+                    if attempt == 1 || cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Retry only a non-matching quotation, never a rejected action or HTTP failure.
+                    input["format"] = json!(
+                        "Use exactly one literal substring of the visible document, including original spelling."
+                    );
+                }
+                Err(DENIED.into())
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|_| BAD)?;
+    loop {
+        check().inspect_err(|_| halt.store(true, Ordering::SeqCst))?;
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(BAD.into()),
+        }
+    }
 }
 #[cfg(all(test, feature = "desktop-lab"))]
 mod web_lab;
