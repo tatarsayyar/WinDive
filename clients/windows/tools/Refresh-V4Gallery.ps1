@@ -29,11 +29,10 @@ $stamp = Get-Stamp
 $inputs = Get-InputStamp
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('windive-v4-gallery-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
-$variables = @('LOCALAPPDATA','WINDIVE_GALLERY','WINDIVE_GALLERY_ANSWER','WINDIVE_UI_SHOWCASE','WINDIVE_UI_FRAMES','WINDIVE_SHOWCASE','WINDIVE_SHOWCASE_DPI_DIR','CARGO_NET_OFFLINE')
+$variables = @('WINDIVE_GALLERY','WINDIVE_GALLERY_ANSWER','WINDIVE_UI_SHOWCASE','WINDIVE_UI_FRAMES','WINDIVE_SHOWCASE','WINDIVE_SHOWCASE_DPI_DIR','CARGO_NET_OFFLINE')
 $previous = @{}
 foreach ($name in $variables) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
-    $env:LOCALAPPDATA = Join-Path $scratch 'empty'
     $env:WINDIVE_GALLERY = $scratch
     $env:WINDIVE_GALLERY_ANSWER = $null
     $env:WINDIVE_UI_SHOWCASE = Join-Path $scratch 'ui-v4.png'
@@ -41,7 +40,7 @@ try {
     $env:WINDIVE_SHOWCASE = $null
     $env:WINDIVE_SHOWCASE_DPI_DIR = $null
     $env:CARGO_NET_OFFLINE = 'true'
-    cargo test --locked --offline --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive ui::gallery::release_gallery -- --exact --ignored --test-threads=1
+    cargo test --locked --offline --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive ui::gallery::release_gallery -- --exact
     if ($LASTEXITCODE -ne 0) { throw 'Native UI render failed' }
     $env:WINDIVE_SHOWCASE = Join-Path $scratch 'overlay-motion.png'
     $env:WINDIVE_SHOWCASE_DPI_DIR = $scratch
@@ -95,11 +94,5 @@ try {
     # Only remove the explicitly expected files and empty directories, never an unknown profile tree.
     foreach ($name in @($names) + $frames) { foreach ($ext in 'bgr','png') { $file = Join-Path $scratch "$name.$ext"; if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file } } }
     foreach ($name in $extra) { $file = Join-Path $scratch "$name.png"; if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file } }
-    $profile = Join-Path $scratch 'empty'
-    $log = Join-Path $profile 'WinDive'
-    foreach ($dir in @($profile,$log)) {
-        if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected link in temporary profile' }
-    }
-    foreach ($name in 'last-step.txt','last-error.txt') { $file = Join-Path $log $name; if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file } }
-    foreach ($dir in @($log,$profile,$scratch)) { if (Test-Path -LiteralPath $dir) { [IO.Directory]::Delete($dir) } }
+    [IO.Directory]::Delete($scratch)
 }

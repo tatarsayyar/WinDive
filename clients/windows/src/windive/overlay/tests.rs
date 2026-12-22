@@ -423,12 +423,17 @@ fn localized_capsules() {
 }
 
 #[test]
-#[ignore = "writes representative PNGs to clients/target/v4-clean"]
 fn render_pngs() {
-    let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/v4-clean");
-    std::fs::create_dir_all(&dir).unwrap();
-    for percent in [100,150] {
-        render::showcase::live(&dir.join(format!("overlay-{percent}.png")),percent).expect("GDI+ overlay PNG");
+    let dir = crate::clipboard::test_isolation::Scratch::new();
+    for (percent, width, height) in [(100, 1160u32, 1040u32), (150, 1740, 1560)] {
+        let path = dir.path().join(format!("overlay-{percent}.png"));
+        render::showcase::live(&path, percent).expect("GDI+ overlay PNG");
+        let png = std::fs::read(path).unwrap();
+        assert!(png.len() > 33, "empty PNG at {percent}%");
+        assert_eq!(&png[..16], b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
+        assert_eq!(&png[16..20], &width.to_be_bytes());
+        assert_eq!(&png[20..24], &height.to_be_bytes());
+        assert!(png.ends_with(b"\0\0\0\0IEND\xaeB`\x82"));
     }
 }
 

@@ -169,41 +169,29 @@ fn combine_only_pending_phrases_and_reject_secrets() {
     assert_eq!(s.0, "Первая фраза. Вторая фраза!");
 }
 
-// Explicit opt-in: run this test alone in a dedicated test process.
-// Clipboard operations are confined to a private, non-interactive station.
+#[cfg(test)]
+#[path = "test_isolation.rs"]
+pub(crate) mod test_isolation;
+
 #[test]
-#[ignore = "requires isolated Windows test process"]
 fn private_station_paste() {
+    test_isolation::run("clipboard::private_station_paste", |_| exercise_private_station_paste());
+}
+
+// Clipboard operations are confined to a private, non-interactive station.
+#[cfg(test)]
+fn exercise_private_station_paste() {
     use windows::{
         Win32::UI::WindowsAndMessaging::*,
         core::{PCWSTR, w},
     };
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, attr: Handle) -> Handle;
-        fn GetProcessWindowStation() -> Handle;
         fn GetClipboardSequenceNumber() -> u32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
-        fn SetProcessWindowStation(station: Handle) -> i32;
-        fn CreateDesktopW(name: *const u16, dev: Handle, mode: Handle, flags: u32, access: u32, a: Handle) -> Handle;
-        fn SetThreadDesktop(desk: Handle) -> i32;
     }
-    assert_eq!(std::env::var("WD_ISOLATED_PASTE").as_deref(), Ok("1"));
+    let station = test_isolation::PrivateStation::enter();
     unsafe {
-        let old = GetProcessWindowStation();
-        let station = CreateWindowStationW(std::ptr::null(), 0, 0x000F037F, null_mut());
-        assert!(!station.is_null() && station != old);
-        assert_ne!(SetProcessWindowStation(station), 0);
-        let desk = CreateDesktopW(
-            w!("PasteTest").as_ptr(),
-            null_mut(),
-            null_mut(),
-            0,
-            0x000F01ff,
-            null_mut(),
-        );
-        assert!(!desk.is_null());
-        assert_ne!(SetThreadDesktop(desk), 0);
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -219,7 +207,7 @@ fn private_station_paste() {
             None,
         )
         .unwrap();
-        assert_eq!(GetProcessWindowStation(), station);
+        station.assert_attached();
         let mut p = Pending::default();
         p.append("Проверка").unwrap();
         p.append("двух фраз.").unwrap();

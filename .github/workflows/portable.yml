@@ -37,10 +37,8 @@ jobs:
         working-directory: clients
         run: 'cargo test --locked --release -p windive --bin WinDive drive::session::'
       - name: Verify paste and cancellation on a private window station
-        env:
-          WD_ISOLATED_PASTE: "1"
         working-directory: clients
-        run: cargo test --locked -p windive --bin WinDive -- clipboard::private_station_paste --exact --ignored --test-threads=1
+        run: cargo test --locked -p windive --bin WinDive -- clipboard::private_station_paste --exact
       - name: Build one EXE and run isolated checks without desktop access
         shell: pwsh
         run: |

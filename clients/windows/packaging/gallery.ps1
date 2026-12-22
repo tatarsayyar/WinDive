@@ -34,13 +34,11 @@ if ($Check) {
     Write-Host "Verified all six screenshots for $version"
     return
 }
-$oldLocal=$env:LOCALAPPDATA
 $oldGallery=$env:WINDIVE_GALLERY
 $scratch=[IO.Directory]::CreateTempSubdirectory('windive-gallery-').FullName
 try {
-    $env:LOCALAPPDATA=Join-Path $scratch 'empty'
     $env:WINDIVE_GALLERY=$scratch
-    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive @features ui::gallery::release_gallery -- --exact --ignored
+    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive @features ui::gallery::release_gallery -- --exact
     if ($LASTEXITCODE) { throw 'Native UI render failed' }
     [IO.Directory]::CreateDirectory($dest) | Out-Null
     Add-Type -AssemblyName System.Drawing
@@ -75,7 +73,6 @@ try {
     }
     [IO.File]::WriteAllText($manifest,(@($stamp)+$sums -join "`n")+"`n")
 } finally {
-    $env:LOCALAPPDATA=$oldLocal
     $env:WINDIVE_GALLERY=$oldGallery
     foreach ($lang in 'en','ru') {
         foreach ($screen in 'home','setup','settings') {
@@ -83,20 +80,5 @@ try {
             if (Test-Path -LiteralPath $rawFile) { Remove-Item -LiteralPath $rawFile }
         }
     }
-    # The status bar can write diagnostics in the gallery's temporary profile.
-    $profileRoot=Join-Path $scratch 'empty'
-    $logDir=Join-Path $profileRoot 'WinDive'
-    foreach ($directory in @($profileRoot,$logDir)) {
-        if ((Test-Path -LiteralPath $directory) -and
-            ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Unexpected link in gallery output'
-        }
-    }
-    foreach ($entry in 'last-step.txt','last-error.txt') {
-        $file=Join-Path $logDir $entry
-        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
-    }
-    foreach ($directory in @($logDir,$profileRoot,$scratch)) {
-        if (Test-Path -LiteralPath $directory) { [IO.Directory]::Delete($directory) }
-    }
+    [IO.Directory]::Delete($scratch)
 }

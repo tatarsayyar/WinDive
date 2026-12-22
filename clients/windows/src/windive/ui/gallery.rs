@@ -1,16 +1,48 @@
 //! Render only WinDive's own client area in a private test process.
 //! No desktop DC, tray registration, hotkeys, update check or voice workers.
 use super::*;
+use crate::clipboard::test_isolation;
 use std::{fs, path::Path};
 
 #[test]
-#[ignore = "Run via packaging/gallery.ps1 in an isolated process"]
 fn release_gallery() {
-    let dir = std::env::var_os("WINDIVE_GALLERY").expect("Run packaging/gallery.ps1");
-    let dir = Path::new(&dir);
-    assert!(dir.is_absolute());
-    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), dir.join("empty"));
-    assert!(!dir.join("empty").exists());
+    if let Some(scratch) = test_isolation::run("ui::gallery::release_gallery", render_gallery)
+        && let Some(output) = std::env::var_os("WINDIVE_GALLERY")
+    {
+        let output = Path::new(&output);
+        assert!(output.is_absolute() && output.is_dir());
+        let copy = |name: &str, dest: &Path| {
+            let mut file = fs::File::open(scratch.path().join(name)).unwrap();
+            std::io::copy(&mut file, &mut fs::File::create_new(dest).unwrap()).unwrap();
+        };
+        for lang in ["en", "ru"] {
+            for page in ["home", "setup", "settings"] {
+                let name = format!("{lang}-{page}.bgr");
+                copy(&name, &output.join(&name));
+            }
+        }
+        if let Some(dest) = std::env::var_os("WINDIVE_GALLERY_ANSWER") {
+            copy("answer.bgr", Path::new(&dest));
+        }
+        if let Some(dest) = std::env::var_os("WINDIVE_UI_SHOWCASE") {
+            copy("ui-v4.png", Path::new(&dest));
+        }
+        if let Some(frames) = std::env::var_os("WINDIVE_UI_FRAMES") {
+            assert_eq!(Path::new(&frames), output);
+            for lang in ["en", "ru"] {
+                for theme in ["dark", "light"] {
+                    for page in ["home", "pro"] {
+                        let name = format!("ui-{page}-{lang}-{theme}.bgr");
+                        copy(&name, &output.join(&name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_gallery(dir: &Path) {
+    test_isolation::enter_private_desktop();
     let cfg = load();
     assert!(cfg.key.is_empty() && cfg.speech.starts_with(dir.to_str().unwrap()));
     let _com = crate::Apartment::new().unwrap();
@@ -96,9 +128,7 @@ fn release_gallery() {
                 let shown = pixels(h);
                 clear_answer(h);
                 assert_ne!(shown, pixels(h));
-                if let Some(dest) = std::env::var_os("WINDIVE_GALLERY_ANSWER") {
-                    fs::write(dest, shown).unwrap();
-                }
+                fs::write(dir.join("answer.bgr"), shown).unwrap();
             }
             clear_answer(h);
             assert!(text(view).is_empty());
@@ -130,12 +160,10 @@ fn release_gallery() {
             check_accessibility(h, lang);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
-            let showcase = (lang == Lang::Ru).then(|| std::env::var_os("WINDIVE_UI_SHOWCASE")).flatten();
-            let frames = std::env::var_os("WINDIVE_UI_FRAMES");
-            if let Some(ref output) = frames { assert_eq!(Path::new(output), dir); }
-            if showcase.is_some() || frames.is_some() {
+            {
+                let showcase = lang == Lang::Ru;
                 let mut panels = Vec::new();
-                let dpis: &[i32] = if showcase.is_some() { &[96, 120, 144, 192] } else { &[120] };
+                let dpis: &[i32] = if showcase { &[96, 120, 144, 192] } else { &[120] };
                 for &dpi in dpis {
                     DPI.set(dpi);
                     let old = THEME.replace(Theme::new(palette()));
@@ -161,19 +189,17 @@ fn release_gallery() {
                         assert!(visible(ENDPOINT, true) && visible(MODEL, true) && !visible(CONNECT_PROVIDER, true));
                         let pro = pixels(h);
                         if dpi == 120 {
-                            if frames.is_some() {
-                                let theme = if light { "light" } else { "dark" };
-                                fs::write(dir.join(format!("ui-home-{}-{theme}.bgr", lang.code())), &home).unwrap();
-                                fs::write(dir.join(format!("ui-pro-{}-{theme}.bgr", lang.code())), &pro).unwrap();
-                            }
-                            if showcase.is_some() { panels.extend([home, pro]); }
+                            let theme = if light { "light" } else { "dark" };
+                            fs::write(dir.join(format!("ui-home-{}-{theme}.bgr", lang.code())), &home).unwrap();
+                            fs::write(dir.join(format!("ui-pro-{}-{theme}.bgr", lang.code())), &pro).unwrap();
+                            if showcase { panels.extend([home, pro]); }
                         }
                         command(h, TAB);
                     }
                 }
-                if let Some(out) = showcase {
+                if showcase {
                     assert_eq!(panels.len(), 4);
-                    crate::overlay::ui_sheet(Path::new(&out), &panels, (WIDTH*120+48)/96, (HEIGHT*120+48)/96).unwrap();
+                    crate::overlay::ui_sheet(&dir.join("ui-v4.png"), &panels, (WIDTH*120+48)/96, (HEIGHT*120+48)/96).unwrap();
                 }
             }
             DestroyWindow(h).unwrap();
@@ -268,13 +294,12 @@ fn check_accessibility(hwnd: HWND, language: Lang) {
 }
 
 #[test]
-#[ignore = "Set WINDIVE_GALLERY and an empty isolated LOCALAPPDATA beneath it"]
 fn settings_dispatcher() {
-    let root = std::env::var_os("WINDIVE_GALLERY").expect("test directory");
-    let root = Path::new(&root);
-    assert!(root.is_absolute());
-    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.join("empty"));
-    assert!(!root.join("empty").exists());
+    test_isolation::run("ui::gallery::settings_dispatcher", |_| dispatch_settings());
+}
+
+fn dispatch_settings() {
+    test_isolation::enter_private_desktop();
     let _com = crate::Apartment::new().unwrap();
     let cfg = load();
     assert!(cfg.key.is_empty());
