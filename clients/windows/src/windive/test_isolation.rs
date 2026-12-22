@@ -85,7 +85,7 @@ pub(crate) fn enter_private_desktop() {
     let name: Vec<_> = format!("WinDive.Test.{id:?}").encode_utf16().chain([0]).collect();
     unsafe {
         let nil = std::ptr::null_mut();
-        let desk = CreateDesktopW(name.as_ptr(), nil, nil, 0, 0x000F01ff, nil);
+        let desk = CreateDesktopW(name.as_ptr(), nil, nil, 0, 0x000F01FF, nil);
         assert!(!desk.is_null(), "create private UI desktop");
         assert_ne!(SetThreadDesktop(desk), 0, "attach to private UI desktop");
     }
@@ -105,7 +105,7 @@ impl PrivateStation {
             let station = CreateWindowStationW(name.as_ptr(), 1, 0x000F037F, nil);
             assert!(!station.is_null() && station != old, "create a private window station");
             assert_ne!(SetProcessWindowStation(station), 0, "attach to private station");
-            let desk = CreateDesktopW(w!("Test").as_ptr(), nil, nil, 0, 0x000F01ff, nil);
+            let desk = CreateDesktopW(w!("Test").as_ptr(), nil, nil, 0, 0x000F01FF, nil);
             assert!(!desk.is_null(), "create a private desktop");
             assert_ne!(SetThreadDesktop(desk), 0, "attach to private desktop");
             Self(station)

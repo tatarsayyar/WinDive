@@ -706,8 +706,7 @@ mod tests {
         assert_eq!(saved.voice, Some(TtsVoice::Male));
         assert!(Saved::decode(&vec![b' '; MAX_FILE as usize + 1], 0).is_none());
         assert!(Saved::decode(br#"{"voice":"unknown"}"#, 0).is_none());
-        let mut max = Saved::default();
-        max.laws = vec![("не нажимать кнопку сохранить".into(), 1); MAX_LAWS];
+        let max = Saved { laws: vec![("не нажимать кнопку сохранить".into(), 1); MAX_LAWS], ..Saved::default() };
         assert!(max.json().len() < MAX_FILE as usize);
     }
     #[test]

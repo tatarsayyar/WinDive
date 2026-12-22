@@ -71,8 +71,8 @@ const DRAIN_QUIET: u32 = 10;
 const DICTATION_END: u32 = 18;
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
-    assert!(DRAIN_QUIET * 20 >= 200);
-    assert!(DICTATION_END > 17 && DICTATION_END * 20 <= 380);
+    const { assert!(DRAIN_QUIET * 20 >= 200); }
+    const { assert!(DICTATION_END > 17 && DICTATION_END * 20 <= 380); }
 }
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
@@ -134,7 +134,7 @@ fn voice_detection_respects_pauses_and_silence() {
     }
     assert!(detector.voiced(&[1800; FRAME], false));
     assert!(!detector.voiced(&[0; FRAME], true));
-    assert!(END_FRAMES * 20 > 350);
+    const { assert!(END_FRAMES * 20 > 350); }
 }
 
 #[derive(Default)]
@@ -1161,7 +1161,7 @@ pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
     let mut frame = vec![0; size];
     for data in raw.chunks(size * 2) {
         frame.fill(0);
-        for (sample, pair) in frame.iter_mut().zip(data.chunks_exact(2)) {
+        for (sample, pair) in frame.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
             *sample = i16::from_le_bytes([pair[0], pair[1]]);
         }
         if let Some((line, _)) = gate.feed(&mut decoder, &frame, Instant::now())? {
@@ -1389,7 +1389,7 @@ fn play_frames(
                 return Err("Остановлено".into());
             }
             let mut frame = [0i16; FRAME];
-            for (sample, pair) in frame.iter_mut().zip(data.chunks_exact(2)) {
+            for (sample, pair) in frame.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
                 *sample = i16::from_le_bytes([pair[0], pair[1]]);
             }
             // Anchor to a fixed clock so a slow decode cannot hide queue delay.
@@ -1473,7 +1473,7 @@ pub(crate) fn live_audio(
             return Err("Нужен тестовый WAV 24 кГц до 90 с.".into());
         }
         let start = Instant::now();
-        for (i, chunk) in pcm.chunks_exact(FRAME * 2).enumerate() {
+        for (i, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
             if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -1509,7 +1509,7 @@ pub fn compare_asr(pack:&Path,paths:&[std::ffi::OsString])->Result<(),String>{
             let mut block=vec![0i16;rate as usize/50];
             for data in raw.chunks(block.len()*2){
                 block.fill(0);
-                for (dst,b) in block.iter_mut().zip(data.chunks_exact(2)){*dst=i16::from_le_bytes([b[0],b[1]]);}
+                for (dst,b) in block.iter_mut().zip(data.as_chunks::<2>().0.iter()){*dst=i16::from_le_bytes([b[0],b[1]]);}
                 g.accept(&resample(&block))?;
             }
             let text=if previous{g.reference_tail()?}else{g.finish()?};

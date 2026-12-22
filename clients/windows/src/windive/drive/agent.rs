@@ -148,9 +148,9 @@ fn local_uia_requires_one_exact_actionable_non_field() {
     use crate::platform::uia::control::{BUTTON, EDIT};
     let button = LiveControl { name: "Settings".into(), kind: BUTTON, enabled: true,
         rect: [1, 1, 20, 20], ..Default::default() };
-    assert_eq!(local_uia_target(&[button.clone()], "settings"), Some(0));
+    assert_eq!(local_uia_target(std::slice::from_ref(&button), "settings"), Some(0));
     assert_eq!(local_uia_target(&[button.clone(), button.clone()], "settings"), None);
-    assert_eq!(local_uia_target(&[button.clone()], "setting"), None);
+    assert_eq!(local_uia_target(std::slice::from_ref(&button), "setting"), None);
     assert_eq!(local_uia_target(&[LiveControl { kind: EDIT, ..button }], "settings"), None);
     assert!(local_uia_label_safe("Settings", "нажми settings"));
     assert!(!local_uia_label_safe("Password", "нажми settings"));

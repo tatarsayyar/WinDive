@@ -74,7 +74,7 @@ fn active(blocks: &[Block]) -> std::ops::RangeInclusive<usize> {
 // rather than expecting randomized neural waveforms to be byte-identical.
 fn pitch(blocks: &[Block]) -> f64 {
     let mut peaks = Vec::new();
-    for pair in blocks.chunks_exact(2).filter(|p| rms(&p[0]) > 300.) {
+    for pair in blocks.as_chunks::<2>().0.iter().filter(|p| rms(&p[0]) > 300.) {
         let mut x: Vec<_> = pair.iter().flatten().step_by(4).map(|&s| f64::from(s)).collect();
         let mean = x.iter().sum::<f64>() / x.len() as f64;
         x.iter_mut().for_each(|v| *v -= mean);

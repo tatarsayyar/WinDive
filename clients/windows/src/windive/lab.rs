@@ -224,7 +224,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
                 let mut ack=[0;1];
                 std::io::stdout().flush().map_err(|_|"Verifier disconnected")?;
                 std::io::stdin().read_exact(&mut ack).map_err(|_|"Verifier disconnected")?;
-                if ack!=[b'+'] || crate::drive::agent::live::fixture_window(crate::platform::win::probe::hwnd(crate::scene::window()))!=Some(true){
+                if ack!=*b"+" || crate::drive::agent::live::fixture_window(crate::platform::win::probe::hwnd(crate::scene::window()))!=Some(true){
                     return Err("Отменено. Нет подтверждения тестового окна.".into())
                 }
             }
@@ -1069,7 +1069,7 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         return Err("Откройте тестовую вкладку WinDive Lab или Калькулятор и укажите PID".into());
     }
     if audit && sandbox {
-        let outcome = self::full::run(&mut engine, &cfg, target, &valid, commands);
+        let outcome = self::full::run(&mut engine, &cfg, target, valid, commands);
         if probe::owner_of(h).0 == owner && probe::start_time(owner) == Some(started) && test_page() {
             unsafe {
                 use windows::Win32::{

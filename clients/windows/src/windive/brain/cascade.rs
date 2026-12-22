@@ -820,10 +820,7 @@ fn failover_and_cancel() {
                             if matches!(
                                 e.kind(),
                                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                            ) =>
-                        {
-                            ()
-                        }
+                            ) => {}
                         _ => panic!("Pending HTTP request survived cancellation"),
                     }
                     assert!(t.elapsed() < Duration::from_secs(1));

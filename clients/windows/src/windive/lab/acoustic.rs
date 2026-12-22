@@ -14,7 +14,7 @@ struct Reading {
     input: Vec<f32>,
 }
 fn reduce(pcm: &[i16]) -> Vec<f32> {
-    pcm.chunks_exact(4)
+    pcm.as_chunks::<4>().0.iter()
         .map(|x| x.iter().map(|&v| v as f32).sum::<f32>() * 0.25)
         .collect()
 }

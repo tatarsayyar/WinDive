@@ -336,6 +336,21 @@ impl Toggle {
                 .any(|n| n.runtime_id == self.id && n.toggle == Some(!self.before))
     }
 }
+pub(super) fn input_failure(error: &str, foreground: bool) -> &'static str {
+    let e = error.to_lowercase();
+    if !foreground {
+        "focus_lost"
+    } else if e.contains("release shift, ctrl") || e.contains("modifier") || e.contains("модификатор") {
+        "modifier"
+    } else if e.contains("bounds") || e.contains("границ") {
+        "bounds"
+    } else if e.contains("элемент изменились") {
+        "occlusion"
+    } else {
+        "input_failed"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,20 +434,5 @@ mod tests {
         after[12..18].fill(255);
         assert!(torn(&before, &after));
         assert!(!torn(&[0; 24], &after));
-    }
-}
-
-pub(super) fn input_failure(error: &str, foreground: bool) -> &'static str {
-    let e = error.to_lowercase();
-    if !foreground {
-        "focus_lost"
-    } else if e.contains("release shift, ctrl") || e.contains("modifier") || e.contains("модификатор") {
-        "modifier"
-    } else if e.contains("bounds") || e.contains("границ") {
-        "bounds"
-    } else if e.contains("элемент изменились") {
-        "occlusion"
-    } else {
-        "input_failed"
     }
 }
