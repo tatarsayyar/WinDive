@@ -227,6 +227,10 @@ fn font(dpi: u32) -> Owned<HFONT> {
     ui::font(dpi, 16, 600)
 }
 fn draw_text(dc: HDC, text: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) {
+    // Don't pass the dangling buffer pointer of an empty Vec to DrawTextW.
+    if text.is_empty() {
+        return;
+    }
     let mut units: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         DrawTextW(dc, &mut units, r, WORD_WRAP | DT_CENTER | format);
@@ -626,6 +630,23 @@ mod tests {
         assert_eq!(drag.position(point(-22, 41), threshold), None);
         assert_eq!(drag.position(point(30, 43), threshold), Some(point(0, 13)));
         assert_eq!(drag.position(point(-20, 40), threshold), Some(point(-50, 10)));
+    }
+    #[test]
+    fn scene_accepts_empty_body_or_header_on_real_dc() {
+        let listening = normalized("Fast Live   ·   Listening…\n", true);
+        let headerless = normalized("A partial transcript", true);
+        surface(CARD_WIDTH, 160, |dc| {
+            for draw in [false, true] {
+                let initial = scene(dc, 96, &listening, draw);
+                assert_eq!(initial.text.bottom, initial.text.top);
+                assert!(initial.text.top > initial.card.top + 10);
+
+                let partial = scene(dc, 96, &headerless, draw);
+                assert_eq!(partial.text.top, partial.card.top + 10);
+                assert!(partial.text.bottom > partial.text.top);
+            }
+        })
+        .unwrap();
     }
     #[test]
     fn wrapped_text_is_bounded_to_five_lines() {

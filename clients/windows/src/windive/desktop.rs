@@ -648,7 +648,7 @@ fn cdp_path(url: &str, port: u16) -> Option<&str> {
     Some(id)
 }
 fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
     if CANCEL.load(Ordering::Relaxed) || browser_pid(hwnd)? != pid || !owned_connection(&stream, port, pid)? {
@@ -658,27 +658,36 @@ fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
     stream.write_all(
         format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
     )?;
+    read_browser_version(&mut stream, port)
+}
+fn read_browser_version(stream: &mut std::net::TcpStream, port: u16) -> R<String> {
+    use std::io::Read;
+    const MAX_RESPONSE: usize = 32768;
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut data = Vec::new();
     let mut buf = [0u8; 2048];
-    loop {
+    let mut read_more = |data: &mut Vec<u8>| -> R<bool> {
         let remain = deadline
             .checked_duration_since(Instant::now())
             .ok_or("CDP request timed out")?;
         stream.set_read_timeout(Some(remain))?;
         let n = stream.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if data.len() + n > 32768 {
+        if data.len() + n > MAX_RESPONSE {
             return Err("CDP response too large".into());
         }
         data.extend_from_slice(&buf[..n]);
-    }
-    let split = data
-        .windows(4)
-        .position(|x| x == b"\r\n\r\n")
-        .ok_or("invalid CDP response")?;
+        Ok(n != 0)
+    };
+    let split = loop {
+        // Include the last three bytes in case the delimiter straddles reads.
+        let start = data.len().saturating_sub(3);
+        if !read_more(&mut data)? {
+            return Err("invalid CDP response".into());
+        }
+        if let Some(offset) = data[start..].windows(4).position(|x| x == b"\r\n\r\n") {
+            break start + offset;
+        }
+    };
     let header = std::str::from_utf8(&data[..split])?;
     if !header
         .lines()
@@ -688,16 +697,29 @@ fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
     {
         return Err("invalid CDP response".into());
     }
-    let body = &data[split + 4..];
+    let body_start = split + 4;
     let mut lengths = header.lines().skip(1).filter_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.eq_ignore_ascii_case("content-length").then_some(v.trim())
     });
     let len: usize = lengths.next().ok_or("missing CDP content length")?.parse()?;
-    if lengths.next().is_some() || len != body.len() {
+    if lengths.next().is_some() {
         return Err("invalid CDP response length".into());
     }
-    let json: serde_json::Value = serde_json::from_slice(body)?;
+    if len > MAX_RESPONSE - body_start {
+        return Err("CDP response too large".into());
+    }
+    let end = body_start + len;
+    // Content-Length frames the response even if the peer keeps the socket open.
+    while data.len() < end {
+        if !read_more(&mut data)? {
+            return Err("invalid CDP response length".into());
+        }
+    }
+    if data.len() != end {
+        return Err("invalid CDP response length".into());
+    }
+    let json: serde_json::Value = serde_json::from_slice(&data[body_start..])?;
     let url = json
         .get("webSocketDebuggerUrl")
         .and_then(|x| x.as_str())
@@ -803,6 +825,30 @@ mod tests {
             );
             assert!(guard.blocked);
         }
+    }
+    #[test]
+    fn cdp_version_completes_without_eof() {
+        use std::{
+            io::Write,
+            net::{TcpListener, TcpStream},
+        };
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let port = addr.port();
+        let url = format!("ws://127.0.0.1:{port}/devtools/browser/a-b7");
+        let body = serde_json::json!({"webSocketDebuggerUrl": url}).to_string();
+        write!(
+            server,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+
+        assert_eq!(read_browser_version(&mut client, port).unwrap(), url);
+        drop(server);
     }
     #[test]
     fn cdp_url_is_strictly_loopback_and_selected_port() {
