@@ -1,15 +1,16 @@
 //! Shared-mode event-driven WASAPI input with decoupled session monitoring.
 //! Eliminates WinMM handle leaks, concurrent AUDIO_INPUT DVC storms, and
 //! synchronous COM stalls on the audio thread over RDP.
-use super::{AtomicBool, AtomicU64, FRAME, Ordering, RATE, mpsc, thread};
+use super::{AtomicBool, AtomicU64, FRAME, LiveAudio, Ordering, RATE, mpsc, thread};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::Arc,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE},
+        Foundation::{HANDLE, RPC_E_CHANGED_MODE},
         Media::Audio::*,
         System::{
             Com::*,
@@ -66,10 +67,10 @@ struct PcmFormat {
 }
 
 struct Capture {
-    // Rust drops fields in declaration order. Release the service before its client.
+    // The PCM thread releases service, client and event in order, before leaving COM.
     reader: IAudioCaptureClient,
     client: IAudioClient,
-    event: HANDLE,
+    event: OwnedHandle,
     format: MixFormat,
     pending: VecDeque<i16>,
     resample_acc: Vec<i16>,
@@ -78,8 +79,11 @@ struct Capture {
 
 fn wasapi_err(what: &str, err: windows::core::Error) -> String {
     if err.code().0 as u32 == 0x80070005 {
-        return crate::i18n::bi("Enable microphone access for desktop apps in Windows (0x80070005).",
-            "Разрешите доступ к микрофону для классических приложений Windows (0x80070005).").into();
+        return crate::i18n::bi(
+            "Enable microphone access for desktop apps in Windows (0x80070005).",
+            "Разрешите доступ к микрофону для классических приложений Windows (0x80070005).",
+        )
+        .into();
     }
     format!(
         "Микрофон недоступен (WASAPI {what} 0x{:08x}). Проверьте доступ Windows и перенаправление звука RDP.",
@@ -96,150 +100,163 @@ fn take_string(s: windows::core::PWSTR) -> String {
     }
 }
 
-fn devices(en: &IMMDeviceEnumerator) -> Vec<(String, IMMDevice)> {
+// The caller owns a COM apartment for the lifetime of the enumerator.
+fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+fn active_endpoints(
+    en: &IMMDeviceEnumerator,
+) -> windows::core::Result<impl ExactSizeIterator<Item = windows::core::Result<IMMDevice>>> {
+    // SAFETY: the collection is retained by the iterator on the same apartment.
     unsafe {
-        let Ok(list) = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return Vec::new() };
-        (0..list.GetCount().unwrap_or_default()).filter_map(|i| {
-            let dev = list.Item(i).ok()?;
-            let id = take_string(dev.GetId().ok()?);
-            (!id.is_empty()).then_some((id,dev))
-        }).collect()
+        let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        Ok((0..list.GetCount()?).map(move |i| list.Item(i)))
     }
+}
+
+fn identified_endpoints(en: &IMMDeviceEnumerator) -> impl Iterator<Item = (String, IMMDevice)> {
+    active_endpoints(en).into_iter().flatten().filter_map(|item| {
+        let dev = item.ok()?;
+        let id = take_string(unsafe { dev.GetId() }.ok()?);
+        (!id.is_empty()).then_some((id, dev))
+    })
 }
 
 fn selected(en: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
     let mic = crate::settings::audio().mic;
     if !mic.is_empty() {
         // Never redirect a selected, disconnected device to another microphone.
-        return devices(en).into_iter().find(|(id,_)| *id == mic).map(|(_,dev)| dev)
+        return identified_endpoints(en)
+            .find_map(|(id, dev)| (id == mic).then_some(dev))
             .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x80070490u32 as i32)));
     }
-    unsafe { en.GetDefaultAudioEndpoint(eCapture,eCommunications).or_else(|_| en.GetDefaultAudioEndpoint(eCapture,eConsole)) }
+    unsafe {
+        en.GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))
+    }
 }
 
 // UI thread already owns an OleInitialize guard. Never open an input stream for a menu.
 pub(crate) fn microphones() -> Vec<(String, String)> {
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantClear};
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
     let key = windows::Win32::Foundation::PROPERTYKEY {
-        fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14,
+        fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
     };
-    unsafe {
-        let Ok(en) = CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL) else { return Vec::new() };
-        devices(&en).into_iter().enumerate().map(|(i,(id,dev))| {
-            let title = dev.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(&key)).ok()
+    let Ok(en) = enumerator() else { return Vec::new() };
+    identified_endpoints(&en)
+        .enumerate()
+        .map(|(i, (id, dev))| unsafe {
+            let title = dev
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|store| store.GetValue(&key))
+                .ok()
                 .and_then(|mut value| {
                     let label = PropVariantToStringAlloc(&value).ok().map(take_string);
                     let _ = PropVariantClear(&mut value);
                     label
-                }).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Mic {}", i+1));
-            (id,title)
-        }).collect()
-    }
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Mic {}", i + 1));
+            (id, title)
+        })
+        .collect()
 }
 
 // Read-only endpoint discovery at session start. No audio stream or device lease.
 pub(super) fn check_input() -> Result<(), String> {
     let _com = ComGuard::enter_mta()?;
-    // SAFETY: all COM handles die before the guard on the same worker.
-    unsafe {
-        let devices: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| wasapi_err("enum", e))?;
-        selected(&devices)
-            .map(|_| ())
-            .map_err(|e| format!("{} (0x{:08x})", crate::i18n::bi(
-                "No microphone. Select a Windows input or enable RDP audio recording.",
-                "Нет микрофона. Выберите устройство ввода в Windows или включите запись звука в RDP.",
-            ), e.code().0 as u32))
-    }
+    let en = enumerator().map_err(|e| wasapi_err("enum", e))?;
+    selected(&en).map(|_| ()).map_err(|e| {
+        let message = crate::i18n::bi(
+            "No microphone. Select a Windows input or enable RDP audio recording.",
+            "Нет микрофона. Выберите устройство ввода в Windows или включите запись звука в RDP.",
+        );
+        format!("{message} (0x{:08x})", e.code().0 as u32)
+    })
 }
 
-fn parse_mix_format(fmt: *const WAVEFORMATEX) -> Option<MixFormat> {
+// SAFETY: fmt is null or points to a WASAPI mix format allocation, including any extension.
+unsafe fn parse_mix_format(fmt: *const WAVEFORMATEX) -> Option<MixFormat> {
     if fmt.is_null() {
         return None;
     }
-    // SAFETY: pointer returned by IAudioClient::GetMixFormat, valid until CoTaskMemFree.
-    unsafe {
-        let base = fmt.read_unaligned();
-        let channels = base.nChannels as usize;
-        let rate = base.nSamplesPerSec;
-        let bits = base.wBitsPerSample;
-        if channels == 0 || rate == 0 || !matches!(bits, 16 | 32) {
-            return None;
-        }
-        const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-        const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-        let tag = base.wFormatTag;
-        let float = match tag {
-            t if t == WAVE_FORMAT_PCM as u16 => false,
-            WAVE_FORMAT_IEEE_FLOAT => true,
-            WAVE_FORMAT_EXTENSIBLE if base.cbSize >= 22 => {
-                let ext = fmt.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned();
-                let sub = ext.SubFormat.data1;
-                if sub == 3 {
-                    true
-                } else if sub == 1 {
-                    false
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
-        if !float && bits == 16 && channels == 1 && rate == RATE {
-            Some(MixFormat::DirectPcm16Mono24k)
-        } else {
-            Some(MixFormat::Convert(PcmFormat {
-                channels,
-                rate,
-                bits,
-                float,
-            }))
-        }
+    let base = unsafe { fmt.read_unaligned() };
+    let (channels, rate, bits) = (base.nChannels as usize, base.nSamplesPerSec, base.wBitsPerSample);
+    if channels == 0 || rate == 0 || !matches!(bits, 16 | 32) {
+        return None;
+    }
+    const WAVE_FORMAT_IEEE_FLOAT: u32 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+    let tag = match base.wFormatTag {
+        WAVE_FORMAT_EXTENSIBLE if base.cbSize >= 22 => unsafe {
+            fmt.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned().SubFormat.data1
+        },
+        tag => u32::from(tag),
+    };
+    let float = match tag {
+        WAVE_FORMAT_PCM => false,
+        WAVE_FORMAT_IEEE_FLOAT => true,
+        _ => return None,
+    };
+    Some(if !float && bits == 16 && channels == 1 && rate == RATE {
+        MixFormat::DirectPcm16Mono24k
+    } else {
+        MixFormat::Convert(PcmFormat {
+            channels,
+            rate,
+            bits,
+            float,
+        })
+    })
+}
+
+impl PcmFormat {
+    fn sample_bytes(self) -> usize {
+        (self.bits / 8) as usize
+    }
+
+    fn frame_bytes(self) -> usize {
+        self.channels * self.sample_bytes()
     }
 }
 
-fn convert_to_24k_mono(
-    raw: &[u8],
-    frames: usize,
-    format: PcmFormat,
-    scratch: &mut Vec<i16>,
-    out: &mut VecDeque<i16>,
-) {
-    let PcmFormat { channels, rate, bits, float } = format;
-    let bytes_per_sample = (bits / 8) as usize;
-    let frame_bytes = channels.saturating_mul(bytes_per_sample);
-    if frame_bytes == 0 || raw.len() < frames.saturating_mul(frame_bytes) {
+fn resampled_len(frames: usize, rate: u32) -> usize {
+    ((frames as u64 * RATE as u64) / rate as u64).max(1) as usize
+}
+
+fn convert_to_24k_mono(raw: &[u8], frames: usize, format: PcmFormat, scratch: &mut Vec<i16>, out: &mut VecDeque<i16>) {
+    let frame_bytes = format.frame_bytes();
+    let byte_len = frames.saturating_mul(frame_bytes);
+    if frames == 0 || frame_bytes == 0 || raw.len() < byte_len {
         return;
     }
     scratch.clear();
     scratch.reserve(frames);
-    for f in 0..frames {
-        let base = f * frame_bytes;
+    let sample_bytes = format.sample_bytes();
+    for frame in raw[..byte_len].chunks_exact(frame_bytes) {
         let mut sum = 0.0f32;
-        for c in 0..channels {
-            let off = base + c * bytes_per_sample;
-            let sample = if float && bits == 32 {
-                f32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
-            } else if bits == 32 {
-                i32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as f32 / 2_147_483_648.0
-            } else {
-                i16::from_le_bytes(raw[off..off + 2].try_into().unwrap()) as f32 / 32768.0
+        for bytes in frame.chunks_exact(sample_bytes) {
+            sum += match (format.bits, format.float) {
+                (32, true) => f32::from_le_bytes(bytes.try_into().unwrap()),
+                (32, false) => i32::from_le_bytes(bytes.try_into().unwrap()) as f32 / 2_147_483_648.0,
+                _ => i16::from_le_bytes(bytes.try_into().unwrap()) as f32 / 32768.0,
             };
-            sum += sample;
         }
-        let mono = (sum / channels as f32).clamp(-1.0, 1.0);
+        let mono = (sum / format.channels as f32).clamp(-1.0, 1.0);
         scratch.push((mono * 32767.0).round() as i16);
     }
-    if rate == RATE {
+    if format.rate == RATE {
         out.extend(scratch.iter().copied());
         return;
     }
-    let out_len = ((frames as u64 * RATE as u64) / rate as u64).max(1) as usize;
-    let step = rate as f64 / RATE as f64;
-    for i in 0..out_len {
+    let step = format.rate as f64 / RATE as f64;
+    let end = scratch.len() - 1;
+    for i in 0..resampled_len(frames, format.rate) {
         let pos = i as f64 * step;
-        let idx = (pos as usize).min(scratch.len().saturating_sub(1));
-        let next = (idx + 1).min(scratch.len().saturating_sub(1));
+        let idx = (pos as usize).min(end);
+        let next = (idx + 1).min(end);
         let frac = (pos - idx as f64) as f32;
         let v = scratch[idx] as f32 * (1.0 - frac) + scratch[next] as f32 * frac;
         out.push_back(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
@@ -251,10 +268,8 @@ impl Capture {
         let com = ComGuard::enter_mta()?;
         // SAFETY: valid COM apartment; every COM interface and Win32 HANDLE is cleaned up on drop/error.
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| wasapi_err("enum", e))?;
-            let device = selected(&enumerator)
-                .map_err(|e| wasapi_err("endpoint", e))?;
+            let en = enumerator().map_err(|e| wasapi_err("enum", e))?;
+            let device = selected(&en).map_err(|e| wasapi_err("endpoint", e))?;
             let mut client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| wasapi_err("activate", e))?;
@@ -274,10 +289,10 @@ impl Capture {
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-            let format = if client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, AUTO_FLAGS, BUFFER_100NS, 0, &target, None)
-                .is_ok()
-            {
+            let initialize = |client: &IAudioClient, flags, format| {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_100NS, 0, format, None)
+            };
+            let format = if initialize(&client, AUTO_FLAGS, &target).is_ok() {
                 MixFormat::DirectPcm16Mono24k
             } else {
                 // A failed Initialize can leave the interface unusable for a retry.
@@ -286,40 +301,21 @@ impl Capture {
                     .Activate(CLSCTX_ALL, None)
                     .map_err(|e| wasapi_err("reactivate", e))?;
                 let mix_ptr = client.GetMixFormat().map_err(|e| wasapi_err("mixfmt", e))?;
-                let parsed = parse_mix_format(mix_ptr);
-                let init_res = if parsed.is_some() {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        BUFFER_100NS,
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                } else {
-                    Err(windows::core::Error::from(AUDCLNT_E_UNSUPPORTED_FORMAT))
-                };
+                let result = parse_mix_format(mix_ptr)
+                    .ok_or_else(|| windows::core::Error::from(AUDCLNT_E_UNSUPPORTED_FORMAT))
+                    .and_then(|format| {
+                        initialize(&client, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, mix_ptr).map(|()| format)
+                    });
                 CoTaskMemFree(Some(mix_ptr.cast()));
-                init_res.map_err(|e| wasapi_err("init", e))?;
-                parsed.unwrap()
+                result.map_err(|e| wasapi_err("init", e))?
             };
 
-            let event = CreateEventW(None, false, false, None).map_err(|e| wasapi_err("event", e))?;
-            if let Err(e) = client.SetEventHandle(event) {
-                let _ = CloseHandle(event);
-                return Err(wasapi_err("setevent", e));
-            }
-            let reader: IAudioCaptureClient = match client.GetService() {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = CloseHandle(event);
-                    return Err(wasapi_err("service", e));
-                }
-            };
-            if let Err(e) = client.Start() {
-                let _ = CloseHandle(event);
-                return Err(wasapi_err("start", e));
-            }
+            let handle = CreateEventW(None, false, false, None).map_err(|e| wasapi_err("event", e))?;
+            let event = OwnedHandle::from_raw_handle(handle.0);
+            client.SetEventHandle(handle).map_err(|e| wasapi_err("setevent", e))?;
+            let reader = client.GetService().map_err(|e| wasapi_err("service", e))?;
+            client.Start().map_err(|e| wasapi_err("start", e))?;
+
             Ok(Self {
                 client,
                 reader,
@@ -336,8 +332,7 @@ impl Capture {
         // SAFETY: reader belongs exclusively to this Capture instance; every GetBuffer is paired with ReleaseBuffer.
         unsafe {
             loop {
-                let packet_len = self.reader.GetNextPacketSize().map_err(|e| wasapi_err("packet", e))?;
-                if packet_len == 0 {
+                if self.reader.GetNextPacketSize().map_err(|e| wasapi_err("packet", e))? == 0 {
                     break;
                 }
                 let mut data_ptr = std::ptr::null_mut();
@@ -346,32 +341,29 @@ impl Capture {
                 self.reader
                     .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
                     .map_err(|e| wasapi_err("read", e))?;
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                 let n = frames as usize;
                 if n > 0 {
+                    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                     match self.format {
+                        format if silent => {
+                            let rate = match format {
+                                MixFormat::DirectPcm16Mono24k => RATE,
+                                MixFormat::Convert(pcm) => pcm.rate,
+                            };
+                            self.pending.extend(std::iter::repeat_n(0, resampled_len(n, rate)));
+                        }
                         MixFormat::DirectPcm16Mono24k => {
-                            if silent {
-                                self.pending.extend(std::iter::repeat_n(0i16, n));
-                            } else {
-                                let raw = std::slice::from_raw_parts(data_ptr, n * 2);
-                                for &pair in raw.as_chunks::<2>().0 {
-                                    self.pending.push_back(i16::from_le_bytes(pair));
-                                }
-                            }
+                            let raw = std::slice::from_raw_parts(data_ptr, n * 2);
+                            self.pending
+                                .extend(raw.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes));
                         }
                         MixFormat::Convert(format) => {
-                            if silent {
-                                let out_n = ((n as u64 * RATE as u64) / format.rate as u64).max(1) as usize;
-                                self.pending.extend(std::iter::repeat_n(0i16, out_n));
-                            } else {
-                                let bytes = n * format.channels * (format.bits / 8) as usize;
-                                let raw = std::slice::from_raw_parts(data_ptr, bytes);
-                                convert_to_24k_mono(raw, n, format, &mut self.resample_acc, &mut self.pending);
-                            }
+                            let raw = std::slice::from_raw_parts(data_ptr, n * format.frame_bytes());
+                            convert_to_24k_mono(raw, n, format, &mut self.resample_acc, &mut self.pending);
                         }
                     }
                 }
+
                 self.reader
                     .ReleaseBuffer(frames)
                     .map_err(|e| wasapi_err("release", e))?;
@@ -389,43 +381,23 @@ impl Capture {
         if self.pending.len() < FRAME {
             self.drain_packets()?;
         }
-        if self.pending.len() >= FRAME {
-            let mut out = [0i16; FRAME];
-            for sample in &mut out {
-                *sample = self.pending.pop_front().unwrap();
-            }
-            return Ok(Some(out));
+        if self.pending.len() < FRAME {
+            // Wait briefly on our WASAPI buffer-ready event instead of blind polling.
+            let _ = unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 12) };
+            self.drain_packets()?;
         }
-        // Wait briefly on the WASAPI buffer-ready event instead of blind polling.
-        // SAFETY: valid Win32 event handle owned by self.
-        unsafe {
-            let _ = WaitForSingleObject(self.event, 12);
-        }
-        self.drain_packets()?;
-        if self.pending.len() >= FRAME {
-            let mut out = [0i16; FRAME];
-            for sample in &mut out {
-                *sample = self.pending.pop_front().unwrap();
-            }
-            return Ok(Some(out));
-        }
-        Ok(None)
+        Ok((self.pending.len() >= FRAME).then(|| std::array::from_fn(|_| self.pending.pop_front().unwrap())))
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // SAFETY: stop stream before releasing COM interfaces and closing the event handle.
+        // SAFETY: stop the stream before releasing its interfaces and event.
         unsafe {
             let _ = self.client.Stop();
-            let _ = CloseHandle(self.event);
         }
     }
 }
-
-// The PCM worker that called GetService must also release the reader.
-// capture_loop drops its previous endpoint before opening a new one. The
-// UI and session watcher never own a COM object from the PCM worker.
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -444,40 +416,34 @@ unsafe extern "system" {
     fn WTSFreeMemory(data: *mut u16);
 }
 
+fn session_info<const N: usize>(info: i32) -> Option<[u8; N]> {
+    const CURRENT_SESSION: u32 = u32::MAX;
+    let mut data = std::ptr::null_mut();
+    let mut bytes = 0;
+    // SAFETY: query only our local session and copy only bytes reported by WTS.
+    unsafe {
+        if WTSQuerySessionInformationW(0, CURRENT_SESSION, info, &mut data, &mut bytes) == 0 || data.is_null() {
+            return None;
+        }
+        let value = (bytes as usize >= N).then(|| data.cast::<[u8; N]>().read());
+        WTSFreeMemory(data);
+        value
+    }
+}
+
 pub(crate) fn session_rdp() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
     const CLIENT_PROTOCOL: i32 = 16;
     const RDP: u16 = 2;
-    let mut data = std::ptr::null_mut();
-    let mut bytes = 0;
-    // SAFETY: WTSClientProtocolType returns a USHORT for the current session.
     // Some graphics drivers do not report SM_REMOTESESSION for an RDP user.
-    unsafe {
-        if WTSQuerySessionInformationW(0, u32::MAX, CLIENT_PROTOCOL, &mut data, &mut bytes) == 0 || data.is_null() {
-            return GetSystemMetrics(SM_REMOTESESSION) != 0;
-        }
-        let rdp = bytes as usize >= size_of::<u16>() && data.read_unaligned() == RDP;
-        WTSFreeMemory(data);
-        rdp || GetSystemMetrics(SM_REMOTESESSION) != 0
-    }
+    session_info(CLIENT_PROTOCOL).map(u16::from_ne_bytes) == Some(RDP)
+        || unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
+
 fn session_active() -> Option<bool> {
-    const CURRENT_SESSION: u32 = u32::MAX;
     const CONNECT_STATE: i32 = 8;
     const ACTIVE: i32 = 0;
-    let mut data = std::ptr::null_mut();
-    let mut bytes = 0;
-    // SAFETY: ask only about this process's local session. The returned
-    // WTS_CONNECTSTATE_CLASS is a 32-bit enum owned by WTS, not a string.
-    unsafe {
-        if WTSQuerySessionInformationW(0, CURRENT_SESSION, CONNECT_STATE, &mut data, &mut bytes) == 0 || data.is_null()
-        {
-            return None;
-        }
-        let active = (bytes as usize >= size_of::<i32>()).then(|| data.cast::<i32>().read_unaligned() == ACTIVE);
-        WTSFreeMemory(data);
-        active
-    }
+    session_info(CONNECT_STATE).map(|state| i32::from_ne_bytes(state) == ACTIVE)
 }
 
 #[derive(Default)]
@@ -497,8 +463,7 @@ impl Connection {
         self.disconnected
     }
 }
-// Check process lifetime around the path and session queries on
-// every observation; neither an executable basename nor a cached PID suffices.
+
 fn system_mstsc() -> Option<String> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 1024];
@@ -510,19 +475,6 @@ fn system_mstsc() -> Option<String> {
     Some(format!(r"{}\mstsc.exe", String::from_utf16(&buf[..n]).ok()?))
 }
 
-fn verified_recorder(
-    expected: Option<&str>,
-    actual: Option<&str>,
-    own: u32,
-    owner: Option<u32>,
-    before: Option<u64>,
-    after: Option<u64>,
-) -> bool {
-    owner == Some(own)
-        && before.is_some_and(|t| t != 0)
-        && before == after
-        && expected.zip(actual).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-}
 struct Monitor {
     devices: IMMDeviceEnumerator,
     managers: Vec<IAudioSessionManager2>,
@@ -531,53 +483,41 @@ struct Monitor {
     expected_rdp: Option<String>,
     rdp_shared: bool,
     inventory_complete: bool,
-    warm_hosts: std::collections::HashMap<u32, u64>,
+    warm_hosts: HashMap<u32, u64>,
     initial: Option<Instant>,
     _com: ComGuard,
 }
 impl Monitor {
     fn new(started: Instant) -> Option<Self> {
         let com = ComGuard::enter_mta().ok()?;
-        // SAFETY: dedicated watcher thread owns the COM apartment and cached session managers.
-        unsafe {
-            Some(Self {
-                devices: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?,
-                managers: Vec::new(),
-                managers_at: None,
-                own: session(std::process::id())?,
-                expected_rdp: (!session_rdp()).then(system_mstsc).flatten(),
-                rdp_shared: false,
-                inventory_complete: false,
-                warm_hosts: Default::default(),
-                initial: Some(started),
-                _com: com,
-            })
-        }
+        Some(Self {
+            devices: enumerator().ok()?,
+            managers: Vec::new(),
+            managers_at: None,
+            own: session(std::process::id())?,
+            expected_rdp: (!session_rdp()).then(system_mstsc).flatten(),
+            rdp_shared: false,
+            inventory_complete: false,
+            warm_hosts: HashMap::new(),
+            initial: Some(started),
+            _com: com,
+        })
     }
     fn refresh_managers(&mut self) -> bool {
         self.managers.clear();
-        // SAFETY: read-only endpoint enumeration and IAudioSessionManager2 activation.
-        unsafe {
-            let Ok(devices) = self.devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
-                return false;
-            };
-            let Ok(count) = devices.GetCount() else {
-                return false;
-            };
-            // A complete empty inventory is valid for offline WAV replay.
-            // Live capture independently requires a Windows input endpoint.
-            for i in 0..count {
-                if let Ok(item) = devices.Item(i)
-                    && let Ok(mgr) = item.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                {
-                    self.managers.push(mgr);
-                }
-            }
-            self.inventory_complete = self.managers.len() == count as usize;
-        }
+        let Ok(endpoints) = active_endpoints(&self.devices) else {
+            return false;
+        };
+        let count = endpoints.len();
+        // SAFETY: read-only session manager activation on the watcher's apartment.
+        self.managers
+            .extend(endpoints.filter_map(|item| unsafe { item.ok()?.Activate(CLSCTX_ALL, None).ok() }));
+        // A complete empty inventory is valid for offline WAV replay. Live input still needs an endpoint.
+        self.inventory_complete = self.managers.len() == count;
         self.managers_at = Some(Instant::now());
         !self.managers.is_empty() || self.inventory_complete
     }
+
     fn busy(&mut self) -> Option<bool> {
         let stale = self.managers_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if (self.managers.is_empty() || stale) && !self.refresh_managers() {
@@ -598,7 +538,7 @@ impl Monitor {
         // SAFETY: cached IAudioSessionManager2 proxies live exclusively on this thread.
         unsafe {
             for mgr in &self.managers {
-                let result = (|| {
+                let mut scan = || {
                     let sessions = mgr.GetSessionEnumerator().ok()?;
                     for j in 0..sessions.GetCount().ok()? {
                         let item = sessions.GetSession(j).ok()?;
@@ -611,51 +551,51 @@ impl Monitor {
                         if id == std::process::id() || id == 0 {
                             continue;
                         }
-                        if let Some(owner) = session(id) {
-                            if owner == self.own {
-                                // Never short-circuit the initial scan on another owner.
-                                use crate::platform::win::probe::{image_path, start_time};
-                                let created = start_time(id);
-                                if !initial && self.warm_hosts.get(&id).is_some_and(|&t| created == Some(t)) {
-                                    continue;
-                                }
-                                let path = image_path(id);
-                                let host = initial && path.as_deref().is_some_and(is_host);
-                                if !foreign_owner(&mut self.warm_hosts, id, created, host) {
-                                    continue;
-                                }
-                                let observed_owner = session(id);
-                                let after = start_time(id);
-                                complete &= path.is_some()
-                                    && created.is_some()
-                                    && created == after
-                                    && observed_owner == Some(self.own);
-                                // A local RDP client can already be forwarding this input.
-                                // Keep scanning: another capture owner must still pause us.
-                                let rdp = verified_recorder(
-                                    self.expected_rdp.as_deref(),
-                                    path.as_deref(),
-                                    self.own,
-                                    observed_owner,
-                                    created,
-                                    after,
-                                );
-                                rdp_shared |= rdp;
-                                busy |= !rdp;
-                            }
-                        } else {
+                        let Some(owner) = session(id) else {
                             unknown = true;
+                            continue;
+                        };
+                        if owner != self.own {
+                            continue;
                         }
+                        use crate::platform::win::probe::{image_path, start_time};
+                        let created = start_time(id);
+                        if !initial && self.warm_hosts.get(&id).is_some_and(|&t| created == Some(t)) {
+                            continue;
+                        }
+                        let path = image_path(id);
+                        if initial && let Some(identity) = created {
+                            if path.as_deref().is_some_and(is_host) {
+                                self.warm_hosts.entry(id).or_insert(identity);
+                            }
+                            if self.warm_hosts.get(&id) == Some(&identity) {
+                                continue;
+                            }
+                        }
+                        // Recheck lifetime and session after the path query; a reused PID isn't a match.
+                        let (observed_owner, after) = (session(id), start_time(id));
+                        let stable = created.is_some() && created == after && observed_owner == Some(self.own);
+                        complete &= stable && path.is_some();
+                        // A verified local RDP client may already be forwarding this input.
+                        // Keep scanning; another capture owner must still pause us.
+                        let rdp = stable
+                            && created != Some(0)
+                            && self
+                                .expected_rdp
+                                .as_deref()
+                                .zip(path.as_deref())
+                                .is_some_and(|(expected, actual)| expected.eq_ignore_ascii_case(actual));
+                        rdp_shared |= rdp;
+                        busy |= !rdp;
                     }
                     Some(())
-                })();
-                if result.is_none() {
-                    unknown = true;
-                    failed_mgr = true;
-                }
+                };
+                failed_mgr |= scan().is_none();
             }
         }
+
         if failed_mgr {
+            unknown = true;
             // Endpoint probably re-enumerated (e.g. RDP reconnect); refresh on next poll.
             self.managers.clear();
             self.managers_at = None;
@@ -668,30 +608,18 @@ impl Monitor {
         if busy { Some(true) } else { (!unknown).then_some(false) }
     }
 }
-// Exercise the same ownership checks during real-time WAV replay. The observer
-// enumerates active sessions, never creates a capture client or acquires PCM.
+// WAV replay uses the same read-only ownership monitor, without acquiring PCM.
 #[cfg(any(feature = "desktop-lab", test))]
-pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
+pub(super) fn track_owners(done: &AtomicBool) {
     let Some(mut monitor) = Monitor::new(Instant::now()) else {
         return;
     };
-    while !done.load(std::sync::atomic::Ordering::Acquire) {
+    while !done.load(Ordering::Acquire) {
         let _ = monitor.busy();
-        std::thread::sleep(Duration::from_millis(55));
+        thread::sleep(Duration::from_millis(55));
     }
 }
-fn foreign_owner(
-    warm: &mut std::collections::HashMap<u32, u64>,
-    pid: u32,
-    created: Option<u64>,
-    initial_host: bool,
-) -> bool {
-    let Some(identity) = created else { return true };
-    if initial_host {
-        warm.entry(pid).or_insert(identity);
-    }
-    warm.get(&pid) != Some(&identity)
-}
+
 fn is_host(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(r"\windowspowershell\v1.0\powershell.exe") || lower.ends_with(r"\pwsh.exe")
@@ -746,15 +674,15 @@ impl Handoff {
 }
 
 // 0 = idle (no foreign recorder), 1 = busy (another recorder active), 2 = unknown/pending
-const WATCH_IDLE: u8 = 0;
-const WATCH_BUSY: u8 = 1;
-const WATCH_UNKNOWN: u8 = 2;
+const WATCH_IDLE: u64 = 0;
+const WATCH_BUSY: u64 = 1;
+const WATCH_UNKNOWN: u64 = 2;
 
 pub(super) fn run(
     stop: &AtomicBool,
     quit: &AtomicBool,
     epoch: &AtomicU64,
-    send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
+    send: mpsc::SyncSender<LiveAudio>,
 ) -> Result<(), String> {
     run_draining(stop, quit, epoch, send, &Arc::new(()))
 }
@@ -781,27 +709,24 @@ pub(super) fn run_draining(
     stop: &AtomicBool,
     quit: &AtomicBool,
     epoch: &AtomicU64,
-    send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
+    send: mpsc::SyncSender<LiveAudio>,
     delivery: &Arc<()>,
 ) -> Result<(), String> {
     let started = Instant::now();
     // Publish the sequence and observation together. A single idle observation
     // must not count twice when reclaiming the microphone.
-    let watch_sample = Arc::new(AtomicU64::new(u64::from(WATCH_UNKNOWN)));
-    let watch_fast = Arc::new(AtomicBool::new(false));
-    let watch_done = Arc::new(AtomicBool::new(false));
+    let watch_sample = AtomicU64::new(WATCH_UNKNOWN);
+    let watch_fast = AtomicBool::new(false);
+    let watch_done = AtomicBool::new(false);
     let remote = session_rdp();
 
     // Run COM audio-session monitoring off the PCM capture thread so AudioSrv
     // latency can never starve WASAPI reads or stall RDP AUDIO_INPUT.
     thread::scope(|scope| {
-        let w_sample = watch_sample.clone();
-        let w_fast = watch_fast.clone();
-        let w_done = watch_done.clone();
-        let watcher = scope.spawn(move || {
+        let watcher = scope.spawn(|| {
+            let watching = || !stop.load(Ordering::Acquire) && !watch_done.load(Ordering::Acquire);
             let mut monitor = Monitor::new(started);
-
-            while !stop.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
+            while watching() {
                 if monitor.is_none() {
                     monitor = Monitor::new(started);
                 }
@@ -809,33 +734,24 @@ pub(super) fn run_draining(
                 // Reserve zero for "no observation yet".
                 let stamp = (started.elapsed().as_micros() as u64 + 1) << 2;
                 let sample = monitor.as_mut().and_then(Monitor::busy);
-                let code = match sample {
-                    Some(false) => WATCH_IDLE,
-                    Some(true) => WATCH_BUSY,
-                    None => WATCH_UNKNOWN,
-                };
-                w_sample.store(stamp | u64::from(code), Ordering::Release);
-                let fast = w_fast.load(Ordering::Acquire);
+                watch_sample.store(stamp | sample.map_or(WATCH_UNKNOWN, u64::from), Ordering::Release);
+                let fast = watch_fast.load(Ordering::Acquire);
                 // Leave room for AudioSrv jitter without extending the 350 ms lease.
                 let cadence = if fast { 75 } else { 100 };
                 let deadline = Instant::now() + Duration::from_millis(cadence);
-                while Instant::now() < deadline
-                    && (fast || !w_fast.load(Ordering::Acquire))
-                    && !stop.load(Ordering::Acquire)
-                    && !w_done.load(Ordering::Acquire)
-                {
+                while Instant::now() < deadline && (fast || !watch_fast.load(Ordering::Acquire)) && watching() {
                     thread::sleep(Duration::from_millis(15));
                 }
             }
         });
 
-        struct EndWatch(Arc<AtomicBool>);
-        impl Drop for EndWatch {
+        struct EndWatch<'a>(&'a AtomicBool);
+        impl Drop for EndWatch<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
             }
         }
-        let _end_watch = EndWatch(watch_done);
+        let end_watch = EndWatch(&watch_done);
 
         let mut last_seq = 0u64;
         let mut connection = Connection::default();
@@ -855,7 +771,7 @@ pub(super) fn run_draining(
                 let seq = sample & !3;
                 if seq != last_seq {
                     last_seq = seq;
-                    let obs = match (sample & 3) as u8 {
+                    let obs = match sample & 3 {
                         WATCH_IDLE => Some(false),
                         WATCH_BUSY => Some(true),
                         _ => None,
@@ -877,7 +793,7 @@ pub(super) fn run_draining(
         while res.is_ok() && outstanding(delivery, stop, closed.elapsed()) {
             thread::sleep(Duration::from_millis(8));
         }
-        drop(_end_watch);
+        drop(end_watch);
         let _ = watcher.join();
         res
     })
@@ -898,7 +814,11 @@ struct Tail {
 impl Tail {
     fn ended(&mut self, samples: &Samples) -> bool {
         use super::VoiceActivity;
-        self.quiet = if self.vad.voiced(samples, true) { 0 } else { self.quiet + 1 };
+        self.quiet = if self.vad.voiced(samples, true) {
+            0
+        } else {
+            self.quiet + 1
+        };
         self.quiet >= super::END_FRAMES
     }
 }
@@ -924,82 +844,102 @@ struct CaptureControl<'a> {
     quit: &'a AtomicBool,
     epoch: &'a AtomicU64,
 }
+impl CaptureControl<'_> {
+    fn cancelled(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct Lease {
+    generation: u64,
+    paused: bool,
+    pending_pause: bool,
+    streaming: bool,
+}
+impl Lease {
+    fn invalidate(&mut self, epoch: &AtomicU64) {
+        self.generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.streaming = false;
+        self.paused = true;
+        self.pending_pause = true;
+    }
+
+    // Retry on a full queue without blocking capture; return false only when the decoder disconnects.
+    fn flush_pause(&mut self, send: &mpsc::SyncSender<LiveAudio>) -> bool {
+        if self.pending_pause {
+            match send.try_send((self.generation, None)) {
+                Ok(()) => self.pending_pause = false,
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+}
 
 fn capture_loop<T>(
     control: CaptureControl<'_>,
-    send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
+    send: mpsc::SyncSender<LiveAudio>,
     remote: bool,
     mut other_capture: impl FnMut(Instant) -> bool,
     open: impl Fn() -> Result<T, String>,
     next: impl Fn(&mut T) -> Result<Option<Samples>, String>,
 ) -> Result<(), String> {
-    let CaptureControl { stop, quit, epoch } = control;
+    let mut lease = Lease::default();
     let mut resume = Instant::now();
     let mut mic: Option<T> = None;
     let mut last = resume;
-    let mut generation = 0;
     let mut restarts = 0u32;
     let mut tail: Option<Tail> = None;
     let mut recovering = false;
     let mut retry_since = resume;
-    let mut paused = false;
-    let mut pending_pause = false;
-    let mut streaming = false;
-    while !stop.load(Ordering::Acquire) && !quit.load(Ordering::Acquire) {
+    while !control.cancelled() {
         let now = Instant::now();
         let busy = other_capture(now);
-        if busy && (!paused || mic.is_some()) {
-            generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if busy && (!lease.paused || mic.is_some()) {
+            lease.invalidate(control.epoch);
             mic = None;
-            paused = true;
-            pending_pause = true;
             recovering = true;
             restarts = 0;
             resume = now;
-            streaming = false;
         }
-        if interrupted_pcm(remote, streaming, last.elapsed()) {
-            streaming = false;
-            generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            pending_pause = true;
-            paused = true;
+        if interrupted_pcm(remote, lease.streaming, last.elapsed()) {
+            lease.invalidate(control.epoch);
         }
-        if pending_pause {
-            // All queued frames now belong to a stale epoch. Give the decoder
-            // time to discard them, without blocking cancellation or reopening.
-            match send.try_send((generation, None)) {
-                Ok(()) => pending_pause = false,
-                Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
-            }
+        if !lease.flush_pause(&send) {
+            return Ok(());
         }
-        if busy || (pending_pause && mic.is_none()) || now < resume {
+
+        if busy || (lease.pending_pause && mic.is_none()) || now < resume {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
+        if control.cancelled() {
             break;
         }
         if mic.is_none() {
             if restarts == 0 {
                 retry_since = now;
             }
-            streaming = false;
+            lease.streaming = false;
             match open() {
                 Ok(device) => {
-                    if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
+                    if control.cancelled() {
                         drop(device);
                         break;
                     }
                     mic = Some(device);
                     last = Instant::now();
                 }
-                Err(e) if e.contains("0x80070005") || exhausted(remote, restarts, recovering, retry_since.elapsed()) => return Err(e),
+                Err(e)
+                    if e.contains("0x80070005") || exhausted(remote, restarts, recovering, retry_since.elapsed()) =>
+                {
+                    return Err(e);
+                }
                 Err(_) => {
-                    if !paused {
-                        paused = true;
-                        pending_pause = true;
-                        generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !lease.paused {
+                        lease.invalidate(control.epoch);
                     }
                     restarts = restarts.saturating_add(1);
                     resume = Instant::now() + reopen_backoff(restarts);
@@ -1011,30 +951,24 @@ fn capture_loop<T>(
             Ok(Some(frame)) => {
                 last = Instant::now();
                 if let Some(discard) = tail.as_mut() {
-                    if pending_pause || !discard.ended(&frame) {
+                    if lease.pending_pause || !discard.ended(&frame) {
                         continue;
                     }
                     tail = None;
                 }
                 crate::overlay::microphone(&frame);
-                match send.try_send((generation, Some((last, frame)))) {
+                match send.try_send((lease.generation, Some((last, frame)))) {
                     Ok(()) => {
-                        paused = false;
-                        streaming = true;
+                        lease.paused = false;
+                        lease.streaming = true;
                         recovering = true;
                         restarts = 0;
                     }
                     Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
                     Err(mpsc::TrySendError::Full(_)) => {
-                        // Drop the entire interrupted utterance. The decoder
-                        // skips the old epoch and resets on the next lease.
-                        generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                        // Keep draining WinMM; wait for a real speech boundary
-                        // before the decoder may receive another command.
+                        // Drop the interrupted utterance; drain PCM to a speech boundary before sending again.
+                        lease.invalidate(control.epoch);
                         tail = Some(Tail::default());
-                        streaming = false;
-                        paused = true;
-                        pending_pause = true;
                     }
                 }
             }
@@ -1042,18 +976,16 @@ fn capture_loop<T>(
                 thread::sleep(Duration::from_millis(2))
             }
             result => {
-                streaming = false;
-                if !paused {
-                    generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                    pending_pause = true;
-                    paused = true;
+                lease.streaming = false;
+                // Invalidate incomplete commands across an RDP interruption as when yielding the mic.
+                if !lease.paused {
+                    lease.invalidate(control.epoch);
                 }
+
                 if result.is_err() {
                     tail = Some(Tail::default());
                 }
                 mic = None;
-                // Invalidate incomplete commands across an RDP interruption,
-                // just as we do when yielding to another recorder.
                 if restarts == 0 {
                     retry_since = now;
                 }
@@ -1069,4 +1001,39 @@ fn capture_loop<T>(
         }
     }
     Ok(())
+}
+
+#[test]
+fn fallback_resamples_stereo_and_rejects_a_short_packet() {
+    let format = PcmFormat {
+        channels: 2,
+        rate: RATE * 2,
+        bits: 16,
+        float: false,
+    };
+    let bytes = [16384i16, 16384, 0, 0, i16::MIN, i16::MIN, 0, 0].map(i16::to_le_bytes);
+    let (mut scratch, mut out) = (Vec::new(), VecDeque::new());
+    convert_to_24k_mono(bytes.as_flattened(), 5, format, &mut scratch, &mut out);
+    assert!(out.is_empty());
+    convert_to_24k_mono(bytes.as_flattened(), 4, format, &mut scratch, &mut out);
+    assert_eq!(out.make_contiguous(), &[16384, -32767]);
+}
+
+#[test]
+fn pause_retries_the_same_epoch_after_backpressure() {
+    let epoch = AtomicU64::new(0);
+    let mut lease = Lease::default();
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.try_send((0, Some((Instant::now(), [0; FRAME])))).unwrap();
+    lease.invalidate(&epoch);
+    assert!(lease.flush_pause(&tx) && lease.pending_pause);
+    assert_eq!(epoch.load(Ordering::Acquire), 1);
+    assert_eq!(rx.try_recv().unwrap().0, 0);
+    assert!(lease.flush_pause(&tx) && !lease.pending_pause);
+    assert_eq!(rx.try_recv().unwrap(), (1, None));
+    assert!(lease.flush_pause(&tx));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop(rx);
+    lease.invalidate(&epoch);
+    assert!(!lease.flush_pause(&tx));
 }
