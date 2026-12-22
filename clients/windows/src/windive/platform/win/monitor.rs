@@ -2,7 +2,7 @@
 use crate::platform::keys::EXTRA_INFO;
 use std::{
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
@@ -14,6 +14,10 @@ use windows::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+// The shortcut, coach and foreground monitor share a single windowless pump.
+// Only lease management takes this lock; neither hook ever enters it.
+static KEYBOARD: Mutex<Option<Pump>> = Mutex::new(None);
+static MONITORING: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static INVALID: AtomicBool = AtomicBool::new(false);
 static INPUT: AtomicU64 = AtomicU64::new(0);
@@ -116,7 +120,11 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == 0 {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != EXTRA_INFO {
-                on_key(k.vkCode, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN));
+                let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if MONITORING.load(SeqCst) {
+                    on_key(k.vkCode, down);
+                }
+                crate::ui::hotkey::on_key(k, down);
             }
         }
         CallNextHookEx(None, code, w, l)
@@ -134,8 +142,16 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 ) || msg == WM_MOUSEMOVE && MOTION.load(SeqCst) > 0)
             {
                 let keep_dictation = msg == WM_LBUTTONDOWN && {
-                    let target=WindowFromPoint(m.pt).0 as isize;
-                    target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)
+                    let panel = PANEL.load(SeqCst);
+                    let grip = BUBBLE_GRIP.load(SeqCst);
+                    // No HWND on this pump: WindowFromPoint only sends hit-test
+                    // messages within its own thread. Never message a foreign HWND.
+                    let target = if panel | grip == 0 {
+                        0
+                    } else {
+                        WindowFromPoint(m.pt).0 as isize
+                    };
+                    target != 0 && [panel, grip].contains(&target)
                 };
                 // Own overlay presses keep the dictation destination. They
                 // still interrupt general desktop work through INPUT/EVENTS.
@@ -145,7 +161,86 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         CallNextHookEx(None, code, w, l)
     }
 }
+struct Pump {
+    id: u32,
+    users: usize,
+    worker: thread::JoinHandle<()>,
+}
+
+pub(crate) struct KeyboardLease(());
+impl KeyboardLease {
+    pub(crate) fn acquire() -> Result<Self, &'static str> {
+        let mut slot = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let error = "Нет физического перехвата клавиатуры";
+        if let Some(pump) = slot.as_mut() {
+            if pump.worker.is_finished() {
+                return Err(error);
+            }
+            pump.users += 1;
+            return Ok(Self(()));
+        }
+        let (tx, rx) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("WinDive keyboard".into())
+            .spawn(move || unsafe {
+                // Prime lazy clock/TLS state before installing. A timer repairs lost
+                // non-modifier ups outside HC_ACTION, even during continuous typing.
+                clock();
+                crate::ui::hotkey::initialize();
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let timer = SetTimer(None, 0, 250, None);
+                if timer == 0 {
+                    return;
+                }
+                let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+                let Ok(_hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map(Hook) else {
+                    return;
+                };
+                if tx.send(GetCurrentThreadId()).is_err() {
+                    return;
+                }
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    if msg.message == WM_TIMER && msg.wParam.0 == timer {
+                        crate::ui::hotkey::repair();
+                    }
+                }
+                if MONITORING.load(SeqCst) {
+                    INVALID.store(true, SeqCst);
+                }
+            })
+            .map_err(|_| error)?;
+        let Ok(id) = rx.recv_timeout(Duration::from_secs(2)) else {
+            // Disconnect before joining so late startup cannot block sending its id.
+            drop(rx);
+            let _ = worker.join();
+            return Err(error);
+        };
+        *slot = Some(Pump { id, users: 1, worker });
+        Ok(Self(()))
+    }
+}
+impl Drop for KeyboardLease {
+    fn drop(&mut self) {
+        let mut slot = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pump) = slot.as_mut() else {
+            return;
+        };
+        pump.users -= 1;
+        // Keep even a zero-user pump on post failure. A retry reuses it rather
+        // than installing a second hook. Hold the slot until unhook + exit.
+        if pump.users == 0
+            && (pump.worker.is_finished()
+                || unsafe { PostThreadMessageW(pump.id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() })
+            && let Some(pump) = slot.take()
+        {
+            let _ = pump.worker.join();
+        }
+    }
+}
+
 pub struct Monitor {
+    _keys: KeyboardLease,
     id: u32,
     worker: Option<thread::JoinHandle<()>>,
     cursor: u64,
@@ -153,6 +248,7 @@ pub struct Monitor {
 struct Owner;
 impl Drop for Owner {
     fn drop(&mut self) {
+        MONITORING.store(false, SeqCst);
         INVALID.store(true, SeqCst);
         RUNNING.store(false, SeqCst);
     }
@@ -171,6 +267,7 @@ impl Monitor {
             return Err("Управление уже активно".into());
         }
         let lock = Owner;
+        let keys = KeyboardLease::acquire()?;
         let (tx, rx) = mpsc::sync_channel(0);
         let cursor = EVENTS.load(SeqCst);
         let worker = thread::Builder::new()
@@ -179,9 +276,6 @@ impl Monitor {
                 let _guard = lock;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-                let Ok(_keyboard) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map(Hook) else {
-                    return;
-                };
                 let Ok(_pointer) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0).map(Hook) else {
                     return;
                 };
@@ -191,6 +285,7 @@ impl Monitor {
                 PRESSED.store(false, SeqCst);
                 STOP.store(false, SeqCst);
                 INVALID.store(false, SeqCst);
+                MONITORING.store(true, SeqCst);
                 if tx.send(GetCurrentThreadId()).is_err() {
                     return;
                 }
@@ -204,6 +299,7 @@ impl Monitor {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Нет физического перехвата")?;
         Ok(Self {
+            _keys: keys,
             id,
             worker: Some(worker),
             cursor,

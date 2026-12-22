@@ -1,8 +1,13 @@
 //! A modifier-only chord cannot be registered with RegisterHotKey. Track it
 //! on a dedicated hook thread and post only on full release.
 use super::*;
+use crate::platform::win::monitor::KeyboardLease;
+use std::sync::atomic::{AtomicIsize, AtomicUsize};
 use std::{fs, io, path::PathBuf};
-use windows::Win32::Foundation::HINSTANCE;
+
+pub(super) const MASK: u32 = WM_APP + 98;
+static DEST: AtomicIsize = AtomicIsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) const TOGGLE: u32 = WM_APP + 53;
 pub(super) const ALT_ID: i32 = 0x5745;
@@ -47,62 +52,53 @@ impl Chord {
         tag: usize,
         mut held: impl FnMut(u32) -> bool,
     ) -> (bool, Option<VIRTUAL_KEY>) {
-        // A different hook can consume a key-up; discard stale tracked keys.
-        if vk < 256 && tag != crate::platform::keys::EXTRA_INFO {
+        if vk >= 256 || tag == crate::platform::keys::EXTRA_INFO {
+            return (false, None);
+        }
+        // The OS reports the state *before* this edge. Reconcile lost ups
+        // and pre-held modifiers in one pass; ordinary typing costs no polls.
+        if self.modifiers != 0 || down && matches!(vk, 17 | 162 | 163 | 91 | 92) {
             self.reconcile_modifiers(&mut held);
-            if down && self.modifiers == 0 && matches!(vk, 17 | 162 | 163 | 91 | 92) {
-                // At installation or after a lost down, keys may already be held.
-                // Suppress an incomplete chord rather than interpreting a repeat
-                // as its first press. The hook sees state before this keydown.
-                for (bit, key) in [(1, 162), (2, 163), (4, 91), (8, 92)] {
-                    if held(key) {
-                        self.modifiers |= bit;
-                    }
-                }
-                self.blocked |= self.modifiers != 0;
-                self.sample_others(&mut held);
-            }
         }
         self.transition(vk, down, tag)
     }
 
     fn reconcile_modifiers(&mut self, mut held: impl FnMut(u32) -> bool) {
-        let before = self.modifiers;
-        for (bit, vk) in [(1, 162), (2, 163), (4, 91), (8, 92)] {
-            if self.modifiers & bit != 0 && !held(vk) {
-                self.modifiers &= !bit;
+        let mut physical = 0;
+        for (bit, key) in [(1, 162), (2, 163), (4, 91), (8, 92)] {
+            if held(key) {
+                physical |= bit;
             }
         }
-        if before != self.modifiers {
-            // Never fire a chord whose release was lost. If one modifier is
-            // still held, suppress that incomplete chord until it is released.
+        if self.modifiers != physical {
+            self.modifiers = physical;
             self.armed = false;
-            self.blocked = self.modifiers != 0;
+            self.blocked = physical != 0;
         }
     }
 
-    fn sample_others(&mut self, mut held: impl FnMut(u32) -> bool) {
-        self.others = [0; 4];
-        for vk in 0..256 {
-            // Mouse buttons are not keyboard chord members. Generic Ctrl and
-            // its left/right variants, plus Win, are tracked separately.
-            if !matches!(vk, 1..=6 | 17 | 91 | 92 | 162 | 163) && held(vk) {
-                self.others[(vk / 64) as usize] |= 1_u64 << (vk % 64);
+    // Timer only, never called on the hook stack. Revisit just the observed
+    // held keys. Until the next tick a swallowed up conservatively blocks.
+    fn repair(&mut self, mut held: impl FnMut(u32) -> bool) {
+        for (index, word) in self.others.iter_mut().enumerate() {
+            let mut pending = *word;
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                if !held(index as u32 * 64 + bit) {
+                    *word &= !(1u64 << bit);
+                }
+                pending &= pending - 1;
             }
         }
     }
 
     fn transition(&mut self, vk: u32, down: bool, tag: usize) -> (bool, Option<VIRTUAL_KEY>) {
-        let clean = self.armed && !self.blocked;
-        let held = self.modifiers;
+        let armed = self.armed;
         let fire = self.event(vk, down, tag);
-        // Match only the real held -> released edge, in either release order.
-        // Tagged echoes and duplicate ups leave the bits unchanged.
-        let mask = match held & !self.modifiers & 12 {
-            4 if clean => Some(VK_LWIN),
-            8 if clean => Some(VK_RWIN),
-            _ => None,
-        };
+        // Ask the owner for a best-effort mask on the *press*. A real Win-up
+        // always passes through, even on backlog, queue failure or shutdown.
+        let mask =
+            (!armed && self.armed && !self.blocked).then_some(if self.modifiers & 4 != 0 { VK_LWIN } else { VK_RWIN });
         (fire, mask)
     }
 
@@ -150,10 +146,9 @@ impl Chord {
 thread_local! {
     static ACTIVE: Cell<Choice> = const { Cell::new(Choice::Off) };
     static OWNER: Cell<HWND> = Cell::new(HWND::default());
-    static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
-    static WORKER: RefCell<Option<(u32, usize, Arc<AtomicBool>)>> = const { RefCell::new(None) };
-    static GATE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static LEASE: RefCell<Option<KeyboardLease>> = const { RefCell::new(None) };
     static TOKEN: Cell<usize> = const { Cell::new(0) };
+    static SEEN: Cell<usize> = const { Cell::new(0) };
     static CHORD: Cell<Chord> = Cell::new(Chord::default());
 }
 
@@ -166,7 +161,7 @@ pub(super) enum Toggle {
     Busy,
 }
 
-fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bool {
+fn send_mask(mut send: impl FnMut(&[INPUT]) -> u32) {
     let key = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -178,55 +173,82 @@ fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bo
             },
         },
     };
-    // Queue the unassigned key and matching Win-up together so a fast
-    // release (including buffered RDP input) cannot overtake the mask.
     let mask = VIRTUAL_KEY(0xE8);
-    let batch = [
-        key(mask, KEYBD_EVENT_FLAGS::default()),
-        key(mask, KEYEVENTF_KEYUP),
-        key(win, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-    ];
-    let sent = send(&batch);
-    if sent == 1 {
-        send(&batch[1..2]); // best effort to balance the mask on a partial write
+    let batch = [key(mask, KEYBD_EVENT_FLAGS::default()), key(mask, KEYEVENTF_KEYUP)];
+    if send(&batch) == 1 {
+        send(&batch[1..]);
     }
-    sent == batch.len() as u32
 }
 
-unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32
-        && ACTIVE.get() == Choice::CtrlWin
-        && GATE.with_borrow(|gate| gate.as_ref().is_none_or(|gate| gate.load(Ordering::Acquire)))
-    {
-        // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
-        let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
-        let mut chord = CHORD.get();
-        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
-            return unsafe { CallNextHookEx(None, code, wp, lp) };
-        }
-        let (fire, mask) = chord.input(
-            event.vkCode,
-            down,
-            event.dwExtraInfo,
-            |vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
-        );
-        CHORD.set(chord);
-        // Publish state before SendInput can re-enter this hook. On failure
-        // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
-        let replaced = mask
-            .is_some_and(|win| replace_win_up(win, |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }));
-        if fire && super::coaching() {
-            #[cfg(feature = "desktop-lab")]
-            super::coach::toggle();
-        } else if fire {
-            let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(TOKEN.get()), LPARAM(0)) };
-        }
-        if replaced {
-            return LRESULT(1);
+// UI window message handler only. Never synthesize a modifier release.
+pub(super) fn mask_win(key: isize) {
+    if matches!(key, 91 | 92) && unsafe { GetAsyncKeyState(key as i32) } < 0 {
+        send_mask(|inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) });
+    }
+}
+
+pub(crate) fn initialize() {
+    let mut chord = Chord::default();
+    let mut state = [0u8; 256];
+    if unsafe { GetKeyboardState(&mut state) }.is_ok() {
+        for (vk, value) in state.into_iter().enumerate() {
+            if value & 128 != 0 && !matches!(vk, 0..=6 | 16..=18 | 91 | 92 | 162 | 163) {
+                chord.event(vk as u32, true, 0);
+            }
         }
     }
-    unsafe { CallNextHookEx(None, code, wp, lp) }
+    CHORD.set(chord);
+}
+
+pub(crate) fn repair() {
+    let mut chord = CHORD.get();
+    chord.repair(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+    CHORD.set(chord);
+}
+
+pub(crate) fn on_key(event: &KBDLLHOOKSTRUCT, down: bool) {
+    let token = LIVE.load(Ordering::Acquire);
+    if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
+        return;
+    }
+    let mut chord = CHORD.get();
+    if SEEN.replace(token) != token {
+        chord = Chord {
+            others: chord.others,
+            ..Chord::default()
+        };
+    }
+    if matches!(token, 0 | usize::MAX) {
+        // Monitor-only: maintain foreign-key edges but never poll modifiers.
+        if !matches!(event.vkCode, 17 | 162 | 163 | 91 | 92) {
+            chord.event(event.vkCode, down, event.dwExtraInfo);
+            CHORD.set(chord);
+        }
+        return;
+    }
+    let (fire, mask) = chord.input(
+        event.vkCode,
+        down,
+        event.dwExtraInfo,
+        |vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
+    );
+    CHORD.set(chord);
+    if !fire && mask.is_none() {
+        return;
+    }
+    let owner = HWND(DEST.load(Ordering::Acquire) as _);
+    if LIVE.load(Ordering::Acquire) != token {
+        return;
+    }
+    if super::coaching() {
+        #[cfg(feature = "desktop-lab")]
+        if fire {
+            super::coach::toggle();
+        }
+    } else if !owner.is_invalid() {
+        let (message, arg) = mask.map_or((TOGGLE, 0), |win| (MASK, win.0 as isize));
+        let _ = unsafe { PostMessageW(Some(owner), message, WPARAM(token), LPARAM(arg)) };
+    }
 }
 
 fn profile() -> io::Result<PathBuf> {
@@ -261,65 +283,31 @@ fn save_choice(choice: Choice) -> io::Result<()> {
     result
 }
 
-// The UI can block on menus, COM and window operations. A low-level hook
-// owned by that thread can time out and be silently removed by Windows.
-fn install_worker(hwnd: HWND) -> Result<(u32, usize, Arc<AtomicBool>), &'static str> {
-    static NEXT_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let enabled = Arc::new(AtomicBool::new(true));
-    let gate = enabled.clone();
+fn attach(hwnd: HWND) -> Result<(), &'static str> {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
     let error = bi(
         "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
         "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
     );
-    let owner = hwnd.0 as isize;
-    let (tx, rx) = mpsc::sync_channel(0);
-    thread::Builder::new()
-        .name("WinDive dictation shortcut".into())
-        .spawn(move || unsafe {
-            let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).ok();
-            let Some(hook) = hook else {
-                let _ = tx.send(None);
-                return;
-            };
-            let mut msg = MSG::default();
-            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            OWNER.set(HWND(owner as _));
-            TOKEN.set(token);
-            GATE.replace(Some(gate));
-            CHORD.set(Chord::default());
-            ACTIVE.set(Choice::CtrlWin);
-            let id = windows::Win32::System::Threading::GetCurrentThreadId();
-            if tx.send(Some(id)).is_ok() {
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            ACTIVE.set(Choice::Off);
-            CHORD.set(Chord::default());
-            let _ = UnhookWindowsHookEx(hook);
-        })
+    let lease = KeyboardLease::acquire().map_err(|_| error)?;
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    // Reserve before publishing the destination. Only the owning UI can retire it.
+    LIVE.compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| error)?;
-    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-        Ok(Some(id)) => Ok((id, token, enabled)),
-        _ => Err(error), // A late worker sees a disconnected receiver and unhooks.
-    }
+    DEST.store(hwnd.0 as isize, Ordering::Release);
+    TOKEN.set(token);
+    LEASE.replace(Some(lease));
+    LIVE.store(token, Ordering::Release);
+    Ok(())
 }
 
 fn detach(hwnd: HWND, choice: Choice) {
     unsafe {
         match choice {
             Choice::CtrlWin => {
-                if let Some((id, _, gate)) = WORKER.take() {
-                    gate.store(false, Ordering::Release);
-                    // Never wait for a hook callback on the UI thread.
-                    let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
-                }
-                if let Some(hook) = HOOK.take() {
-                    let _ = UnhookWindowsHookEx(hook);
-                }
+                let token = TOKEN.replace(0);
+                let _ = LIVE.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+                LEASE.take();
             }
             Choice::CtrlAltD => {
                 let _ = UnregisterHotKey(Some(hwnd), ALT_ID);
@@ -343,21 +331,7 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
     // or the selected preference cannot be committed.
     unsafe {
         match next {
-            Choice::CtrlWin => {
-                if super::coaching() {
-                    // The acceptance harness pumps this thread and owns its toggle latch.
-                    let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map_err(|_| {
-                        bi(
-                            "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
-                            "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
-                        )
-                    })?;
-                    HOOK.set(Some(hook));
-                } else {
-                    WORKER.replace(Some(install_worker(hwnd)?));
-                }
-            }
+            Choice::CtrlWin => attach(hwnd)?,
             Choice::CtrlAltD => {
                 RegisterHotKey(Some(hwnd), ALT_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_D.0.into()).map_err(
                     |_| {
@@ -390,12 +364,11 @@ pub(super) fn accepts_alt() -> bool {
 }
 
 pub(super) fn accepts(token: usize) -> bool {
-    ACTIVE.get() == Choice::CtrlWin
-        && WORKER.with_borrow(|worker| {
-            worker
-                .as_ref()
-                .is_some_and(|(_, current, gate)| *current == token && gate.load(Ordering::Acquire))
-        })
+    binding_matches(ACTIVE.get(), TOKEN.get(), LIVE.load(Ordering::Acquire), token)
+}
+
+fn binding_matches(choice: Choice, current: usize, live: usize, token: usize) -> bool {
+    choice == Choice::CtrlWin && token != 0 && token == current && token == live
 }
 
 pub(super) fn shortcut() -> Option<&'static str> {
@@ -565,19 +538,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_matching_win_up_is_replaced_in_every_order() {
+    fn only_the_first_clean_arm_requests_a_mask_in_every_order() {
         for win in [VK_LWIN, VK_RWIN] {
             for ctrl in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
                 let mut c = Chord::default();
                 for [a, b] in [[ctrl, win], [win, ctrl]] {
                     for [first, last] in [[ctrl, win], [win, ctrl]] {
-                        for key in [a, b, b] {
-                            assert_eq!(c.transition(key.0.into(), true, 0), (false, None));
+                        for (key, mask) in [(a, None), (b, Some(win)), (b, None)] {
+                            assert_eq!(c.transition(key.0.into(), true, 0), (false, mask));
                         }
                         let tag = crate::platform::keys::EXTRA_INFO;
                         assert_eq!(c.transition(win.0.into(), false, tag), (false, None));
                         for (key, fire) in [(first, false), (last, true)] {
-                            let mask = (key == win).then_some(win);
+                            let mask = None;
                             assert_eq!(c.transition(key.0.into(), false, 0), (fire, mask));
                             assert_eq!(c.transition(key.0.into(), false, 0), (false, None));
                         }
@@ -598,7 +571,10 @@ mod tests {
                     DICTATING.set(false);
                     for action in [Toggle::Start, Toggle::Finish, Toggle::Start, Toggle::Finish] {
                         for key in [ctrl, win] {
-                            assert_eq!(chord.transition(key.0.into(), true, 0), (false, None));
+                            assert_eq!(
+                                chord.transition(key.0.into(), true, 0),
+                                (false, (key == win).then_some(win))
+                            );
                         }
                         // Unicode insertion and the Win-up mask are tagged and cannot arm or poison the chord.
                         for key in [VIRTUAL_KEY(0xE7), VIRTUAL_KEY(0xE8), win] {
@@ -672,11 +648,11 @@ mod tests {
         assert_quiet(&mut c, &[VK_D, VK_LCONTROL, VK_LWIN], true);
         assert_quiet(&mut c, &[VK_LWIN, VK_LCONTROL], false);
         // A genuinely held foreign key still blocks the next chord.
-        c.sample_others(|vk| vk == u32::from(VK_D.0));
+        c.repair(|vk| vk == u32::from(VK_D.0));
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], true);
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], false);
         // Its key-up may have been consumed by another hook.
-        c.sample_others(|_| false);
+        c.repair(|_| false);
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], true);
         assert!(!c.event(VK_LWIN.0.into(), false, 0));
         assert!(c.event(VK_LCONTROL.0.into(), false, 0));
@@ -715,25 +691,19 @@ mod tests {
 
     #[test]
     fn retired_worker_messages_are_not_accepted() {
-        let gate = Arc::new(AtomicBool::new(true));
-        ACTIVE.set(Choice::CtrlWin);
-        WORKER.replace(Some((1, 42, gate.clone())));
-        assert!(accepts(42));
-        assert!(!accepts(41));
-        gate.store(false, Ordering::Release);
-        assert!(!accepts(42));
-        WORKER.take();
-        ACTIVE.set(Choice::Off);
-        assert!(!accepts(42));
+        assert!(binding_matches(Choice::CtrlWin, 42, 42, 42));
+        assert!(!binding_matches(Choice::CtrlWin, 42, 42, 41));
+        assert!(!binding_matches(Choice::CtrlWin, 42, 0, 42));
+        assert!(!binding_matches(Choice::Off, 42, 42, 42));
     }
 
     #[test]
-    fn forward_original_release_unless_the_entire_tagged_batch_was_accepted() {
-        for accepted in 0..=3 {
+    fn mask_never_synthesizes_a_win_release_and_balances_partial_writes() {
+        for accepted in 0..=2 {
             let mut calls = 0;
-            let replaced = replace_win_up(VK_RWIN, |inputs| {
+            send_mask(|inputs| {
                 calls += 1;
-                // SAFETY: replace_win_up initializes only the keyboard union arm.
+                // SAFETY: send_mask initializes only the keyboard union arm.
                 let keys: Vec<_> = inputs
                     .iter()
                     .map(|input| {
@@ -745,21 +715,13 @@ mod tests {
                     .collect();
                 let mask = VIRTUAL_KEY(0xE8);
                 if calls == 1 {
-                    assert_eq!(
-                        keys,
-                        [
-                            (mask, KEYBD_EVENT_FLAGS::default()),
-                            (mask, KEYEVENTF_KEYUP),
-                            (VK_RWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-                        ]
-                    );
+                    assert_eq!(keys, [(mask, KEYBD_EVENT_FLAGS::default()), (mask, KEYEVENTF_KEYUP),]);
                 } else {
                     assert_eq!(keys, [(mask, KEYEVENTF_KEYUP)]);
                 }
                 accepted
             });
             assert_eq!(calls, if accepted == 1 { 2 } else { 1 });
-            assert_eq!(replaced, accepted == 3);
         }
     }
 
@@ -790,7 +752,7 @@ mod tests {
         ] {
             let mut c = Chord::default();
             for key in keys {
-                assert_eq!(c.transition(key.0.into(), true, 0), (false, None));
+                assert!(!c.transition(key.0.into(), true, 0).0);
             }
             for key in keys.iter().rev() {
                 assert_eq!(c.transition(key.0.into(), false, 0), (false, None));

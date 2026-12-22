@@ -30,10 +30,10 @@ static INSERTED: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 static SIGNAL: AtomicU32 = AtomicU32::new(0);
 static REJECTED: AtomicU32 = AtomicU32::new(0);
-thread_local! {static TOGGLE: Cell<bool> = const { Cell::new(false) };}
+static TOGGLE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn toggle() {
-    TOGGLE.set(true);
+    TOGGLE.store(true, Ordering::Release);
 }
 pub(crate) fn active() -> bool {
     TARGET.get().is_some()
@@ -118,7 +118,7 @@ fn pump(target: &Target) -> Result<bool, &'static str> {
         return Err("coach_focus_changed");
     }
     thread::sleep(Duration::from_millis(12));
-    Ok(TOGGLE.replace(false))
+    Ok(TOGGLE.swap(false, Ordering::AcqRel))
 }
 
 fn exercise(target: &Target, cfg: Settings) -> Result<(), &'static str> {

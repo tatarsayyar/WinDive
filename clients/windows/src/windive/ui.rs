@@ -4,7 +4,7 @@
 mod catalog;
 mod mark;
 mod modes;
-mod hotkey;
+pub(crate) mod hotkey;
 #[cfg(feature="desktop-lab")]
 pub(crate) mod coach;
 pub(crate) fn coaching()->bool {
@@ -2298,6 +2298,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // X cancels pending speech without quitting the tray or activating a dialog.
             crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
             WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
+            hotkey::MASK if hotkey::accepts(wp.0) => hotkey::mask_win(lp.0),
             hotkey::TOGGLE if hotkey::accepts(wp.0) => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize && hotkey::accepts_alt() => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),

@@ -90,6 +90,7 @@ impl Oracle {
             return (false, None);
         }
         if down {
+            let clean_before = self.clean();
             if !self.held[k] {
                 if self.mods() == 0 {
                     self.presses.clear();
@@ -98,17 +99,17 @@ impl Oracle {
                 self.held[k] = true;
                 self.presses.push(vk);
             }
-            return (false, None);
+            let mask = (!clean_before && self.clean()).then_some(if self.held[91] { VK_LWIN } else { VK_RWIN });
+            return (false, mask);
         }
         let clean = self.clean();
-        let mask = (self.held[k] && clean && matches!(vk, 91 | 92)).then_some(VIRTUAL_KEY(vk as u16));
         self.held[k] = false;
         let fire = self.mods() == 0 && clean;
         if self.mods() == 0 {
             self.presses.clear();
             self.spoiled = false;
         }
-        (fire, mask)
+        (fire, None)
     }
 }
 
@@ -131,12 +132,19 @@ fn step(
         return ((false, None), (false, None));
     }
     if vk < 256 && tag != crate::platform::keys::EXTRA_INFO {
+        // Simulate a maintenance tick between deliveries, not inside input.
+        c.repair(|k| physical[k as usize]);
         o.reconcile_modifiers(physical);
         if down && o.mods() == 0 && matches!(vk, 17 | 162 | 163 | 91 | 92) {
             o.sample_held(physical);
         }
     }
-    let actual = c.input(vk, down, tag, |k| physical[k as usize]);
+    let mut queries = 0;
+    let actual = c.input(vk, down, tag, |k| {
+        queries += 1;
+        assert!(modifier(k) && queries <= 4);
+        physical[k as usize]
+    });
     let expected = o.event(vk, down, tag);
     if key < 256 && tag != crate::platform::keys::EXTRA_INFO {
         physical[key] = down;
@@ -170,6 +178,11 @@ fn randomized_hook_sequences_against_history_oracle() {
                 }
                 chord = Chord::default();
                 oracle = Oracle::default();
+                for (k, &held) in physical.iter().enumerate() {
+                    if held && !modifier(k as u32) {
+                        chord.event(k as u32, true, 0);
+                    }
+                }
                 trace.push((window, u32::MAX, false, 0, false)); // hook restart, physical state survives
             }
             let vk = keys[rng.pick(keys.len() as u64)];
@@ -235,6 +248,7 @@ fn held_keys_at_hook_restart_and_invalid_events_are_safe() {
     let (mut chord, mut oracle, mut physical) = (Chord::default(), Oracle::default(), [false; 256]);
     // The hook starts with D already held; no D-down event was observed.
     physical[68] = true;
+    chord.event(68, true, 0); // startup snapshot before installing
     for (vk, down, want) in [
         (162, true, false),
         (91, true, false),
@@ -279,7 +293,7 @@ fn held_keys_at_hook_restart_and_invalid_events_are_safe() {
     ] {
         let (actual, expected) = step(&mut chord, &mut oracle, &mut physical, vk, down, 0, lost);
         assert_eq!(actual, expected);
-        assert_eq!(actual, (false, None));
+        assert_eq!(actual, (false, (vk == 91 && down).then_some(VK_LWIN)));
     }
     // Out-of-range events and our echoes must not reconcile lost state.
     chord.event(162, true, 0);
@@ -426,20 +440,18 @@ fn randomized_worker_generation_rejects_retired_messages() {
     let mut current = 0usize;
     let mut enabled = false;
     let mut choice = Choice::Off;
-    let mut gate = Arc::new(AtomicBool::new(false));
+    let mut live = 0;
     for index in 0..(SEQUENCES * 10) {
         match rng.pick(4) {
             0 => {
-                gate.store(false, Ordering::Release);
                 current += 1;
-                gate = Arc::new(AtomicBool::new(true));
-                WORKER.replace(Some((1, current, gate.clone())));
+                live = current;
                 enabled = true;
                 choice = Choice::CtrlWin;
                 ACTIVE.set(choice);
             }
             1 => {
-                gate.store(false, Ordering::Release);
+                live = 0;
                 enabled = false;
             }
             2 => {
@@ -454,12 +466,77 @@ fn randomized_worker_generation_rejects_retired_messages() {
             rng.pick((current + 2) as u64)
         };
         assert_eq!(
-            accepts(token),
+            binding_matches(ACTIVE.get(), current, live, token),
             current != 0 && token == current && enabled && choice == Choice::CtrlWin,
             "seed={SEED:#x} step={index} token={token} current={current}"
         );
         assert_eq!(accepts_alt(), choice == Choice::CtrlAltD);
     }
-    WORKER.take();
     ACTIVE.set(Choice::Off);
+}
+
+#[test]
+fn callback_source_contract() {
+    let monitor = include_str!("../platform/win/monitor.rs");
+    let hotkey = include_str!("hotkey.rs");
+    let slice = |start, end| hotkey.split_once(start).unwrap().1.split_once(end).unwrap().0;
+    let callbacks = monitor
+        .split_once("fn keyboard(")
+        .unwrap()
+        .1
+        .split_once("struct Pump")
+        .unwrap()
+        .0;
+    for part in [
+        slice("fn input(", "// Timer only"),
+        slice("fn transition(", "thread_local!"),
+        slice("pub(crate) fn on_key(", "fn profile("),
+        callbacks,
+    ] {
+        for forbidden in [
+            "SendInput",
+            "sample_others",
+            "0..256",
+            "0..=255",
+            "SendMessage",
+            ".lock(",
+            "sleep(",
+            "GetKeyboardState",
+            "repair(",
+        ] {
+            assert!(!part.contains(forbidden), "{forbidden} must stay outside callbacks");
+        }
+    }
+    assert_eq!(monitor.matches("SetWindowsHookExW(WH_KEYBOARD_LL").count(), 1);
+    assert!(!hotkey.contains("SetWindowsHookExW"));
+}
+
+#[test]
+fn delayed_maintenance_is_conservative_and_plain_typing_never_polls() {
+    let mut c = Chord::default();
+    let mut count = 0;
+    let start = std::time::Instant::now();
+    for i in 0..100_000 {
+        for down in [true, false] {
+            let vk = 65 + i % 26;
+            assert_eq!(
+                c.input(vk, down, 0, |_| {
+                    count += 1;
+                    false
+                }),
+                (false, None)
+            );
+        }
+    }
+    eprintln!("200000 model edges in {:?}; polls={count}", start.elapsed());
+    assert_eq!(count, 0);
+    c.event(68, true, 0);
+    for (vk, down) in [(162, true), (91, true), (162, false), (91, false)] {
+        assert_eq!(c.transition(vk, down, 0), (false, None));
+    }
+    c.repair(|vk| {
+        assert_eq!(vk, 68);
+        false
+    });
+    assert_eq!(c.others, [0; 4]);
 }
