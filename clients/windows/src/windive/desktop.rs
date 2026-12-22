@@ -45,6 +45,7 @@ pub fn actions() -> &'static [(&'static str, &'static str)] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    NewTab,
     Next,
     Previous,
     Back,
@@ -57,9 +58,13 @@ enum Action {
 fn parse(command: &str) -> Option<Action> {
     let command = command.trim().to_lowercase();
     Some(match command.trim_end_matches(['.', '!', '?', ' ', '。']) {
-        "next_tab" | "next tab" | "следующая вкладка" | "следующую вкладку" => {
-            Action::Next
-        }
+        "открой новую вкладку" | "новая вкладка" | "open new tab" => Action::NewTab,
+        "next_tab"
+        | "next tab"
+        | "следующая вкладка"
+        | "следующую вкладку"
+        | "перейти на следующую вкладку"
+        | "переключись на следующую вкладку" => Action::Next,
         "previous_tab" | "previous tab" | "предыдущая вкладка" | "предыдущую вкладку" => {
             Action::Previous
         }
@@ -400,6 +405,7 @@ static EXECUTION: Mutex<()> = Mutex::new(());
 
 fn action_keys(action: Action) -> (u16, u16, u32) {
     match action {
+        Action::NewTab => (0x11, 0x54, 1),
         Action::Next => (0x11, 0x09, 1),
         Action::Previous => (0x11, 0x21, 1),
         Action::Back => (0x12, 0x25, 1),
@@ -423,6 +429,9 @@ fn verify_change(guard: &mut Guard, before: u64, after: u64, now: Instant) -> R 
 fn act(action: Action) -> R {
     let _com = crate::speech::audio::Com::new(false)?;
     let focus = Focus::inspect(false)?;
+    if action == Action::NewTab {
+        browser_pid(focus.hwnd)?;
+    }
     let before = fingerprint(focus.hwnd)?;
     {
         let mut guard = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,6 +483,25 @@ fn act(action: Action) -> R {
         after,
         Instant::now(),
     )
+}
+fn minimize_command(command: &str) -> bool {
+    matches!(
+        command.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(),
+        "сверни окно" | "сверни текущее окно" | "minimize window"
+    )
+}
+fn minimize() -> R {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+    let _com = crate::speech::audio::Com::new(false)?;
+    let focus = Focus::inspect(false)?;
+    unsafe { ShowWindowAsync(focus.hwnd, SW_MINIMIZE).ok()? };
+    for _ in 0..10 {
+        if unsafe { IsIconic(focus.hwnd) }.as_bool() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err("window did not minimize".into())
 }
 fn dictate(text: &str) -> R {
     if !valid_text(text) {
@@ -541,6 +569,10 @@ pub fn execute(command: &str, dictation: bool) -> R<bool> {
         return Err("cancelled".into());
     }
     if crate::ui::settings_cmd(command) {
+        return Ok(true);
+    }
+    if minimize_command(command) {
+        minimize()?;
         return Ok(true);
     }
     let Some(action) = parse(command) else {
@@ -770,6 +802,19 @@ pub fn attach_local_cdp(port: u16) -> R<tungstenite::WebSocket<std::net::TcpStre
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minimize_only_the_foreground_window() {
+        assert!(minimize_command("Сверни окно!"));
+        assert!(!minimize_command("сверни окно браузера"));
+        assert!(!minimize_command("сверни все окна"));
+    }
+    #[test]
+    fn spoken_tabs_require_a_complete_command() {
+        assert_eq!(parse("Открой новую вкладку."), Some(Action::NewTab));
+        assert_eq!(action_keys(Action::NewTab), (0x11, 0x54, 1));
+        assert_eq!(parse("Перейти на следующую вкладку"), Some(Action::Next));
+        assert_eq!(parse("открой новую вкладку и введи пароль"), None);
+    }
     #[test]
     fn exact_commands_not_injection() {
         assert_eq!(parse(" Next tab! "), Some(Action::Next));

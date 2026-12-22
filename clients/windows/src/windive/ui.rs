@@ -259,6 +259,11 @@ const ALIASES: &[(Act, Text)] = &[
     (Pick(Nav, 1), ("настройки", "settings")),
     (Pick(Mode, 0), ("управление", "control mode")),
     (Pick(Mode, 2), ("режим диктовки", "dictation mode")),
+    (Pick(Voice, 1), ("включи мужской голос", "use male voice")),
+    (Pick(Voice, 0), ("включи женский голос", "use female voice")),
+    (Pick(Theme, 0), ("включи светлую тему", "use light theme")),
+    (Pick(Theme, 1), ("включи тёмную тему", "use dark theme")),
+    (Pick(Quiet, 0), ("включи тихий режим", "enable quiet mode")),
 ];
 fn phrases() -> impl Iterator<Item = (Act, Text)> {
     GROUPS
@@ -2067,6 +2072,19 @@ mod tests {
             Some(Request::KeyRequiresManualEntry)
         );
         assert_eq!(parse("how tall is that?"), None);
+    }
+    #[test]
+    fn spoken_preferences_are_exact_local_commands() {
+        for (text, group, index) in [
+            ("Включи мужской голос!", Voice, 1),
+            ("включи женский голос", Voice, 0),
+            ("Включи светлую тему.", Theme, 0),
+            ("включи темную тему", Theme, 1),
+            ("включи тихий режим", Quiet, 0),
+        ] {
+            assert_eq!(parse(text), Some(Request::Act(Pick(group, index))));
+        }
+        assert_eq!(parse("включи тихий режим и сбрось память"), None);
     }
     #[test]
     fn mode_flag_stays_in_sync() {

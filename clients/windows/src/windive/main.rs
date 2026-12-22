@@ -556,9 +556,11 @@ fn tick() {
     }
 }
 fn end_dictation(s: &str) -> bool {
+    let folded = s.to_lowercase();
+    let mut words = folded.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
     matches!(
-        s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(),
-        "стоп диктовка" | "стоп диктовку" | "stop dictation"
+        (words.next(), words.next(), words.next()),
+        (Some("стоп"), Some("диктовка" | "диктовку"), None) | (Some("stop"), Some("dictation"), None)
     )
 }
 fn require(valid: bool, message: &'static str) -> R {
@@ -650,32 +652,47 @@ impl Studio {
         let say = |ru: &str, eng: &str| report(ru, eng, "");
         let native = live && c["routes"]["native"] == true;
         let mic = c["audio"]["mic"].as_str().unwrap_or("");
-        let mut engine = match self.engine.take() {
-            Some((d, e)) if d == dictate => e,
-            _ => Engine::new(&self.path, dictate)?,
-        };
         check()?;
         listen("");
         let (mut shown, mut last, mut n) = (0, 0, 0);
         let mut pcm = Vec::new();
-        audio::capture(mic, |buf| {
-            n += buf.len();
-            if native {
-                pcm.extend_from_slice(buf)
+        let mut engine = thread::scope(|scope| -> R<Engine> {
+            // Start WASAPI before opening the models. Keep the engine on its owner thread.
+            let (tx, rx) = std::sync::mpsc::sync_channel(2048);
+            let stream = scope.spawn(move || {
+                audio::capture(mic, |buf| {
+                    Ok(tx.send(buf.to_vec()).is_err() || QUEUE.lock().unwrap().finish)
+                })
+            });
+            let mut engine = match self.engine.take() {
+                Some((d, e)) if d == dictate => e,
+                _ => Engine::new(&self.path, dictate)?,
+            };
+            for packet in rx {
+                check()?;
+                let buf = &packet[..];
+                n += buf.len();
+                if native {
+                    pcm.extend_from_slice(buf)
+                }
+                if loud(buf, 450) {
+                    last = n
+                }
+                let ended = engine.feed(buf)?;
+                if engine.partial().len() != shown {
+                    shown = engine.partial().len();
+                    listen(engine.partial());
+                }
+                let q = QUEUE.lock().unwrap();
+                let held = q.held.is_some() && c["activation"] != "toggle";
+                if n >= 16_000 * 90
+                    || (!held && (ended || (last > 0 && n - last > 19_200) || (last == 0 && n > 160_000)))
+                {
+                    break;
+                }
             }
-            if loud(buf, 450) {
-                last = n
-            }
-            let ended = engine.feed(buf)?;
-            if engine.partial().len() != shown {
-                shown = engine.partial().len();
-                listen(engine.partial());
-            }
-            let q = QUEUE.lock().unwrap();
-            let held = q.held.is_some() && c["activation"] != "toggle";
-            Ok(q.finish
-                || n >= 16_000 * 90
-                || (!held && (ended || (last > 0 && n - last > 19_200) || (last == 0 && n > 160_000))))
+            stream.join().map_err(|_| "capture thread failed")??;
+            Ok(engine)
         })?;
         check()?;
         let text = engine.finish()?;
@@ -914,6 +931,31 @@ mod tests {
         assert_eq!(q.pending, Some(Job::Listen(true)));
         q.signal(Trigger::Stop, t);
         assert_eq!(q.pending, None);
+    }
+    #[test]
+    fn stop_dictation_accepts_asr_punctuation_only_for_the_whole_utterance() {
+        for text in [
+            "Стоп-диктовка.",
+            "Стоп, диктовка.",
+            "Стоп — диктовку!",
+            "стоп диктовка",
+            "Stop dictation.",
+        ] {
+            assert!(end_dictation(text));
+        }
+        assert!(!end_dictation("Напиши стоп-диктовка."));
+        assert!(!end_dictation("стоп диктовка продолжается"));
+    }
+    #[test]
+    fn second_press_during_capture_finishes_without_cancelling() {
+        let mut q = Queue {
+            running: Some(Job::Listen(false)),
+            ..Queue::default()
+        };
+        q.signal(Trigger::Press, Instant::now());
+        assert!(q.finish);
+        assert!(!q.stopping);
+        assert!(q.pending.is_none());
     }
     #[test]
     fn hold_release() {
