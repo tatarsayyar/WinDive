@@ -481,7 +481,7 @@ fn callback_source_contract() {
     let hotkey = include_str!("hotkey.rs");
     let slice = |start, end| hotkey.split_once(start).unwrap().1.split_once(end).unwrap().0;
     let callbacks = monitor
-        .split_once("fn keyboard(")
+        .split_once("fn clock(")
         .unwrap()
         .1
         .split_once("struct Pump")
@@ -539,4 +539,23 @@ fn delayed_maintenance_is_conservative_and_plain_typing_never_polls() {
         false
     });
     assert_eq!(c.others, [0; 4]);
+}
+
+#[test]
+fn queued_mask_never_follows_a_later_win_press() {
+    let pending = AtomicUsize::new(2);
+    assert!(!claim_mask(&pending, 2, |key| key == 91)); // Ctrl already up
+    pending.store(4, Ordering::Release); // same Win key, new press
+    assert!(!claim_mask(&pending, 2, |_| true));
+    assert!(claim_mask(&pending, 4, |key| matches!(key, 17 | 91)));
+    assert!(!claim_mask(&pending, 4, |_| true));
+    pending.store(5, Ordering::Release);
+    assert!(!claim_mask(&pending, 5, |key| {
+        if key == 17 {
+            pending.store(0, Ordering::Release);
+        } // interrupted during query
+        true
+    }));
+    pending.store(7, Ordering::Release);
+    assert!(claim_mask(&pending, 7, |key| matches!(key, 17 | 92)));
 }

@@ -8,6 +8,10 @@ use std::{fs, io, path::PathBuf};
 pub(super) const MASK: u32 = WM_APP + 98;
 static DEST: AtomicIsize = AtomicIsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+// A mask is valid only for the exact press that requested it, never a later
+// Win-down under the same binding. The low bit identifies the right Win key.
+static PENDING_MASK: AtomicUsize = AtomicUsize::new(0);
+static NEXT_MASK: AtomicUsize = AtomicUsize::new(1);
 
 pub(super) const TOGGLE: u32 = WM_APP + 53;
 pub(super) const ALT_ID: i32 = 0x5745;
@@ -181,10 +185,21 @@ fn send_mask(mut send: impl FnMut(&[INPUT]) -> u32) {
 }
 
 // UI window message handler only. Never synthesize a modifier release.
-pub(super) fn mask_win(key: isize) {
-    if matches!(key, 91 | 92) && unsafe { GetAsyncKeyState(key as i32) } < 0 {
+pub(super) fn mask_win(arg: isize) {
+    let ticket = arg as usize;
+    if claim_mask(&PENDING_MASK, ticket, |key| unsafe { GetAsyncKeyState(key) } < 0) {
         send_mask(|inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) });
     }
+}
+
+fn claim_mask(pending: &AtomicUsize, ticket: usize, held: impl Fn(i32) -> bool) -> bool {
+    ticket != 0
+        && pending.load(Ordering::Acquire) == ticket
+        && held(91 + (ticket & 1) as i32)
+        && held(17)
+        && pending
+            .compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
 }
 
 pub(crate) fn initialize() {
@@ -196,6 +211,11 @@ pub(crate) fn initialize() {
                 chord.event(vk as u32, true, 0);
             }
         }
+    }
+    // GetKeyboardState is queue-local. Independently seed both sides of
+    // Shift/Alt so holding one across a worker restart cannot arm Ctrl+Win.
+    for vk in [160, 161, 164, 165] {
+        chord.event(vk, unsafe { GetAsyncKeyState(vk as i32) } < 0, 0);
     }
     CHORD.set(chord);
 }
@@ -211,6 +231,9 @@ pub(crate) fn on_key(event: &KBDLLHOOKSTRUCT, down: bool) {
     if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
         return;
     }
+    // Any subsequent edge (including a third key or an early up) retires
+    // a queued mask. The original physical key is always forwarded.
+    PENDING_MASK.store(0, Ordering::Release);
     let mut chord = CHORD.get();
     if SEEN.replace(token) != token {
         chord = Chord {
@@ -246,7 +269,11 @@ pub(crate) fn on_key(event: &KBDLLHOOKSTRUCT, down: bool) {
             super::coach::toggle();
         }
     } else if !owner.is_invalid() {
-        let (message, arg) = mask.map_or((TOGGLE, 0), |win| (MASK, win.0 as isize));
+        let (message, arg) = mask.map_or((TOGGLE, 0), |win| {
+            let ticket = NEXT_MASK.fetch_add(1, Ordering::Relaxed) << 1 | usize::from(win == VK_RWIN);
+            PENDING_MASK.store(ticket, Ordering::Release);
+            (MASK, ticket as isize)
+        });
         let _ = unsafe { PostMessageW(Some(owner), message, WPARAM(token), LPARAM(arg)) };
     }
 }
@@ -305,6 +332,7 @@ fn detach(hwnd: HWND, choice: Choice) {
     unsafe {
         match choice {
             Choice::CtrlWin => {
+                PENDING_MASK.store(0, Ordering::Release);
                 let token = TOKEN.replace(0);
                 let _ = LIVE.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
                 LEASE.take();
