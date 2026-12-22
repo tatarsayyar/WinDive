@@ -59,6 +59,7 @@ const TTS_VOICE: i32 = 173;
 const TTS_PREVIEW: i32 = 174;
 const WIDTH: i32 = 598;
 const HEIGHT: i32 = 590;
+const WINDOW_FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 const CHOOSE: i32 = 117;
 const THEME_BTN: i32 = 119;
 const GUIDE_BTN: i32 = 165;
@@ -120,6 +121,8 @@ fn quiet_label() -> &'static str {
 }
 const LANGUAGE: i32 = 152;
 const HOTKEY: i32 = 0x5744;
+const SESSION_TIMER: usize = 1;
+const BACKGROUND_TIMER: usize = 2;
 const EM_SETLIMITTEXT: u32 = 0x00c5;
 const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
 const EM_SETREADONLY: u32 = 0x00cf;
@@ -129,69 +132,70 @@ const ODS_DISABLED: u32 = 4;
 const ODS_FOCUS: u32 = 16;
 
 type Area = [i32; 4];
-const CONTROLS: &[(i32, &str, Area)] = &[
-    (tour::START, "Как начать", [408, 72, 158, 26]),
-    (tour::BACK, "Назад", [32, 441, 110, 44]),
-    (tour::REPLAY, "Повторить", [150, 441, 128, 44]),
-    (tour::MUTE, "Без звука", [286, 441, 130, 44]),
-    (tour::FORWARD, "Далее", [424, 441, 142, 44]),
-    (tour::CLOSE, "Закрыть урок", [365, 19, 201, 38]),
-    (HOME_MODE,"Updates",[305,435,248,32]),
-    (PREF_MODE,"Dictation",[271,432,150,27]),
-    (OFFLINE_TOGGLE,"Offline",[146,432,119,27]),
-    (LANGUAGE, "Language", [32, 432, 108, 27]),
-    (RESET_MEMORY, "Сбросить память", [427,432,139,27]),
-    (DIAGNOSTICS, "Диагностика", [411,72,155,25]),
-    (SETUP_BTN, "Установка и значок", [231, 19, 133, 38]),
-    (GUIDE_BTN, "?", [370, 19, 32, 38]),
-    (THEME_BTN, "◐", [408, 19, 41, 38]),
-    (TAB, "Настройки", [457, 19, 109, 38]),
-    (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 249, 200, 27]),
-    (VOICE, "Скачать · 201 МБ", [366, 280, 200, 27]),
-    (DICTATE, "Диктовать текст", [32, 101, 260, 49]),
-    (LIVE, "Управлять голосом", [302, 101, 264, 49]),
-    (TASK, "", [32, 322, 388, 36]),
-    (RUN, "Выполнить", [432, 322, 134, 36]),
-    (CONNECT_PROVIDER, "RouterAI", [44, 415, 188, 30]),
-    (CONNECT_LINK, "Открыть кабинет", [240, 415, 153, 30]),
-    (CONNECT_GUIDE, "Инструкция", [401, 415, 153, 30]),
-    (CONNECT_KEY, "", [44, 471, 349, 30]),
-    (CONNECT_SAVE, "Сохранить", [401, 471, 153, 30]),
-    (GO_TAB, "OpenCode Go", [32, 101, 154, 36]),
-    (GOOGLE_TAB, "Google", [194, 101, 115, 36]),
-    (OPENAI_TAB, "OpenAI", [317, 101, 115, 36]),
-    (ROUTER_TAB, "RouterAI", [440, 101, 126, 36]),
-    (CHOOSE, "Provider", [32, 145, 258, 34]),
-    (ROUTES, "Live", [298, 145, 268, 34]),
-    (CONVERSE, "Живой разговор", [32, 158, 534, 44]),
-    (TTS_VOICE, "Голос озвучки", [32, 357, 208, 29]),
-    (TTS_PREVIEW, "Прослушать", [246, 357, 130, 29]),
-    (QUIET, "Тихий режим", [382, 357, 184, 29]),
-    (ENDPOINT, "", [32, 201, 534, 35]),
-    (KEY, "", [32, 259, 534, 35]),
-    (MODEL, "", [32, 317, 340, 35]),
-    (MODELS, "Найти и выбрать", [382, 317, 184, 35]),
-    (SEARCH, "", [32, 121, 534, 40]),
-    (FIRST, "", [32, 174, 534, 39]),
-    (141, "", [32, 219, 534, 39]),
-    (142, "", [32, 264, 534, 39]),
-    (143, "", [32, 309, 534, 39]),
-    (144, "", [32, 354, 534, 39]),
-    (LAST, "", [32, 399, 534, 39]),
-    (PREVIOUS, "Назад", [32, 456, 131, 40]),
-    (NEXT, "Далее", [435, 456, 131, 40]),
-    (SPEECH, "", [32, 393, 250, 38]),
-    (SPEECH_FOLDER, "Речь и диктовка · папка", [32, 390, 262, 38]),
-    (VOICE_FOLDER, "Голосовые ответы · папка", [304, 390, 262, 38]),
-    (PROBE, "Проверить модель", [32, 463, 182, 43]),
-    (UPDATE, "Проверить сейчас", [224, 463, 181, 43]),
-    (SAVE, "Сохранить", [415, 463, 151, 43]),
-    (INSTALL, "Установить для меня", [32, 151, 263, 43]),
-    (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
-    (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
-    (SPEECH_DIR, "Выбрать папку речи…", [305, 292, 261, 43]),
-    (TRAY_SETTINGS, "Открыть настройки панели задач", [32, 442, 344, 43]),
-    (QUIT, "Выйти", [386, 442, 180, 43]),
+type ControlCaption = fn() -> &'static str;
+const CONTROLS: &[(i32, ControlCaption, Area)] = &[
+    (tour::START, || bi("Quick tour", "Как начать"), [408, 72, 158, 26]),
+    (tour::BACK, || bi("Back","Назад"), [32, 441, 110, 44]),
+    (tour::REPLAY, || bi("Replay","Повторить"), [150, 441, 128, 44]),
+    (tour::MUTE, || "Без звука", [286, 441, 130, 44]),
+    (tour::FORWARD, || "Далее", [424, 441, 142, 44]),
+    (tour::CLOSE, || bi("Close tour","Закрыть урок"), [365, 19, 201, 38]),
+    (HOME_MODE, || "Updates", [305,435,248,32]),
+    (PREF_MODE, || "Dictation", [271,432,150,27]),
+    (OFFLINE_TOGGLE, || "Offline", [146,432,119,27]),
+    (LANGUAGE, || bi("Language ▾", "Язык ▾"), [32, 432, 108, 27]),
+    (RESET_MEMORY, || bi("Reset memory", "Сбросить память"), [427,432,139,27]),
+    (DIAGNOSTICS, || bi("Diagnostics", "Диагностика"), [411,72,155,25]),
+    (SETUP_BTN, || bi("Setup", "Установка"), [231, 19, 133, 38]),
+    (GUIDE_BTN, || "?", [370, 19, 32, 38]),
+    (THEME_BTN, || "◐", [408, 19, 41, 38]),
+    (TAB, || bi("For pros", "Для профи"), [457, 19, 109, 38]),
+    (HOME_DOWNLOAD, || bi("Download · 486 MB", "Скачать · 486 МБ"), [366, 249, 200, 27]),
+    (VOICE, || bi("Download · 201 MB", "Скачать · 201 МБ"), [366, 280, 200, 27]),
+    (DICTATE, || i18n::tr(i18n::ui(), Key::Dictate), [32, 101, 260, 49]),
+    (LIVE, || i18n::tr(i18n::ui(), Key::Start), [302, 101, 264, 49]),
+    (TASK, || "", [32, 322, 388, 36]),
+    (RUN, || i18n::tr(i18n::ui(), Key::Run), [432, 322, 134, 36]),
+    (CONNECT_PROVIDER, || "RouterAI", [44, 415, 188, 30]),
+    (CONNECT_LINK, || bi("Open account", "Открыть кабинет"), [240, 415, 153, 30]),
+    (CONNECT_GUIDE, || bi("Guide", "Инструкция"), [401, 415, 153, 30]),
+    (CONNECT_KEY, || "", [44, 471, 349, 30]),
+    (CONNECT_SAVE, || bi("Save key", "Сохранить ключ"), [401, 471, 153, 30]),
+    (GO_TAB, || "OpenCode Go", [32, 101, 154, 36]),
+    (GOOGLE_TAB, || "Google", [194, 101, 115, 36]),
+    (OPENAI_TAB, || "OpenAI", [317, 101, 115, 36]),
+    (ROUTER_TAB, || "RouterAI", [440, 101, 126, 36]),
+    (CHOOSE, || bi("Select a provider   ▾", "Выбрать провайдера   ▾"), [32, 145, 258, 34]),
+    (ROUTES, || "Live", [298, 145, 268, 34]),
+    (CONVERSE, || bi("Live conversation", "Живой разговор"), [32, 158, 534, 44]),
+    (TTS_VOICE, || bi("Voice", "Голос озвучки"), [32, 357, 208, 29]),
+    (TTS_PREVIEW, || bi("Preview voice", "Прослушать"), [246, 357, 130, 29]),
+    (QUIET, quiet_label, [382, 357, 184, 29]),
+    (ENDPOINT, || "", [32, 201, 534, 35]),
+    (KEY, || "", [32, 259, 534, 35]),
+    (MODEL, || "", [32, 317, 340, 35]),
+    (MODELS, || i18n::tr(i18n::ui(), Key::Find), [382, 317, 184, 35]),
+    (SEARCH, || "", [32, 121, 534, 40]),
+    (FIRST, || "", [32, 174, 534, 39]),
+    (141, || "", [32, 219, 534, 39]),
+    (142, || "", [32, 264, 534, 39]),
+    (143, || "", [32, 309, 534, 39]),
+    (144, || "", [32, 354, 534, 39]),
+    (LAST, || "", [32, 399, 534, 39]),
+    (PREVIOUS, || i18n::tr(i18n::ui(), Key::Back), [32, 456, 131, 40]),
+    (NEXT, || i18n::tr(i18n::ui(), Key::Next), [435, 456, 131, 40]),
+    (SPEECH, || "", [32, 393, 250, 38]),
+    (SPEECH_FOLDER, || bi("Speech and dictation folder", "Речь и диктовка · папка"), [32, 390, 262, 38]),
+    (VOICE_FOLDER, || bi("Spoken replies folder", "Голосовые ответы · папка"), [304, 390, 262, 38]),
+    (PROBE, || i18n::tr(i18n::ui(), Key::Test), [32, 463, 182, 43]),
+    (UPDATE, || i18n::tr(i18n::ui(), Key::Update), [224, 463, 181, 43]),
+    (SAVE, || i18n::tr(i18n::ui(), Key::Save), [415, 463, 151, 43]),
+    (INSTALL, || bi("Install for me", "Установить для меня"), [32, 151, 263, 43]),
+    (OPEN_HOME, || bi("Continue without installing", "Продолжить без установки"), [305, 151, 261, 43]),
+    (DOWNLOAD, || bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"), [32, 292, 263, 43]),
+    (SPEECH_DIR, || bi("Choose speech folder…", "Выбрать папку речи…"), [305, 292, 261, 43]),
+    (TRAY_SETTINGS, || bi("Open taskbar settings", "Открыть настройки панели задач"), [32, 442, 344, 43]),
+    (QUIT, || i18n::tr(i18n::ui(), Key::Exit), [386, 442, 180, 43]),
 ];
 #[derive(Clone, Copy)]
 struct Palette {
@@ -285,6 +289,16 @@ struct Job {
     hotkey: bool,
     downloading: bool,
 }
+impl Job {
+    fn mark_progress(&mut self) {
+        self.progress = std::time::Instant::now();
+        self.warned = false;
+    }
+
+    fn release_shortcut(&self, hwnd: HWND) {
+        if self.hotkey { release_stop_shortcut(hwnd); }
+    }
+}
 
 thread_local! {
     static ACTION: Cell<&'static str> = const { Cell::new("startup") };
@@ -327,6 +341,10 @@ fn rect([x, y, w, h]: Area) -> RECT {
 fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
+fn show_connect_panel() -> bool {
+    !CLOUD.get() && !modes::offline()
+}
+
 fn visible(id: i32, settings: bool) -> bool {
     if tour::active() {
         return matches!(id, tour::BACK | tour::FORWARD | tour::REPLAY | tour::MUTE | tour::CLOSE);
@@ -348,11 +366,14 @@ fn visible(id: i32, settings: bool) -> bool {
             | ROUTER_TAB | QUIET | TTS_VOICE | TTS_PREVIEW | SPEECH_FOLDER | VOICE_FOLDER | PROBE | UPDATE | SAVE | RESET_MEMORY | DIAGNOSTICS);
     }
     matches!(id, HOME_DOWNLOAD | VOICE | LIVE | DICTATE | TASK | RUN | CONVERSE | TTS_VOICE | TTS_PREVIEW)
-        || !CLOUD.get() && !modes::offline()
-            && matches!(id, CONNECT_PROVIDER | CONNECT_LINK | CONNECT_GUIDE | CONNECT_KEY | CONNECT_SAVE)
+        || matches!(id, CONNECT_PROVIDER | CONNECT_LINK | CONNECT_GUIDE | CONNECT_KEY | CONNECT_SAVE)
+            && show_connect_panel()
 }
 fn is_edit(id: i32) -> bool {
-    matches!(id, TASK | ENDPOINT | KEY | MODEL | SPEECH | SEARCH | CONNECT_KEY)
+    matches!(id, TASK | ENDPOINT | MODEL | SPEECH | SEARCH) || is_protected_edit(id)
+}
+fn is_protected_edit(id: i32) -> bool {
+    matches!(id, KEY | CONNECT_KEY)
 }
 
 struct Theme {
@@ -680,13 +701,12 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             line([32, 72, 360, 26], bi("Your voice, your computer", "Ваш голос — ваш компьютер"), 1, p.muted);
             line([32, 249, 326, 27], &format!("GigaAM  ·  {}", setup::model_status(HOME_DOWNLOAD)), 0, p.muted);
             line([32, 280, 326, 27], &format!("GigaEdge  ·  {}", setup::model_status(VOICE)), 0, p.muted);
-            if !CLOUD.get() && !modes::offline() {
-                rounded(dc, rect([32, 369, 534, 140]), 10, p.panel);
+            rounded(dc, rect([32, 369, 534, 140]), 10, p.panel);
+            if show_connect_panel() {
                 line([44, 371, 506, 25], bi("Connect AI in three steps", "Подключите ИИ за три шага"), 2, p.ink);
                 line([44, 394, 506, 20], connect::detail(), 0, p.muted);
                 line([44, 445, 506, 25], bi("1. Choose a service   2. Get a key   3. Paste and save", "1. Выберите сервис   2. Получите ключ   3. Вставьте и сохраните"), 0, p.muted);
             } else {
-                rounded(dc, rect([32, 369, 534, 140]), 10, p.panel);
                 line([48, 381, 502, 27], if modes::offline() { bi("Offline mode", "Режим офлайн") } else { bi("AI is configured", "ИИ подключён") }, 2, p.ink);
                 label(dc, rect([48, 416, 502, 72]), if modes::offline() {
                     bi("Enable AI in For pros to use live conversation.", "Для живого разговора включите ИИ в разделе «Для профи».")
@@ -790,8 +810,9 @@ pub(super) fn readable_error(message: &str) -> &str {
 const ANSWER_VIEW: i32 = 390;
 const ANSWER_HEADER: Area = [54, 519, 512, 22];
 const ANSWER_AREA: Area = [54, 541, 512, 44];
-fn inline_answer(s: &str) -> bool {
-    s.starts_with("Ответ · ") || s.starts_with("Answer · ")
+const FOOTER: Area = [0, 519, WIDTH, HEIGHT - 519];
+fn answer_body(s: &str) -> Option<&str> {
+    s.strip_prefix("Ответ · ").or_else(|| s.strip_prefix("Answer · "))
 }
 fn clear_answer(hwnd: HWND) {
     if ANSWER_VISIBLE.replace(false) {
@@ -799,7 +820,7 @@ fn clear_answer(hwnd: HWND) {
         set(view, "");
         unsafe {
             let _ = ShowWindow(view, SW_HIDE);
-            let _ = InvalidateRect(Some(hwnd), Some(&rect([0, 519, WIDTH, HEIGHT - 519])), false);
+            let _ = InvalidateRect(Some(hwnd), Some(&rect(FOOTER)), false);
         }
     }
 }
@@ -814,7 +835,7 @@ struct PendingMessages {
 impl PendingMessages {
     fn push(&mut self, value: &str, key: &str) {
         let clean = scrub(value, key);
-        if inline_answer(&clean) {
+        if answer_body(&clean).is_some() {
             self.answer = Some(clean);
             self.status = None;
         } else {
@@ -835,10 +856,9 @@ fn status(hwnd: HWND, message: &str, error: bool) {
         crate::diagnostic::step(ACTION.get(), code);
     }
     let message = if error { readable_error(message) } else { message };
-    let message = if !error && inline_answer(message) {
-        let view = child(hwnd, ANSWER_VIEW);
+    let message = if !error && let Some(body) = answer_body(message) {
         // The localized heading is already rendered separately.
-        let body = message.strip_prefix("Ответ · ").or_else(|| message.strip_prefix("Answer · ")).unwrap_or(message);
+        let view = child(hwnd, ANSWER_VIEW);
         set(view, body);
         ANSWER_VISIBLE.set(true);
         unsafe { let _ = ShowWindow(view, SW_SHOWNA); }
@@ -853,13 +873,17 @@ fn status(hwnd: HWND, message: &str, error: bool) {
     if changed {
         tray::sync(hwnd);
     }
-    let area = rect([0, 519, WIDTH, HEIGHT - 519]);
+    let area = rect(FOOTER);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), Some(&area), false);
         if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             let _ = UpdateWindow(hwnd);
         }
     }
+}
+
+fn minimize(hwnd: HWND) {
+    unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
 }
 
 fn page(hwnd: HWND, prefs: bool) {
@@ -1015,7 +1039,7 @@ fn apply_setting(hwnd: HWND, action: Setting) -> Result<String, String> {
             bi("WinDive shown.", "WinDive открыт.")
         }
         Setting::Page(Page::Minimize) => {
-            unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+            minimize(hwnd);
             bi("WinDive minimized.", "WinDive свёрнут.")
         }
         Setting::Page(section) => {
@@ -1120,9 +1144,9 @@ fn render_page(hwnd: HWND, prefs: bool) {
     set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { bi("For pros", "Для профи") });
     unsafe {
         for &(id, _, area) in CONTROLS {
-            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, prefs));
-            let _ = MoveWindow(child(hwnd, id), px(x), px(y), px(w), px(h), false);
-            let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
+            let handle = child(hwnd, id);
+            move_child(handle, control_pixels(id, area, prefs), false);
+            let _ = ShowWindow(handle, if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
         }
         let _ = SetFocus(Some(child(
             hwnd,
@@ -1306,7 +1330,7 @@ fn save_language(hwnd: HWND, ui: Option<Lang>, lang: Option<Lang>) -> Result<Str
     i18n::select(ui, lang);
     for &(id, caption, _) in CONTROLS {
         if !is_edit(id) && !(FIRST..=LAST).contains(&id) {
-            set(child(hwnd, id), caption_for(id, caption));
+            set(child(hwnd, id), caption());
         }
     }
     refresh_provider(hwnd);
@@ -1392,14 +1416,11 @@ fn select_provider(hwnd: HWND, url: &str) {
         false,
     );
 }
-fn clear_key(hwnd: HWND) {
-    let key = child(hwnd, KEY);
-    if !key.0.is_null() {
-        set(key, "");
-        // Do not let edit undo restore a credential for the previous host.
-        unsafe {
-            SendMessageW(key, EM_EMPTYUNDOBUFFER, None, None);
-        }
+fn clear_private_edit(edit: HWND) {
+    if !edit.0.is_null() {
+        set(edit, "");
+        // Do not let edit undo restore private input or a previous host's credential.
+        unsafe { SendMessageW(edit, EM_EMPTYUNDOBUFFER, None, None); }
     }
 }
 
@@ -1409,15 +1430,19 @@ fn scrub(value: &str, key: &str) -> String {
     } else {
         value.replace(key, "••••")
     };
-    if inline_answer(&value) {
+    if answer_body(&value).is_some() {
         // Win32 multiline EDIT expects CRLF. Preserve paragraphs and indentation.
         return value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
     }
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-fn quit(hwnd: HWND) {
+fn cancel_voice_transition() {
     cancel_dictation_restart();
     NEXT_VOICE.store(0, Ordering::SeqCst);
+}
+
+fn quit(hwnd: HWND) {
+    cancel_voice_transition();
     // Let the worker close WinHTTP handles and remove both temporary archives.
     // WM_DESTROY cannot wait synchronously for a slow network response.
     if JOB.with_borrow(|job| job.as_ref().is_some_and(|j| j.downloading)) {
@@ -1432,21 +1457,15 @@ fn quit(hwnd: HWND) {
 }
 
 fn stop(hwnd: HWND) {
-    cancel_dictation_restart();
-    NEXT_VOICE.store(0, Ordering::SeqCst);
+    cancel_voice_transition();
     DEFER_SETTINGS.set(None);
     if MODE.get() == Mode::Idle {
         return;
     }
     crate::platform::win::monitor::interrupt_typing();
-    JOB.with_borrow(|job| {
-        if let Some(job) = job {
-            job.stop.store(true, Ordering::Release)
-        }
-    });
-    JOB.with_borrow_mut(|j| if let Some(j) = j {
-        j.progress = std::time::Instant::now();
-        j.warned = false;
+    JOB.with_borrow_mut(|slot| if let Some(job) = slot {
+        job.stop.store(true, Ordering::Release);
+        job.mark_progress();
     });
     mode(hwnd, Mode::Stopping);
     status(hwnd, bi("Stopping session…", "Останавливаю сеанс…"), false);
@@ -1466,12 +1485,8 @@ fn finish(hwnd: HWND, result: Result<(), String>, completion: Option<super::Dict
         crate::diagnostic::step(ACTION.get(), if result.is_err() { "failed" }
             else if previous == Mode::Stopping { "stopped" } else { "finished" });
     }
-    unsafe {
-        let _ = KillTimer(Some(hwnd), 1);
-        if job.hotkey {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
-        }
-    }
+    unsafe { let _ = KillTimer(Some(hwnd), SESSION_TIMER); }
+    job.release_shortcut(hwnd);
     if EXIT_AFTER_CLEANUP.replace(false) {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -1498,20 +1513,17 @@ fn finish(hwnd: HWND, result: Result<(), String>, completion: Option<super::Dict
         }
         setup::labels(hwnd);
     }
-    if job.downloading && result.is_ok() {
-        status(
-            hwnd,
-            if VOICE_DOWNLOAD.get() {
+    if result.is_ok() {
+        if job.downloading {
+            let message = if VOICE_DOWNLOAD.get() {
                 bi("GigaEdge TTS is ready for Russian speech.", "GigaEdge TTS готова. Для озвучки скажите «Компьютер, включи озвучку».")
             } else if setup::editing() {
                 bi("GigaAM is ready. Save your connection settings.", "GigaAM готова. Сохраните настройки подключения.")
             } else {
                 bi("Speech recognition is ready. Select Voice control.", "Модель распознавания готова. Нажмите «Управлять голосом».")
-            },
-            false,
-        );
-    }
-    if result.is_ok() {
+            };
+            status(hwnd, message, false);
+        }
         let report = STATUS
             .with_borrow(|s| s.0.starts_with("WAV · 5/5 · ").then(|| s.0.clone()));
         if let Some(report) = report {
@@ -1521,23 +1533,10 @@ fn finish(hwnd: HWND, result: Result<(), String>, completion: Option<super::Dict
             status(hwnd, bi("Model checked.", "Модель проверена."), false);
         }
     }
-    if previous == Mode::Stopping && !was_dictating && result.is_ok()
-        && !(job.downloading && result.is_ok())
+    if previous == Mode::Stopping && !was_dictating && result.is_ok() && !job.downloading
         && !STATUS.with_borrow(|s| s.0.starts_with(super::STOPPED))
     {
-        status(
-            hwnd,
-            if job.downloading {
-                if VOICE_DOWNLOAD.get() {
-                    bi("GigaEdge TTS download canceled.", "Загрузка GigaEdge TTS отменена.")
-                } else {
-                    bi("GigaAM installation canceled.", "Установка GigaAM отменена.")
-                }
-            } else {
-                bi("Session stopped.", "Сеанс остановлен.")
-            },
-            false,
-        );
+        status(hwnd, bi("Session stopped.", "Сеанс остановлен."), false);
     } else if let Err(error) = result {
         let denied = previous == Mode::Live && error.contains("0x80070005");
         if denied {
@@ -1569,6 +1568,10 @@ fn finish(hwnd: HWND, result: Result<(), String>, completion: Option<super::Dict
     }
 }
 
+fn audio_ready(value: &str) -> bool {
+    matches!(value, super::READY_DICTATE | super::READY_AI | super::READY_LOCAL | super::READY_LIVE)
+}
+
 fn receive(hwnd: HWND) {
     crate::drive::steer::expire_browser(false);
     // Only the UI thread consumes the receiver. Release its borrow before any
@@ -1584,12 +1587,7 @@ fn receive(hwnd: HWND) {
                 match job.rx.try_recv() {
                     Ok(Event::Models(ids)) => job.models = Some(ids),
                     Ok(Event::Status(value)) => {
-                        if matches!(
-                            value.as_str(),
-                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL | super::READY_LIVE
-                        ) {
-                            ready = true;
-                        }
+                        ready |= audio_ready(&value);
                         // A quiet, connected session is healthy. Only watch its startup.
                         if ready {
                             job.listening = true;
@@ -1602,8 +1600,7 @@ fn receive(hwnd: HWND) {
                             if MODE.get()==Mode::Live {crate::overlay::controls(hwnd,6);}
                             ready = false;
                         }
-                        job.progress = std::time::Instant::now();
-                        job.warned = false;
+                        job.mark_progress();
                         if MODE.get() != Mode::Probe { messages.push(&value, &job.key); }
                     }
                     Ok(Event::Finished(r, completion)) => {
@@ -1642,11 +1639,7 @@ fn receive(hwnd: HWND) {
         status(hwnd, &answer, false);
     }
     if let Some(value) = messages.status {
-        if value == super::LOADING {
-            status(hwnd, loading_hint(), false);
-        } else {
-            status(hwnd, &value, false)
-        }
+        status(hwnd, if value == super::LOADING { loading_hint() } else { &value }, false);
     }
     if let Some((result, completion)) = done {
         let show = result.is_ok() && MODE.get() == Mode::Catalog && !EXIT_AFTER_CLEANUP.get();
@@ -1681,6 +1674,10 @@ fn shortcut(hwnd: HWND, backup: bool) -> bool {
     unsafe { RegisterHotKey(Some(hwnd), HOTKEY, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key.0.into()).is_ok() }
 }
 
+fn release_stop_shortcut(hwnd: HWND) {
+    unsafe { let _ = UnregisterHotKey(Some(hwnd), HOTKEY); }
+}
+
 fn start(hwnd: HWND, next: Mode, task: String) {
     start_session(hwnd, next, task, false)
 }
@@ -1689,7 +1686,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
     }
-    if task == "::dictate" && own_protected_edit(hwnd) {
+    if task == "::dictate" && own_focused_control(hwnd).is_some_and(is_protected_edit) {
         let label = bi("Dictation is unavailable in the API key field.", "Поле ключа API защищено от диктовки.");
         status(hwnd, label, true);
         crate::overlay::answer(hwnd.0 as isize, label, None);
@@ -1749,7 +1746,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     unsafe {
         if desktop && !shortcut(hwnd, BACKUP.get()) {
             if shortcut(hwnd, !BACKUP.get()) {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+                release_stop_shortcut(hwnd);
                 BACKUP.set(!BACKUP.get());
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 status(
@@ -1766,10 +1763,8 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             }
             return;
         }
-        if SetTimer(Some(hwnd), 1, 60, None) == 0 {
-            if desktop {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
-            }
+        if SetTimer(Some(hwnd), SESSION_TIMER, 60, None) == 0 {
+            if desktop { release_stop_shortcut(hwnd); }
             status(hwnd, bi("Could not start the session timer.", "Не удалось запустить таймер сеанса."), true);
             return;
         }
@@ -1790,7 +1785,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }));
     VOICE_DOWNLOAD.set(next == Mode::Download && task == "::voice");
     DICTATING.set(task == "::dictate");
-    DICTATION_EDIT.set(if DICTATING.get() { own_dictation_edit(hwnd) } else { None });
+    DICTATION_EDIT.set(if DICTATING.get() {
+        own_focused_control(hwnd).filter(|id| matches!(*id, TASK | MODEL | SEARCH | ENDPOINT))
+    } else { None });
     OFFLINE.set(local_only);
     mode(hwnd, next);
     crate::diagnostic::step(ACTION.get(), "starting");
@@ -1805,21 +1802,17 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         },
         false,
     );
-    if next == Mode::Live && task == "::conversation" {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        }
+    if next == Mode::Live && task == "::conversation"
+        || next == Mode::Task && !crate::drive::own_command(&task)
+    {
+        // Minimize before handing off to the worker. No SetForegroundWindow
+        // or automatic restore on a successful action: keep the target focused.
+        minimize(hwnd);
     } else if next == Mode::Live {
         status(hwnd, if local_only && task.is_empty() {
             bi("Loading speech. Local only. Set up AI in Settings.", "Загружаю речь. Только локальные команды. ИИ можно подключить в настройках.")
         } else { loading_hint() }, false);
         tray::wait_for_audio(hwnd, DICTATION_EDIT.get().is_none());
-    } else if next == Mode::Task && !crate::drive::own_command(&task) {
-        // Minimize before handing off to the worker. No SetForegroundWindow
-        // or automatic restore on a successful action: keep the target focused.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        }
     }
     let stage = ACTION.get();
     if next.controls_desktop() {
@@ -1835,7 +1828,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 "connecting"
             } else { "executing" });
             let mut emit = |value: String| {
-                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_LIVE) {
+                if audio_ready(&value) {
                     crate::diagnostic::step(stage, "listening");
                 }
                 let _ = tx.send(Event::Status(value));
@@ -2054,20 +2047,13 @@ mod dictation_state_tests {
     }
 }
 
-fn own_dictation_edit(hwnd: HWND) -> Option<i32> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+fn own_focused_control(hwnd: HWND) -> Option<i32> {
     unsafe {
         if GetForegroundWindow() != hwnd { return None; }
         let focus = GetFocus();
+        if focus.is_invalid() { return None; }
         let id = GetDlgCtrlID(focus);
-        (matches!(id, TASK | MODEL | SEARCH | ENDPOINT) && focus == child(hwnd, id)).then_some(id)
-    }
-}
-
-fn own_protected_edit(hwnd: HWND) -> bool {
-    unsafe {
-        GetForegroundWindow() == hwnd
-            && [KEY, CONNECT_KEY].into_iter().any(|id| windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == child(hwnd, id))
+        (focus == child(hwnd, id)).then_some(id)
     }
 }
 
@@ -2181,7 +2167,7 @@ fn command(hwnd: HWND, id: i32) {
             let cfg = settings(hwnd);
             if modes::fast_live(&cfg) {
                 ACTION.set("live_fast");
-                start_session(hwnd, Mode::Live, "::fast-live".into(), false);
+                start(hwnd, Mode::Live, "::fast-live".into());
             } else if let Err(e) = crate::settings::routes::Routes::load(&cfg).and_then(|r| r.live.resolved(&cfg)) {
                 page(hwnd, true);
                 let why = scrub(&e, &cfg.key);
@@ -2190,9 +2176,7 @@ fn command(hwnd: HWND, id: i32) {
                 start(hwnd, Mode::Live, "::conversation".into());
             }
         }
-        LIVE => {
-            start_session(hwnd, Mode::Live, String::new(), false);
-        }
+        LIVE => start(hwnd, Mode::Live, String::new()),
         RUN => {
             let task = text(child(hwnd, TASK)).trim().to_owned();
             if task.is_empty() || task.starts_with("::") {
@@ -2200,8 +2184,7 @@ fn command(hwnd: HWND, id: i32) {
             } else {
                 let private = crate::drive::private_text(&task);
                 if private {
-                    set(child(hwnd, TASK), "");
-                    unsafe { let _ = SendMessageW(child(hwnd, TASK), 0x00cd, None, None); }
+                    clear_private_edit(child(hwnd, TASK));
                 }
                 if let Some(action) = settings_cmd::parse(&task) {
                     if private || crate::drive::sensitive(&task) {
@@ -2212,7 +2195,7 @@ fn command(hwnd: HWND, id: i32) {
                 if MODE.get()==Mode::Task {
                     if crate::drive::steer::submit(&task) {
                         status(hwnd,bi("Changing goal…","Меняю цель…"),false);
-                        unsafe{let _=ShowWindow(hwnd,SW_MINIMIZE);}
+                        minimize(hwnd);
                     }else{
                         status(hwnd,bi("Correction not accepted","Поправка не принята"),true);
                     }
@@ -2235,9 +2218,7 @@ fn command(hwnd: HWND, id: i32) {
                 false,
             );
         }
-        SAVE => {
-            show_setting_result(hwnd, save_ui_settings(hwnd));
-        }
+        SAVE => show_setting_result(hwnd, save_ui_settings(hwnd)),
         PROBE => start(hwnd, Mode::Probe, "::probe".into()),
         SPEECH_FOLDER | VOICE_FOLDER => setup::model_folder(hwnd, id),
         _ => {}
@@ -2283,7 +2264,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 } else if id == SEARCH && code == EN_CHANGE && catalog::open() {
                     catalog::filter(hwnd);
                 } else if id == ENDPOINT && code == EN_CHANGE {
-                    clear_key(hwnd);
+                    clear_private_edit(child(hwnd, KEY));
                     set(child(hwnd, MODEL), "");
                     set(child(hwnd, CHOOSE), bi("Custom server    ▾", "Свой сервер    ▾"));
                 } else if code == BN_CLICKED {
@@ -2300,8 +2281,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             hotkey::TOGGLE if hotkey::accepts(wp.0) => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize && hotkey::accepts_alt() => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
-            WM_TIMER if wp.0 == 1 => receive(hwnd),
-            WM_TIMER if wp.0 == 2 && matches!(MODE.get(), Mode::Idle | Mode::Live) => {
+            WM_TIMER if wp.0 == SESSION_TIMER => receive(hwnd),
+            WM_TIMER if wp.0 == BACKGROUND_TIMER && matches!(MODE.get(), Mode::Idle | Mode::Live) => {
                 super::update::background();
                 setup::model_tick(hwnd);
                 modes::update_label(hwnd);
@@ -2315,8 +2296,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
-                cancel_dictation_restart();
-                NEXT_VOICE.store(0, Ordering::SeqCst);
+                cancel_voice_transition();
                 DEFER_SETTINGS.set(None);
                 SETTINGS_OWNER.store(0, std::sync::atomic::Ordering::Release);
                 tour::stop_audio();
@@ -2328,9 +2308,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Some(job) = JOB.take() {
                     crate::platform::win::monitor::interrupt_typing();
                     job.stop.store(true, Ordering::Release);
-                    if job.hotkey {
-                        let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
-                    }
+                    job.release_shortcut(hwnd);
                     // Give audio/hooks a brief moment to unwind cleanly before process exit.
                     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
                     while std::time::Instant::now() < deadline {
@@ -2368,14 +2346,32 @@ fn control_bounds(id: i32, area: Area) -> Area {
         _ => area,
     }
 }
+// Standard controls scale their extents independently; the answer uses scaled edges.
+fn control_pixels(id: i32, area: Area, prefs: bool) -> Area {
+    control_bounds(id, page_bounds(id, area, prefs)).map(px)
+}
+
+fn move_child(handle: HWND, [x, y, w, h]: Area, repaint: bool) {
+    unsafe { let _ = MoveWindow(handle, x, y, w, h, repaint); }
+}
+
+fn set_control_font(handle: HWND, index: usize) {
+    let font = THEME.with_borrow(|t| t.fonts[index]);
+    unsafe { SendMessageW(handle, WM_SETFONT, Some(WPARAM(font.0 as usize)), None); }
+}
+
 fn layout_answer(hwnd: HWND) {
     let view = child(hwnd, ANSWER_VIEW);
     if view.is_invalid() { return; }
     let r = rect(ANSWER_AREA);
-    unsafe {
-        SendMessageW(view, WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[0].0 as usize))), None);
-        let _ = MoveWindow(view, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
-    }
+    set_control_font(view, 0);
+    move_child(view, [r.left, r.top, r.right - r.left, r.bottom - r.top], true);
+}
+
+fn fit_scale(dpi: i32, work: RECT) -> i32 {
+    dpi.min((work.right - work.left - 36) * 96 / WIDTH)
+        .min((work.bottom - work.top - 76) * 96 / HEIGHT)
+        .max(64)
 }
 
 fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
@@ -2390,19 +2386,10 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mut scale = dpi;
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let a = info.rcWork;
-            scale = scale
-                .min((a.right - a.left - 36) * 96 / WIDTH)
-                .min((a.bottom - a.top - 76) * 96 / HEIGHT)
-                .max(64);
-        }
-        DPI.set(scale);
+        DPI.set(if GetMonitorInfoW(monitor, &mut info).as_bool() { fit_scale(dpi, info.rcWork) } else { dpi });
         let old = THEME.replace(Theme::new(palette()));
         let mut bounds = rect([0, 0, WIDTH, HEIGHT]);
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        if AdjustWindowRectExForDpi(&mut bounds, style, false, WINDOW_EX_STYLE(0), dpi as u32).is_ok() {
+        if AdjustWindowRectExForDpi(&mut bounds, WINDOW_FRAME, false, WINDOW_EX_STYLE(0), dpi as u32).is_ok() {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -2418,103 +2405,43 @@ fn relayout(hwnd: HWND, dpi: i32, suggested: RECT) {
             if handle.is_invalid() {
                 continue;
             }
-            let [x, y, w, h] = control_bounds(id, page_bounds(id, area, PREFS.get()));
-            SendMessageW(
-                handle,
-                WM_SETFONT,
-                Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))),
-                None,
-            );
-            let _ = MoveWindow(handle, px(x), px(y), px(w), px(h), true);
+            let bounds = control_pixels(id, area, PREFS.get());
+            set_control_font(handle, 1);
+            move_child(handle, bounds, true);
         }
         layout_answer(hwnd);
         drop(old);
     }
 }
 
-fn caption_for(id: i32, original: &'static str) -> &'static str {
-    match id {
-        tour::START => bi("Quick tour", "Как начать"),
-        tour::BACK => bi("Back","Назад"),
-        tour::REPLAY => bi("Replay","Повторить"),
-        tour::CLOSE => bi("Close tour","Закрыть урок"),
-        LANGUAGE => bi("Language ▾", "Язык ▾"),
-        SETUP_BTN => bi("Setup", "Установка"),
-        TAB => bi("For pros", "Для профи"),
-        CONNECT_LINK => bi("Open account", "Открыть кабинет"),
-        CONNECT_GUIDE => bi("Guide", "Инструкция"),
-        CONNECT_SAVE => bi("Save key", "Сохранить ключ"),
-        RESET_MEMORY => bi("Reset memory", "Сбросить память"),
-        DIAGNOSTICS => bi("Diagnostics", "Диагностика"),
-        HOME_DOWNLOAD => bi("Download · 486 MB", "Скачать · 486 МБ"),
-        VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
-        LIVE => i18n::tr(i18n::ui(), Key::Start),
-        DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
-        RUN => i18n::tr(i18n::ui(), Key::Run),
-        CHOOSE => bi("Select a provider   ▾", "Выбрать провайдера   ▾"),
-        QUIET => quiet_label(),
-        TTS_VOICE => bi("Voice", "Голос озвучки"),
-        TTS_PREVIEW => bi("Preview voice", "Прослушать"),
-        CONVERSE => bi("Live conversation", "Живой разговор"),
-        MODELS => i18n::tr(i18n::ui(), Key::Find),
-        PREVIOUS => i18n::tr(i18n::ui(), Key::Back),
-        NEXT => i18n::tr(i18n::ui(), Key::Next),
-        SPEECH_FOLDER => bi("Speech and dictation folder", "Речь и диктовка · папка"),
-        VOICE_FOLDER => bi("Spoken replies folder", "Голосовые ответы · папка"),
-        PROBE => i18n::tr(i18n::ui(), Key::Test),
-        UPDATE => i18n::tr(i18n::ui(), Key::Update),
-        SAVE => i18n::tr(i18n::ui(), Key::Save),
-        INSTALL => bi("Install for me", "Установить для меня"),
-        OPEN_HOME => bi("Continue without installing", "Продолжить без установки"),
-        DOWNLOAD => bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"),
-        SPEECH_DIR => bi("Choose speech folder…", "Выбрать папку речи…"),
-        TRAY_SETTINGS => bi("Open taskbar settings", "Открыть настройки панели задач"),
-        QUIT => i18n::tr(i18n::ui(), Key::Exit),
-        _ => original,
+fn create_child(parent: HWND, id: i32, class: PCWSTR, caption: Option<&str>, style: WINDOW_STYLE,
+    [x, y, w, h]: Area) -> windows::core::Result<HWND> {
+    let title = caption.map(wide);
+    let title = title.as_ref().map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()));
+    // SAFETY: standard controls parented to this thread's main window.
+    unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), class, title, WS_CHILD | style, x, y, w, h,
+            Some(parent), Some(HMENU(id as isize as *mut _)), None, None)
     }
 }
 
 fn create_controls(parent: HWND) -> windows::core::Result<()> {
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR::null(),
-            WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-            0, 0, 0, 0, Some(parent),
-            Some(HMENU(ANSWER_VIEW as isize as *mut _)), None, None,
-        )?;
-        layout_answer(parent);
-    }
+    create_child(parent, ANSWER_VIEW, w!("EDIT"), None,
+        WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32), [0; 4])?;
+    layout_answer(parent);
     for &(id, caption, area) in CONTROLS {
-        let [x, y, w, h] = control_bounds(id, page_bounds(id, area, PREFS.get()));
         let edit = is_edit(id);
-        let style = if edit {
-            ES_AUTOHSCROLL | if matches!(id, KEY | CONNECT_KEY) { ES_PASSWORD } else { 0 }
+        let (class, style) = if edit {
+            (w!("EDIT"), ES_AUTOHSCROLL | if is_protected_edit(id) { ES_PASSWORD } else { 0 })
         } else {
-            BS_OWNERDRAW
+            (w!("BUTTON"), BS_OWNERDRAW)
         };
-        // SAFETY: standard controls parented to this thread's main window.
-        unsafe {
-            let handle = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                if edit { w!("EDIT") } else { w!("BUTTON") },
-                PCWSTR(wide(caption_for(id, caption)).as_ptr()),
-                WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style as u32),
-                px(x),
-                px(y),
-                px(w),
-                px(h),
-                Some(parent),
-                Some(HMENU(id as isize as *mut _)),
-                None,
-                None,
-            )?;
-            SendMessageW(
-                handle,
-                WM_SETFONT,
-                Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))),
-                None,
-            );
-            if edit {
+        let bounds = control_pixels(id, area, PREFS.get());
+        let handle = create_child(parent, id, class, Some(caption()),
+            WS_TABSTOP | WINDOW_STYLE(style as u32), bounds)?;
+        set_control_font(handle, 1);
+        if edit {
+            unsafe {
                 SendMessageW(handle, EM_SETLIMITTEXT, Some(WPARAM(4096)), None);
                 if id == SPEECH {
                     SendMessageW(handle, EM_SETREADONLY, Some(WPARAM(1)), None);
@@ -2523,6 +2450,43 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+fn enter_command(id: i32) -> i32 {
+    match id {
+        SEARCH => FIRST,
+        TASK => RUN,
+        CONNECT_KEY => CONNECT_SAVE,
+        _ if is_edit(id) => SAVE,
+        _ => id,
+    }
+}
+
+fn control_chord() -> bool {
+    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 }
+}
+
+fn handle_key(hwnd: HWND, msg: &MSG) -> bool {
+    let Ok(key) = u16::try_from(msg.wParam.0) else { return false };
+    match VIRTUAL_KEY(key) {
+        VK_F1 if !catalog::open() => {
+            if msg.lParam.0 & (1 << 30) == 0 { command(hwnd, GUIDE_BTN); }
+        }
+        VK_A if is_edit(unsafe { GetDlgCtrlID(msg.hwnd) }) && control_chord() => unsafe {
+            SendMessageW(msg.hwnd, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        },
+        VK_Q if control_chord() => quit(hwnd),
+        VK_ESCAPE => {
+            if tour::active() { tour::close(hwnd); }
+            else if MODE.get() != Mode::Idle { stop(hwnd); }
+            else if catalog::open() { catalog::action(hwnd, TAB); }
+            else if SETUP.get() { setup::home(hwnd); }
+            else if PREFS.get() { command(hwnd, TAB); }
+        }
+        VK_RETURN => command(hwnd, enter_command(unsafe { GetDlgCtrlID(msg.hwnd) })),
+        _ => return false,
+    }
+    true
 }
 
 fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
@@ -2540,12 +2504,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         )?;
         let width = work_area.right - work_area.left;
         let height = work_area.bottom - work_area.top;
-        DPI.set(
-            (GetDpiForSystem() as i32)
-                .min((width - 36) * 96 / WIDTH)
-                .min((height - 76) * 96 / HEIGHT)
-                .max(64),
-        );
+        DPI.set(fit_scale(GetDpiForSystem() as i32, work_area));
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
@@ -2558,9 +2517,8 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         if RegisterClassW(&wc) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let mut bounds = rect([0, 0, WIDTH, HEIGHT]);
-        AdjustWindowRect(&mut bounds, style, false)?;
+        AdjustWindowRect(&mut bounds, WINDOW_FRAME, false)?;
         let w = bounds.right - bounds.left;
         let h = bounds.bottom - bounds.top;
         let hwnd = CreateWindowExW(
@@ -2571,7 +2529,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             } else {
                 w!("WinDive")
             },
-            style,
+            WINDOW_FRAME,
             work_area.left + (width - w) / 2,
             work_area.top + (height - h) / 2,
             w,
@@ -2608,12 +2566,12 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         if !isolated {
             BACKUP.set(!shortcut(hwnd, false));
             if !BACKUP.get() {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+                release_stop_shortcut(hwnd);
             }
         }
         mark::reload(hwnd);
         tray::prepare(hwnd, wc.hIcon);
-        let _ = SetTimer(Some(hwnd), 2, 5000, None);
+        let _ = SetTimer(Some(hwnd), BACKGROUND_TIMER, 5000, None);
         setup::home(hwnd);
         if !crate::STORE && let Err(e) = crate::install::apps::refresh() {
             status(hwnd, &e, true);
@@ -2627,10 +2585,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let _ = SetFocus(Some(child(
-            hwnd,
-            DICTATE,
-        )));
+        let _ = SetFocus(Some(child(hwnd, DICTATE)));
         let mut msg = MSG::default();
         loop {
             match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -2638,63 +2593,8 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
                 -1 => return Err(windows::core::Error::from_thread()),
                 _ => {}
             }
-            if msg.message == WM_KEYDOWN {
-                if msg.wParam.0 == VK_F1.0 as usize && !catalog::open() {
-                    if msg.lParam.0 & (1 << 30) == 0 {
-                        command(hwnd, GUIDE_BTN);
-                    }
-                    continue;
-                }
-                if msg.wParam.0 == VK_A.0 as usize
-                    && is_edit(GetDlgCtrlID(msg.hwnd))
-                    && GetKeyState(VK_CONTROL.0 as i32) < 0
-                    && GetKeyState(VK_MENU.0 as i32) >= 0
-                {
-                    SendMessageW(
-                        msg.hwnd,
-                        windows::Win32::UI::Controls::EM_SETSEL,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(-1)),
-                    );
-                    continue;
-                }
-                if msg.wParam.0 == VK_Q.0 as usize
-                    && GetKeyState(VK_CONTROL.0 as i32) < 0
-                    && GetKeyState(VK_MENU.0 as i32) >= 0
-                {
-                    quit(hwnd);
-                    continue;
-                }
-                if msg.wParam.0 == VK_ESCAPE.0 as usize {
-                    if tour::active() { tour::close(hwnd); } else if MODE.get() != Mode::Idle {
-                        stop(hwnd)
-                    } else if catalog::open() {
-                        catalog::action(hwnd, TAB)
-                    } else if SETUP.get() {
-                        setup::home(hwnd)
-                    } else if PREFS.get() {
-                        command(hwnd, TAB)
-                    }
-                    continue;
-                }
-                if msg.wParam.0 == VK_RETURN.0 as usize {
-                    let id = GetDlgCtrlID(msg.hwnd);
-                    command(
-                        hwnd,
-                        if id == SEARCH {
-                            FIRST
-                        } else if id == TASK {
-                            RUN
-                        } else if id == CONNECT_KEY {
-                            CONNECT_SAVE
-                        } else if is_edit(id) {
-                            SAVE
-                        } else {
-                            id
-                        },
-                    );
-                    continue;
-                }
+            if msg.message == WM_KEYDOWN && handle_key(hwnd, &msg) {
+                continue;
             }
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -2789,6 +2689,16 @@ mod response_tests {
     }
 
     #[test]
+    fn enter_routes_protected_edits_and_other_controls_separately() {
+        for (id, action) in [(SEARCH, FIRST), (TASK, RUN), (CONNECT_KEY, CONNECT_SAVE),
+            (KEY, SAVE), (MODEL, SAVE), (ANSWER_VIEW, ANSWER_VIEW), (DICTATE, DICTATE)] {
+            assert_eq!(enter_command(id), action);
+        }
+        assert_eq!(CONTROLS.iter().filter(|(id, _, _)| is_protected_edit(*id)).count(), 2);
+        assert!([KEY, CONNECT_KEY].into_iter().all(is_edit));
+    }
+
+    #[test]
     fn page_controls_do_not_overlap_at_windows_scalings() {
         for dpi in [96, 120, 144, 192] {
             DPI.set(dpi);
@@ -2798,8 +2708,8 @@ mod response_tests {
                 let mut shown = Vec::<(i32, RECT)>::new();
                 for &(id, _, area) in CONTROLS {
                     if !visible(id, prefs) { continue; }
-                    let [x,y,w,h] = control_bounds(id, page_bounds(id, area, prefs));
-                    let r = RECT { left: px(x), top: px(y), right: px(x)+px(w), bottom: px(y)+px(h) };
+                    let [x, y, w, h] = control_pixels(id, area, prefs);
+                    let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
                     assert!(r.left >= 0 && r.right <= px(WIDTH) && r.top >= 0 && r.bottom < px(520));
                     for (other, a) in &shown {
                         assert!(r.top >= a.bottom || a.top >= r.bottom || r.left >= a.right || a.left >= r.right,
