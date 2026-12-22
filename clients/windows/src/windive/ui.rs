@@ -448,7 +448,11 @@ fn fill(dc: HDC, r: RECT, color: COLORREF) {
     }
 }
 fn text(dc: HDC, font: HFONT, s: &str, mut r: RECT, color: COLORREF, measure: bool) -> RECT {
-    let mut value: Vec<_> = s.encode_utf16().collect();
+    if s.is_empty() {
+        r.bottom = r.top;
+        return r;
+    }
+    let mut value = wide(s);
     unsafe {
         let prev = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
@@ -2330,5 +2334,69 @@ fn pump(hw: HWND, instance: HINSTANCE, icon: HICON) -> R {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_phrases_match_controls() {
+        for &(en, ru, a) in PHRASES {
+            for s in [en, ru] {
+                assert_eq!(parse(s), Some(Request::Act(a)), "{s}");
+            }
+        }
+        assert_eq!(
+            parse("settings enter api key: test"),
+            Some(Request::KeyRequiresManualEntry)
+        );
+        assert_eq!(parse("how tall is that?"), None);
+    }
+    #[test]
+    fn labels_fit_both_pages_at_all_scales() {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        assert!(!dc.is_invalid());
+        let p = Palette::new(false);
+        for dpi in [96, 120, 144, 192] {
+            let fonts = Fonts::new(dpi);
+            for lang in ["en", "ru"] {
+                let cfg = json!({"ui_lang":lang,"endpoint":config::PRESETS[0].1,"routes":{"native":true}});
+                for page in [Page::Home, Page::Pro] {
+                    let view = View {
+                        cfg: &cfg,
+                        voice: 0,
+                        installed: false,
+                        page,
+                        step: Step::Provider,
+                        draft: 0,
+                        draft_saved: false,
+                    };
+                    let scene = compose(dc, &fonts, &p, dpi, scale(1060, dpi), view);
+                    for item in scene.items {
+                        let (r, font, s) = match item {
+                            Item::Button(r, _, s, ..) => (
+                                rect(r.left, r.top, width(r) - 2 * scale(14, dpi), height(r)),
+                                Face::Button,
+                                s,
+                            ),
+                            Item::Text(r, f, _, s) => (r, f, s),
+                            Item::Input(mut r, _, s, _) => {
+                                r.bottom -= scale(34, dpi);
+                                (r, Face::Body, s)
+                            }
+                            _ => continue,
+                        };
+                        assert!(r.left >= 0 && r.top >= 0 && r.right <= scene.w && r.bottom <= scene.h);
+                        let need = text(dc, fonts.0[font as usize], &s, r, p.ink, true);
+                        assert!(
+                            width(need) <= width(r) && height(need) <= height(r),
+                            "{dpi} {lang} {s} {need:?} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = unsafe { DeleteDC(dc) };
     }
 }
