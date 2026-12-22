@@ -6,15 +6,20 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    borrow::BorrowMut,
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     os::windows::{
-        io::{AsRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -41,7 +46,6 @@ pub(crate) struct OwnedBrowser {
 }
 impl OwnedBrowser {
     pub(crate) fn new(child: Child, run: Run) -> Result<Self> {
-        use std::os::windows::io::FromRawHandle;
         let mut owned = Self {
             child,
             job: None,
@@ -51,13 +55,13 @@ impl OwnedBrowser {
         // The job is non-inheritable and the last handle also closes on abnormal exit.
         unsafe {
             let job = CreateJobObjectW(None, None).map_err(|_| BAD)?;
-            owned.job = Some(std::os::windows::io::OwnedHandle::from_raw_handle(job.0));
+            owned.job = Some(OwnedHandle::from_raw_handle(job.0));
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                (&raw const info).cast(),
                 std::mem::size_of_val(&info) as u32,
             )
             .map_err(|_| BAD)?;
@@ -97,7 +101,7 @@ fn job_active(job: &OwnedHandle) -> Option<u32> {
         QueryInformationJobObject(
             Some(HANDLE(job.as_raw_handle())),
             JobObjectBasicAccountingInformation,
-            (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            (&raw mut info).cast(),
             std::mem::size_of_val(&info) as u32,
             None,
         )
@@ -192,14 +196,14 @@ fn endpoint(port: u16, path: &str) -> Result<String> {
 }
 fn explicit(port: u16) -> Result<String> {
     let mut s = tcp(port)?;
+    let host = localhost(port);
     write!(
         s,
-        "GET /json/version HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        localhost(port)
+        "GET /json/version HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|_| BAD)?;
     let mut buf = Vec::new();
-    let authority = format!("ws://{}", localhost(port));
+    let authority = format!("ws://{host}");
     let until = Instant::now() + Duration::from_secs(2);
     while buf.len() < 16384 && Instant::now() < until {
         let mut add = [0; 4096];
@@ -239,14 +243,10 @@ fn started(child: &OwnedBrowser, check: &mut Check) -> Result<(u16, String)> {
     Err("CDP: браузер не открыл локальный порт.".into())
 }
 fn command(id: u64, method: &str, params: Option<Value>, session: Option<&str>) -> Message {
-    let mut cmd = json!({"id":id,"method":method});
-    if let Some(params) = params {
-        cmd["params"] = params;
-    }
-    if let Some(session) = session {
-        cmd["sessionId"] = json!(session);
-    }
-    Message::Text(cmd.to_string().into())
+    let mut fields = serde_json::Map::from_iter([("id".into(), json!(id)), ("method".into(), json!(method))]);
+    fields.extend(params.map(|value| ("params".into(), value)));
+    fields.extend(session.map(|id| ("sessionId".into(), json!(id))));
+    Message::Text(Value::Object(fields).to_string().into())
 }
 
 struct Tab {
@@ -262,22 +262,15 @@ impl Drop for Tab {
         // browser is never shut down. disposeOnDetach covers reset and disconnect.
         if let Some(id) = self.context.take() {
             let params = json!({"browserContextId":id});
-            let _ = self.ws.send(command(
-                self.serial + 1,
-                "Target.disposeBrowserContext",
-                Some(params),
-                None,
-            ));
+            let dispose = command(self.serial + 1, "Target.disposeBrowserContext", Some(params), None);
+            let _ = self.ws.send(dispose);
         }
         if self.owned.is_some() {
             let _ = self.ws.send(command(self.serial + 2, "Browser.close", None, None));
         }
         let _ = self.ws.close(None);
         if let Some(browser) = &self.owned {
-            for _ in 0..30 {
-                if browser.exited() {
-                    break;
-                }
+            for _ in (0..30).take_while(|_| !browser.exited()) {
                 sleep(Duration::from_millis(20));
             }
         }
@@ -289,14 +282,12 @@ impl Tab {
         Self::launch(port, false, check)
     }
     fn launch(port: Option<u16>, visible: bool, check: &mut Check) -> Result<Self> {
-        let (port, url, owned) = if let Some(p) = port {
-            (p, explicit(p)?, None)
-        } else {
-            let child = spawn(visible)?;
-            let (p, u) = started(&child, check)?;
-            (p, u, Some(child))
-        };
-        Self::connect(port, &url, owned, check)
+        if let Some(port) = port {
+            return Self::connect(port, &explicit(port)?, None, check);
+        }
+        let child = spawn(visible)?;
+        let (port, url) = started(&child, check)?;
+        Self::connect(port, &url, Some(child), check)
     }
     fn socket(port: u16, url: &str, owned: Option<OwnedBrowser>) -> Result<Self> {
         let s = tcp(port)?;
@@ -319,20 +310,14 @@ impl Tab {
         let mut t = Self::socket(port, url, owned)?;
         let context = t.browser_call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?;
         t.context = Some(context["browserContextId"].as_str().ok_or(BAD)?.to_owned());
-        t.browser_call(
-            "Browser.setDownloadBehavior",
-            json!({"behavior":"deny","browserContextId":t.context}),
-            check,
-        )?;
+        let deny_downloads = json!({"behavior":"deny","browserContextId":t.context});
+        t.browser_call("Browser.setDownloadBehavior", deny_downloads, check)?;
         t.add(check)?;
         Ok(t)
     }
     fn add(&mut self, check: &mut Check) -> Result<()> {
-        let target = self.browser_call(
-            "Target.createTarget",
-            json!({"url":"about:blank","browserContextId":self.context}),
-            check,
-        )?;
+        let params = json!({"url":"about:blank","browserContextId":self.context});
+        let target = self.browser_call("Target.createTarget", params, check)?;
         let id = target["targetId"].as_str().ok_or(BAD)?;
         let link = self.browser_call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
         self.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
@@ -346,37 +331,28 @@ impl Tab {
     }
     fn exchange(&mut self, method: &'static str, params: Value, check: &mut Check, browser: bool) -> Result<Value> {
         check()?;
-        let session = if browser {
-            None
-        } else {
-            Some(self.session.as_deref().ok_or(BAD)?)
-        };
+        let session = (!browser).then(|| self.session.as_deref().ok_or(BAD)).transpose()?;
         self.serial += 1;
-        self.ws
-            .send(command(self.serial, method, Some(params), session))
-            .map_err(|_| BAD)?;
+        let request = command(self.serial, method, Some(params), session);
+        self.ws.send(request).map_err(|_| BAD)?;
         let until = Instant::now() + Duration::from_secs(9);
         while Instant::now() < until {
             check()?;
             let mut reply: Value = match self.ws.read() {
                 Ok(Message::Text(m)) => serde_json::from_str(&m).map_err(|_| BAD)?,
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-                Err(tungstenite::Error::Io(e))
-                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
-                {
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     continue;
                 }
                 _ => return Err(BAD.into()),
             };
-            if reply["id"].as_u64() == Some(self.serial) {
-                if reply.get("error").is_some()
-                    || reply["sessionId"].as_str() != session
-                    || !reply["result"].is_object()
-                {
-                    return Err(BAD.into());
-                }
-                return Ok(reply["result"].take());
+            if reply["id"].as_u64() != Some(self.serial) {
+                continue;
             }
+            if reply.get("error").is_some() || reply["sessionId"].as_str() != session || !reply["result"].is_object() {
+                return Err(BAD.into());
+            }
+            return Ok(reply["result"].take());
         }
         Err(TIMEOUT.into())
     }
@@ -393,11 +369,8 @@ impl Tab {
         Ok(v["result"]["value"].take())
     }
     fn main_frame(&mut self, check: &mut Check) -> Result<Value> {
-        let mut tree = self.call("Page.getFrameTree", json!({}), check)?;
-        Ok(tree
-            .pointer_mut("/frameTree/frame")
-            .map(Value::take)
-            .unwrap_or_default())
+        let mut frames = self.call("Page.getFrameTree", json!({}), check)?;
+        Ok(frames.pointer_mut("/frameTree/frame").map_or(Value::Null, Value::take))
     }
     fn load(&mut self, url: &str, reload: bool, check: &mut Check) -> Result<Value> {
         let before = self.main_frame(check)?;
@@ -464,25 +437,19 @@ impl Tab {
 }
 // These scripts are fixed at compile time. Screenshots exclude more controls
 // than excerpts and search, but all three share the protected-form policy.
-macro_rules! guarded_script {
-    ($prefix:literal, $extra:literal, $suffix:literal) => {
-        concat!(
-            $prefix,
-            "input[type=password],input[autocomplete*=password],",
-            $extra,
-            "input[autocomplete^=cc-],input[autocomplete=one-time-code]",
-            $suffix
-        )
+macro_rules! protected_forms {
+    () => {
+        "input[type=password],input[autocomplete*=password],input[autocomplete^=cc-],input[autocomplete=one-time-code]"
     };
 }
 
 // The caller cannot pass script, selector, target ID, frame, mouse coordinates,
 // arbitrary headers or a CDP method. Refuse protected forms, even read-only.
-const READ: &str = guarded_script!(
+const READ: &str = concat!(
     r#"(()=>{
  if(!document.body||document.readyState!=='complete')return {};
  if(document.querySelector('"#,
-    "",
+    protected_forms!(),
     r#"'))return {protected:true};
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
  const pre=[...document.querySelectorAll('pre')].find(visible);
@@ -509,16 +476,16 @@ const READ: &str = guarded_script!(
  return {ready:true,visible:document.visibilityState==='visible',date,title:clip(title,240),body:text(document.body),pre:text(pre)};
 })()"#
 );
-const SAFE_SCREEN: &str = guarded_script!(
-    "!document.querySelector('",
-    "textarea,[contenteditable],iframe,object,",
+const SAFE_SCREEN: &str = concat!(
+    "!document.querySelector('textarea,[contenteditable],iframe,object,",
+    protected_forms!(),
     "')"
 );
-const SEARCH: &str = guarded_script!(
+const SEARCH: &str = concat!(
     r#"(text)=>{
  const selector='input[type=search],input[role=searchbox],form[role=search] input[type=text]';
  const protectedForm='"#,
-    "",
+    protected_forms!(),
     r#"';
  const modal='dialog[open], [role=dialog][aria-modal=true]';
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
@@ -545,10 +512,9 @@ const SEARCH: &str = guarded_script!(
 );
 
 fn web_url(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("https://") else {
+    let Some(host) = s.strip_prefix("https://").and_then(|rest| rest.split('/').next()) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or_default();
     let Some((_, tld)) = host.rsplit_once('.') else {
         return false;
     };
@@ -660,7 +626,7 @@ pub(super) fn run(
     if op == "reload" {
         document = tab.load(url, true, &mut check)?;
     }
-    respond(document, op, cfg, stop, check, Box::new(tab))
+    respond(document, op, cfg, stop, check, tab)
 }
 fn respond(
     document: Value,
@@ -668,20 +634,20 @@ fn respond(
     cfg: &Settings,
     stop: &AtomicBool,
     mut check: impl FnMut() -> Result<()>,
-    mut tab: impl std::ops::DerefMut<Target = Tab>,
+    mut tab: impl BorrowMut<Tab>,
 ) -> Result<String> {
+    if let Some(input) = op.strip_prefix("search ") {
+        return tab.borrow_mut().search(input, &mut check);
+    }
     let text = |key: &str, len| plain(document[key].as_str().unwrap_or_default(), len);
     let contains_key = |text: &str| !cfg.key.is_empty() && text.contains(&cfg.key);
     let title = public_heading(document["title"].as_str().unwrap_or_default());
-    if let Some(input) = op.strip_prefix("search ") {
-        return tab.search(input, &mut check);
-    }
     let reply = match op {
         "title" | "reload" => title,
         "pre" => text("pre", 1000),
         "text" => text("body", 1000),
         "screenshot" => {
-            let jpeg = tab.screenshot(&mut check)?;
+            let jpeg = tab.borrow_mut().screenshot(&mut check)?;
             format!("JPEG · {} байт · {}", jpeg.len(), title)
         }
         _ => {
@@ -690,16 +656,15 @@ fn respond(
                 return Err(DENIED.into());
             }
             let q = question.to_lowercase();
-            if ["публикац", "опублик", "выпуска", "published"]
+            let asks_date = ["публикац", "опублик", "выпуска", "published"]
                 .iter()
-                .any(|term| q.contains(term))
-                && let Some(value) = publication(&text("date", 60), &q)
-            {
+                .any(|term| q.contains(term));
+            if asks_date && let Some(value) = publication(&text("date", 60), &q) {
                 check()?;
                 value
             } else {
                 let body = text("body", 3800);
-                if body.is_empty() || [&title, &body].iter().any(|s| contains_key(s)) {
+                if body.is_empty() || contains_key(&title) || contains_key(&body) {
                     return Err(DENIED.into());
                 }
                 drop(tab);
@@ -714,10 +679,8 @@ fn respond(
 }
 
 fn quote(question: &str, rows: [String; 2], cfg: &Settings, check: &mut Check) -> Result<String> {
-    use std::sync::{Arc, mpsc};
     check()?;
-    let cascade = brain::Cascade::new(cfg)?;
-    let (_, planner) = cascade.pick().ok_or("Нет модели для чтения.")?;
+    let (_, planner) = brain::Cascade::new(cfg)?.pick().ok_or("Нет модели для чтения.")?;
     let mut input = json!({"question":question,"document":{"title":rows[0],"body":rows[1]}});
     let halt = Arc::new(AtomicBool::new(false));
     let cancel = Arc::clone(&halt);
@@ -725,31 +688,34 @@ fn quote(question: &str, rows: [String; 2], cfg: &Settings, check: &mut Check) -
     std::thread::Builder::new()
         .name("cdp-quote".into())
         .spawn(move || {
-            let result = (|| {
-                for attempt in 0..2 {
-                    let answer = plain(&brain::quote_document(&planner, &input, &cancel)?, 300);
-                    if super::agent::qa::proves(&rows, &answer) {
-                        return Ok(answer);
-                    }
-                    if attempt == 1 || cancel.load(Ordering::Acquire) {
-                        break;
-                    }
+            let read = |input: &Value| {
+                let answer = plain(&brain::quote_document(&planner, input, &cancel)?, 300);
+                Ok(super::agent::qa::proves(&rows, &answer).then_some(answer))
+            };
+            let result = match read(&input) {
+                Ok(None) if !cancel.load(Ordering::Acquire) => {
                     // Retry only a non-matching quotation, never a rejected action or HTTP failure.
                     input["format"] = json!(
                         "Use exactly one literal substring of the visible document, including original spelling."
                     );
+                    read(&input)
                 }
-                Err(DENIED.into())
-            })();
-            let _ = tx.send(result);
+                result => result,
+            };
+            let _ = tx.send(result.and_then(|answer| answer.ok_or_else(|| DENIED.into())));
         })
         .map_err(|_| BAD)?;
+    receive_quote(&rx, &halt, check)
+}
+
+fn receive_quote(rx: &Receiver<Result<String>>, halt: &AtomicBool, check: &mut Check) -> Result<String> {
+    let mut check = || check().inspect_err(|_| halt.store(true, Ordering::SeqCst));
     loop {
-        check().inspect_err(|_| halt.store(true, Ordering::SeqCst))?;
+        check()?;
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(answer) => return answer,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(BAD.into()),
+            Ok(answer) => return answer.and_then(|answer| check().map(|()| answer)),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return Err(BAD.into()),
         }
     }
 }
@@ -759,6 +725,21 @@ mod web_lab;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_takeover_recheck_only_overrides_success() {
+        for reply in [Ok("answer".into()), Err("worker error".into())] {
+            let success = reply.is_ok();
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(reply).unwrap();
+            let halt = AtomicBool::new(false);
+            let mut checks = [Ok(()), Err("takeover".into())].into_iter();
+            let result = receive_quote(&rx, &halt, &mut || checks.next().unwrap());
+            assert_eq!(result.unwrap_err(), if success { "takeover" } else { "worker error" });
+            assert_eq!(halt.load(Ordering::SeqCst), success);
+        }
+    }
+
     // Opt-in only: launches a real headless browser. The Escape event goes
     // through WinDive's own monitor, never through global SendInput.
     #[test]
