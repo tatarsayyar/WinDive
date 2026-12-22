@@ -38,7 +38,7 @@ fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src/windive/windows.manifest");
     println!("cargo:rerun-if-changed=src/windive/windows.manifest");
     println!("cargo:rustc-link-arg-bin=WinDive=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bin=WinDive=/MANIFESTINPUT:{}",manifest.display());
+    println!("cargo:rustc-link-arg-bin=WinDive=/MANIFESTINPUT:{}", manifest.display());
     let Some(rc) = sdk_compiler() else {
         println!("cargo:warning=Windows SDK resource compiler not found. WinDive resources are unavailable.");
         return;
@@ -59,7 +59,8 @@ fn build_gigaedge() {
     let root = Path::new("vendor/gigaedge-tts");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut build = cc::Build::new();
-    build.cpp(true)
+    build
+        .cpp(true)
         .std("c++20")
         .flag_if_supported("/utf-8")
         .flag_if_supported("/EHsc")
@@ -68,7 +69,8 @@ fn build_gigaedge() {
         .file(root.join("voice_bridge.cpp"))
         .file(root.join("ort_bridge.cpp"));
     for directory in ["acoustic", "text", "jsoncpp"] {
-        let mut files: Vec<_> = fs::read_dir(root.join(directory)).expect("GigaEdge SDK source")
+        let mut files: Vec<_> = fs::read_dir(root.join(directory))
+            .expect("GigaEdge SDK source")
             .map(|entry| entry.expect("GigaEdge SDK source file").path())
             .filter(|path| path.extension().is_some_and(|extension| extension == "cpp"))
             .collect();
