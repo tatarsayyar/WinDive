@@ -10,9 +10,10 @@ use super::{
 use data_encoding::HEXLOWER;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     env, fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
@@ -55,8 +56,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn with_api(self, api: Self, provider: Provider) -> Self {
-        Self { endpoint: api.endpoint, key: api.key, model: api.model, provider, ..self }
+    fn with_api(self, api: Self) -> Self {
+        Self { endpoint: api.endpoint, key: api.key, model: api.model, ..self }
     }
 }
 
@@ -180,28 +181,22 @@ pub(crate) fn audio() -> AudioPrefs {
 pub(crate) fn audio_for(endpoint: Option<&str>) -> AudioPrefs {
     let _guard = lock_audio();
     let root = local().ok();
-    let parsed = root.as_ref()
-        .and_then(|root| fs::read(root.join(AUDIO)).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or_default();
+    let path = root.as_ref().map(|root| root.join(AUDIO));
+    let parsed = path.as_deref().and_then(|path| read_audio_json(path).ok()).unwrap_or_default();
     let mut prefs = AudioPrefs::from_json(&parsed, || root.as_deref().is_some_and(|root| {
-        let loaded;
-        let endpoint = match endpoint {
-            Some(endpoint) => endpoint,
-            None => {
-                loaded = load().endpoint;
-                &loaded
-            }
-        };
-        !explicit_live_route_at(root, endpoint)
+        let endpoint = endpoint.map_or_else(|| Cow::Owned(load().endpoint), Cow::Borrowed);
+        !explicit_live_route_at(root, &endpoint)
     }));
     let legacy = parsed.get("tts_voice").map(|_| prefs.tts_voice);
     let (voice, saved) = crate::memory::voice(legacy);
     prefs.tts_voice = voice;
-    if saved && legacy.is_some() && let Some(root) = root {
-        let _ = retire_audio_voice_at(&root.join(AUDIO));
+    if saved && legacy.is_some() && let Some(path) = path {
+        let _ = retire_audio_voice_at(&path);
     }
     prefs
+}
+fn read_audio_json(path: &Path) -> io::Result<Value> {
+    serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
 }
 
 // Older profiles may have an explicit Live WS route without an audio choice.
@@ -219,12 +214,11 @@ pub(crate) fn retire_audio_voice() -> Result<(), String> {
 }
 fn retire_audio_voice_at(path: &Path) -> Result<(), String> {
     const ERROR: &str = "Не удалось обновить настройки голоса.";
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let mut parsed = match read_audio_json(path) {
+        Ok(parsed) => parsed,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(ERROR.into()),
     };
-    let mut parsed: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
     if parsed.as_object_mut().ok_or(ERROR)?.remove("tts_voice").is_some() {
         write_bytes(path, parsed.to_string().into_bytes())?;
     }
@@ -443,18 +437,13 @@ fn load_at(root: &Path) -> Settings {
     match active_checked(root) {
         Ok(Some(state)) => {
             let api = read_api(root, &state.endpoint);
-            let provider = state.provider;
-            state.with_api(api, provider)
+            state.with_api(api)
         }
         Err(_) => empty(ROUTER),
-        Ok(None) => {
-            let previous = read_api(root, ROUTER);
-            if !previous.key.is_empty() {
-                return previous;
-            }
-            let legacy = read_api(root, ROUTER_API);
-            if legacy.key.is_empty() { read_api(root, ROUTER) } else { legacy }
-        }
+        Ok(None) => [ROUTER, ROUTER_API].into_iter()
+            .map(|endpoint| read_api(root, endpoint))
+            .find(|state| !state.key.is_empty())
+            .unwrap_or_else(|| read_api(root, ROUTER)),
     }
 }
 pub fn load() -> Settings {
@@ -464,7 +453,7 @@ pub fn for_endpoint(endpoint: &str) -> Settings {
     let Ok(root) = local() else { return empty(endpoint) };
     let api = read_api(&root, endpoint);
     match active(&root) {
-        Some(state) => state.with_api(api, Provider::Api),
+        Some(state) => Settings { provider: Provider::Api, ..state.with_api(api) },
         None => api,
     }
 }
@@ -472,15 +461,14 @@ fn list_at(root: Option<&Path>) -> Vec<(String, String)> {
     let mut custom = BTreeSet::new();
     if let Some(dir) = root {
         custom.extend(read(&dir.join(LEGACY)).map(|s| s.endpoint));
-        if let Ok(files) = fs::read_dir(dir.join(PROVIDERS)) {
-            for entry in files.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "dpapi")
-                    && let Some(s) = read(&path)
-                    && api_path(dir, &s.endpoint).ok().as_ref() == Some(&path)
-                {
-                    custom.insert(s.endpoint);
-                }
+        let entries = fs::read_dir(dir.join(PROVIDERS)).into_iter().flatten();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "dpapi")
+                && let Some(s) = read(&path)
+                && api_path(dir, &s.endpoint).ok().as_ref() == Some(&path)
+            {
+                custom.insert(s.endpoint);
             }
         }
     }
@@ -530,16 +518,11 @@ fn check_cloud_key(root: &Path, s: &Settings, required: bool) -> Result<(), Stri
     if s.provider != Provider::Api || !s.endpoint.starts_with("https://") || !s.key.is_empty() {
         return Ok(());
     }
-    if !required {
-        let path = api_path(root, &s.endpoint)?;
-        let blank = match saved_api(&path, &s.endpoint) {
-            Ok(Some(saved)) => saved.key.is_empty(),
-            Ok(None) => api_credentials(root, &s.endpoint).is_none_or(|saved| saved.key.is_empty()),
-            Err(()) => false,
-        };
-        if blank {
-            return Ok(());
-        }
+    if !required && saved_api(&api_path(root, &s.endpoint)?, &s.endpoint).is_ok_and(|saved| {
+        saved.or_else(|| api_credentials(root, &s.endpoint))
+            .is_none_or(|saved| saved.key.is_empty())
+    }) {
+        return Ok(());
     }
     Err(bi(
         "No API key. Enter it in Settings → API key. Saved settings are unchanged.",
@@ -562,16 +545,15 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     validate(s)?;
     check_cloud_key(root, s, false)?;
     // Switching away from API must never persist inactive API edit controls.
-    let endpoint = if s.provider == Provider::Api {
+    if s.provider == Provider::Api {
         let mut api = s.clone();
         api.speech.clear();
         api.opencode_model.clear();
         write_profile(&api_path(root, &s.endpoint)?, &api)?;
-        s.endpoint.clone()
-    } else {
-        active(root).map_or_else(|| ROUTER.to_owned(), |state| state.endpoint)
-    };
-    write_selector(root, &endpoint, s)
+        return write_selector(root, &s.endpoint, s);
+    }
+    let endpoint = active(root).map(|state| state.endpoint);
+    write_selector(root, endpoint.as_deref().unwrap_or(ROUTER), s)
 }
 
 // Preference-only changes must not validate or replace any provider's key.
