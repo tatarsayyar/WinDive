@@ -628,7 +628,7 @@ impl Studio {
     ) -> R<T> {
         thread::scope(|scope| {
             let (send, phrases) = mpsc::sync_channel::<String>(32);
-            let (audio, chunks) = mpsc::sync_channel::<Vec<i16>>(8);
+            let (audio, chunks) = mpsc::sync_channel::<Vec<i16>>(64);
             let speaker = memory::voice();
             let synthesis = self.voice().run(move |voice| {
                 consume(phrases, |s| {
@@ -794,22 +794,23 @@ impl Studio {
 
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
-            if live && spoken {
+            if live && spoken && audio::barge_in_safe(mic) {
                 scope.spawn(|| {
-                    let mut loud_samples = 0;
+                    let mut guard = BargeIn::default();
                     let _ = audio::capture(mic, |b| {
-                        if done.load(SeqCst) {
+                        if done.load(SeqCst) || CANCEL.load(SeqCst) {
                             return Ok(true);
                         }
-                        let ready = playback.get().is_some_and(|t| t.elapsed().as_millis() >= 350);
-                        let interrupt = ready && loud(b, 4200);
-                        loud_samples = if interrupt { loud_samples + b.len() } else { 0 };
-                        if loud_samples >= 4800 {
-                            trigger(Trigger::Press);
-                            trigger(Trigger::Release);
-                            return Ok(true);
+                        let elapsed = playback.get().map(|t| t.elapsed().as_millis());
+                        match guard.update(chunk_rms(b), b.len(), elapsed) {
+                            Some(true) => {
+                                trigger(Trigger::Press);
+                                trigger(Trigger::Release);
+                                Ok(true)
+                            }
+                            Some(false) => Ok(true),
+                            None => Ok(false),
                         }
-                        Ok(false)
                     });
                 });
             }
@@ -856,6 +857,43 @@ impl Studio {
 }
 fn loud(buf: &[i16], threshold: i64) -> bool {
     buf.iter().map(|&x| i64::from(x).pow(2)).sum::<i64>() > threshold.pow(2) * buf.len() as i64
+}
+fn chunk_rms(buf: &[i16]) -> i64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mean = buf.iter().map(|&x| i64::from(x).pow(2)).sum::<i64>() / buf.len() as i64;
+    (mean as f64).sqrt() as i64
+}
+#[derive(Default)]
+struct BargeIn {
+    echo_rms: i64,
+    loud_samples: usize,
+    disabled: bool,
+}
+impl BargeIn {
+    // Returns Some(true) to interrupt, Some(false) to disarm when speaker echo leaks into the mic.
+    fn update(&mut self, rms: i64, samples: usize, elapsed_ms: Option<u128>) -> Option<bool> {
+        if self.disabled {
+            return Some(false);
+        }
+        let elapsed = elapsed_ms?;
+        if elapsed < 350 {
+            self.echo_rms = self.echo_rms.max(rms);
+            return None;
+        }
+        if self.echo_rms >= 1500 {
+            self.disabled = true;
+            return Some(false);
+        }
+        let threshold = 4200_i64.max(self.echo_rms.saturating_mul(3));
+        self.loud_samples = if rms > threshold {
+            self.loud_samples + samples
+        } else {
+            0
+        };
+        (self.loud_samples >= 4800).then_some(true)
+    }
 }
 fn worker() {
     let mut studio = Studio::default();
@@ -1061,5 +1099,17 @@ mod tests {
         assert!(q.finish);
         assert!(end_dictation("Stop dictation."));
         assert!(!end_dictation("don't stop dictation"))
+    }
+    #[test]
+    fn barge_in_disarms_on_speaker_echo_and_triggers_on_headset_speech() {
+        let mut speaker = BargeIn::default();
+        assert_eq!(speaker.update(6000, 320, Some(120)), None);
+        assert_eq!(speaker.update(8000, 320, Some(400)), Some(false));
+        assert_eq!(speaker.update(12000, 4800, Some(600)), Some(false));
+
+        let mut headset = BargeIn::default();
+        assert_eq!(headset.update(180, 320, Some(120)), None);
+        assert_eq!(headset.update(5000, 2400, Some(400)), None);
+        assert_eq!(headset.update(5000, 2400, Some(550)), Some(true));
     }
 }

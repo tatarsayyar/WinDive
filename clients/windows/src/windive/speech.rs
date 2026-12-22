@@ -14,11 +14,12 @@ pub mod audio {
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             AUDCLNT_STREAMFLAGS_NOPERSIST, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, EDataFlow,
-            IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-            WAVEFORMATEX, eCapture, eConsole, eRender,
+            Headphones, Headset, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+            MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX, eCapture, eConsole, eRender,
         },
         System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            STGM_READ,
         },
     };
 
@@ -65,6 +66,32 @@ pub mod audio {
             }
         }
         Err("Audio endpoint not found".into())
+    }
+    fn form_factor(devices: &IMMDeviceEnumerator, flow: EDataFlow, id: &str) -> Option<i32> {
+        let device = endpoint(devices, flow, id).ok()?;
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+        let value = unsafe { store.GetValue(&PKEY_AudioEndpoint_FormFactor) }.ok()?;
+        u32::try_from(&value).ok().map(|v| v as i32)
+    }
+    /// True only for headphones/headset output without a Bluetooth A2DP/HFP profile conflict.
+    pub fn barge_in_safe(mic: &str) -> bool {
+        let Ok(_com) = Com::new(true) else { return false };
+        let Ok(devices) =
+            (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+        else {
+            return false;
+        };
+        let Some(render) = form_factor(&devices, eRender, "") else {
+            return false;
+        };
+        if render != Headphones.0 && render != Headset.0 {
+            return false;
+        }
+        // Opening a Bluetooth Headset (HFP) mic while rendering on Headphones (A2DP) stalls playback.
+        if render == Headphones.0 && form_factor(&devices, eCapture, mic) == Some(Headset.0) {
+            return false;
+        }
+        true
     }
 
     struct Stream<T> {
@@ -183,11 +210,16 @@ pub mod audio {
             Ok(Self(stream))
         }
         pub fn play(&mut self, mut samples: &[i16]) -> R {
+            // Prime ~60 ms before starting the clock so the initial small TTS chunk never underruns.
+            let prime = self.0.capacity.min(1440);
             while !samples.is_empty() {
                 check()?;
                 let padding = unsafe { self.0.client.GetCurrentPadding()? };
                 let count = samples.len().min(self.0.capacity.saturating_sub(padding) as usize);
                 if count == 0 {
+                    if !self.0.started {
+                        self.0.start()?;
+                    }
                     thread::sleep(POLL);
                     continue;
                 }
@@ -201,12 +233,17 @@ pub mod audio {
                     ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), dst, count * 2);
                     self.0.service.ReleaseBuffer(frames, 0)?;
                 }
-                self.0.start()?; // prime before starting
+                if !self.0.started && padding + frames >= prime {
+                    self.0.start()?;
+                }
                 samples = &samples[count..];
             }
             check()
         }
         pub fn drain(&mut self) -> R {
+            if !self.0.started && unsafe { self.0.client.GetCurrentPadding()? } > 0 {
+                self.0.start()?;
+            }
             loop {
                 check()?;
                 if !self.0.started || unsafe { self.0.client.GetCurrentPadding()? } == 0 {
@@ -1722,6 +1759,38 @@ enum Decoder {
     Ctc(Session, usize),
     Rnnt(Box<Transducer>),
 }
+fn flush_frames(len: usize, started: bool) -> usize {
+    let fresh = if started { len.saturating_sub(HOP) } else { len };
+    fresh.div_ceil(HOP).min(STEPS)
+}
+fn dedup_flush_tail(text: &mut String, before: usize) {
+    let (head, tail) = text.split_at(before);
+    let trimmed = tail.trim_start();
+    let separated = trimmed.len() < tail.len() || head.ends_with(char::is_whitespace);
+    if !separated || trimmed.is_empty() {
+        return;
+    }
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let Some(prev) = head
+        .split_whitespace()
+        .next_back()
+        .map(clean)
+        .filter(|w| w.chars().count() >= 2)
+    else {
+        return;
+    };
+    let first_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    if clean(&trimmed[..first_end]) == prev {
+        let rest = trimmed[first_end..].trim_start();
+        let keep_space = !rest.is_empty() && !head.ends_with(char::is_whitespace);
+        let suffix = rest.to_owned();
+        text.truncate(before);
+        if keep_space {
+            text.push(' ');
+        }
+        text.push_str(&suffix);
+    }
+}
 struct Asr {
     front: Session,
     encoder: Session,
@@ -1791,7 +1860,8 @@ impl Asr {
     }
     fn step(&mut self, rt: &Ort, valid: usize) -> R {
         let mut log_mel = [0.0; MELS * STEPS];
-        for t in 0..STEPS {
+        // Leave padded tail frames at 0.0 instead of ln(1e-9) (-20.72).
+        for t in 0..valid {
             let frame = self.mel.frame(&self.pcm[t * HOP..t * HOP + FRAME]);
             for (bin, v) in frame.into_iter().enumerate() {
                 log_mel[bin * STEPS + t] = v;
@@ -1841,12 +1911,15 @@ impl Asr {
         Ok(())
     }
     fn flush(&mut self, rt: &Ort) -> R {
-        if self.pcm.is_empty() {
+        let valid = flush_frames(self.pcm.len(), !self.front_state.is_empty());
+        if valid == 0 {
             return Ok(());
         }
-        let valid = self.pcm.len().div_ceil(HOP).min(STEPS);
+        let before = self.text.len();
         self.pcm.resize(BLOCK, 0.0);
-        self.step(rt, valid)
+        self.step(rt, valid)?;
+        dedup_flush_tail(&mut self.text, before);
+        Ok(())
     }
     fn reset(&mut self) -> String {
         self.pcm.clear();
@@ -2078,7 +2151,7 @@ impl Voice {
             }
             let part = text[..end].trim();
             text = text[end..].trim_start();
-            if part.is_empty() {
+            if part.is_empty() || !part.chars().any(char::is_alphanumeric) {
                 continue;
             }
             let ctx = (&mut context as *mut Emission<'_>).cast();
@@ -2232,5 +2305,32 @@ mod tests {
             );
         }
         Ok(())
+    }
+    #[test]
+    fn flush_excludes_overlap_and_deduplicates_boundary_word() {
+        assert_eq!(flush_frames(0, false), 0);
+        assert_eq!(flush_frames(HOP, false), 1);
+        assert_eq!(flush_frames(HOP, true), 0);
+        assert_eq!(flush_frames(HOP + 1, true), 1);
+        assert_eq!(flush_frames(HOP + 2 * HOP, true), 2);
+        assert_eq!(flush_frames(BLOCK, true), STEPS);
+
+        let mut text = String::from("Сегодня мы проверяем голосового");
+        let before = text.len();
+        text.push_str(" голосового");
+        dedup_flush_tail(&mut text, before);
+        assert_eq!(text, "Сегодня мы проверяем голосового");
+
+        let mut cont = String::from("Сегодня мы проверяем голосового");
+        let before = cont.len();
+        cont.push_str(" голосового ввода");
+        dedup_flush_tail(&mut cont, before);
+        assert_eq!(cont, "Сегодня мы проверяем голосового ввода");
+
+        let mut split = String::from("Сегодня мы проверяем голосов");
+        let before = split.len();
+        split.push_str("ого");
+        dedup_flush_tail(&mut split, before);
+        assert_eq!(split, "Сегодня мы проверяем голосового");
     }
 }

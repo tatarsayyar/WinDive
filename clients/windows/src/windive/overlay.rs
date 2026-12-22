@@ -1,12 +1,12 @@
-//! Compact, non-activating voice overlay and the shared physical-pixel PNG surface.
+//! Compact v3.2.2-style non-activating layered voice overlay and shared physical-pixel PNG surface.
 use crate::{
     R, Trigger, memory,
-    ui::{self, ACCENT, round, scale},
+    ui::{self, scale},
 };
 use std::ptr::{self, NonNull};
 use std::{cell::RefCell, io, mem, os::windows::ffi::OsStrExt, path::Path};
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::{Gdi::*, GdiPlus as gp},
     System::LibraryLoader::GetModuleHandleW,
     UI::HiDpi::GetDpiForWindow,
@@ -15,6 +15,12 @@ use windows::Win32::{
 };
 use windows::core::{GUID, Owned, PCWSTR, w};
 
+const BGRX: i32 = (9 | (32 << 8) | gp::PixelFormatGDI) as i32;
+
+const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
 struct Selection(HDC, HGDIOBJ);
 impl Selection {
     fn new(dc: HDC, object: HGDIOBJ) -> Option<Self> {
@@ -22,7 +28,6 @@ impl Selection {
             return None;
         }
         let previous = unsafe { SelectObject(dc, object) };
-        // Lazy: a failed selection must not create and drop a restore guard.
         (!previous.is_invalid()).then(|| Self(dc, previous))
     }
 }
@@ -40,61 +45,101 @@ impl Drop for MemoryDc {
     }
 }
 struct Surface {
-    _bitmap: Owned<HBITMAP>,
+    bitmap: Owned<HBITMAP>,
     bits: NonNull<u32>,
     len: usize,
+    w: i32,
+    h: i32,
 }
-fn surface(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<Surface> {
-    let area = i64::from(width) * i64::from(height);
-    if width <= 0 || height <= 0 || area > 64 * 1024 * 1024 {
-        return Err(io::Error::other("invalid PNG dimensions").into());
-    }
-    let header = BITMAPINFOHEADER {
-        biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let info = BITMAPINFO {
-        bmiHeader: header,
-        bmiColors: [RGBQUAD::default()],
-    };
-    unsafe {
-        let mut bits = ptr::null_mut();
-        let bitmap = Owned::new(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?);
-        let bits = NonNull::<u32>::new(bits.cast()).ok_or_else(|| io::Error::other("missing DIB pixels"))?;
-        let len = area as usize;
-        // Initialize BGR and the unused high byte before any drawing can be queued.
-        bits.as_ptr().write_bytes(0xff, len);
-        // The DC drops before the bitmap, including when the caller's painter unwinds.
-        let dc = MemoryDc(CreateCompatibleDC(None));
-        if dc.0.is_invalid() || SelectObject(dc.0, (*bitmap).into()).is_invalid() {
-            return Err(io::Error::other("cannot select PNG bitmap").into());
+impl Surface {
+    fn new(width: i32, height: i32, fill_byte: u8) -> R<Self> {
+        let area = i64::from(width) * i64::from(height);
+        if width <= 0 || height <= 0 || area > 64 * 1024 * 1024 {
+            return Err(io::Error::other("invalid PNG dimensions").into());
         }
-        paint(dc.0);
-        GdiFlush().ok()?;
-        Ok(Surface {
-            _bitmap: bitmap,
-            bits,
-            len,
-        })
+        let header = BITMAPINFOHEADER {
+            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let info = BITMAPINFO {
+            bmiHeader: header,
+            bmiColors: [RGBQUAD::default()],
+        };
+        unsafe {
+            let mut bits = ptr::null_mut();
+            let bitmap = Owned::new(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?);
+            let bits = NonNull::<u32>::new(bits.cast()).ok_or_else(|| io::Error::other("missing DIB pixels"))?;
+            let len = area as usize;
+            bits.as_ptr().write_bytes(fill_byte, len);
+            Ok(Self {
+                bitmap,
+                bits,
+                len,
+                w: width,
+                h: height,
+            })
+        }
+    }
+    fn paint(&mut self, paint: impl FnOnce(HDC)) -> R {
+        unsafe {
+            let dc = MemoryDc(CreateCompatibleDC(None));
+            if dc.0.is_invalid() || SelectObject(dc.0, (*self.bitmap).into()).is_invalid() {
+                return Err(io::Error::other("cannot select PNG bitmap").into());
+            }
+            paint(dc.0);
+            GdiFlush().ok()?;
+        }
+        Ok(())
+    }
+    fn mark_opaque(&mut self, r: RECT) {
+        let (x0, x1) = (r.left.clamp(0, self.w), r.right.clamp(0, self.w));
+        let (y0, y1) = (r.top.clamp(0, self.h), r.bottom.clamp(0, self.h));
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits.as_ptr(), self.len) };
+        for y in y0..y1 {
+            let row = (y * self.w) as usize;
+            for px in &mut pixels[row + x0 as usize..row + x1 as usize] {
+                *px |= 0xff00_0000;
+            }
+        }
     }
 }
 
-struct GdiImage {
-    token: usize,
-    bitmap: *mut gp::GpBitmap,
+fn surface(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<Surface> {
+    let mut s = Surface::new(width, height, 0xff)?;
+    s.paint(paint)?;
+    Ok(s)
 }
-impl Drop for GdiImage {
+
+struct GdiSession(usize);
+impl GdiSession {
+    fn new() -> R<Self> {
+        let mut token = 0;
+        let startup = gp::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        gdi_status(
+            unsafe { gp::GdiplusStartup(&mut token, &startup, ptr::null_mut()) },
+            "GDI+ startup",
+        )?;
+        Ok(Self(token))
+    }
+}
+impl Drop for GdiSession {
     fn drop(&mut self) {
-        unsafe {
-            if !self.bitmap.is_null() {
-                gp::GdipDisposeImage(self.bitmap.cast());
-            }
-            gp::GdiplusShutdown(self.token);
+        unsafe { gp::GdiplusShutdown(self.0) };
+    }
+}
+struct GdiBitmap(*mut gp::GpBitmap);
+impl Drop for GdiBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { gp::GdipDisposeImage(self.0.cast()) };
         }
     }
 }
@@ -107,37 +152,24 @@ fn gdi_status(status: gp::Status, operation: &str) -> R {
 }
 
 /// Paint to an opaque 32-bit, top-down DIB in physical pixels, then encode PNG.
-/// The HDC and its selected bitmap are valid only for the duration of `paint`.
 pub fn png(path: &Path, width: i32, height: i32, paint: impl FnOnce(HDC)) -> R {
     const PNG_CODEC: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
-    // GDI+'s PixelFormat32bppRGB (BGRX); the high byte must not be treated as alpha.
-    const BGRX: i32 = (9 | (32 << 8) | gp::PixelFormatGDI) as i32;
     let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
     if name.contains(&0) {
         return Err(io::Error::other("invalid PNG path").into());
     }
     name.push(0);
     let surface = surface(width, height, paint)?;
+    let _session = GdiSession::new()?;
     unsafe {
-        let mut token = 0;
-        let startup = gp::GdiplusStartupInput {
-            GdiplusVersion: 1,
-            ..Default::default()
-        };
-        let status = gp::GdiplusStartup(&mut token, &startup, ptr::null_mut());
-        gdi_status(status, "GDI+ startup")?;
-        let mut image = GdiImage {
-            token,
-            bitmap: ptr::null_mut(),
-        };
+        let mut bitmap = GdiBitmap(ptr::null_mut());
         let scan = surface.bits.as_ptr().cast();
-        // Borrow the flushed DIB directly; GDI+ must release it before `surface` drops.
-        let status = gp::GdipCreateBitmapFromScan0(width, height, width * 4, BGRX, Some(scan), &mut image.bitmap);
+        let status = gp::GdipCreateBitmapFromScan0(width, height, width * 4, BGRX, Some(scan), &mut bitmap.0);
         gdi_status(status, "GDI+ bitmap")?;
-        if image.bitmap.is_null() {
+        if bitmap.0.is_null() {
             return Err(io::Error::other("missing GDI+ bitmap").into());
         }
-        let status = gp::GdipSaveImageToFile(image.bitmap.cast(), PCWSTR(name.as_ptr()), &PNG_CODEC, ptr::null());
+        let status = gp::GdipSaveImageToFile(bitmap.0.cast(), PCWSTR(name.as_ptr()), &PNG_CODEC, ptr::null());
         gdi_status(status, "PNG save")
     }
 }
@@ -147,11 +179,111 @@ pub fn pixels(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<Vec<u32>> {
     Ok(unsafe { std::slice::from_raw_parts(surface.bits.as_ptr(), surface.len) }.to_vec())
 }
 
-const CARD_WIDTH: i32 = 392;
+// --- GDI+ anti-aliased vector primitives for the v3.2.2 capsule & toast ---
+struct Canvas(*mut gp::GpGraphics);
+impl Canvas {
+    fn new(dc: HDC) -> Option<Self> {
+        let mut g = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreateFromHDC(dc, &mut g) != gp::Ok || g.is_null() {
+                return None;
+            }
+            gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+        }
+        Some(Self(g))
+    }
+    fn round_path(r: RECT, radius: f32) -> *mut gp::GpPath {
+        let (x, y) = (r.left as f32, r.top as f32);
+        let (w, h) = ((r.right - r.left).max(1) as f32, (r.bottom - r.top).max(1) as f32);
+        let d = (radius * 2.0).min(w).min(h).max(1.0);
+        let mut path = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreatePath(gp::FillModeAlternate, &mut path) != gp::Ok || path.is_null() {
+                return ptr::null_mut();
+            }
+            gp::GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            gp::GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            gp::GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            gp::GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            gp::GdipClosePathFigure(path);
+        }
+        path
+    }
+    fn fill_round(&self, r: RECT, radius: f32, color: u32) {
+        let path = Self::round_path(r, radius);
+        if path.is_null() {
+            return;
+        }
+        let mut brush = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreateSolidFill(color, &mut brush) == gp::Ok && !brush.is_null() {
+                gp::GdipFillPath(self.0, brush.cast(), path);
+                gp::GdipDeleteBrush(brush.cast());
+            }
+            gp::GdipDeletePath(path);
+        }
+    }
+    fn stroke_round(&self, r: RECT, radius: f32, width: f32, color: u32) {
+        let path = Self::round_path(r, radius);
+        if path.is_null() {
+            return;
+        }
+        let mut pen = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreatePen1(color, width, gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null() {
+                gp::GdipDrawPath(self.0, pen, path);
+                gp::GdipDeletePen(pen);
+            }
+            gp::GdipDeletePath(path);
+        }
+    }
+    fn fill_circle(&self, cx: f32, cy: f32, radius: f32, color: u32) {
+        let mut brush = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreateSolidFill(color, &mut brush) == gp::Ok && !brush.is_null() {
+                gp::GdipFillEllipse(
+                    self.0,
+                    brush.cast(),
+                    cx - radius,
+                    cy - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                );
+                gp::GdipDeleteBrush(brush.cast());
+            }
+        }
+    }
+    fn stroke_ellipse(&self, x: f32, y: f32, w: f32, h: f32, width: f32, color: u32) {
+        let mut pen = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreatePen1(color, width, gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null() {
+                gp::GdipDrawEllipse(self.0, pen, x, y, w, h);
+                gp::GdipDeletePen(pen);
+            }
+        }
+    }
+    fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: u32) {
+        let mut pen = ptr::null_mut();
+        unsafe {
+            if gp::GdipCreatePen1(color, width, gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null() {
+                gp::GdipDrawLine(self.0, pen, x1, y1, x2, y2);
+                gp::GdipDeletePen(pen);
+            }
+        }
+    }
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe { gp::GdipDeleteGraphics(self.0) };
+    }
+}
+
+const CAPSULE_W: i32 = 276;
+const CAPSULE_H: i32 = 52;
+const TOAST_MAX_W: i32 = 384;
+const SHADOW_PAD: i32 = 12;
 const WORD_WRAP: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0);
-const PANEL: COLORREF = COLORREF(0x00161313);
-const BUBBLE: i32 = 40;
-const PILL: i32 = 40;
+
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
@@ -165,6 +297,9 @@ fn point(x: i32, y: i32) -> POINT {
 }
 fn origin(r: RECT) -> POINT {
     point(r.left, r.top)
+}
+fn contains(r: RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
 // Remove diagnostic segments and standalone metric/model tokens, not matching prose.
@@ -219,98 +354,313 @@ fn normalized(input: &str, quiet: bool) -> String {
 struct Layout {
     width: i32,
     height: i32,
-    bubble: RECT,
-    card: RECT,
-    text: RECT,
+    capsule: Option<RECT>,
+    stop_btn: RECT,
+    close_btn: RECT,
+    toast: Option<RECT>,
+    title_rect: RECT,
+    text_rect: RECT,
+    mini_icon: RECT,
 }
 fn font(dpi: u32) -> Owned<HFONT> {
-    ui::font(dpi, 16, 600)
+    ui::font(dpi, 15, 500)
 }
 fn draw_text(dc: HDC, text: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) {
-    // Don't pass the dangling buffer pointer of an empty Vec to DrawTextW.
     if text.is_empty() {
         return;
     }
     let mut units: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        DrawTextW(dc, &mut units, r, WORD_WRAP | DT_CENTER | format);
+        DrawTextW(dc, &mut units, r, WORD_WRAP | format);
     }
 }
-fn measure(dc: HDC, text: &str, width: i32) -> i32 {
+fn measure(dc: HDC, text: &str, width: i32, single: bool) -> RECT {
     let mut r = rect(0, 0, width, 0);
-    draw_text(dc, text, &mut r, DT_CALCRECT);
-    r.bottom - r.top
-}
-fn scene(dc: HDC, dpi: u32, text: &str, draw: bool) -> Layout {
-    let sc = |n| scale(n, dpi);
-    let (width, size) = (sc(CARD_WIDTH), sc(BUBBLE));
-    let bubble = rect((width - size) / 2, 0, (width + size) / 2, size);
-    let (header, body) = text.split_once('\n').unwrap_or(("", text));
-    let font = font(dpi);
-    let _selected = Selection::new(dc, (*font).into());
-    let pad = sc(20);
-    let available = width - 2 * pad;
-    let line = measure(dc, "Ag", available).max(sc(16));
-    let top = size + sc(8);
-    let y = top + sc(10) + if header.is_empty() { 0 } else { line };
-    let content = measure(dc, body, available).min(line * 5);
-    let height = y + content + sc(10);
-    let margin = if body.is_empty() { sc(56) } else { 0 };
-    let card = rect(margin, top, width - margin, height);
-    let l = Layout {
-        width,
-        height,
-        bubble,
-        card,
-        text: rect(pad, y, width - pad, y + content),
+    let fmt = if single {
+        DT_CALCRECT | DT_SINGLELINE
+    } else {
+        DT_CALCRECT
     };
-    if draw {
-        wave(dc, bubble, dpi, 0);
-        round(dc, card, sc(PILL), PANEL);
-        unsafe {
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00ffffff));
-        }
-        let mut title = rect(pad, top + sc(10), width - pad, y);
-        draw_text(dc, header, &mut title, DT_END_ELLIPSIS);
-        unsafe {
-            SetTextColor(dc, COLORREF(0x00ded8d8));
-        }
-        draw_text(dc, body, &mut { l.text }, DT_EDITCONTROL | DT_END_ELLIPSIS);
-    }
-    l
+    draw_text(dc, text, &mut r, fmt);
+    r
 }
-fn wave(dc: HDC, b: RECT, dpi: u32, phase: usize) {
-    let sc = |v| scale(v, dpi);
-    round(dc, b, b.bottom, PANEL);
-    let bars = [7, 13, 20, 14, 8, 12, 17, 11];
-    for i in 0..5 {
-        let x = b.left + sc(9 + i * 5);
-        let h = sc(bars[(phase + i as usize) % bars.len()]);
-        let y = (b.bottom - h) / 2;
-        round(dc, rect(x, y, x + sc(3), y + h), sc(3), ACCENT);
+
+fn short_header(header: &str) -> &str {
+    header.split('·').next().unwrap_or(header).trim()
+}
+
+fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
+    let sc = |n| scale(n, dpi);
+    let pad = sc(SHADOW_PAD);
+    let (header, body) = text.split_once('\n').unwrap_or(("", text));
+    let f = font(dpi);
+    let _selected = Selection::new(dc, (*f).into());
+    let line = (measure(dc, "Ag", sc(TOAST_MAX_W), false).bottom).max(sc(18));
+
+    let has_capsule = !header.is_empty();
+    let has_toast = !body.is_empty();
+
+    let cap_w = sc(CAPSULE_W);
+    let cap_h = sc(CAPSULE_H);
+    let icon_w = sc(20);
+    let toast_pad_x = sc(16);
+    let toast_pad_y = sc(12);
+    let toast_max = sc(TOAST_MAX_W);
+
+    let (toast_w, toast_h, text_h) = if has_toast {
+        let max_text_w = toast_max - toast_pad_x * 2 - icon_w - sc(10);
+        let one = measure(dc, body, max_text_w, true);
+        let text_w = (one.right - one.left).min(max_text_w).max(sc(60));
+        let wrapped = measure(dc, body, text_w, false);
+        let th = (wrapped.bottom - wrapped.top).min(line * 5).max(line);
+        let tw = (text_w + toast_pad_x * 2 + icon_w + sc(10)).min(toast_max);
+        (tw, th + toast_pad_y * 2, th)
+    } else {
+        (0, 0, 0)
+    };
+
+    let content_w = (if has_capsule { cap_w } else { 0 }).max(toast_w).max(sc(120));
+    let width = content_w + pad * 2;
+    let mut y = pad;
+
+    let (capsule, stop_btn, close_btn, title_rect) = if has_capsule {
+        let cx = (width - cap_w) / 2;
+        let cap = rect(cx, y, cx + cap_w, y + cap_h);
+        let btn = sc(30);
+        let by = cap.top + (cap_h - btn) / 2;
+        let close = rect(cap.right - sc(12) - btn, by, cap.right - sc(12), by + btn);
+        let stop = rect(close.left - sc(8) - btn, by, close.left - sc(8), by + btn);
+        let orb_right = cap.left + sc(56);
+        let title = rect(
+            orb_right,
+            cap.top + (cap_h - line) / 2,
+            stop.left - sc(6),
+            cap.top + (cap_h + line) / 2,
+        );
+        y += cap_h;
+        (Some(cap), stop, close, title)
+    } else {
+        (None, RECT::default(), RECT::default(), RECT::default())
+    };
+
+    if has_capsule && has_toast {
+        y += sc(10);
+    }
+
+    let (toast, text_rect, mini_icon) = if has_toast {
+        let tx = (width - toast_w) / 2;
+        let card = rect(tx, y, tx + toast_w, y + toast_h);
+        let icon = rect(
+            card.left + toast_pad_x,
+            card.top + toast_pad_y,
+            card.left + toast_pad_x + icon_w,
+            card.top + toast_pad_y + line,
+        );
+        let tr = rect(
+            icon.right + sc(10),
+            card.top + toast_pad_y,
+            card.right - toast_pad_x,
+            card.top + toast_pad_y + text_h,
+        );
+        y += toast_h;
+        (Some(card), tr, icon)
+    } else {
+        (None, RECT::default(), RECT::default())
+    };
+
+    Layout {
+        width,
+        height: y + pad,
+        capsule,
+        stop_btn,
+        close_btn,
+        toast,
+        title_rect,
+        text_rect,
+        mini_icon,
     }
 }
 
-/// Generate the same physical-pixel renderer used by the live overlay.
+fn draw_orb(c: &Canvas, cx: f32, cy: f32, r: f32, phase: usize) {
+    // Soft outer crimson glow + organic layered rings (v3.2.2 signature look).
+    c.fill_circle(cx, cy, r * 1.16, argb(46, 250, 22, 34));
+    c.fill_circle(cx, cy, r * 1.02, argb(76, 250, 22, 34));
+    c.fill_circle(cx, cy, r * 0.88, argb(255, 16, 14, 16));
+    let drift = ((phase % 12) as f32 - 6.0).abs() * 0.08;
+    c.stroke_ellipse(
+        cx - r * 0.96,
+        cy - r * 0.90,
+        r * 1.92,
+        r * 1.80,
+        (r * 0.14).max(1.5),
+        argb(190, 250, 22, 34),
+    );
+    c.stroke_ellipse(
+        cx - r * (0.90 + drift * 0.1),
+        cy - r * 0.96,
+        r * 1.80,
+        r * 1.92,
+        (r * 0.10).max(1.2),
+        argb(235, 255, 76, 86),
+    );
+    c.stroke_ellipse(
+        cx - r * 0.82,
+        cy - r * 0.82,
+        r * 1.64,
+        r * 1.64,
+        (r * 0.08).max(1.0),
+        argb(220, 250, 22, 34),
+    );
+
+    // Crisp 7-bar animated white equalizer inside the orb.
+    let heights = [0.24_f32, 0.44, 0.68, 0.88, 0.62, 0.42, 0.26];
+    let bar_w = (r * 0.105).max(1.4);
+    let step = r * 0.185;
+    let start_x = cx - step * 3.0;
+    for i in 0..7 {
+        let pulse = heights[(i + phase) % heights.len()];
+        let h = r * (0.34 + 0.50 * pulse);
+        let x = start_x + i as f32 * step;
+        c.line(x, cy - h * 0.5, x, cy + h * 0.5, bar_w, argb(245, 255, 255, 255));
+    }
+}
+
+fn draw_mini_eq(c: &Canvas, r: RECT, phase: usize) {
+    let cx = (r.left + r.right) as f32 * 0.5;
+    let cy = (r.top + r.bottom) as f32 * 0.5;
+    let h_max = ((r.bottom - r.top) as f32 * 0.62).max(8.0);
+    let step = ((r.right - r.left) as f32 / 6.0).max(2.2);
+    let w = (step * 0.52).max(1.3);
+    let pattern = [0.35_f32, 0.72, 1.0, 0.65, 0.38];
+    let start_x = cx - step * 2.0;
+    for i in 0..5 {
+        let h = h_max * pattern[(i + phase) % pattern.len()];
+        let x = start_x + i as f32 * step;
+        c.line(x, cy - h * 0.5, x, cy + h * 0.5, w, argb(240, 250, 22, 34));
+    }
+}
+
+fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout) {
+    let sc = |n| scale(n, dpi);
+    let (header, body) = text.split_once('\n').unwrap_or(("", text));
+    let border = sc(1).max(1) as f32;
+
+    if let Some(c) = Canvas::new(dc) {
+        if let Some(cap) = l.capsule {
+            let rad = (cap.bottom - cap.top) as f32 * 0.5;
+            // Soft drop shadow + dark glossy capsule + crisp 1px rim.
+            let sh = rect(cap.left, cap.top + sc(4), cap.right, cap.bottom + sc(4));
+            c.fill_round(sh, rad, argb(72, 0, 0, 0));
+            c.fill_round(cap, rad, argb(248, 18, 18, 22));
+            c.stroke_round(cap, rad, border, argb(220, 56, 56, 66));
+
+            let orb_r = (cap.bottom - cap.top) as f32 * 0.42;
+            draw_orb(
+                &c,
+                cap.left as f32 + sc(26) as f32,
+                (cap.top + cap.bottom) as f32 * 0.5,
+                orb_r,
+                phase,
+            );
+
+            // Stop button (crimson circle with rounded red square).
+            let sr = (l.stop_btn.right - l.stop_btn.left) as f32 * 0.5;
+            let scx = (l.stop_btn.left + l.stop_btn.right) as f32 * 0.5;
+            let scy = (l.stop_btn.top + l.stop_btn.bottom) as f32 * 0.5;
+            c.fill_circle(scx, scy, sr, argb(235, 64, 16, 22));
+            c.stroke_ellipse(
+                l.stop_btn.left as f32,
+                l.stop_btn.top as f32,
+                (l.stop_btn.right - l.stop_btn.left) as f32,
+                (l.stop_btn.bottom - l.stop_btn.top) as f32,
+                border,
+                argb(235, 250, 22, 34),
+            );
+            let sq = sc(5);
+            c.fill_round(
+                rect(scx as i32 - sq, scy as i32 - sq, scx as i32 + sq, scy as i32 + sq),
+                sc(2) as f32,
+                argb(255, 250, 22, 34),
+            );
+
+            // Close button (dark circle with crisp X).
+            let cr = (l.close_btn.right - l.close_btn.left) as f32 * 0.5;
+            let ccx = (l.close_btn.left + l.close_btn.right) as f32 * 0.5;
+            let ccy = (l.close_btn.top + l.close_btn.bottom) as f32 * 0.5;
+            c.fill_circle(ccx, ccy, cr, argb(235, 30, 30, 36));
+            c.stroke_ellipse(
+                l.close_btn.left as f32,
+                l.close_btn.top as f32,
+                (l.close_btn.right - l.close_btn.left) as f32,
+                (l.close_btn.bottom - l.close_btn.top) as f32,
+                border,
+                argb(220, 68, 68, 78),
+            );
+            let d = cr * 0.36;
+            let xw = (border * 1.4).max(1.4);
+            c.line(ccx - d, ccy - d, ccx + d, ccy + d, xw, argb(240, 235, 235, 240));
+            c.line(ccx + d, ccy - d, ccx - d, ccy + d, xw, argb(240, 235, 235, 240));
+        }
+        if let Some(card) = l.toast {
+            let rad = (sc(18) as f32).min((card.bottom - card.top) as f32 * 0.5);
+            let sh = rect(card.left, card.top + sc(4), card.right, card.bottom + sc(4));
+            c.fill_round(sh, rad, argb(64, 0, 0, 0));
+            c.fill_round(card, rad, argb(248, 20, 20, 24));
+            c.stroke_round(card, rad, border, argb(215, 58, 58, 68));
+            draw_mini_eq(&c, l.mini_icon, phase);
+        }
+    }
+
+    let f = font(dpi);
+    let _selected = Selection::new(dc, (*f).into());
+    unsafe {
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00f4f4f8));
+    }
+    if l.capsule.is_some() {
+        draw_text(
+            dc,
+            short_header(header),
+            &mut { l.title_rect },
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+    }
+    if l.toast.is_some() {
+        unsafe { SetTextColor(dc, COLORREF(0x00ebebef)) };
+        draw_text(
+            dc,
+            body,
+            &mut { l.text_rect },
+            DT_LEFT | DT_EDITCONTROL | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+/// Generate the same physical-pixel v3.2.2 renderer used by the live overlay.
 pub fn gallery(dir: &Path) -> R {
     std::fs::create_dir_all(dir)?;
+    let _session = GdiSession::new()?;
     for percent in [100, 125, 150, 200] {
         let dpi = 96 * percent / 100;
         let (w, h) = (scale(480, dpi), scale(250, dpi));
         png(&dir.join(format!("overlay-{percent}.png")), w, h, |dc| unsafe {
-            let bg = Owned::new(CreateSolidBrush(COLORREF(0x00f2f2f2)));
+            let bg = Owned::new(CreateSolidBrush(COLORREF(if percent % 50 == 0 {
+                0x003e3836
+            } else {
+                0x00eceef2
+            })));
             if !bg.is_invalid() {
                 FillRect(dc, &rect(0, 0, w, h), *bg);
             }
-            let _ = SetViewportOrgEx(dc, (w - scale(CARD_WIDTH, dpi)) / 2, scale(24, dpi), None);
             let demo = match percent {
                 100 => "Управление   ·   Слушаю…\nОткрой следующую вкладку",
                 125 => "Диктовка   ·   Слушаю…\nДавайте встретимся в пятницу после обеда.",
-                150 => "Быстрый Live   ·   Думаю…\nЧто у меня сегодня в календаре?",
-                _ => "Быстрый Live   ·   Говорю…\nБлижайшая встреча — обсуждение дизайна. До неё ещё полчаса.",
+                150 => "Живой разговор   ·   Думаю…\nПроверил расписание.",
+                _ => "Живой разговор   ·   Говорю…\nБлижайшая встреча — обсуждение дизайна. До неё ещё полчаса.",
             };
-            scene(dc, dpi, demo, true);
+            let l = layout_scene(dc, dpi, demo);
+            let _ = SetViewportOrgEx(dc, (w - l.width) / 2, (h - l.height) / 2, None);
+            paint_scene(dc, dpi, demo, 2, l);
         })?;
     }
     Ok(())
@@ -345,6 +695,8 @@ struct State {
     drag: Option<Drag>,
     phase: usize,
     dpi: u32,
+    layout: Option<Layout>,
+    gdi: Option<GdiSession>,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
@@ -374,44 +726,59 @@ fn window_rect(w: HWND) -> Option<RECT> {
 fn window_layout(w: HWND, dpi: u32, text: &str) -> Option<Layout> {
     let dc = unsafe { GetDC(Some(w)) };
     (!dc.is_invalid()).then(|| {
-        let l = scene(dc, dpi, text, false);
+        let l = layout_scene(dc, dpi, text);
         unsafe { ReleaseDC(Some(w), dc) };
         l
     })
 }
-fn region(w: HWND, l: Layout, dpi: u32) -> bool {
-    let rounded =
-        |r: RECT, d| unsafe { Owned::new(CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d)) };
-    let r = rounded(l.bubble, scale(BUBBLE, dpi));
-    if r.is_invalid() {
+fn render_layered(w: HWND, at: Option<POINT>, l: Layout, dpi: u32, text: &str, phase: usize) -> bool {
+    let Ok(mut surf) = Surface::new(l.width, l.height, 0x00) else {
+        return false;
+    };
+    if surf.paint(|dc| paint_scene(dc, dpi, text, phase, l)).is_err() {
         return false;
     }
-    unsafe {
-        let c = rounded(l.card, scale(PILL, dpi));
-        if c.is_invalid() || CombineRgn(Some(*r), Some(*r), Some(*c), RGN_OR) == RGN_ERROR {
-            return false;
-        }
-        if SetWindowRgn(w, Some(*r), true) == 0 {
-            return false;
-        }
+    // Restore opaque alpha on GDI ClearType text regions inside opaque dark pills.
+    if l.capsule.is_some() {
+        surf.mark_opaque(l.title_rect);
     }
-    mem::forget(r); // The window owns the union after SetWindowRgn succeeds.
-    true
-}
-const POSITION_FLAGS: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
-fn resize(w: HWND, at: Option<POINT>, l: Layout, dpi: u32) -> bool {
-    let p = at.unwrap_or_default();
-    let flags = if at.is_none() {
-        POSITION_FLAGS | SWP_NOMOVE
-    } else {
-        POSITION_FLAGS
+    if l.toast.is_some() {
+        surf.mark_opaque(l.text_rect);
+    }
+    let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
+    if dc.0.is_invalid() {
+        return false;
+    }
+    let _sel = Selection::new(dc.0, (*surf.bitmap).into());
+    let size = SIZE {
+        cx: l.width,
+        cy: l.height,
+    };
+    let src = POINT::default();
+    let dst = at.or_else(|| window_rect(w).map(origin)).unwrap_or_default();
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
     };
     unsafe {
-        region(w, l, dpi)
-            && SetWindowPos(w, Some(HWND_TOPMOST), p.x, p.y, l.width, l.height, flags).is_ok()
-            && InvalidateRect(Some(w), None, false).as_bool()
+        UpdateLayeredWindow(
+            w,
+            None,
+            Some(&dst),
+            Some(&size),
+            Some(dc.0),
+            Some(&src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+        .is_ok()
     }
 }
+
+const POSITION_FLAGS: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
 fn make_window() -> windows::core::Result<HWND> {
     unsafe {
         let class = w!("WinDive5Overlay");
@@ -424,7 +791,7 @@ fn make_window() -> windows::core::Result<HWND> {
             ..Default::default()
         });
         let w = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class,
             w!(""),
             WS_POPUP,
@@ -447,17 +814,19 @@ fn make_window() -> windows::core::Result<HWND> {
 
 pub fn pulse() {
     STATE.with_borrow_mut(|s| unsafe {
-        if !s.window.is_invalid() && IsWindowVisible(s.window).as_bool() {
+        if !s.window.is_invalid()
+            && IsWindowVisible(s.window).as_bool()
+            && let Some(l) = s.layout
+        {
             s.phase = s.phase.wrapping_add(1);
-            let dc = GetDC(Some(s.window));
-            let x = scale(CARD_WIDTH - BUBBLE, s.dpi) / 2;
-            let size = scale(BUBBLE, s.dpi);
-            wave(dc, rect(x, 0, x + size, size), s.dpi, s.phase / 2);
-            ReleaseDC(Some(s.window), dc);
+            if s.phase.is_multiple_of(2) {
+                render_layered(s.window, None, l, s.dpi.max(96), &s.text, s.phase / 2);
+            }
         }
     });
 }
-/// Called on the UI thread. Empty input hides the overlay; clicks request Stop.
+
+/// Called on the UI thread. Empty input hides the overlay; clicks on Stop/Close request Stop.
 pub fn show(text: &str, quiet: bool) {
     let current = STATE.with_borrow(|s| s.window);
     if text.trim().is_empty() {
@@ -473,16 +842,19 @@ pub fn show(text: &str, quiet: bool) {
     let text = normalized(text, quiet);
     let dpi = unsafe { GetDpiForWindow(w) }.clamp(96, 768);
     let layout = window_layout(w, dpi, &text);
-    let dragging = STATE.with_borrow_mut(|s| {
+    let (dragging, phase) = STATE.with_borrow_mut(|s| {
+        if s.gdi.is_none() {
+            s.gdi = GdiSession::new().ok();
+        }
         s.window = w;
-        s.text = text;
+        s.text = text.clone();
         s.dpi = dpi;
-        s.drag.is_some()
+        s.layout = layout;
+        (s.drag.is_some(), s.phase / 2)
     });
     let ready = layout.is_some_and(|l| {
-        // A timer refresh may resize but must not reposition a window under capture.
         let at = (!dragging).then(|| position(w, fresh, l, dpi));
-        resize(w, at, l, dpi)
+        render_layered(w, at, l, dpi, &text, phase)
     });
     let _ = unsafe { ShowWindow(w, if ready { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
 }
@@ -495,7 +867,7 @@ fn position(w: HWND, fresh: bool, l: Layout, dpi: u32) -> POINT {
         let work = monitor_work(POINT::default()).unwrap_or(rect(0, 0, 1920, 1080));
         point(
             work.left + (work.right - work.left - l.width) / 2,
-            work.top + scale(24, dpi),
+            work.top + scale(20, dpi),
         )
     };
     let center = point(p.x.saturating_add(l.width / 2), p.y.saturating_add(l.height / 2));
@@ -506,15 +878,7 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            WM_ERASEBKGND => return LRESULT(1), // Avoid a flickering background erase.
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(w, &mut ps);
-                if !dc.is_invalid() {
-                    STATE.with_borrow(|s| scene(dc, s.dpi.max(96), &s.text, true));
-                }
-                let _ = EndPaint(w, &ps);
-            }
+            WM_ERASEBKGND => return LRESULT(1),
             WM_LBUTTONDOWN => {
                 let (Some(cursor), Some(r)) = (cursor_pos(), window_rect(w)) else {
                     return LRESULT(0);
@@ -525,7 +889,6 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             WM_MOUSEMOVE => {
-                // Absolute screen coordinates keep the same anchor on either surface, on any monitor.
                 if let Some(cursor) = cursor_pos() {
                     let threshold = point(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
                     let at = STATE.with_borrow_mut(|s| s.drag.as_mut()?.position(cursor, threshold));
@@ -540,7 +903,16 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
                 let _ = ReleaseCapture();
                 if !d.moved {
+                    // Any click on Stop, Close, or the pill cancels cleanly.
+                    let local = cursor_pos()
+                        .zip(window_rect(w))
+                        .map(|(c, r)| point(c.x - r.left, c.y - r.top));
+                    let close =
+                        STATE.with_borrow(|s| s.layout.zip(local).is_some_and(|(l, p)| contains(l.close_btn, p)));
                     crate::trigger(Trigger::Stop);
+                    if close {
+                        let _ = ShowWindow(w, SW_HIDE);
+                    }
                 } else if let Some(r) = window_rect(w) {
                     let _ = memory::set_position(r.left, r.top);
                 }
@@ -548,16 +920,16 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_CAPTURECHANGED => STATE.with_borrow_mut(|s| s.drag = None),
             WM_DPICHANGED => {
                 let dpi = ((wp.0 & 0xffff) as u32).clamp(96, 768);
-                let (text, dragging) = STATE.with_borrow_mut(|s| {
+                let (text, dragging, phase) = STATE.with_borrow_mut(|s| {
                     s.dpi = dpi;
-                    (s.text.clone(), s.drag.is_some())
+                    (s.text.clone(), s.drag.is_some(), s.phase / 2)
                 });
                 if lp.0 != 0
                     && let Some(l) = window_layout(w, dpi, &text)
                 {
-                    // The suggested RECT is valid during this message. Under capture keep the drag anchor.
+                    STATE.with_borrow_mut(|s| s.layout = Some(l));
                     let at = (!dragging).then(|| origin(*(lp.0 as *const RECT)));
-                    resize(w, at, l, dpi);
+                    render_layered(w, at, l, dpi, &text, phase);
                 }
             }
             WM_NCDESTROY => {
@@ -633,18 +1005,17 @@ mod tests {
     }
     #[test]
     fn scene_accepts_empty_body_or_header_on_real_dc() {
+        let _session = GdiSession::new().unwrap();
         let listening = normalized("Fast Live   ·   Listening…\n", true);
         let headerless = normalized("A partial transcript", true);
-        surface(CARD_WIDTH, 160, |dc| {
-            for draw in [false, true] {
-                let initial = scene(dc, 96, &listening, draw);
-                assert_eq!(initial.text.bottom, initial.text.top);
-                assert!(initial.text.top > initial.card.top + 10);
+        surface(420, 180, |dc| {
+            let initial = layout_scene(dc, 96, &listening);
+            assert!(initial.capsule.is_some() && initial.toast.is_none());
+            paint_scene(dc, 96, &listening, 0, initial);
 
-                let partial = scene(dc, 96, &headerless, draw);
-                assert_eq!(partial.text.top, partial.card.top + 10);
-                assert!(partial.text.bottom > partial.text.top);
-            }
+            let partial = layout_scene(dc, 96, &headerless);
+            assert!(partial.capsule.is_none() && partial.toast.is_some());
+            paint_scene(dc, 96, &headerless, 1, partial);
         })
         .unwrap();
     }
@@ -653,14 +1024,16 @@ mod tests {
         let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
         assert!(!dc.0.is_invalid());
         for dpi in [96, 120, 144, 192] {
-            let short = scene(dc.0, dpi, "Hello", false);
-            let long = scene(dc.0, dpi, &"A long answer ".repeat(200), false);
+            let short = layout_scene(dc.0, dpi, "Live\nHello");
+            let long = layout_scene(dc.0, dpi, &format!("Live\n{}", "A long answer ".repeat(200)));
             assert!(long.height > short.height);
             let f = font(dpi);
             let _selected = Selection::new(dc.0, (*f).into());
-            let line = measure(dc.0, "Ag", scale(CARD_WIDTH - 40, dpi)).max(scale(16, dpi));
-            assert!(long.text.bottom - long.text.top <= line * 5);
-            assert!(long.bubble.bottom < long.card.top);
+            let line = measure(dc.0, "Ag", scale(TOAST_MAX_W, dpi), false)
+                .bottom
+                .max(scale(18, dpi));
+            assert!(long.text_rect.bottom - long.text_rect.top <= line * 5);
+            assert!(long.capsule.unwrap().bottom < long.toast.unwrap().top);
         }
     }
 }

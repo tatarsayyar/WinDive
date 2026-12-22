@@ -121,9 +121,30 @@ fn frame(hwnd: HWND, r: RECT) -> R<Vec<u32>> {
         Ok(pixels)
     }
 }
-fn fingerprint(hwnd: HWND) -> R<u64> {
+fn fingerprint_rect(hwnd: HWND, r: RECT) -> R<u64> {
     let mix = |hash: u64, p: u32| (hash ^ (p & 0xffffff) as u64).wrapping_mul(0x100000001b3);
-    Ok(frame(hwnd, surface(hwnd)?)?.into_iter().fold(0xcbf29ce484222325, mix))
+    Ok(frame(hwnd, r)?.into_iter().fold(0xcbf29ce484222325, mix))
+}
+fn fingerprint(hwnd: HWND) -> R<u64> {
+    fingerprint_rect(hwnd, surface(hwnd)?)
+}
+fn area(a: RECT, b: RECT) -> i64 {
+    let w = i64::from(a.right.min(b.right) - a.left.max(b.left)).max(0);
+    let h = i64::from(a.bottom.min(b.bottom) - a.top.max(b.top)).max(0);
+    w * h
+}
+fn scroll_points(r: RECT) -> [POINT; 7] {
+    let x = |p| r.left + (r.right - r.left) * p / 100;
+    let y = |p| r.top + (r.bottom - r.top) * p / 100;
+    [
+        POINT { x: x(50), y: y(50) },
+        POINT { x: x(50), y: y(72) },
+        POINT { x: x(25), y: y(50) },
+        POINT { x: x(75), y: y(50) },
+        POINT { x: x(50), y: y(28) },
+        POINT { x: x(25), y: y(72) },
+        POINT { x: x(75), y: y(72) },
+    ]
 }
 
 pub struct Focus {
@@ -168,7 +189,8 @@ impl Focus {
         let pid = eligible_pid(hwnd).ok_or("no eligible foreground window")?;
         let _com = Com::new(false)?;
         let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-        let (element, root) = unsafe { (automation.GetFocusedElement()?, automation.ElementFromHandle(hwnd)?) };
+        let root = unsafe { automation.ElementFromHandle(hwnd)? };
+        let element = unsafe { automation.GetFocusedElement() }.unwrap_or_else(|_| root.clone());
         Ok(Self {
             automation,
             element,
@@ -206,33 +228,36 @@ impl Focus {
         Ok(current)
     }
     fn check(&self, typing: bool) -> R {
-        let current = self.current(typing)?;
-        if typing {
-            let name = unsafe { current.CurrentName()? }.to_string();
-            let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) };
-            let labels = [name, label.unwrap_or_default().to_string()];
-            let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
-            let known = labels.iter().any(|s| safe_edit_label(s));
-            require(edit && known && !labels.iter().any(|s| sensitive(s)), "unverified edit")?;
-            let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
-            require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
+        if !typing {
+            self.active()?;
+            require(safe_window(&self.title()?), "sensitive window")?;
+            return release_modifiers();
         }
+        let current = self.current(true)?;
+        let name = unsafe { current.CurrentName()? }.to_string();
+        let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) };
+        let labels = [name, label.unwrap_or_default().to_string()];
+        let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
+        let known = labels.iter().any(|s| safe_edit_label(s));
+        require(edit && known && !labels.iter().any(|s| sensitive(s)), "unverified edit")?;
+        let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
+        require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
         // Renderer PIDs may differ; always verify ancestry.
         require(safe_window(&self.title()?), "sensitive window")?;
         self.check_path(current, &self.root, |e| unsafe {
-            if typing {
-                let bad = "sensitive context";
-                require(!e.CurrentIsPassword()?.as_bool(), bad)?;
-                let id = [e.CurrentName()?, e.CurrentAutomationId()?];
-                let hints = [e.CurrentHelpText()?, e.CurrentAriaProperties()?];
-                require(!id.iter().chain(&hints).any(|s| sensitive(&s.to_string())), bad)?;
-            }
+            let bad = "sensitive context";
+            require(!e.CurrentIsPassword()?.as_bool(), bad)?;
+            let id = [e.CurrentName()?, e.CurrentAutomationId()?];
+            let hints = [e.CurrentHelpText()?, e.CurrentAriaProperties()?];
+            require(!id.iter().chain(&hints).any(|s| sensitive(&s.to_string())), bad)?;
             Ok(())
         })?;
-        self.revalidate(typing)
+        self.revalidate(true)
     }
     fn revalidate(&self, typing: bool) -> R {
-        self.current(typing)?;
+        if typing {
+            self.current(true)?;
+        }
         release_modifiers()?;
         self.active()
     }
@@ -412,13 +437,7 @@ impl Focus {
             }
             let cache = a.CreateCacheRequest()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
-            if ids == [UIA_DocumentControlTypeId] {
-                if let Ok(doc) = root.FindFirstBuildCache(TreeScope_Descendants, &condition, &cache)
-                    && visible(doc.CachedBoundingRectangle()?)
-                {
-                    return Ok(vec![doc]);
-                }
-            } else if ids != [UIA_TextControlTypeId] {
+            if ids != [UIA_DocumentControlTypeId] && ids != [UIA_TextControlTypeId] {
                 cache.AddProperty(UIA_ControlTypePropertyId)?;
                 cache.AddProperty(UIA_NamePropertyId)?;
                 cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
@@ -432,8 +451,12 @@ impl Focus {
         }
     }
     fn page(&self) -> R<Element> {
+        let bounds = surface(self.hwnd)?;
         let docs = self.elements(&self.root, &[UIA_DocumentControlTypeId])?;
-        Ok(docs.into_iter().next().unwrap_or_else(|| self.root.clone()))
+        Ok(docs
+            .into_iter()
+            .max_by_key(|d| unsafe { d.CachedBoundingRectangle() }.map_or(0, |r| area(bounds, r)))
+            .unwrap_or_else(|| self.root.clone()))
     }
     pub fn read_screen(&self) -> R<String> {
         self.check(false)?;
@@ -472,6 +495,11 @@ impl Focus {
     fn title(&self) -> R<String> {
         Ok(unsafe { self.root.CurrentName()? }.to_string())
     }
+    fn unobstructed_point(&self, r: RECT) -> Option<POINT> {
+        scroll_points(r)
+            .into_iter()
+            .find(|&p| unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) == self.hwnd })
+    }
     fn scroll(&self, doc: &Element, down: bool) -> R {
         if unsafe { doc.CurrentControlType()? } == UIA_DocumentControlTypeId
             && let Ok(pattern) = unsafe { doc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
@@ -505,14 +533,19 @@ impl Focus {
         if self.wheel(r, down)? && poll_change(16, changed)? {
             return Ok(());
         }
+        // Pull focus out of browser chrome (e.g. Omnibox) before PageDown/PageUp fallback.
+        self.check(false)?;
+        if unsafe { doc.CurrentControlType()? } == UIA_DocumentControlTypeId {
+            let _ = unsafe { doc.SetFocus() };
+            thread::sleep(Duration::from_millis(50));
+        }
         self.check(false)?;
         chord(0, if down { 0x22 } else { 0x21 })?;
         verify(changed)
     }
     fn wheel(&self, r: RECT, down: bool) -> R<bool> {
-        let center = POINT {
-            x: r.left.midpoint(r.right),
-            y: r.top.midpoint(r.bottom),
+        let Some(target) = self.unobstructed_point(r) else {
+            return Ok(false);
         };
         let (mut old, mut pos) = (POINT::default(), POINT::default());
         let mut wheel = input(INPUT_MOUSE);
@@ -520,18 +553,63 @@ impl Focus {
         wheel.Anonymous.mi.mouseData = (if down { -480i32 } else { 480 }) as u32;
         unsafe {
             GetCursorPos(&mut old)?;
-            SetCursorPos(center.x, center.y)?;
+            SetCursorPos(target.x, target.y)?;
             let result = (|| {
+                thread::sleep(Duration::from_millis(15));
                 GetCursorPos(&mut pos)?;
-                let hit = pos == center && GetAncestor(WindowFromPoint(pos), GA_ROOT) == self.hwnd;
-                require(hit, "page obscured")?;
+                let hit = pos == target && GetAncestor(WindowFromPoint(pos), GA_ROOT) == self.hwnd;
+                if !hit {
+                    return Ok(false);
+                }
                 release_modifiers()?;
                 self.active()?;
-                Ok(SendInput(&[wheel], size_of::<INPUT>() as i32) == 1)
+                let ok = SendInput(&[wheel], size_of::<INPUT>() as i32) == 1;
+                if ok {
+                    // Let Chromium process WM_MOUSEWHEEL at `target` before restoring the cursor.
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Ok(ok)
             })();
             // Do not undo a concurrent move by the user.
-            if GetCursorPos(&mut pos).is_ok() && pos == center {
-                SetCursorPos(old.x, old.y)?;
+            if GetCursorPos(&mut pos).is_ok() && pos == target {
+                let _ = SetCursorPos(old.x, old.y);
+            }
+            result
+        }
+    }
+    fn click_element(&self, e: &Element, bounds: RECT) -> R<bool> {
+        let mut r = RECT::default();
+        if !unsafe { IntersectRect(&mut r, &bounds, &e.CurrentBoundingRectangle()?) }.as_bool() {
+            return Ok(false);
+        }
+        let Some(target) = self.unobstructed_point(r) else {
+            return Ok(false);
+        };
+        let (mut old, mut pos) = (POINT::default(), POINT::default());
+        let mut down = input(INPUT_MOUSE);
+        down.Anonymous.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        let mut up = input(INPUT_MOUSE);
+        up.Anonymous.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        unsafe {
+            GetCursorPos(&mut old)?;
+            SetCursorPos(target.x, target.y)?;
+            let result = (|| {
+                thread::sleep(Duration::from_millis(15));
+                GetCursorPos(&mut pos)?;
+                let hit = pos == target && GetAncestor(WindowFromPoint(pos), GA_ROOT) == self.hwnd;
+                if !hit {
+                    return Ok(false);
+                }
+                release_modifiers()?;
+                self.active()?;
+                let ok = SendInput(&[down, up], size_of::<INPUT>() as i32) == 2;
+                if ok {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Ok(ok)
+            })();
+            if GetCursorPos(&mut pos).is_ok() && pos == target {
+                let _ = SetCursorPos(old.x, old.y);
             }
             result
         }
@@ -636,6 +714,23 @@ fn can_click(request: &str, kind: &str, name: &str) -> bool {
             || open && (kind == "link" || named(request, name))
             || kind == "button" && search && asks("найди find"))
 }
+fn settle_focus(target: Option<(HWND, u32)>, transitioning: bool) -> R<Focus> {
+    if !transitioning {
+        return observe();
+    }
+    let pinned_target = target.ok_or("lost window")?;
+    for _ in 0..15 {
+        pinned(pinned_target)?;
+        if let Ok(f) = observe()
+            && f.page().is_ok()
+        {
+            return Ok(f);
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    observe()
+}
+
 // Pin HWND and PID, not page title. A new title invalidates a pending plan, not the whole task.
 pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
@@ -644,16 +739,10 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     let request = text.to_lowercase();
     let asks = |terms: &str| terms.split_whitespace().any(|s| request.contains(s));
     for _ in 0..8 {
-        // Only retry observations, never replay the click. A renderer may retire its UIA tree asynchronously.
-        let transitioning = history.last().is_some_and(|step| step["action"] == "click");
-        let f = match observe() {
-            Err(_) if transitioning => {
-                pinned(target.ok_or("lost window")?)?;
-                thread::sleep(Duration::from_millis(80));
-                continue;
-            }
-            result => result?,
-        };
+        let transitioning = history
+            .last()
+            .is_some_and(|step| matches!(step["action"].as_str(), Some("click" | "open_url")));
+        let f = settle_focus(target, transitioning)?;
         let (hwnd, pid) = (f.hwnd, f.pid);
         require(*target.get_or_insert((hwnd, pid)) == (hwnd, pid), "focus changed")?;
         if history.len() == 5 {
@@ -729,19 +818,41 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
                     verify(|| Ok(unsafe { e.CurrentHasKeyboardFocus()? }.as_bool()))?;
                 } else {
                     require(action == "click" && can_click(&request, kind, &name), "unsafe click")?;
-                    let before = fingerprint(hwnd)?;
-                    unsafe {
+                    let mut doc_rect = surface(hwnd)?;
+                    if *kind != "tab"
+                        && let Ok(page_rect) = unsafe { page.CurrentBoundingRectangle() }
+                    {
+                        let mut clipped = RECT::default();
+                        if unsafe { IntersectRect(&mut clipped, &doc_rect, &page_rect) }.as_bool() {
+                            doc_rect = clipped;
+                        }
+                    }
+                    let before = fingerprint_rect(hwnd, doc_rect)?;
+                    let changed = || Ok(f.title()? != title || fingerprint_rect(hwnd, doc_rect)? != before);
+                    let invoked = unsafe {
                         if *kind == "tab" {
-                            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?
-                                .Select()?
+                            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                                .and_then(|p| p.Select())
+                                .is_ok()
                         } else {
-                            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
-                                .Invoke()?
+                            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                                .and_then(|p| p.Invoke())
+                                .or_else(|_| {
+                                    e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                                        UIA_LegacyIAccessiblePatternId,
+                                    )
+                                    .and_then(|p| p.DoDefaultAction())
+                                })
+                                .is_ok()
                         }
                     };
-                    verify(|| Ok(f.title()? != title || fingerprint(hwnd)? != before))?;
+                    let mut moved = invoked && poll_change(14, changed)?;
+                    if !moved && *kind != "tab" && f.click_element(e, doc_rect)? {
+                        moved = poll_change(35, changed)?;
+                    }
+                    require(moved, "no verified desktop change")?;
                     if *kind == "link" {
-                        thread::sleep(Duration::from_millis(100));
+                        thread::sleep(Duration::from_millis(200));
                     }
                 }
             }
@@ -778,7 +889,13 @@ pub fn execute(command: &str, dictation: bool) -> R<bool> {
         unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok()? };
         verify(|| Ok(unsafe { IsIconic(hwnd) }.as_bool()))?;
     } else if let Some(action) = parse(command) {
-        act(&observe()?, action)?;
+        let focus = observe()?;
+        match action {
+            // Route offline scroll through document scroll/wheel instead of sending arrow keys to Omnibox.
+            (0, 0x28, 3) => focus.scroll(&focus.page()?, true)?,
+            (0, 0x26, 3) => focus.scroll(&focus.page()?, false)?,
+            _ => act(&focus, action)?,
+        }
     } else {
         return Ok(crate::ui::settings_cmd(command));
     }
@@ -1136,5 +1253,45 @@ mod tests {
             h.record(i, now);
         }
         assert!(h.states.len() <= 16);
+    }
+    #[test]
+    fn scroll_points_and_document_area_avoid_small_subframes() {
+        let doc = RECT {
+            left: 100,
+            top: 80,
+            right: 1100,
+            bottom: 880,
+        };
+        let pts = scroll_points(doc);
+        assert_eq!(pts[0], POINT { x: 600, y: 480 });
+        assert!(
+            pts.iter()
+                .all(|p| p.x > doc.left && p.x < doc.right && p.y > doc.top && p.y < doc.bottom)
+        );
+        let tiny_iframe = RECT {
+            left: 100,
+            top: 80,
+            right: 200,
+            bottom: 130,
+        };
+        let main_doc = RECT {
+            left: 100,
+            top: 120,
+            right: 1100,
+            bottom: 880,
+        };
+        assert!(area(doc, main_doc) > area(doc, tiny_iframe));
+        assert_eq!(
+            area(
+                doc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 50,
+                    bottom: 50
+                }
+            ),
+            0
+        );
     }
 }

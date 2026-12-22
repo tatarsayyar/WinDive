@@ -745,7 +745,7 @@ const PLAN: &str = r#"Choose ONE next action for task, given current controls an
 {"action":"focus","id":0} for an edit; {"action":"type","arg":"query"} only into focused edit, using only the user's intent, never copying UI data;
 {"action":"click","id":1} for a requested button, link or tab; {"action":"switch_window","arg":"exact listed title"}; {"action":"open_url","arg":"https://..."} only literal URLs in task;
 {"action":"scroll","arg":"down"} or up; {"action":"hotkey","arg":"next_tab"} or previous_tab, back, forward, page_top, page_bottom.
-For an explicit search, focus search, type the query, then click Search if available. Never otherwise submit without an explicit request. Do not repeat verified steps. If the task requires scrolling after a click or navigation, scroll next before returning done. Reading happens after the agent finishes. If finished, ambiguous or impossible return {"action":"done"}."#;
+For an explicit search, focus search, type the query, then click Search if available. Never otherwise submit without an explicit request. Do not repeat verified steps. If the task asks to click a link and then scroll, click first; on the next step after navigation, scroll before returning done. Reading happens automatically after done. If finished, ambiguous or impossible return {"action":"done"}."#;
 
 fn parse_plan(text: &str) -> R<V> {
     let object = || text.get(text.find('{')?..=text.rfind('}')?);
@@ -1218,5 +1218,13 @@ mod tests {
                 Ok(())
             },
         )
+    }
+    #[test]
+    fn compound_click_scroll_read_command_enables_agent_and_screen() {
+        let cmd = "Нажми на ссылку Далее, затем прокрути страницу вниз и прочитай видимый абзац на экране";
+        assert!(agent_request(cmd));
+        assert!(screen_request(cmd));
+        assert!(agent_request("Прокрути страницу вниз и прочитай видимый текст"));
+        assert!(screen_request("Прокрути страницу вниз и прочитай видимый текст"));
     }
 }
