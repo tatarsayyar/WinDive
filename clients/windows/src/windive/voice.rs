@@ -19,8 +19,11 @@ fn speech_pulse_excludes_noise(){
     assert!(meaningful("открой") && meaningful("find the"));
 }
 use super::giga::Giga;
-#[cfg(any(feature="desktop-lab", test))]
-use std::io::Read;
+#[cfg(any(feature = "desktop-lab", test))]
+use std::{
+    ffi::OsString,
+    io::{self, Read},
+};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -62,13 +65,20 @@ fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
 }
 
 const RATE: u32 = 24_000;
-const FRAME: usize = RATE as usize / 50; // 20 ms
+const FRAMES_PER_SECOND: u32 = 50;
+const FRAME_MS: u32 = 1000 / FRAMES_PER_SECOND;
+const FRAME: usize = (RATE / FRAMES_PER_SECOND) as usize;
 // An undecided endpoint may extend VAD by at most 80 ms. A positive
 // endpoint still releases on the existing pause guard.
 const EOU_TAIL_FRAMES: u32 = 4;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
 const DRAIN_QUIET: u32 = 10;
 const DICTATION_END: u32 = 18;
+
+fn max_tail_frames() -> u32 {
+    END_FRAMES.max(DICTATION_END) + EOU_TAIL_FRAMES
+}
+
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
     const { assert!(DRAIN_QUIET * 20 >= 200); }
@@ -160,8 +170,17 @@ impl Gate {
             ..Default::default()
         }
     }
+
+    fn restart(&mut self, decoder: &mut Giga, addressed: bool) {
+        *self = Self::new(addressed);
+        decoder.reset();
+    }
 }
 impl<V: VoiceActivity> Gate<V> {
+    fn active(&self) -> bool {
+        self.voiced >= 2
+    }
+
     // Only the isolated stop prefix is held. Ordinary prose is never delayed.
     // Join across a brief acoustic boundary, never across a change of focus.
     fn flush_prefix(&mut self) -> Option<(String, Instant)> {
@@ -189,7 +208,8 @@ impl<V: VoiceActivity> Gate<V> {
         at: Instant,
     ) -> Result<Option<(String, Instant)>, String> {
         let level = rms(frame);
-        let talking = self.vad.voiced(frame, self.voiced >= 2);
+        let was_active = self.active();
+        let talking = self.vad.voiced(frame, was_active);
         self.frames += 1;
         self.peak_rms = self.peak_rms.max(level as u32);
         self.voiced_frames += u32::from(talking);
@@ -205,10 +225,12 @@ impl<V: VoiceActivity> Gate<V> {
         if talking {
             self.last_voice = Some(at);
         }
-        if self.voiced < 2 && self.wake.is_some_and(|w| w.expired(at)) {
-            self.wake = None;
-        }
-        if self.voiced < 2 {
+        // Drain at 200 ms, then defer extra dictation silence unless speech resumes.
+        let defer = was_active && decoder.dictation && !talking && self.quiet >= DRAIN_QUIET;
+        if !was_active {
+            if self.wake.is_some_and(|w| w.expired(at)) {
+                self.wake = None;
+            }
             // Dictation tolerates a longer onset history than interactive commands.
             // Preserve the first consonant when the VAD waits for two voiced frames.
             let history=if decoder.dictation{24}else{10};
@@ -229,24 +251,22 @@ impl<V: VoiceActivity> Gate<V> {
                 self.onset = Some(speech_focus(self.hotkey));
             }
             self.voiced += 1;
-            if self.voiced < 2 {
+            if !self.active() {
                 return Ok(None);
             }
-            for data in self.pre.drain(..) {
-                accept_frame(decoder, &data)?;
-            }
+        }
+        if defer {
+            self.pre.push_back(frame.to_vec());
         } else {
-            // A 240 ms pause split ordinary dictation. Decode the acoustic
-            // tail at 200 ms, then keep intervening frames until speech resumes.
-            // The final 160 ms cost no extra encoder calls for trailing silence.
-            let defer = !talking && self.quiet >= DRAIN_QUIET
-                && decoder.dictation;
-            if defer {
-                self.pre.push_back(frame.to_vec());
-            } else {
-                for pending in self.pre.drain(..) { accept_frame(decoder, &pending)?; }
+            for pending in self.pre.drain(..) {
+                accept_frame(decoder, &pending)?;
+            }
+            // On the onset frame, the current samples were already in pre-roll.
+            if was_active {
                 accept_frame(decoder, frame)?;
             }
+        }
+        if was_active {
             if talking {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
@@ -260,7 +280,7 @@ impl<V: VoiceActivity> Gate<V> {
         } else { END_FRAMES };
         // EOU is advisory within a bounded silence window. A missing or
         // invalid model retains the established VAD behavior.
-        let endpoint = (self.voiced >= 2).then(||decoder.phrase_ended(frame)).flatten();
+        let endpoint = decoder.phrase_ended(frame);
         let silence_limit = end_frames + if endpoint == Some(false) { EOU_TAIL_FRAMES } else { 0 };
         if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
@@ -268,7 +288,7 @@ impl<V: VoiceActivity> Gate<V> {
         let keep = self.voiced >= 5;
         let short_reply = self.voiced <= 60 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
-        let quiet_ms = self.quiet.saturating_mul(20);
+        let quiet_ms = self.quiet.saturating_mul(FRAME_MS);
         self.pre.clear();
         self.voiced = 0;
         self.quiet = 0;
@@ -284,10 +304,13 @@ impl<V: VoiceActivity> Gate<V> {
         // Dictation is literal, including a standalone "Компьютер".
         // Only the mode controller may interpret the explicit stop chord.
         if decoder.dictation {
-            if keep && !text.is_empty() && self.hotkey {
-                return Ok(self.dictate_segment(text,end));
-            }
-            return Ok((keep && !text.is_empty()).then_some((text, end)));
+            return Ok(if !keep || text.is_empty() {
+                None
+            } else if self.hotkey {
+                self.dictate_segment(text, end)
+            } else {
+                Some((text, end))
+            });
         }
         let wake = self.wake.take();
         if keep && self.addressed && super::addressed::name_only(&text) {
@@ -423,8 +446,32 @@ struct Listening {
     epoch: Arc<AtomicU64>,
     events: mpsc::Sender<VoiceEvent>,
     #[cfg(any(feature = "desktop-lab", test))]
-    playback: Option<(Vec<std::ffi::OsString>, mpsc::Receiver<()>)>,
+    playback: Option<(Vec<OsString>, mpsc::Receiver<()>)>,
 }
+impl Listening {
+    fn new(dictate: bool, wake: Arc<AtomicBool>) -> (Self, mpsc::Receiver<VoiceEvent>) {
+        let (events, rx) = mpsc::channel();
+        let listening = Self {
+            dictate,
+            wake,
+            cutoff: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            events,
+            #[cfg(any(feature = "desktop-lab", test))]
+            playback: None,
+        };
+        (listening, rx)
+    }
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Request {
     pack: PathBuf,
     job: Job,
@@ -475,10 +522,7 @@ pub(super) fn transcribe_segment(pack: &Path, pcm: &[i16], stop: &AtomicBool) ->
     }
     let (reply, receiver) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    submit(Request {
-        pack: pack.to_owned(),
-        job: Job::Segment { pcm: pcm.to_vec(), cancel: cancel.clone(), reply },
-    })?;
+    submit(pack, Job::Segment { pcm: pcm.to_vec(), cancel: cancel.clone(), reply })?;
     loop {
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(result) => return result,
@@ -502,8 +546,9 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     assert_eq!(MODEL_IDLE, Duration::from_secs(90));
 }
 
-fn submit(request: Request) -> Result<(), String> {
+fn submit(pack: &Path, job: Job) -> Result<(), String> {
     static OWNER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
+    let request = Request { pack: pack.to_owned(), job };
     let mut sender = OWNER.lock().map_err(|_| NO_WORKER)?;
     let request = if let Some(tx) = sender.as_ref() {
         match tx.send(request) {
@@ -657,46 +702,49 @@ fn owner(rx: mpsc::Receiver<Request>) {
         }
         let Some((_, _, weights)) = cached.as_mut() else { continue };
         let decoder = weights.as_mut();
-        let live = match req.job {
+        match req.job {
             #[cfg(feature = "desktop-lab")]
-            Job::Warm => continue,
+            Job::Warm => {}
             Job::Segment { pcm, cancel, reply } => {
-                decoder.dictation = true;
-                let result = (|| {
-                    for chunk in pcm.chunks(6400) {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err("Остановлено".into());
-                        }
-                        decoder.accept(chunk)?;
-                    }
-                    decoder.finish()
-                })();
-                decoder.reset();
+                let result = decode_job(decoder, true, |decoder| decode_segment(decoder, &pcm, &cancel));
                 let _ = reply.send(result);
-                continue;
             }
-            Job::Listen(live) => live,
-        };
-        LISTENING.store(true, Ordering::Release);
-        let _lease = MicLease;
-        decoder.dictation = live.dictate;
-        // Keep speech decoding at normal priority so it never preempts Windows
-        // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
-        let result = listen_with(decoder, &live);
-        // The model weights are reusable. Never keep speech or recurrent state.
-        decoder.reset();
-        // Cancellation ends a session, not the lifetime of verified model weights.
-        let cancelled = live.cancel.load(Ordering::Acquire);
-        if result.is_err() && !cancelled {
-            cached = None;
-        }
-        if let Err(err) = result {
-            let _ = live.events.send(Err(err));
+            Job::Listen(live) => {
+                LISTENING.store(true, Ordering::Release);
+                let _lease = MicLease;
+                // Normal priority: never preempt Raw Input, RDP or the input hook.
+                let result = decode_job(decoder, live.dictate, |decoder| listen_with(decoder, &live));
+                let cancelled = live.cancel.load(Ordering::Acquire);
+                if let Err(err) = result {
+                    if !cancelled {
+                        cached = None;
+                    }
+                    let _ = live.events.send(Err(err));
+                }
+            }
         }
     }
 }
 
-fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
+fn decode_job<T>(decoder: &mut Giga, dictate: bool, run: impl FnOnce(&mut Giga) -> T) -> T {
+    decoder.dictation = dictate;
+    let result = run(decoder);
+    // The next job gets the same weights, never the transcript or recurrent state.
+    decoder.reset();
+    result
+}
+
+fn decode_segment(decoder: &mut Giga, pcm: &[i16], cancel: &AtomicBool) -> Result<String, String> {
+    for chunk in pcm.chunks(6400) {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Остановлено".into());
+        }
+        decoder.accept(chunk)?;
+    }
+    decoder.finish()
+}
+
+fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(), String> {
     #[cfg(any(feature = "desktop-lab", test))]
     if let Some((paths, ack)) = &live.playback {
         let addressed = live.wake.load(Ordering::SeqCst);
@@ -714,46 +762,13 @@ fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
             },
         );
     }
-    let delivery = Arc::new(());
-    stream(
-        decoder,
-        &delivery,
-        &live.cancel,
-        &live.epoch,
-        &live.wake,
-        live.cutoff.as_deref(),
-        |generation, text, end, focus, addressed| {
-            let pending = (live.dictate && !text.trim().is_empty()).then(|| delivery.clone());
-            if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
-                live.cancel.store(true, Ordering::Release)
-            }
-        },
-    )
+    stream(decoder, live)
 }
 
 #[cfg(feature = "desktop-lab")]
 pub fn warm(pack: &Path) {
-    if pack.join("network/streaming.json").is_file()
-    {
-        let _ = submit(Request {
-            pack: pack.to_owned(),
-            job: Job::Warm,
-        });
-    }
-}
-
-fn forward_event(
-    generation: u64,
-    text: String,
-    end: Instant,
-    epoch: &AtomicU64,
-    stop: &AtomicBool,
-    emit: &mut impl FnMut(String, Instant),
-) {
-    // A decoded phrase can still be queued when the audio stream breaks or
-    // RDP disconnects. Check again on the receiving side before dispatch.
-    if !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation {
-        emit(text, end)
+    if pack.join("network/streaming.json").is_file() {
+        let _ = submit(pack, Job::Warm);
     }
 }
 
@@ -839,39 +854,20 @@ pub fn timed_with_wake(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let epoch = Arc::new(AtomicU64::new(0));
-    let (events, rx) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    struct Cancel(Arc<AtomicBool>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release)
-        }
-    }
-    let guard = Cancel(cancel.clone());
+    let (mut live, rx) = Listening::new(dictate, wake.clone());
+    let epoch = live.epoch.clone();
+    let cancel = live.cancel.clone();
+    let _cancel = StopOnDrop(&cancel);
     let cutoff = dictate.then(|| Arc::new(Cutoff::new()));
-    // Register before submitting. The second chord may arrive while the first
-    // PCM event is still queued behind a cold decoder or an RDP handoff.
-    // Unregister on every exit, even if the queued audio owner still holds
-    // this cutoff. A new session must never stop that stale capture instead.
+    // Register before submitting: the second chord can precede the first PCM.
+    // Unregister on exit even if the owner still holds this session's cutoff.
     let _registration = cutoff.as_ref()
         .map(|end| CutoffRegistration::new(&DICTATION_END_REQUEST, end)).transpose()?;
-    submit(Request {
-        pack: pack.to_owned(),
-        job: Job::Listen(Listening {
-            dictate,
-            wake: wake.clone(),
-            cutoff: cutoff.clone(),
-            #[cfg(any(feature = "desktop-lab", test))]
-            playback: None,
-            cancel,
-            events,
-            epoch: epoch.clone(),
-        }),
-    })?;
+    live.cutoff = cutoff.clone();
+    submit(pack, Job::Listen(live))?;
     loop {
         if stop.load(Ordering::Acquire) {
-            guard.0.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Release);
             // A queued warm-up or stalled driver must not block the UI's Stop.
             // The single owner serializes capture and observes this cancel token.
             return Ok(());
@@ -882,7 +878,8 @@ pub fn timed_with_wake(
                 if !text.trim().is_empty() && addressed != wake.load(Ordering::SeqCst) {
                     continue;
                 }
-                forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
+                // A decoded phrase can be queued across a disconnect or handoff.
+                if can_flush(stop, &epoch, generation) {
                     let origin = focus.filter(|_| bind_origin(addressed, &text)).map(|focus| Origin {
                         hotkey: dictate,
                         delivery: delivery.clone(),
@@ -890,8 +887,8 @@ pub fn timed_with_wake(
                         generation,
                         epoch: epoch.clone(),
                     });
-                    emit(text, end, origin)
-                });
+                    emit(text, end, origin);
+                }
             }
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -927,7 +924,8 @@ impl ModeSwitch {
             self.changed = None;
             return false;
         }
-        if gate.vad.voiced(frame, gate.voiced >= 2) {
+        let active = gate.active();
+        if gate.vad.voiced(frame, active) {
             self.quiet_needed = END_FRAMES
         } else {
             self.quiet_needed = self.quiet_needed.saturating_sub(1)
@@ -936,43 +934,38 @@ impl ModeSwitch {
     }
 }
 
-fn stream(
-    decoder: &mut Giga,
-    delivery: &Arc<()>,
-    stop: &AtomicBool,
-    epoch: &AtomicU64,
-    wake: &AtomicBool,
-    cutoff: Option<&Cutoff>,
-    mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
-) -> Result<(), String> {
+fn stream(decoder: &mut Giga, live: &Listening) -> Result<(), String> {
+    let Listening { cancel: stop, epoch, wake, cutoff, .. } = live;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
+    let cutoff_time = || cutoff.as_deref().and_then(Cutoff::get);
+    let delivery = Arc::new(());
+    let emit = |generation, text: String, end, focus, addressed| {
+        let pending = (live.dictate && !text.trim().is_empty()).then(|| delivery.clone());
+        if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
+            stop.store(true, Ordering::Release);
+        }
+    };
     let mut gate = Gate::new(wake.load(Ordering::SeqCst));
-    let mut pulse=None::<Instant>;
+    let mut pulse: Option<Instant> = None;
     let remote = session_rdp();
     let mut muted = false;
     let mut switch = ModeSwitch::default();
     let quit = AtomicBool::new(false);
     let (send, recv) = mpsc::sync_channel(50);
     thread::scope(|scope| {
-        let read = scope.spawn(|| capture::run_draining(stop, &quit, epoch, send, delivery));
-        struct StopOnExit<'a>(&'a AtomicBool);
-        impl Drop for StopOnExit<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let guard = StopOnExit(&quit);
+        let read = scope.spawn(|| capture::run_draining(stop, &quit, epoch, send, &delivery));
+        let guard = StopOnDrop(&quit);
         let mut current = None;
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
             }
             let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
-                Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
+                Ok((_, Some((at, _)))) if cutoff_time().is_some_and(|end| at > *end) => break,
                 Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(260)) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if cutoff_time().is_some_and(|end| end.elapsed() >= Duration::from_millis(260)) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
@@ -1000,9 +993,8 @@ fn stream(
             if crate::ui::coach::active() { crate::ui::coach::frame(&pcm); }
             if current != Some(generation) {
                 if current.is_some() {
-                    gate = Gate::new(wake.load(Ordering::SeqCst));
                     switch = ModeSwitch::default();
-                    decoder.reset();
+                    gate.restart(decoder, wake.load(Ordering::SeqCst));
                 }
                 current = Some(generation);
                 // Readiness requires actual PCM, including after a reconnect.
@@ -1012,15 +1004,13 @@ fn stream(
             if required != gate.addressed {
                 switch.change(gate.voiced > 0 || gate.wake.is_some(), Instant::now());
                 // Reset only the utterance. Do not recycle the model or microphone.
-                gate = Gate::new(required);
-                decoder.reset();
+                gate.restart(decoder, required);
             }
             // Drop actual speaker frames before recognition. No microphone
             // restart and no timer running from the start of synthesis.
             if super::feedback::suppress(at, remote, &pcm) {
                 if !muted {
-                    gate = Gate::new(required);
-                    decoder.reset();
+                    gate.restart(decoder, required);
                     pulse = None;
                     muted = true;
                 }
@@ -1033,15 +1023,18 @@ fn stream(
             gate.hotkey = cutoff.is_some();
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
                 if !gate.addressed
-                    && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(decoder.partial()) {
+                    && pulse.is_none_or(|p| p.elapsed() >= Duration::from_millis(550))
+                    && meaningful(decoder.partial())
+                {
                     crate::feedback::user_speaking();
-                    PARTIAL.fetch_add(1,Ordering::Release);
-                    pulse=Some(Instant::now());
+                    PARTIAL.fetch_add(1, Ordering::Release);
+                    pulse = Some(Instant::now());
                 }
                 continue;
             };
-            pulse=None;
-            if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
+            pulse = None;
+            if generation == epoch.load(Ordering::Acquire)
+                && !stop.load(Ordering::Acquire)
                 && gate.addressed == wake.load(Ordering::SeqCst)
             {
                 emit(generation, text, last_voice, gate.onset, gate.addressed);
@@ -1049,20 +1042,25 @@ fn stream(
         }
         // Flush only the already-started phrase. Synthetic quiet drives the
         // usual decoder endpoint; no post-toggle speech enters recognition.
-        if let Some(end) = cutoff.and_then(Cutoff::get)
+        if let Some(end) = cutoff_time()
             && let Some(generation) = current
         {
-            for _ in 0..DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES {
-                if gate.voiced < 2 || !can_flush(stop, epoch, generation) { break; }
+            let still_current = || can_flush(stop, epoch, generation);
+            for _ in 0..max_tail_frames() {
+                if !gate.active() || !still_current() {
+                    break;
+                }
                 if let Some((text, last_voice)) = gate.feed(decoder, &[0; FRAME], *end)? {
-                    if can_flush(stop, epoch, generation) {
+                    if still_current() {
                         emit(generation, text, last_voice, gate.onset, gate.addressed);
                     }
                     break;
                 }
             }
-            if can_flush(stop,epoch,generation) && let Some((text,last_voice))=gate.flush_prefix() {
-                emit(generation,text,last_voice,gate.onset,gate.addressed);
+            if still_current()
+                && let Some((text, last_voice)) = gate.flush_prefix()
+            {
+                emit(generation, text, last_voice, gate.onset, gate.addressed);
             }
         }
         drop(guard);
@@ -1115,61 +1113,108 @@ fn hotkey_finish_never_overrides_cancel_or_mic_handoff() {
 }
 
 #[cfg(any(feature = "desktop-lab", test))]
-fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
-    const ERROR: &str = "Нужен WAV PCM 16 бит, один канал, 16–48 кГц.";
-    if buf.len() < 12 || &buf[..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
-        return Err(ERROR.into());
-    }
-    let u32le = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
-    let mut rate = None;
-    let mut body = buf
-        .get(8..8 + u32le(&buf[4..]) as usize)
-        .ok_or(ERROR)?
-        .get(4..)
-        .ok_or(ERROR)?;
-    while body.len() >= 8 {
-        let n = u32le(&body[4..]) as usize;
-        let data = body.get(8..8 + n).ok_or(ERROR)?;
-        match &body[..4] {
-            b"fmt " if n >= 16 && data[..4] == [1, 0, 1, 0] && data[12..16] == [2, 0, 16, 0] => {
-                let hz = u32le(&data[4..]);
-                if (16_000..=48_000).contains(&hz) && hz % 50 == 0 {
-                    rate = Some(hz);
-                }
-            }
-            b"data" if n > 0 && n & 1 == 0 => return Ok((rate.ok_or(ERROR)?, data)),
-            _ => {}
+struct Wave<'a> {
+    rate: u32,
+    pcm: &'a [u8],
+}
+
+#[cfg(any(feature = "desktop-lab", test))]
+impl<'a> Wave<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        const ERROR: &str = "Нужен WAV PCM 16 бит, один канал, 16–48 кГц.";
+        let u32le = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
+        let (riff, rest) = bytes.split_at_checked(8).ok_or(ERROR)?;
+        if &riff[..4] != b"RIFF" {
+            return Err(ERROR.into());
         }
-        body = body.get(8 + n + n % 2..).ok_or(ERROR)?;
+        let mut chunks = rest
+            .get(..u32le(&riff[4..]) as usize)
+            .and_then(|riff| riff.strip_prefix(b"WAVE"))
+            .ok_or(ERROR)?;
+        let mut rate = None;
+        while let Some((header, rest)) = chunks.split_at_checked(8) {
+            let size = u32le(&header[4..]) as usize;
+            let (data, rest) = rest.split_at_checked(size).ok_or(ERROR)?;
+            match &header[..4] {
+                b"fmt " if size >= 16 && data[..4] == [1, 0, 1, 0] && data[12..16] == [2, 0, 16, 0] => {
+                    let hz = u32le(&data[4..]);
+                    if (16_000..=48_000).contains(&hz) && hz % FRAMES_PER_SECOND == 0 {
+                        rate = Some(hz);
+                    }
+                }
+                b"data" if size > 0 && size % 2 == 0 => return Ok(Self { rate: rate.ok_or(ERROR)?, pcm: data }),
+                _ => {}
+            }
+            chunks = rest.get(size % 2..).ok_or(ERROR)?;
+        }
+        Err(ERROR.into())
     }
-    Err(ERROR.into())
+
+    fn frame_samples(&self) -> usize {
+        (self.rate / FRAMES_PER_SECOND) as usize
+    }
+
+    fn frames(&self, tail: u32) -> impl Iterator<Item = &'a [u8]> {
+        self.pcm
+            .chunks(self.frame_samples() * 2)
+            .chain(std::iter::repeat_n(&[][..], tail as usize))
+    }
+}
+
+#[cfg(any(feature = "desktop-lab", test))]
+fn read_wav(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(128 * 1024 * 1024).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(any(feature = "desktop-lab", test))]
+fn pcm_frame(data: &[u8], frame: &mut [i16]) {
+    let (pairs, _) = data.as_chunks::<2>();
+    let (samples, padding) = frame.split_at_mut(pairs.len());
+    for (sample, &pair) in samples.iter_mut().zip(pairs) {
+        *sample = i16::from_le_bytes(pair);
+    }
+    padding.fill(0);
+}
+
+#[test]
+fn wav_validates_chunks_and_pads_reused_frames() {
+    let mut bytes = b"RIFF\0\0\0\0WAVEJUNK\x01\0\0\0a\0fmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    let rate = bytes.len();
+    bytes.extend(16_000u32.to_le_bytes());
+    bytes.extend(32_000u32.to_le_bytes());
+    bytes.extend(b"\x02\0\x10\0data\x04\0\0\0\xff\xff\x02\0");
+    let riff_size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    let wave = Wave::parse(&bytes).unwrap();
+    assert_eq!(wave.rate, 16_000);
+    let mut frame = vec![9; wave.frame_samples()];
+    assert_eq!(frame.len(), 320);
+    let mut frames = wave.frames(1);
+    pcm_frame(frames.next().unwrap(), &mut frame);
+    assert_eq!(&frame[..2], &[-1, 2]);
+    assert!(frame[2..].iter().all(|&x| x == 0));
+    pcm_frame(frames.next().unwrap(), &mut frame);
+    assert!(frame.iter().all(|&x| x == 0));
+    assert!(frames.next().is_none());
+    drop(frames);
+
+    assert!(Wave::parse(&bytes[..bytes.len() - 1]).is_err());
+    bytes[rate..rate + 4].copy_from_slice(&16_001u32.to_le_bytes());
+    assert!(Wave::parse(&bytes).is_err());
 }
 
 #[cfg(feature = "desktop-lab")]
 pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(wav)
-        .map_err(|e| e.to_string())?
-        .take(128 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let (rate, raw) = wave(&bytes)?;
+    let bytes = read_wav(wav).map_err(|e| e.to_string())?;
+    let wave = Wave::parse(&bytes)?;
     let mut decoder = Giga::new(pack)?;
     let mut gate = Gate::new(false);
     let mut text = Vec::new();
-    let size = rate as usize / 50;
-    let mut frame = vec![0; size];
-    for data in raw.chunks(size * 2) {
-        frame.fill(0);
-        for (sample, pair) in frame.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
-            *sample = i16::from_le_bytes([pair[0], pair[1]]);
-        }
-        if let Some((line, _)) = gate.feed(&mut decoder, &frame, Instant::now())? {
-            text.push(line);
-        }
-    }
-    frame.fill(0);
-    for _ in 0..END_FRAMES {
+    let mut frame = vec![0; wave.frame_samples()];
+    for data in wave.frames(END_FRAMES) {
+        pcm_frame(data, &mut frame);
         if let Some((line, _)) = gate.feed(&mut decoder, &frame, Instant::now())? {
             text.push(line);
         }
@@ -1179,14 +1224,14 @@ pub fn transcribe(pack: &Path, wav: &Path) -> Result<String, String> {
 
 /// Replay only explicit PCM files at capture cadence. No microphone or actions.
 #[cfg(feature = "desktop-lab")]
-pub fn benchmark(pack: &Path, paths: &[std::ffi::OsString]) -> Result<(), String> {
+pub fn benchmark(pack: &Path, paths: &[OsString]) -> Result<(), String> {
     replay_pcm(pack, paths, &AtomicBool::new(false), |_, _, _| Ok(()))
 }
 
 #[cfg(feature = "desktop-lab")]
 pub(super) fn trial_audio(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     dictate: bool,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
@@ -1201,7 +1246,7 @@ pub(super) fn trial_audio(
 #[cfg(any(feature = "desktop-lab", test))]
 fn monitored_replay(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     dictate: bool,
     accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
@@ -1209,20 +1254,14 @@ fn monitored_replay(
     let done = AtomicBool::new(false);
     thread::scope(|s| {
         s.spawn(|| capture::track_owners(&done));
-        struct Finish<'a>(&'a AtomicBool);
-        impl Drop for Finish<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release)
-            }
-        }
-        let _finish = Finish(&done);
+        let _finish = StopOnDrop(&done);
         playback(pack, paths, stop, true, dictate, accept)
     })
 }
 #[cfg(feature = "desktop-lab")]
 pub fn replay_pcm(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1232,7 +1271,7 @@ pub fn replay_pcm(
 #[cfg(feature = "desktop-lab")]
 pub fn replay_mode(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     addressed: bool,
     accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
@@ -1289,7 +1328,7 @@ pub fn check_address(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> 
 #[cfg(any(feature = "desktop-lab", test))]
 pub fn replay_dictation(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1299,7 +1338,7 @@ pub fn replay_dictation(
 #[cfg(any(feature = "desktop-lab", test))]
 fn playback(
     pack: &Path,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     addressed: bool,
     dictate: bool,
@@ -1310,29 +1349,13 @@ fn playback(
     }
     // Reuse the Live owner's model. Wait for dispatch to finish before
     // replaying the next independent clip. No audio capture or cloud path.
-    let (events, rx) = mpsc::channel();
+    let (mut live, rx) = Listening::new(dictate, Arc::new(AtomicBool::new(addressed)));
     let (ack, acks) = mpsc::channel();
-    let epoch = Arc::new(AtomicU64::new(0));
-    let cancel = Arc::new(AtomicBool::new(false));
-    struct Cancel(Arc<AtomicBool>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release)
-        }
-    }
-    let _guard = Cancel(cancel.clone());
-    submit(Request {
-        pack: pack.to_owned(),
-        job: Job::Listen(Listening {
-            dictate,
-            wake: Arc::new(AtomicBool::new(addressed)),
-            cutoff: None,
-            cancel,
-            epoch: epoch.clone(),
-            events,
-            playback: Some((paths.to_vec(), acks)),
-        }),
-    })?;
+    let epoch = live.epoch.clone();
+    let cancel = live.cancel.clone();
+    let _cancel = StopOnDrop(&cancel);
+    live.playback = Some((paths.to_vec(), acks));
+    submit(pack, Job::Listen(live))?;
     loop {
         if stop.load(Ordering::Acquire) {
             return Err("Остановлено".into());
@@ -1358,7 +1381,7 @@ fn playback(
 #[cfg(any(feature = "desktop-lab", test))]
 fn play_frames(
     decoder: &mut Giga,
-    paths: &[std::ffi::OsString],
+    paths: &[OsString],
     stop: &AtomicBool,
     addressed: bool,
     dictate: bool,
@@ -1366,14 +1389,9 @@ fn play_frames(
 ) -> Result<(), String> {
     use serde_json::json;
     for (file, path) in paths.iter().enumerate() {
-        let mut bytes = Vec::new();
-        std::fs::File::open(Path::new(path))
-            .map_err(|e| e.to_string())?
-            .take(128 * 1024 * 1024)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        let (rate, raw) = wave(&bytes)?;
-        if rate != RATE {
+        let bytes = read_wav(Path::new(path)).map_err(|e| e.to_string())?;
+        let wave = Wave::parse(&bytes)?;
+        if wave.rate != RATE {
             return Err("Для замера нужен WAV PCM 24 кГц, моно, 16 бит.".into());
         }
         decoder.reset();
@@ -1381,19 +1399,14 @@ fn play_frames(
         gate.hotkey = dictate;
         let mut count = 0usize;
         let start = Instant::now();
-        let frames = raw
-            .chunks(FRAME * 2)
-            .chain(std::iter::repeat_n(&[][..], (DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES) as usize));
-        for (index, data) in frames.enumerate() {
+        let mut frame = [0; FRAME];
+        for (index, data) in wave.frames(max_tail_frames()).enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("Остановлено".into());
             }
-            let mut frame = [0i16; FRAME];
-            for (sample, pair) in frame.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
-                *sample = i16::from_le_bytes([pair[0], pair[1]]);
-            }
+            pcm_frame(data, &mut frame);
             // Anchor to a fixed clock so a slow decode cannot hide queue delay.
-            let at = start + Duration::from_millis((index as u64 + 1) * 20);
+            let at = start + Duration::from_millis((index as u64 + 1) * u64::from(FRAME_MS));
             if let Some(wait) = at.checked_duration_since(Instant::now()) {
                 thread::sleep(wait);
             }
@@ -1468,23 +1481,24 @@ pub(crate) fn live_audio(
     #[cfg(feature = "desktop-lab")]
     if let Some(path) = crate::lab::LIVE_WAV.get() {
         let data = std::fs::read(path).map_err(|_| "Нет тестового WAV")?;
-        let (rate, pcm) = wave(&data)?;
-        if rate != RATE || pcm.len() > RATE as usize * 2 * 90 {
+        let wave = Wave::parse(&data)?;
+        if wave.rate != RATE || wave.pcm.len() > RATE as usize * 2 * 90 {
             return Err("Нужен тестовый WAV 24 кГц до 90 с.".into());
         }
         let start = Instant::now();
-        for (i, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
+        for (i, chunk) in wave.pcm.chunks_exact(FRAME * 2).enumerate() {
             if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let frame = std::array::from_fn(|n| i16::from_le_bytes([chunk[n * 2], chunk[n * 2 + 1]]));
+            let mut frame = [0; FRAME];
+            pcm_frame(chunk, &mut frame);
             if tx
                 .send((epoch.load(Ordering::Acquire), Some((Instant::now(), frame))))
                 .is_err()
             {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20 * (i + 1) as u64).saturating_sub(start.elapsed()));
+            thread::sleep(Duration::from_millis((i as u64 + 1) * u64::from(FRAME_MS)).saturating_sub(start.elapsed()));
         }
         return Ok(());
     }
@@ -1493,27 +1507,28 @@ pub(crate) fn live_audio(
 
 // Explicit offline fixtures only. Never called by microphone capture.
 #[cfg(feature = "desktop-lab")]
-pub fn compare_asr(pack:&Path,paths:&[std::ffi::OsString])->Result<(),String>{
-    for (name,mode) in [("raw_ctc",0),("e2e",1),("rnnt",2)] {
-        if mode==2&&!pack.join("dictation").is_dir(){continue;}
-        if mode==1&&!pack.join("network/e2e.f32").is_file(){continue;}
-        let mut g=Giga::profile(pack,mode==2)?;
-        g.dictation=mode!=0;
-        for (i,path) in paths.iter().enumerate(){
-            let mut bytes=Vec::new();
-            std::fs::File::open(path).map_err(|_|"WAV")?.take(128*1024*1024).read_to_end(&mut bytes).map_err(|_|"WAV")?;
-            let (rate,raw)=wave(&bytes)?;
-            for previous in [true,false]{
-            if previous && mode==2 { continue; }
-            let t=Instant::now();
-            let mut block=vec![0i16;rate as usize/50];
-            for data in raw.chunks(block.len()*2){
-                block.fill(0);
-                for (dst,b) in block.iter_mut().zip(data.as_chunks::<2>().0.iter()){*dst=i16::from_le_bytes([b[0],b[1]]);}
-                g.accept(&resample(&block))?;
-            }
-            let text=if previous{g.reference_tail()?}else{g.finish()?};
-            println!("{}",serde_json::json!({"head":name,"previous_tail":previous,"sample":i+1,"text":text,"ms":t.elapsed().as_millis()}));
+pub fn compare_asr(pack: &Path, paths: &[OsString]) -> Result<(), String> {
+    for (name, mode) in [("raw_ctc", 0), ("e2e", 1), ("rnnt", 2)] {
+        if (mode == 2 && !pack.join("dictation").is_dir()) || (mode == 1 && !pack.join("network/e2e.f32").is_file()) {
+            continue;
+        }
+        let mut decoder = Giga::profile(pack, mode == 2)?;
+        decoder.dictation = mode != 0;
+        for (i, path) in paths.iter().enumerate() {
+            let bytes = read_wav(Path::new(path)).map_err(|_| "WAV")?;
+            let wave = Wave::parse(&bytes)?;
+            let tails: &[bool] = if mode == 2 { &[false] } else { &[true, false] };
+            for &previous in tails {
+                let start = Instant::now();
+                let mut frame = vec![0; wave.frame_samples()];
+                for data in wave.frames(0) {
+                    pcm_frame(data, &mut frame);
+                    decoder.accept(&resample(&frame))?;
+                }
+                let text = if previous { decoder.reference_tail()? } else { decoder.finish()? };
+                println!("{}", serde_json::json!({
+                    "head": name, "previous_tail": previous, "sample": i + 1, "text": text, "ms": start.elapsed().as_millis()
+                }));
             }
         }
     }
