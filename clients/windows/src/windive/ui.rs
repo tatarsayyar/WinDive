@@ -35,23 +35,23 @@ const TIMER: usize = 1;
 const GUIDE: &str = "https://windive.sayyar.space/";
 const GOOGLE_WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const OPENAI_WS: &str = "wss://api.openai.com/v1/realtime";
-const PROVIDERS: [&str; 7] = [
-    "RouterAI",
-    "OpenRouter",
-    "DeepSeek",
-    "OpenCode Go",
-    "Google",
-    "OpenAI",
-    "LM Studio",
-];
+type Text = (&'static str, &'static str); // Russian, English
+const fn same(s: &'static str) -> Text {
+    (s, s)
+}
+fn tr(en: bool, (ru, eng): Text) -> &'static str {
+    config::tr(en, ru, eng)
+}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
+    #[default]
     Home,
     Pro,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Step {
+    #[default]
     Provider,
     Key,
     Done,
@@ -63,100 +63,216 @@ enum Field {
     LiveModel,
     LiveKey,
 }
+impl Field {
+    fn secret(self) -> bool {
+        matches!(self, Self::Key | Self::LiveKey)
+    }
+    fn limit(self) -> usize {
+        if self.secret() { 4096 } else { 192 }
+    }
+    fn path(self) -> &'static [&'static str] {
+        match self {
+            Self::Key => &["key"],
+            Self::Model => &["model"],
+            Self::LiveModel => &["routes", "live", "model_id"],
+            Self::LiveKey => &["routes", "live", "api_key"],
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
-    Page(Page),
-    Mode(u8),
-    Voice(i32),
-    Provider(usize),
+    Pick(Group, usize),
     Claude,
-    Setup(Step),
+    Setup,
+    Finish,
     Focus(Field),
     Apply(Field),
-    Language(&'static str),
-    Speech(&'static str),
-    Light(bool),
-    Quiet(bool),
-    Spoken(bool),
-    Hints(bool),
-    Hotkey(&'static str),
-    Activation(&'static str),
-    Native(u8),
-    Updates(bool),
     Task(&'static str),
     Folder,
     Guide,
     Reset,
 }
+use Act::*;
+use Field::*;
 
-// The same action IDs drive the visual controls, native accessibility proxies, and offline phrases.
-type Phrase = (&'static str, &'static str, Act);
-const PHRASES: &[Phrase] = &[
-    ("home", "главная", Act::Page(Page::Home)),
-    ("pro settings", "для профи", Act::Page(Page::Pro)),
-    ("open home", "открыть главную", Act::Page(Page::Home)),
-    ("open settings", "открыть настройки", Act::Page(Page::Pro)),
-    ("settings", "настройки", Act::Page(Page::Pro)),
-    ("voice control", "голосовое управление", Act::Mode(0)),
-    ("fast live", "быстрый лайв", Act::Mode(1)),
-    ("dictation mode", "режим диктовки", Act::Mode(2)),
-    ("dictation", "диктовка", Act::Mode(2)),
-    ("control mode", "управление", Act::Mode(0)),
-    ("female voice", "женский голос", Act::Voice(0)),
-    ("male voice", "мужской голос", Act::Voice(1)),
-    ("preview voice", "прослушать голос", Act::Task("preview")),
-    ("download models", "скачать модели", Act::Task("download")),
-    ("models folder", "папка моделей", Act::Folder),
-    ("key setup", "настройка ключа", Act::Setup(Step::Provider)),
-    ("enter api key", "ввести ключ", Act::Focus(Field::Key)),
-    ("save api key", "сохранить ключ", Act::Apply(Field::Key)),
-    ("finish setup", "завершить настройку", Act::Setup(Step::Done)),
-    ("open guide", "открыть инструкцию", Act::Guide),
-    ("provider routerai", "провайдер роутер аи", Act::Provider(0)),
-    ("provider openrouter", "провайдер опенроутер", Act::Provider(1)),
-    ("provider deepseek", "провайдер дипсик", Act::Provider(2)),
-    ("provider opencode go", "провайдер опенкод го", Act::Provider(3)),
-    ("provider google", "провайдер гугл", Act::Provider(4)),
-    ("provider openai", "провайдер опен аи", Act::Provider(5)),
-    ("provider lm studio", "провайдер лм студио", Act::Provider(6)),
-    ("claude via openrouter", "клод через опенроутер", Act::Claude),
-    ("edit model id", "изменить модель", Act::Focus(Field::Model)),
-    ("save model id", "сохранить модель", Act::Apply(Field::Model)),
-    ("local live", "локальный лайв", Act::Native(0)),
-    ("gemini live", "джемини лайв", Act::Native(1)),
-    ("openai realtime", "опен аи реалтайм", Act::Native(2)),
-    ("edit live model", "изменить модель лайв", Act::Focus(Field::LiveModel)),
-    ("save live model", "сохранить модель лайв", Act::Apply(Field::LiveModel)),
-    ("enter live key", "ввести ключ лайв", Act::Focus(Field::LiveKey)),
-    ("save live key", "сохранить ключ лайв", Act::Apply(Field::LiveKey)),
-    ("quiet mode on", "тихий режим включить", Act::Quiet(true)),
-    ("quiet mode off", "тихий режим выключить", Act::Quiet(false)),
-    ("spoken replies on", "озвучку включить", Act::Spoken(true)),
-    ("spoken replies off", "озвучку выключить", Act::Spoken(false)),
-    ("hints on", "подсказки включить", Act::Hints(true)),
-    ("hints off", "подсказки выключить", Act::Hints(false)),
-    ("hold hotkey", "удержание клавиш", Act::Activation("hold")),
-    ("toggle hotkey", "переключение клавиш", Act::Activation("toggle")),
-    ("hotkey ctrl win", "клавиши контрол вин", Act::Hotkey("Ctrl+Win")),
-    (
-        "hotkey ctrl alt d",
-        "клавиши контрол альт ди",
-        Act::Hotkey("Ctrl+Alt+D"),
-    ),
-    ("english interface", "английский интерфейс", Act::Language("en")),
-    ("russian interface", "русский интерфейс", Act::Language("ru")),
-    ("system language", "язык системы", Act::Language("auto")),
-    ("english speech", "английская речь", Act::Speech("en")),
-    ("russian speech", "русская речь", Act::Speech("ru")),
-    ("automatic speech language", "авто язык речи", Act::Speech("auto")),
-    ("light theme", "светлая тема", Act::Light(true)),
-    ("dark theme", "тёмная тема", Act::Light(false)),
-    ("reset memory", "сбросить память", Act::Reset),
-    ("run diagnostics", "диагностика", Act::Task("diagnostics")),
-    ("check for updates", "проверить обновления", Act::Task("update")),
-    ("automatic updates on", "автообновления включить", Act::Updates(true)),
-    ("automatic updates off", "автообновления выключить", Act::Updates(false)),
+// A caption doubles as an offline phrase unless a more descriptive phrase is supplied.
+// That phrase also names controls whose visual labels would be ambiguous in UI Automation.
+#[derive(Clone, Copy)]
+struct Caption(Text, Text);
+const fn cap(text: Text) -> Caption {
+    Caption(text, text)
+}
+const fn on_off(on: Text, off: Text) -> [Caption; 2] {
+    [Caption(("Вкл.", "On"), on), Caption(("Выкл.", "Off"), off)]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Page,
+    Mode,
+    Voice,
+    Provider,
+    Engine,
+    Interface,
+    Theme,
+    Quiet,
+    Shortcut,
+    Activation,
+    Speech,
+    Spoken,
+    Hints,
+    Updates,
+}
+use Group::Page as Nav;
+use Group::{
+    Activation, Engine, Hints, Interface, Mode, Provider, Quiet, Shortcut, Speech, Spoken, Theme, Updates, Voice,
+};
+
+#[derive(Clone, Copy)]
+enum Values {
+    Strings(&'static [&'static str]), // first value is the default
+    Switch(bool),                     // On first, then Off; stores the default
+}
+use Values::{Strings, Switch};
+#[derive(Clone, Copy)]
+struct Pref(&'static [&'static str], Values);
+const MODES: &[&str] = &["control", "live", "dictation"];
+const LANGUAGES: &[&str] = &["auto", "ru", "en"];
+const GROUPS: &[Group] = &[
+    Nav, Mode, Voice, Provider, Engine, Interface, Theme, Quiet, Shortcut, Activation, Speech, Spoken, Hints, Updates,
 ];
+// Indexed by Group, in display order. Only use a distinct phrase when the visible
+// caption is ambiguous, provider-branded, or mixes scripts.
+const CHOICES: [&[Caption]; Updates as usize + 1] = [
+    &[cap(("Главная", "Home")), cap(("Для профи", "Pro settings"))],
+    &[
+        cap(("Голосовое управление", "Voice control")),
+        cap(("Быстрый лайв", "Fast Live")),
+        cap(("Диктовка", "Dictation")),
+    ],
+    &[
+        cap(("Женский голос", "Female voice")),
+        cap(("Мужской голос", "Male voice")),
+    ],
+    &[
+        Caption(same("RouterAI"), ("провайдер роутер аи", "provider routerai")),
+        Caption(same("OpenRouter"), ("провайдер опенроутер", "provider openrouter")),
+        Caption(same("DeepSeek"), ("провайдер дипсик", "provider deepseek")),
+        Caption(same("OpenCode Go"), ("провайдер опенкод го", "provider opencode go")),
+        Caption(same("Google"), ("провайдер гугл", "provider google")),
+        Caption(same("OpenAI"), ("провайдер опен аи", "provider openai")),
+        Caption(same("LM Studio"), ("провайдер лм студио", "provider lm studio")),
+    ],
+    &[
+        cap(("Локальный лайв", "Local Live")),
+        Caption(same("Gemini Live"), ("джемини лайв", "Gemini Live")),
+        Caption(same("OpenAI Realtime"), ("опен аи реалтайм", "OpenAI Realtime")),
+    ],
+    &[
+        Caption(("Система", "System"), ("язык системы", "system language")),
+        Caption(same("Русский"), ("русский интерфейс", "russian interface")),
+        Caption(same("English"), ("английский интерфейс", "english interface")),
+    ],
+    &[cap(("Светлая тема", "Light theme")), cap(("Тёмная тема", "Dark theme"))],
+    &on_off(
+        ("тихий режим включить", "quiet mode on"),
+        ("тихий режим выключить", "quiet mode off"),
+    ),
+    &[
+        Caption(same("Ctrl + Win"), ("клавиши контрол вин", "hotkey ctrl win")),
+        Caption(same("Ctrl + Alt + D"), ("клавиши контрол альт ди", "hotkey ctrl alt d")),
+    ],
+    &[
+        cap(("Удержание клавиш", "Hold hotkey")),
+        cap(("Переключение клавиш", "Toggle hotkey")),
+    ],
+    &[
+        Caption(("Авто", "Auto"), ("авто язык речи", "automatic speech language")),
+        Caption(same("Русский"), ("русская речь", "russian speech")),
+        Caption(same("English"), ("английская речь", "english speech")),
+    ],
+    &on_off(
+        ("озвучку включить", "spoken replies on"),
+        ("озвучку выключить", "spoken replies off"),
+    ),
+    &on_off(("подсказки включить", "hints on"), ("подсказки выключить", "hints off")),
+    &on_off(
+        ("автообновления включить", "automatic updates on"),
+        ("автообновления выключить", "automatic updates off"),
+    ),
+];
+impl Group {
+    fn captions(self) -> &'static [Caption] {
+        CHOICES[self as usize]
+    }
+    fn pref(self) -> Option<Pref> {
+        Some(match self {
+            Mode => Pref(&["mode"], Strings(MODES)),
+            Interface => Pref(&["ui_lang"], Strings(LANGUAGES)),
+            Theme => Pref(&["light"], Switch(true)),
+            Quiet => Pref(&["quiet"], Switch(false)),
+            Shortcut => Pref(&["hotkey"], Strings(&["Ctrl+Win", "Ctrl+Alt+D"])),
+            Activation => Pref(&["activation"], Strings(&["hold", "toggle"])),
+            Speech => Pref(&["lang"], Strings(LANGUAGES)),
+            Spoken => Pref(&["audio", "spoken"], Switch(true)),
+            Hints => Pref(&["audio", "hints"], Switch(true)),
+            Updates => Pref(&["updates"], Switch(true)),
+            _ => return None,
+        })
+    }
+}
+const COMMANDS: &[(Act, Caption)] = &[
+    (Setup, Caption(("Назад", "Back"), ("настройка ключа", "key setup"))),
+    (Finish, cap(("Завершить настройку", "Finish setup"))),
+    (
+        Focus(Key),
+        Caption(("Ключ провайдера", "Provider key"), ("ввести ключ", "enter api key")),
+    ),
+    (Apply(Key), cap(("Сохранить ключ", "Save API key"))),
+    (Focus(Model), cap(("изменить модель", "edit model id"))),
+    (Apply(Model), cap(("Сохранить модель", "Save model ID"))),
+    (Focus(LiveModel), cap(("изменить модель лайв", "edit live model"))),
+    (Apply(LiveModel), cap(("Сохранить модель лайв", "Save Live model"))),
+    (Focus(LiveKey), cap(("ввести ключ лайв", "enter live key"))),
+    (Apply(LiveKey), cap(("Сохранить ключ лайв", "Save Live key"))),
+    (
+        Claude,
+        Caption(
+            same("Claude / OpenRouter"),
+            ("клод через опенроутер", "claude via openrouter"),
+        ),
+    ),
+    (Task("preview"), cap(("Прослушать голос", "Preview voice"))),
+    (Task("download"), cap(("Скачать модели", "Download models"))),
+    (Task("diagnostics"), cap(("Диагностика", "Run diagnostics"))),
+    (Task("update"), cap(("Проверить обновления", "Check for updates"))),
+    (Folder, cap(("Папка моделей", "Models folder"))),
+    (
+        Guide,
+        Caption(same("windive.sayyar.space ↗"), ("открыть инструкцию", "open guide")),
+    ),
+    (Reset, cap(("Сбросить память", "Reset memory"))),
+];
+const ALIASES: &[(Act, Text)] = &[
+    (Pick(Nav, 0), ("открыть главную", "open home")),
+    (Pick(Nav, 1), ("открыть настройки", "open settings")),
+    (Pick(Nav, 1), ("настройки", "settings")),
+    (Pick(Mode, 0), ("управление", "control mode")),
+    (Pick(Mode, 2), ("режим диктовки", "dictation mode")),
+];
+fn phrases() -> impl Iterator<Item = (Act, Text)> {
+    GROUPS
+        .iter()
+        .flat_map(|&g| g.captions().iter().enumerate().map(move |(i, c)| (Pick(g, i), c.1)))
+        .chain(COMMANDS.iter().map(|(a, c)| (*a, c.1)))
+        .chain(ALIASES.iter().copied())
+}
+fn caption(action: Act) -> Caption {
+    match action {
+        Pick(group, i) => group.captions()[i],
+        _ => COMMANDS.iter().find(|(a, _)| *a == action).expect("command defined").1,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
@@ -174,70 +290,47 @@ fn model_id(s: &str) -> bool {
 }
 fn parse(text: &str) -> Option<Request> {
     let text = text.trim().trim_end_matches(['.', '!', '?', '…']).trim_end();
-    let mut words = text.split_whitespace();
-    let explicit = text.split_whitespace().count() > 1
-        && words
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("settings") || fold(s) == "настройки");
-    let p = if explicit {
-        words.collect::<Vec<_>>().join(" ")
-    } else {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-    let normalized = fold(&p);
-    if let Some((_, _, a)) = PHRASES
-        .iter()
-        .find(|(en, ru, _)| normalized == *en || normalized == fold(ru))
-    {
-        return Some(Request::Act(*a));
+    let words: Vec<_> = text.split_whitespace().collect();
+    let explicit = words.len() > 1 && matches!(fold(words[0]).as_str(), "settings" | "настройки");
+    let words = &words[usize::from(explicit)..];
+    let normalized = fold(&words.join(" "));
+    if let Some((a, _)) = phrases().find(|(_, (ru, en))| normalized == fold(en) || normalized == fold(ru)) {
+        return Some(Request::Act(a));
     }
     if let Some(name) = normalized
         .strip_prefix("provider ")
         .or_else(|| normalized.strip_prefix("провайдер "))
     {
-        return Some(
-            PROVIDERS
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(name))
-                .map_or(Request::Unknown, |i| Request::Act(Act::Provider(i))),
-        );
+        let i = Provider
+            .captions()
+            .iter()
+            .position(|c| c.0.1.eq_ignore_ascii_case(name));
+        return Some(i.map_or(Request::Unknown, |i| Request::Act(Pick(Provider, i))));
     }
     for (prefix, field) in [
-        ("set live model ", Field::LiveModel),
-        ("модель лайв ", Field::LiveModel),
-        ("set model ", Field::Model),
-        ("установить модель ", Field::Model),
+        ("set live model ", LiveModel),
+        ("модель лайв ", LiveModel),
+        ("set model ", Model),
+        ("установить модель ", Model),
     ] {
         if normalized.starts_with(prefix) {
-            // Split the original words, not a UTF-8 byte offset into a case-folded string.
-            let id = p
-                .splitn(prefix.split_whitespace().count() + 1, ' ')
-                .last()
-                .unwrap_or("");
-            return Some(if model_id(id) {
-                Request::Model(field, id.into())
-            } else {
-                Request::InvalidModel
+            // Preserve the ID's case; never slice the original string by a folded byte offset.
+            let tail = &words[prefix.split_whitespace().count()..];
+            return Some(match tail {
+                [id] if model_id(id) => Request::Model(field, (*id).into()),
+                _ => Request::InvalidModel,
             });
         }
     }
     // Consume attempted spoken credentials without queuing, displaying, or forwarding them.
-    if PHRASES
-        .iter()
-        .filter(|(_, _, act)| {
-            matches!(
-                act,
-                Act::Focus(Field::Key | Field::LiveKey) | Act::Apply(Field::Key | Field::LiveKey)
-            )
-        })
-        .any(|(en, ru, _)| {
-            [*en, &fold(ru)].iter().any(|prefix| {
+    if phrases().any(|(a, (ru, en))| {
+        matches!(a, Focus(f) | Apply(f) if f.secret())
+            && [ru, en].iter().any(|prefix| {
                 normalized
-                    .strip_prefix(prefix)
+                    .strip_prefix(&fold(prefix))
                     .is_some_and(|s| s.starts_with([' ', ':', '=']))
             })
-        })
-    {
+    }) {
         return Some(Request::KeyRequiresManualEntry);
     }
     explicit.then_some(Request::Unknown)
@@ -263,50 +356,79 @@ pub fn settings_cmd(text: &str) -> bool {
     true
 }
 
-fn native(c: &Value) -> u8 {
-    if c["routes"]["native"].as_bool() != Some(true) {
+const ENGINES: [(&str, &str, &str, &str); 2] = [
+    ("google", "google-live", GOOGLE_WS, "gemini-4-live"),
+    ("openai", "openai-realtime", OPENAI_WS, "gpt-realtime"),
+];
+fn native(c: &Value) -> usize {
+    if c["routes"]["native"] == true {
+        if c["routes"]["live"]["protocol"] == ENGINES[1].1 {
+            2
+        } else {
+            1
+        }
+    } else {
         0
-    } else if c["routes"]["live"]["protocol"].as_str() == Some("openai-realtime") {
-        2
-    } else {
-        1
     }
 }
-fn set_native(c: &mut Value, n: u8) {
+fn engine(n: usize) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    ENGINES.get(n.checked_sub(1)?).copied()
+}
+fn set_native(c: &mut Value, n: usize) {
     c["routes"]["native"] = json!(n != 0);
-    if n == 0 {
-        return;
+    if let Some((provider, protocol, url, model)) = engine(n) {
+        let live = &mut c["routes"]["live"];
+        if live["protocol"] != protocol {
+            // Never carry a Live credential or endpoint to a different provider.
+            *live = json!({"protocol":protocol,"base_url":url,"model_id":model,"api_key":""});
+        } else if live["base_url"] != url {
+            live["base_url"] = json!(url);
+            live["api_key"] = json!("");
+        }
+        c["live_provider"] = json!(provider);
     }
-    let (provider, protocol, url, model) = if n == 1 {
-        ("google", "google-live", GOOGLE_WS, "gemini-4-live")
-    } else {
-        ("openai", "openai-realtime", OPENAI_WS, "gpt-realtime")
-    };
-    if c["routes"]["live"]["protocol"].as_str() != Some(protocol) {
-        // Never carry a Live credential or endpoint to a different provider.
-        c["routes"]["live"] = json!({"protocol":protocol,"base_url":url,"model_id":model,"api_key":""});
-    } else if c["routes"]["live"]["base_url"].as_str() != Some(url) {
-        c["routes"]["live"]["base_url"] = json!(url);
-        c["routes"]["live"]["api_key"] = json!("");
-    }
-    c["live_provider"] = json!(provider);
 }
-fn preference(c: &mut Value, action: Act) -> bool {
-    match action {
-        Act::Mode(i @ 0..=2) => c["mode"] = json!(["control", "live", "dictation"][i as usize]),
-        Act::Light(v) => c["light"] = json!(v),
-        Act::Quiet(v) => c["quiet"] = json!(v),
-        Act::Language(v) => c["ui_lang"] = json!(v),
-        Act::Speech(v) => c["lang"] = json!(v),
-        Act::Spoken(v) => c["audio"]["spoken"] = json!(v),
-        Act::Hints(v) => c["audio"]["hints"] = json!(v),
-        Act::Hotkey(v) => c["hotkey"] = json!(v),
-        Act::Activation(v) => c["activation"] = json!(v),
-        Act::Updates(v) => c["updates"] = json!(v),
-        Act::Native(i @ 0..=2) => set_native(c, i),
-        _ => return false,
+fn at<'a>(c: &'a Value, path: &[&str]) -> &'a Value {
+    path.iter().fold(c, |v, k| &v[*k])
+}
+fn put(c: &mut Value, path: &[&str], value: Value) {
+    *path.iter().fold(c, |v, k| &mut v[*k]) = value;
+}
+impl Pref {
+    fn selected(self, c: &Value) -> usize {
+        match self.1 {
+            Strings(values) => values.iter().position(|s| at(c, self.0) == *s).unwrap_or(0),
+            Switch(default) => usize::from(!at(c, self.0).as_bool().unwrap_or(default)),
+        }
     }
-    true
+    fn set(self, c: &mut Value, i: usize) {
+        put(
+            c,
+            self.0,
+            match self.1 {
+                Strings(values) => json!(values[i]),
+                Switch(_) => json!(i == 0),
+            },
+        );
+    }
+}
+fn mode(c: &Value) -> usize {
+    match c["mode"].as_str() {
+        Some("dictation") => 2,
+        Some("live") => 1,
+        None => usize::from(c["audio"]["fast_live"] == true),
+        _ => 0,
+    }
+}
+fn preference(c: &mut Value, group: Group, i: usize) {
+    if let Some(pref) = group.pref() {
+        pref.set(c, i);
+    }
+    match group {
+        Engine => set_native(c, i),
+        Mode => c["audio"]["fast_live"] = json!(i == 1),
+        _ => (),
+    }
 }
 
 pub fn english(c: &Value) -> bool {
@@ -344,27 +466,25 @@ struct Palette {
     red: COLORREF,
 }
 impl Palette {
+    fn backgrounds(&self) -> [COLORREF; 3] {
+        [self.panel, self.field, self.bg]
+    }
     fn new(light: bool) -> Self {
-        if light {
-            Self {
-                bg: gray(244),
-                panel: gray(255),
-                field: gray(250),
-                ink: gray(20),
-                dim: gray(84),
-                rule: gray(151),
-                red: rgb(186, 10, 23),
-            }
+        let [bg, panel, field, ink, dim, rule] = if light {
+            [244, 255, 250, 20, 84, 151]
         } else {
-            Self {
-                bg: gray(18),
-                panel: gray(28),
-                field: gray(23),
-                ink: gray(247),
-                dim: gray(179),
-                rule: gray(113),
-                red: rgb(255, 111, 119),
-            }
+            [18, 28, 23, 247, 179, 113]
+        }
+        .map(gray);
+        let red = if light { rgb(186, 10, 23) } else { rgb(255, 111, 119) };
+        Self {
+            bg,
+            panel,
+            field,
+            ink,
+            dim,
+            rule,
+            red,
         }
     }
 }
@@ -386,24 +506,27 @@ const FACES: [(&str, i32, i32); 5] = [
 struct Fonts([HFONT; 5]);
 impl Fonts {
     fn new(dpi: u32) -> Self {
-        Self(FACES.map(|(name, h, weight)| unsafe {
-            CreateFontW(
-                -scale(h, dpi),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                PCWSTR(wide(name).as_ptr()),
-            )
+        Self(FACES.map(|(name, h, weight)| {
+            let mut request = LOGFONTW {
+                lfHeight: -scale(h, dpi),
+                lfWeight: weight,
+                lfCharSet: DEFAULT_CHARSET,
+                lfQuality: CLEARTYPE_QUALITY,
+                ..Default::default()
+            };
+            for (to, from) in request.lfFaceName.iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+            unsafe { CreateFontIndirectW(&request) }
         }))
+    }
+    fn set(&self, wnd: HWND, kind: Control) {
+        let face = if matches!(kind, Control::Button(_)) {
+            Face::Button
+        } else {
+            Face::Body
+        };
+        unsafe { SendMessageW(wnd, WM_SETFONT, Some(WPARAM(self.0[face as usize].0 as usize)), None) };
     }
 }
 impl Drop for Fonts {
@@ -452,7 +575,7 @@ fn text(dc: HDC, font: HFONT, s: &str, mut r: RECT, color: COLORREF, measure: bo
         r.bottom = r.top;
         return r;
     }
-    let mut value = wide(s);
+    let mut value: Vec<_> = s.encode_utf16().collect();
     unsafe {
         let prev = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
@@ -479,16 +602,91 @@ enum Control {
 enum Item {
     Shape(RECT, COLORREF),
     Text(RECT, Face, COLORREF, String),
-    Button(RECT, Act, String, bool, bool),
-    Input(RECT, Field, String, String),
 }
+struct Child {
+    kind: Control,
+    hwnd: HWND,
+    r: RECT,
+    caption: String,
+    selected: bool,
+    primary: bool,
+}
+impl Child {
+    fn new(kind: Control, r: RECT, caption: impl Into<String>) -> Self {
+        Self {
+            kind,
+            hwnd: HWND::default(),
+            r,
+            caption: caption.into(),
+            selected: false,
+            primary: false,
+        }
+    }
+    fn name(&self, en: bool) -> String {
+        let caption = match self.kind {
+            Control::Button(a @ Pick(Quiet | Spoken | Hints | Updates | Interface | Speech, _)) => tr(en, caption(a).1),
+            _ => &self.caption,
+        };
+        let suffix = if self.selected {
+            tr(en, (" (выбрано)", " (selected)"))
+        } else {
+            ""
+        };
+        format!("{caption}{suffix}")
+    }
+    fn connect(&mut self, parent: HWND, old: &mut Vec<Child>, fonts: &Fonts, en: bool) {
+        let name = self.name(en);
+        if let Some(i) = old.iter().position(|c| c.kind == self.kind) {
+            self.hwnd = old.swap_remove(i).hwnd;
+            if !matches!(self.kind, Control::Edit(_)) && !has_text(self.hwnd, &name) {
+                let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide(&name).as_ptr())) };
+            }
+        } else if let Ok(hwnd) = make_control(parent, self.kind, &name) {
+            self.hwnd = hwnd;
+        }
+        if !self.hwnd.0.is_null() {
+            fonts.set(self.hwnd, self.kind);
+        }
+    }
+}
+#[derive(Default)]
 struct Scene {
     items: Vec<Item>,
+    children: Vec<Child>,
     w: i32,
     h: i32,
     dpi: u32,
 }
+const EDIT_HEIGHT: i32 = 40;
+#[derive(Clone, Copy)]
+struct View<'a> {
+    cfg: &'a Value,
+    state: ViewState,
+}
+#[derive(Clone, Copy, Default)]
+struct ViewState {
+    voice: i32,
+    installed: bool,
+    page: Page,
+    step: Step,
+    draft: usize,
+    draft_saved: bool,
+}
+impl View<'_> {
+    fn selected(self, group: Group) -> Option<usize> {
+        Some(match group {
+            Nav => self.state.page as usize,
+            Voice => self.state.voice as usize,
+            Provider => return provider(self.cfg),
+            Engine => native(self.cfg),
+            Mode => mode(self.cfg),
+            _ => group.pref()?.selected(self.cfg),
+        })
+    }
+}
+
 struct Flow<'a> {
+    view: View<'a>,
     scene: Scene,
     fonts: &'a Fonts,
     p: &'a Palette,
@@ -498,161 +696,354 @@ struct Flow<'a> {
     y: i32,
     en: bool,
 }
-type Button<'a> = (Act, &'a str, bool, bool); // action, caption, selected, primary
-fn b(action: Act, caption: &str) -> Button<'_> {
-    (action, caption, false, false)
-}
-fn primary(action: Act, caption: &str) -> Button<'_> {
-    (action, caption, false, true)
-}
-fn choice(action: Act, caption: &str, selected: bool) -> Button<'_> {
-    (action, caption, selected, false)
-}
-
 impl Flow<'_> {
     fn s(&self, n: i32) -> i32 {
         scale(n, self.scene.dpi)
     }
-    fn l<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
-        config::tr(self.en, ru, en)
-    }
     fn gap(&mut self, n: i32) {
         self.y += self.s(n);
     }
-    fn measured(&self, face: Face, s: &str, w: i32) -> i32 {
-        height(text(
-            self.dc,
-            self.fonts.0[face as usize],
-            s,
-            rect(0, 0, w, 0),
-            self.p.ink,
-            true,
-        ))
+    fn measure(&self, face: Face, s: &str, w: i32) -> RECT {
+        let font = self.fonts.0[face as usize];
+        text(self.dc, font, s, rect(0, 0, w, 0), self.p.ink, true)
     }
     fn label(&mut self, face: Face, color: COLORREF, s: &str) {
-        let h = self.measured(face, s, self.w) + self.s(3);
-        self.scene
-            .items
-            .push(Item::Text(rect(self.x, self.y, self.w, h), face, color, s.into()));
+        let h = height(self.measure(face, s, self.w)) + self.s(3);
+        let r = rect(self.x, self.y, self.w, h);
+        self.scene.items.push(Item::Text(r, face, color, s.into()));
         self.y += h;
     }
-    fn body(&mut self, ru: &str, en: &str) {
-        self.label(Face::Body, self.p.dim, self.l(ru, en));
-    }
-    fn overline(&mut self, ru: &str, en: &str) {
-        self.label(Face::Index, self.p.red, self.l(ru, en));
-    }
     fn line(&mut self) {
-        self.scene
-            .items
-            .push(Item::Shape(rect(self.x, self.y, self.w, self.s(1)), self.p.rule));
+        let r = rect(self.x, self.y, self.w, self.s(1));
+        self.scene.items.push(Item::Shape(r, self.p.rule));
         self.gap(1);
     }
-    fn card(&mut self, index: &str, title: &str, content: impl FnOnce(&mut Self)) {
-        let (x, y, w) = (self.x, self.y, self.w);
-        let slot = self.scene.items.len();
-        self.scene.items.push(Item::Shape(RECT::default(), self.p.panel));
-        self.scene
-            .items
-            .push(Item::Shape(rect(x, y, w, self.s(1)), self.p.rule));
-        let padding = self.s(18);
-        self.x += padding;
-        self.w -= padding * 2;
-        self.gap(14);
-        self.label(Face::Index, self.p.red, index);
-        self.label(Face::Section, self.p.ink, title);
-        self.gap(9);
-        content(self);
-        self.gap(16);
-        self.scene.items[slot] = Item::Shape(rect(x, y, w, self.y - y), self.p.panel);
-        (self.x, self.w) = (x, w);
-        self.gap(16);
+    fn cards(&mut self, cards: &[Card]) {
+        for Card(index, category, title, body) in cards {
+            let (x, y, w) = (self.x, self.y, self.w);
+            let slot = self.scene.items.len();
+            self.scene.items.push(Item::Shape(RECT::default(), self.p.panel));
+            self.line();
+            let pad = self.s(18);
+            (self.x, self.w) = (x + pad, w - pad * 2);
+            self.gap(13);
+            let category = tr(self.en, *category);
+            self.label(Face::Index, self.p.red, &format!("{index:02}   /   {category}"));
+            self.label(Face::Section, self.p.ink, tr(self.en, *title));
+            self.gap(9);
+            body(self);
+            self.gap(16);
+            self.scene.items[slot] = Item::Shape(rect(x, y, w, self.y - y), self.p.panel);
+            (self.x, self.w) = (x, w);
+            self.gap(16);
+        }
     }
-    fn columns(&mut self, a: impl FnOnce(&mut Self), b: impl FnOnce(&mut Self)) {
+    fn columns(&mut self, left: &[Card], right: &[Card]) {
         if self.w < self.s(700) {
-            a(self);
-            b(self);
+            self.cards(left);
+            self.cards(right);
             return;
         }
         let (x, y, w) = (self.x, self.y, self.w);
         let gap = self.s(16);
         self.w = (w - gap) / 2;
-        a(self);
+        self.cards(left);
         let end = self.y;
-        self.x = x + self.w + gap;
-        self.w = x + w - self.x;
-        self.y = y;
-        b(self);
-        self.y = self.y.max(end);
-        (self.x, self.w) = (x, w);
+        self.x += self.w + gap;
+        (self.y, self.w) = (y, x + w - self.x);
+        self.cards(right);
+        (self.x, self.y, self.w) = (x, self.y.max(end), w);
     }
-    fn buttons(&mut self, buttons: &[Button<'_>]) {
-        let g = self.s(8);
-        let count = (((self.w + g) / self.s(144)).max(1) as usize).min(buttons.len());
-        for row in buttons.chunks(count) {
-            let w = (self.w - g * (count as i32 - 1)) / count as i32;
-            let h = row
+    fn buttons(&mut self, actions: impl Iterator<Item = Act>, primary: Option<Act>, alternate: Option<(Act, Text)>) {
+        let buttons: Vec<_> = actions
+            .map(|a| {
+                let text = alternate
+                    .filter(|(id, _)| *id == a)
+                    .map_or_else(|| caption(a).0, |(_, label)| label);
+                let selected = matches!(a, Pick(g, i) if self.view.selected(g) == Some(i));
+                (a, tr(self.en, text), selected, primary == Some(a))
+            })
+            .collect();
+        let (gap, pad) = (self.s(8), 2 * self.s(14));
+        let max = (((self.w + gap) / self.s(144)).max(1) as usize).min(buttons.len());
+        let cell = |count| (self.w + gap) / count as i32 - gap;
+        let fits = |w| {
+            buttons
                 .iter()
-                .map(|(_, cap, _, _)| self.measured(Face::Button, cap, w - self.s(28)) + self.s(18))
-                .max()
-                .unwrap_or(0)
-                .max(self.s(40));
-            for (i, &(action, cap, selected, hot)) in row.iter().enumerate() {
-                self.scene.items.push(Item::Button(
-                    rect(self.x + i as i32 * (w + g), self.y, w, h),
-                    action,
-                    cap.into(),
-                    selected,
-                    hot,
-                ));
+                .all(|&(_, s, _, _)| width(self.measure(Face::Button, s, w - pad)) <= w - pad)
+        };
+        let count = (2..=max).rev().find(|&n| fits(cell(n))).unwrap_or(1);
+        let w = cell(count);
+        for row in buttons.chunks(count) {
+            let measure = |&(_, s, _, _)| height(self.measure(Face::Button, s, w - pad)) + self.s(18);
+            let h = row.iter().map(measure).fold(self.s(40), i32::max);
+            for (i, &(a, s, selected, hot)) in row.iter().enumerate() {
+                let r = rect(self.x + i as i32 * (w + gap), self.y, w, h);
+                let mut child = Child::new(Control::Button(a), r, s);
+                (child.selected, child.primary) = (selected, hot);
+                self.scene.children.push(child);
             }
-            self.y += h + g;
+            self.y += h + gap;
         }
     }
-    fn input(&mut self, field: Field, label: &str, initial: &str) {
-        let label_h = self.measured(Face::Body, label, self.w) + self.s(4);
-        let h = label_h + self.s(34);
-        self.scene.items.push(Item::Input(
-            rect(self.x, self.y, self.w, h),
-            field,
-            label.into(),
-            initial.into(),
-        ));
-        self.y += h + self.s(8);
-    }
-    fn toggle(&mut self, title: (&str, &str), on: Act, off: Act, selected: bool) {
-        self.label(Face::Body, self.p.ink, self.l(title.0, title.1));
-        self.buttons(&[
-            choice(on, self.l("Вкл.", "On"), selected),
-            choice(off, self.l("Выкл.", "Off"), !selected),
-        ]);
+    fn rows(&mut self, rows: &[Row]) {
+        for &row in rows {
+            let label = |t| tr(self.en, t);
+            match row {
+                Gap(n) => self.gap(n),
+                Body(s) => self.label(Face::Body, self.p.dim, label(s)),
+                Index(s) => self.label(Face::Index, self.p.red, label(s)),
+                Commands(actions) => self.buttons(actions.iter().copied(), None, None),
+                Choices(group, title, limit, extra) => {
+                    if !title.0.is_empty() {
+                        self.label(Face::Body, self.p.ink, tr(self.en, title));
+                    }
+                    let actions = (0..limit.min(group.captions().len())).map(|i| Pick(group, i));
+                    self.buttons(actions.chain(extra.iter().copied()), None, None);
+                }
+                Input(field, title) => {
+                    let label = label(title);
+                    let lh = height(self.measure(Face::Body, label, self.w)) + self.s(4);
+                    let eh = self.s(EDIT_HEIGHT);
+                    // Secrets never enter the scene, accessible names, or gallery.
+                    let value = if field.secret() {
+                        ""
+                    } else {
+                        at(self.view.cfg, field.path()).as_str().unwrap_or("")
+                    };
+                    self.scene.children.extend([
+                        Child::new(Control::Label(field), rect(self.x, self.y, self.w, lh), label),
+                        Child::new(Control::Edit(field), rect(self.x, self.y + lh, self.w, eh), value),
+                    ]);
+                    self.y += lh + eh + self.s(8);
+                }
+            }
+        }
     }
 }
 
-const MODES: [&str; 3] = ["control", "live", "dictation"];
 #[derive(Clone, Copy)]
-struct View<'a> {
-    cfg: &'a Value,
-    voice: i32,
-    installed: bool,
-    page: Page,
-    step: Step,
-    draft: usize,
-    draft_saved: bool,
+enum Row {
+    Gap(i32),
+    Index(Text),
+    Body(Text),
+    Commands(&'static [Act]),
+    Choices(Group, Text, usize, &'static [Act]),
+    Input(Field, Text),
 }
-fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, v: View<'_>) -> Scene {
-    let c = v.cfg;
-    let en = english(c);
-    let l = |ru, eng| config::tr(en, ru, eng);
+use Row::*;
+const fn choices(group: Group, title: Text) -> Row {
+    Choices(group, title, usize::MAX, &[])
+}
+struct Card(u8, Text, Text, fn(&mut Flow<'_>));
+const HOME_LEFT: &[Card] = &[
+    Card(1, ("РЕЖИМ", "MODE"), ("Выберите режим", "Choose a mode"), mode_card),
+    Card(
+        2,
+        ("ГОЛОС", "VOICE"),
+        ("Голос GigaEdge", "GigaEdge voice"),
+        |f| f.rows(&VOICE_ROWS),
+    ),
+];
+const HOME_RIGHT: &[Card] = &[
+    Card(3, ("МОДЕЛИ", "MODELS"), ("Локальная речь", "Local speech"), models_card),
+    Card(
+        4,
+        ("ПОДКЛЮЧЕНИЕ", "CONNECTION"),
+        ("Настройка ключа", "API key setup"),
+        key_card,
+    ),
+];
+const PRO_LEFT: &[Card] = &[
+    Card(
+        1,
+        ("ПРОФИЛЬ", "PROFILE"),
+        ("Провайдер и модель", "Provider and model"),
+        |f| f.rows(PROFILE_ROWS),
+    ),
+    Card(2, same("LIVE"), ("Движок разговора", "Conversation engine"), live_card),
+];
+const PRO_RIGHT: &[Card] = &[
+    Card(
+        3,
+        ("РАБОЧЕЕ МЕСТО", "WORKSPACE"),
+        ("Управление и вид", "Controls and appearance"),
+        |f| f.rows(WORKSPACE_ROWS),
+    ),
+    Card(
+        4,
+        ("ЗВУК", "AUDIO"),
+        ("Речь и подсказки", "Speech and hints"),
+        |f| f.rows(AUDIO_ROWS),
+    ),
+];
+const MAINTENANCE: &[Card] = &[Card(
+    5,
+    ("ОБСЛУЖИВАНИЕ", "MAINTENANCE"),
+    ("На этом устройстве", "On this device"),
+    maintenance_card,
+)];
+const VOICE_ROWS: [Row; 2] = [
+    Choices(Voice, same(""), 2, &[Task("preview")]),
+    Body(("Синтез речи на устройстве.", "Speech synthesis runs on this device.")),
+];
+const PROFILE_ROWS: &[Row] = &[
+    Body(("У каждого провайдера свой ключ.", "Each provider has its own key.")),
+    Gap(8),
+    Choices(Provider, same(""), usize::MAX, &[Claude]),
+    Input(Model, ("ID модели ответа", "Reply model ID")),
+    Commands(&[Apply(Model), Focus(Key)]),
+];
+const WORKSPACE_ROWS: &[Row] = &[
+    choices(Interface, ("Интерфейс", "Interface")),
+    choices(Theme, ("Тема", "Theme")),
+    choices(Quiet, ("Тихий оверлей", "Quiet overlay")),
+    choices(Shortcut, ("Клавиши диктовки", "Dictation shortcut")),
+    choices(Activation, ("Активация Ctrl + Win", "Ctrl + Win activation")),
+];
+const AUDIO_ROWS: &[Row] = &[
+    choices(Speech, ("Язык речи", "Speech language")),
+    choices(Spoken, ("Озвучивать ответы", "Speak replies")),
+    choices(Hints, ("Подсказки", "Hints")),
+];
+fn mode_card(f: &mut Flow<'_>) {
+    f.rows(&[choices(Mode, same(""))]);
+    let description = match mode(f.view.cfg) {
+        1 => ("Разговор с голосовым ответом.", "Conversation with spoken replies."),
+        2 => (
+            "Преобразует речь в текст в активном поле.",
+            "Turns speech into text in the focused field.",
+        ),
+        _ => (
+            "Голосовые команды для Windows, без ключа.",
+            "Voice commands for Windows, no key required.",
+        ),
+    };
+    f.rows(&[Body(description), Gap(7)]);
+    f.label(Face::Index, f.p.ink, "Ctrl + Win  /  Ctrl + Alt + D");
+}
+fn models_card(f: &mut Flow<'_>) {
+    let (title, description) = if f.view.state.installed {
+        (
+            ("●  ПАКЕТ НАЙДЕН", "●  PACK FOUND"),
+            (
+                "GigaAM v4 и GigaEdge в папке моделей.",
+                "GigaAM v4 and GigaEdge in the models folder.",
+            ),
+        )
+    } else {
+        (
+            ("○  НУЖНЫ МОДЕЛИ", "○  MODELS NEEDED"),
+            (
+                "Загрузите пакет Giga, чтобы распознавать речь без сети.",
+                "Download the Giga pack for offline recognition.",
+            ),
+        )
+    };
+    f.rows(&[Index(title), Body(description), Gap(9), Commands(&[Task("download")])]);
+}
+const WIZARD: &[Text] = &[
+    ("ШАГ 1 ИЗ 3  ·  ПРОВАЙДЕР", "STEP 1 OF 3  ·  PROVIDER"),
+    ("ШАГ 2 ИЗ 3  ·  КЛЮЧ", "STEP 2 OF 3  ·  KEY"),
+    ("ШАГ 3 ИЗ 3  ·  ГОТОВО", "STEP 3 OF 3  ·  READY"),
+];
+fn key_card(f: &mut Flow<'_>) {
+    let v = f.view.state;
+    f.rows(&[Index(WIZARD[v.step as usize])]);
+    match v.step {
+        Step::Provider => {
+            let body = if key_saved(&f.view.cfg["key"]) {
+                ("Ключ текущего профиля сохранён.", "The active profile has a saved key.")
+            } else {
+                (
+                    "Выберите сервис для ответов в Live. Для локальных команд ключ не нужен.",
+                    "Choose a service for Live replies. Local commands do not need a key.",
+                )
+            };
+            f.rows(&[Body(body), Gap(6), Choices(Provider, same(""), 3, &[])]);
+        }
+        Step::Key => {
+            f.label(Face::Button, f.p.ink, tr(f.en, caption(Pick(Provider, v.draft)).0));
+            let body = if v.draft_saved {
+                (
+                    "Пустое поле сохраняет прежний ключ.",
+                    "Leave the field blank to keep the saved key.",
+                )
+            } else if v.draft == 6 {
+                (
+                    "Для локального сервера ключ необязателен.",
+                    "The local server does not require a key.",
+                )
+            } else {
+                (
+                    "Вставьте ключ вручную. Он скрыт и сохраняется средствами Windows.",
+                    "Paste your key. It is masked and stored using Windows protection.",
+                )
+            };
+            f.rows(&[Body(body), Gap(7), Input(Key, ("Ключ API", "API key"))]);
+            f.buttons([Apply(Key), Setup].into_iter(), Some(Apply(Key)), None);
+        }
+        Step::Done => {
+            let body = (
+                "Профиль сохранён на этом устройстве. Для разговора выберите Быстрый Live.",
+                "Your profile is saved on this device. Choose Fast Live to start a conversation.",
+            );
+            f.rows(&[Body(body), Gap(7)]);
+            let another = (Setup, ("Настроить другой ключ", "Set up another key"));
+            f.buttons([Finish, Setup].into_iter(), Some(Finish), Some(another));
+        }
+    }
+    f.rows(&[Commands(&[Guide])]);
+}
+fn live_card(f: &mut Flow<'_>) {
+    f.rows(&[choices(Engine, same(""))]);
+    if native(f.view.cfg) == 0 {
+        f.rows(&[Body((
+            "Распознавание и синтез на устройстве; текст запроса — выбранному провайдеру.",
+            "Recognition and synthesis stay on this device; prompt text goes to the selected provider.",
+        ))]);
+        return;
+    }
+    let label = if key_saved(at(f.view.cfg, LiveKey.path())) {
+        ("Ключ Live (сохранён)", "Live key (saved)")
+    } else {
+        ("Ключ API для Live", "Live API key")
+    };
+    f.rows(&[
+        Body((
+            "В режиме Live звук отправляется выбранному сервису.",
+            "Live mode sends audio to the selected service.",
+        )),
+        Gap(6),
+        Input(LiveModel, ("ID модели Live", "Live model ID")),
+        Commands(&[Apply(LiveModel)]),
+        Input(LiveKey, label),
+        Commands(&[Apply(LiveKey)]),
+    ]);
+}
+fn maintenance_card(f: &mut Flow<'_>) {
+    f.rows(&[Commands(&[Folder, Reset, Task("diagnostics")])]);
+    if !cfg!(feature = "microsoft-store") {
+        let title = (
+            "Проверять подписанные обновления автоматически",
+            "Check for signed updates automatically",
+        );
+        f.rows(&[choices(Updates, title), Commands(&[Task("update")])]);
+    }
+}
+fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>) -> Scene {
+    let en = english(view.cfg);
     let margin = scale(if w < scale(620, dpi) { 16 } else { 32 }, dpi);
     let content = (w - margin * 2).min(scale(1120, dpi));
+    let scene = Scene {
+        items: vec![Item::Shape(rect(0, 0, w, scale(4, dpi)), ACCENT)],
+        w,
+        dpi,
+        ..Scene::default()
+    };
     let mut f = Flow {
-        scene: Scene {
-            items: vec![],
-            w,
-            h: 0,
-            dpi,
-        },
+        view,
+        scene,
         fonts,
         p,
         dc,
@@ -661,340 +1052,47 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, v: View<'_>) -
         y: 0,
         en,
     };
-    f.scene.items.push(Item::Shape(rect(0, 0, w, f.s(4)), ACCENT));
-    f.gap(22);
-    f.overline("WINDIVE   /   ГОЛОСОВАЯ СТАНЦИЯ", "WINDIVE   /   VOICE WORKSTATION");
-    let home = v.page == Page::Home;
-    f.label(
-        Face::Hero,
-        p.ink,
-        if home {
-            "WinDive"
-        } else {
-            l("Для профи", "Pro settings")
-        },
-    );
-    if home {
-        f.body(
-            "Голос, текст и управление Windows — в одном месте.",
-            "Voice, text, and Windows control in one place.",
-        );
-    } else {
-        f.body(
-            "Провайдеры, звук и настройки рабочего места.",
-            "Providers, audio, and workspace preferences.",
-        );
-    }
-    f.gap(12);
-    f.buttons(&[
-        choice(Act::Page(Page::Home), l("Главная", "Home"), home),
-        choice(Act::Page(Page::Pro), l("Для профи", "Pro settings"), !home),
+    f.rows(&[
+        Gap(22),
+        Index(("WINDIVE   /   ГОЛОСОВАЯ СТАНЦИЯ", "WINDIVE   /   VOICE WORKSTATION")),
     ]);
-    f.gap(4);
+    let (title, description, left, right) = if view.state.page == Page::Home {
+        (
+            "WinDive",
+            (
+                "Голос, текст и управление Windows — в одном месте.",
+                "Voice, text, and Windows control in one place.",
+            ),
+            HOME_LEFT,
+            HOME_RIGHT,
+        )
+    } else {
+        (
+            tr(en, caption(Pick(Nav, 1)).0),
+            (
+                "Провайдеры, звук и настройки рабочего места.",
+                "Providers, audio, and workspace preferences.",
+            ),
+            PRO_LEFT,
+            PRO_RIGHT,
+        )
+    };
+    f.label(Face::Hero, p.ink, title);
+    f.rows(&[Body(description), Gap(12), choices(Nav, same("")), Gap(4)]);
     f.line();
     f.gap(16);
-    if home {
-        f.columns(
-            |f| {
-                f.card(
-                    l("01   /   РЕЖИМ", "01   /   MODE"),
-                    l("Выберите режим", "Choose a mode"),
-                    |f| {
-                        let mode = c["mode"].as_str().unwrap_or("control");
-                        f.buttons(&[
-                            choice(Act::Mode(0), l("Управление", "Voice control"), mode == MODES[0]),
-                            choice(Act::Mode(1), l("Быстрый Live", "Fast Live"), mode == MODES[1]),
-                            choice(Act::Mode(2), l("Диктовка", "Dictation"), mode == MODES[2]),
-                        ]);
-                        match mode {
-                            "dictation" => f.body(
-                                "Преобразует речь в текст в активном поле.",
-                                "Turns speech into text in the focused field.",
-                            ),
-                            "live" => f.body("Разговор с голосовым ответом.", "Conversation with spoken replies."),
-                            _ => f.body(
-                                "Голосовые команды для Windows, без ключа.",
-                                "Voice commands for Windows, no key required.",
-                            ),
-                        }
-                        f.gap(7);
-                        f.label(Face::Index, p.ink, "Ctrl + Win  /  Ctrl + Alt + D");
-                    },
-                );
-                f.card(
-                    l("02   /   ГОЛОС", "02   /   VOICE"),
-                    l("Голос GigaEdge", "GigaEdge voice"),
-                    |f| {
-                        f.buttons(&[
-                            choice(Act::Voice(0), l("Женский", "Female"), v.voice == 0),
-                            choice(Act::Voice(1), l("Мужской", "Male"), v.voice == 1),
-                            b(Act::Task("preview"), l("Прослушать", "Preview voice")),
-                        ]);
-                        f.body("Синтез речи на устройстве.", "Speech synthesis runs on this device.");
-                    },
-                );
-            },
-            |f| {
-                f.card(
-                    l("03   /   МОДЕЛИ", "03   /   MODELS"),
-                    l("Локальная речь", "Local speech"),
-                    |f| {
-                        if v.installed {
-                            f.overline("●  ПАКЕТ НАЙДЕН", "●  PACK FOUND");
-                            f.body(
-                                "GigaAM v4 и GigaEdge в папке моделей.",
-                                "GigaAM v4 and GigaEdge in the models folder.",
-                            );
-                        } else {
-                            f.overline("○  НУЖНЫ МОДЕЛИ", "○  MODELS NEEDED");
-                            f.body(
-                                "Загрузите пакет Giga, чтобы распознавать речь без сети.",
-                                "Download the Giga pack for offline recognition.",
-                            );
-                        }
-                        f.gap(9);
-                        f.buttons(&[b(Act::Task("download"), l("Скачать модели", "Download models"))]);
-                    },
-                );
-                f.card(
-                    l("04   /   ПОДКЛЮЧЕНИЕ", "04   /   CONNECTION"),
-                    l("Настройка ключа", "API key setup"),
-                    |f| {
-                        match v.step {
-                            Step::Provider => {
-                                f.overline("ШАГ 1 ИЗ 3  ·  ПРОВАЙДЕР", "STEP 1 OF 3  ·  PROVIDER");
-                                if key_saved(&c["key"]) {
-                                    f.body("Ключ текущего профиля сохранён.", "The active profile has a saved key.");
-                                } else {
-                                    f.body(
-                                        "Выберите сервис для ответов в Live. Для локальных команд ключ не нужен.",
-                                        "Choose a service for Live replies. Local commands do not need a key.",
-                                    );
-                                }
-                                f.gap(6);
-                                f.buttons(
-                                    &PROVIDERS[..3]
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, name)| choice(Act::Provider(i), name, provider(c) == Some(i)))
-                                        .collect::<Vec<_>>(),
-                                );
-                            }
-                            Step::Key => {
-                                f.overline("ШАГ 2 ИЗ 3  ·  КЛЮЧ", "STEP 2 OF 3  ·  KEY");
-                                f.label(Face::Button, p.ink, PROVIDERS[v.draft]);
-                                if v.draft_saved {
-                                    f.body(
-                                        "Пустое поле сохраняет прежний ключ.",
-                                        "Leave the field blank to keep the saved key.",
-                                    );
-                                } else if v.draft == 6 {
-                                    f.body(
-                                        "Для локального сервера ключ необязателен.",
-                                        "The local server does not require a key.",
-                                    );
-                                } else {
-                                    f.body(
-                                        "Вставьте ключ вручную. Он скрыт и сохраняется средствами Windows.",
-                                        "Paste your key. It is masked and stored using Windows protection.",
-                                    );
-                                }
-                                f.gap(7);
-                                f.input(Field::Key, l("Ключ API", "API key"), "");
-                                f.buttons(&[
-                                    primary(Act::Apply(Field::Key), l("Сохранить ключ", "Save API key")),
-                                    b(Act::Setup(Step::Provider), l("Назад", "Back")),
-                                ]);
-                            }
-                            Step::Done => {
-                                f.overline("ШАГ 3 ИЗ 3  ·  ГОТОВО", "STEP 3 OF 3  ·  READY");
-                                f.body(
-                                    "Профиль сохранён на этом устройстве. Для разговора выберите Быстрый Live.",
-                                    "Your profile is saved on this device. Choose Fast Live to start a conversation.",
-                                );
-                                f.gap(7);
-                                f.buttons(&[
-                                    primary(Act::Setup(Step::Done), l("Завершить настройку", "Finish setup")),
-                                    b(
-                                        Act::Setup(Step::Provider),
-                                        l("Настроить другой ключ", "Set up another key"),
-                                    ),
-                                ]);
-                            }
-                        }
-                        f.buttons(&[b(Act::Guide, "windive.sayyar.space ↗")]);
-                    },
-                );
-            },
-        );
-    } else {
-        f.columns(
-            |f| {
-                f.card(
-                    l("01   /   ПРОФИЛЬ", "01   /   PROFILE"),
-                    l("Провайдер и модель", "Provider and model"),
-                    |f| {
-                        f.body(
-                            "Ключи хранятся отдельно для каждого провайдера.",
-                            "Keys are stored separately for each provider.",
-                        );
-                        f.gap(8);
-                        let mut names: Vec<_> = PROVIDERS
-                            .iter()
-                            .enumerate()
-                            .map(|(i, name)| choice(Act::Provider(i), name, provider(c) == Some(i)))
-                            .collect();
-                        names.push(b(Act::Claude, l("Claude / OpenRouter", "Claude / OpenRouter")));
-                        f.buttons(&names);
-                        f.input(
-                            Field::Model,
-                            l("ID модели ответа", "Reply model ID"),
-                            c["model"].as_str().unwrap_or(""),
-                        );
-                        f.buttons(&[
-                            b(Act::Apply(Field::Model), l("Сохранить модель", "Save model ID")),
-                            b(Act::Focus(Field::Key), l("Ключ провайдера", "Provider key")),
-                        ]);
-                    },
-                );
-                f.card(
-                    "02   /   LIVE",
-                    l("Движок разговора", "Conversation engine"),
-                    |f| {
-                        let engine = native(c);
-                        f.buttons(&[
-                            choice(Act::Native(0), l("Локальный звук", "Local audio"), engine == 0),
-                            choice(Act::Native(1), "Gemini Live", engine == 1),
-                            choice(Act::Native(2), "OpenAI Realtime", engine == 2),
-                        ]);
-                        if engine == 0 {
-                            f.body("Распознавание и синтез на устройстве; текст запроса — выбранному провайдеру.",
-                           "Recognition and synthesis stay on this device; prompt text goes to the selected provider.");
-                        } else {
-                            f.body(
-                                "В режиме Live звук отправляется выбранному сервису.",
-                                "Live mode sends audio to the selected service.",
-                            );
-                            f.gap(6);
-                            f.input(
-                                Field::LiveModel,
-                                l("ID модели Live", "Live model ID"),
-                                c["routes"]["live"]["model_id"].as_str().unwrap_or(""),
-                            );
-                            f.buttons(&[b(
-                                Act::Apply(Field::LiveModel),
-                                l("Сохранить модель Live", "Save Live model"),
-                            )]);
-                            let saved = key_saved(&c["routes"]["live"]["api_key"]);
-                            f.input(
-                                Field::LiveKey,
-                                if saved {
-                                    l("Ключ Live (сохранён)", "Live key (saved)")
-                                } else {
-                                    l("Ключ API для Live", "Live API key")
-                                },
-                                "",
-                            );
-                            f.buttons(&[b(Act::Apply(Field::LiveKey), l("Сохранить ключ Live", "Save Live key"))]);
-                        }
-                    },
-                );
-            },
-            |f| {
-                f.card(
-                    l("03   /   РАБОЧЕЕ МЕСТО", "03   /   WORKSPACE"),
-                    l("Управление и вид", "Controls and appearance"),
-                    |f| {
-                        f.label(Face::Body, p.ink, l("Интерфейс", "Interface"));
-                        let ui_lang = c["ui_lang"].as_str().unwrap_or("auto");
-                        f.buttons(&[
-                            choice(Act::Language("auto"), l("Система", "System"), ui_lang == "auto"),
-                            choice(Act::Language("ru"), "Русский", ui_lang == "ru"),
-                            choice(Act::Language("en"), "English", ui_lang == "en"),
-                        ]);
-                        f.label(Face::Body, p.ink, l("Тема", "Theme"));
-                        let light = c["light"].as_bool().unwrap_or(true);
-                        f.buttons(&[
-                            choice(Act::Light(true), l("Светлая", "Light"), light),
-                            choice(Act::Light(false), l("Тёмная", "Dark"), !light),
-                        ]);
-                        f.toggle(
-                            ("Тихий оверлей", "Quiet overlay"),
-                            Act::Quiet(true),
-                            Act::Quiet(false),
-                            c["quiet"].as_bool().unwrap_or(false),
-                        );
-                        f.label(Face::Body, p.ink, l("Клавиши диктовки", "Dictation shortcut"));
-                        let hk = c["hotkey"].as_str().unwrap_or("Ctrl+Win");
-                        f.buttons(&[
-                            choice(Act::Hotkey("Ctrl+Win"), "Ctrl + Win", hk == "Ctrl+Win"),
-                            choice(Act::Hotkey("Ctrl+Alt+D"), "Ctrl + Alt + D", hk == "Ctrl+Alt+D"),
-                        ]);
-                        f.label(Face::Body, p.ink, l("Активация Ctrl + Win", "Ctrl + Win activation"));
-                        let toggle = c["activation"].as_str() == Some("toggle");
-                        f.buttons(&[
-                            choice(Act::Activation("hold"), l("Удержание", "Hold"), !toggle),
-                            choice(Act::Activation("toggle"), l("Переключение", "Toggle"), toggle),
-                        ]);
-                    },
-                );
-                f.card(
-                    l("04   /   ЗВУК", "04   /   AUDIO"),
-                    l("Речь и подсказки", "Speech and hints"),
-                    |f| {
-                        f.label(Face::Body, p.ink, l("Язык речи", "Speech language"));
-                        let lang = c["lang"].as_str().unwrap_or("auto");
-                        f.buttons(&[
-                            choice(Act::Speech("auto"), l("Авто", "Auto"), lang == "auto"),
-                            choice(Act::Speech("ru"), "Русский", lang == "ru"),
-                            choice(Act::Speech("en"), "English", lang == "en"),
-                        ]);
-                        f.toggle(
-                            ("Озвучивать ответы", "Speak replies"),
-                            Act::Spoken(true),
-                            Act::Spoken(false),
-                            c["audio"]["spoken"].as_bool().unwrap_or(true),
-                        );
-                        f.toggle(
-                            ("Подсказки", "Hints"),
-                            Act::Hints(true),
-                            Act::Hints(false),
-                            c["audio"]["hints"].as_bool().unwrap_or(true),
-                        );
-                    },
-                );
-            },
-        );
-        f.card(
-            l("05   /   ОБСЛУЖИВАНИЕ", "05   /   MAINTENANCE"),
-            l("На этом устройстве", "On this device"),
-            |f| {
-                f.buttons(&[
-                    b(Act::Folder, l("Папка моделей", "Models folder")),
-                    b(Act::Reset, l("Сбросить память", "Reset memory")),
-                    b(Act::Task("diagnostics"), l("Диагностика", "Diagnostics")),
-                ]);
-                if !cfg!(feature = "microsoft-store") {
-                    f.toggle(
-                        (
-                            "Проверять подписанные обновления автоматически",
-                            "Check for signed updates automatically",
-                        ),
-                        Act::Updates(true),
-                        Act::Updates(false),
-                        c["updates"].as_bool().unwrap_or(true),
-                    );
-                    f.buttons(&[b(Act::Task("update"), l("Проверить обновления", "Check for updates"))]);
-                }
-            },
-        );
+    f.columns(left, right);
+    if view.state.page == Page::Pro {
+        f.cards(MAINTENANCE);
     }
     f.line();
-    f.gap(10);
-    f.body(
-        "Голосовые команды для настроек работают офлайн.",
-        "Voice commands for settings work offline.",
-    );
+    f.rows(&[
+        Gap(10),
+        Body((
+            "Голосовые команды для настроек работают офлайн.",
+            "Voice commands for settings work offline.",
+        )),
+    ]);
     f.label(Face::Index, p.dim, &format!("WINDIVE    /    {VERSION}"));
     f.gap(18);
     f.scene.h = f.y;
@@ -1043,108 +1141,117 @@ fn paint(dc: HDC, fonts: &Fonts, p: &Palette, scene: &Scene, scroll: i32, viewpo
             Item::Text(r, face, color, s) => {
                 text(dc, fonts.0[*face as usize], s, shift(*r, -scroll), *color, false);
             }
-            Item::Button(r, _, s, selected, hot) if gallery => {
-                button_paint(dc, fonts, p, scene.dpi, *r, s, (*selected, *hot, false, false))
-            }
-            Item::Input(r, _, label, initial) if gallery => {
-                let edit_h = scale(34, scene.dpi);
-                let edit = rect(r.left, r.bottom - edit_h, width(*r), edit_h);
-                text(dc, fonts.0[Face::Body as usize], label, *r, p.ink, false);
-                fill(dc, edit, p.rule);
-                fill(dc, inset(edit, scale(1, scene.dpi)), p.field);
-                let pad = scale(8, scene.dpi);
-                text(
+        }
+    }
+    if gallery {
+        let body = fonts.0[Face::Body as usize];
+        for child in &scene.children {
+            let Child {
+                kind,
+                caption,
+                r,
+                selected,
+                primary,
+                ..
+            } = child;
+            match kind {
+                Control::Button(_) => button_paint(
                     dc,
-                    fonts.0[Face::Body as usize],
-                    initial,
-                    inset(edit, pad),
-                    p.ink,
-                    false,
-                );
+                    fonts,
+                    p,
+                    scene.dpi,
+                    *r,
+                    caption,
+                    (*selected, *primary, false, false),
+                ),
+                Control::Label(_) => {
+                    text(dc, body, caption, *r, p.ink, false);
+                }
+                Control::Edit(_) => {
+                    fill(dc, *r, p.rule);
+                    fill(dc, inset(*r, scale(1, scene.dpi)), p.field);
+                    text(dc, body, caption, inset(*r, scale(8, scene.dpi)), p.ink, false);
+                }
+                Control::Status => (),
             }
-            _ => (),
         }
     }
 }
-
 pub fn gallery(dir: &Path) -> R {
     std::fs::create_dir_all(dir)?;
-    for (lang, light, page) in ["en", "ru"].into_iter().flat_map(|lang| {
-        [true, false]
-            .into_iter()
-            .flat_map(move |light| [Page::Home, Page::Pro].map(|page| (lang, light, page)))
-    }) {
-        let c = json!({"ui_lang":lang, "light":light, "endpoint":config::PRESETS[0].1, "model":config::PRESETS[0].2,
-                       "routes":{"native":true,"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
-        let view = View {
-            cfg: &c,
-            voice: 0,
-            installed: true,
-            page,
-            step: Step::Provider,
-            draft: 0,
-            draft_saved: false,
-        };
-        let p = Palette::new(light);
-        let name = if page == Page::Home { "home" } else { "pro" };
-        let theme = if light { "light" } else { "dark" };
-        for (dpi, suffix) in [(96, ""), (120, "-125"), (144, "-150"), (192, "-200")] {
-            let w = scale(1060, dpi);
-            let fonts = Fonts::new(dpi);
-            let dc = unsafe { CreateCompatibleDC(None) };
-            if dc.is_invalid() {
-                return Err("Unable to create gallery measurement context".into());
+    for (dpi, suffix) in [(96, ""), (120, "-125"), (144, "-150"), (192, "-200")] {
+        let (w, fonts) = (scale(1060, dpi), Fonts::new(dpi));
+        for (theme, light) in [("light", true), ("dark", false)] {
+            let p = Palette::new(light);
+            for lang in ["en", "ru"] {
+                let cfg = json!({"ui_lang":lang, "light":light, "endpoint":config::PRESETS[0].1, "model":config::PRESETS[0].2,
+                    "routes":{"native":true,"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
+                for (name, page) in [("home", Page::Home), ("pro", Page::Pro)] {
+                    let state = ViewState {
+                        page,
+                        installed: true,
+                        ..Default::default()
+                    };
+                    let dc = unsafe { CreateCompatibleDC(None) };
+                    if dc.is_invalid() {
+                        return Err("Unable to create gallery measurement context".into());
+                    }
+                    let scene = compose(dc, &fonts, &p, dpi, w, View { cfg: &cfg, state });
+                    let _ = unsafe { DeleteDC(dc) };
+                    let path = dir.join(format!("{name}-{lang}-{theme}{suffix}.png"));
+                    overlay::png(&path, w, scene.h, |dc| paint(dc, &fonts, &p, &scene, 0, scene.h, true))?;
+                }
             }
-            let scene = compose(dc, &fonts, &p, dpi, w, view);
-            let _ = unsafe { DeleteDC(dc) };
-            let path = dir.join(format!("{name}-{lang}-{theme}{suffix}.png"));
-            overlay::png(&path, w, scene.h, |dc| paint(dc, &fonts, &p, &scene, 0, scene.h, true))?;
         }
     }
     Ok(())
 }
-
-const SAVED: (&str, &str) = ("Настройки сохранены.", "Settings saved.");
-const FAILED: (&str, &str) = (
+const SAVED: Text = ("Настройки сохранены.", "Settings saved.");
+const FAILED: Text = (
     "Не удалось применить настройку. Запустите диагностику.",
     "Could not apply the setting. Run diagnostics for help.",
 );
-const INVALID_KEY: (&str, &str) = (
+const INVALID_KEY: Text = (
     "Вставьте ключ без пробелов, затем сохраните.",
     "Paste a key without spaces, then save.",
 );
-const INVALID_MODEL: (&str, &str) = ("Введите корректный ID модели.", "Enter a valid model ID.");
-const CHOOSE_PROVIDER: (&str, &str) = ("Сначала выберите провайдера.", "Choose a provider first.");
-const CHOOSE_ENGINE: (&str, &str) = (
+const INVALID_MODEL: Text = ("Введите корректный ID модели.", "Enter a valid model ID.");
+const CHOOSE_PROVIDER: Text = ("Сначала выберите провайдера.", "Choose a provider first.");
+const CHOOSE_ENGINE: Text = (
     "Сначала выберите нативный движок Live.",
     "Choose a native Live engine first.",
 );
 
-struct Child {
-    kind: Control,
-    hwnd: HWND,
-    r: RECT,
+fn draft_config(index: usize) -> R<Value> {
+    let mut c = config::load()?;
+    if provider(&c) != Some(index) {
+        // These are workspace preferences, not provider account settings.
+        let prefs = ["light", "activation"].map(|k| (k, c[k].clone()));
+        config::select(&mut c, index)?;
+        for (key, value) in prefs {
+            c[key] = value;
+        }
+        // The Live route is per endpoint; the live-provider marker is global.
+        if let Some((provider, ..)) = engine(native(&c)) {
+            c["live_provider"] = json!(provider);
+        }
+    }
+    Ok(c)
 }
+
 struct Window {
     cfg: Value,
-    page: Page,
-    step: Step,
-    draft: usize,
-    draft_saved: bool,
+    view: ViewState,
     claude: bool,
-    voice: i32,
-    installed: bool,
-    status: (&'static str, &'static str),
+    status: Text,
     fonts: Fonts,
     p: Palette,
     brushes: [HBRUSH; 3],
     scene: Scene,
-    children: Vec<Child>,
     body: HWND,
     dpi: u32,
     scroll: i32,
     viewport: i32,
-    status_h: i32,
     wheel: i32,
     ticks: u8,
     tray: bool,
@@ -1167,32 +1274,27 @@ impl Window {
         };
         let cfg = cfg.unwrap_or_else(|_| json!({}));
         let p = Palette::new(cfg["light"].as_bool().unwrap_or(true));
-        let brushes = [p.panel, p.field, p.bg].map(|col| unsafe { CreateSolidBrush(col) });
+        let brushes = p.backgrounds().map(|col| unsafe { CreateSolidBrush(col) });
         Self {
             cfg,
             status,
             p,
             brushes,
             fonts: Fonts::new(dpi),
-            page: Page::Home,
-            step: Step::Provider,
-            draft: 0,
-            draft_saved: false,
-            claude: false,
-            voice: memory::voice(),
-            installed: crate::pack().is_ok(),
-            scene: Scene {
-                items: vec![],
-                w: 0,
-                h: 0,
-                dpi,
+            view: ViewState {
+                voice: memory::voice(),
+                installed: crate::pack().is_ok(),
+                ..Default::default()
             },
-            children: vec![],
+            claude: false,
+            scene: Scene {
+                dpi,
+                ..Scene::default()
+            },
             body: HWND::default(),
             dpi,
             scroll: 0,
             viewport: 0,
-            status_h: 0,
             wheel: 0,
             ticks: 0,
             tray: false,
@@ -1200,11 +1302,8 @@ impl Window {
             taskbar,
         }
     }
-    fn say(&mut self, status: (&'static str, &'static str)) {
-        self.status = status;
-    }
     fn child(&self, kind: Control) -> Option<HWND> {
-        self.children.iter().find(|e| e.kind == kind).map(|e| e.hwnd)
+        self.scene.children.iter().find(|e| e.kind == kind).map(|e| e.hwnd)
     }
     fn clear(&self, f: Field) {
         if let Some(wnd) = self.child(Control::Edit(f)) {
@@ -1219,44 +1318,22 @@ impl Window {
         self.clear(Field::LiveKey);
     }
     fn remove(&mut self, kind: Control) {
-        if let Some(i) = self.children.iter().position(|c| c.kind == kind) {
-            let child = self.children.remove(i);
+        if let Some(i) = self.scene.children.iter().position(|c| c.kind == kind) {
+            let child = self.scene.children.remove(i);
             let _ = unsafe { DestroyWindow(child.hwnd) };
         }
     }
-    fn draft_config(&self, index: usize) -> R<Value> {
-        let mut c = config::load()?;
-        if provider(&c) != Some(index) {
-            // Both preferences describe the workspace, not a provider account.
-            let light = c["light"].clone();
-            let activation = c["activation"].clone();
-            config::select(&mut c, index)?;
-            c["light"] = light;
-            c["activation"] = activation;
-            // The Live route is per endpoint, whereas live-provider is a global marker.
-            if c["routes"]["native"].as_bool() == Some(true) {
-                c["live_provider"] = json!(if c["routes"]["live"]["protocol"] == "openai-realtime" {
-                    "openai"
-                } else {
-                    "google"
-                });
-            }
-        }
-        Ok(c)
-    }
-    fn start_key(&mut self, index: usize, claude: bool) -> R {
-        let c = self.draft_config(index)?;
+
+    fn start_key(&mut self, index: usize, claude: bool) -> R<Control> {
+        let c = draft_config(index)?;
         self.forget_key_edits();
-        self.page = Page::Home;
-        self.step = Step::Key;
-        self.draft = index;
-        self.draft_saved = key_saved(&c["key"]);
-        self.claude = claude;
-        Ok(())
+        (self.view.page, self.view.step, self.view.draft) = (Page::Home, Step::Key, index);
+        (self.view.draft_saved, self.claude) = (key_saved(&c["key"]), claude);
+        Ok(Control::Edit(Key))
     }
     fn read(&self, field: Field) -> Option<String> {
         let handle = self.child(Control::Edit(field))?;
-        let mut buf = vec![0u16; 4097];
+        let mut buf = vec![0u16; field.limit() + 1];
         let n = unsafe { GetWindowTextW(handle, &mut buf) }.max(0) as usize;
         let s = String::from_utf16(&buf[..n]).ok();
         buf.fill(0);
@@ -1264,228 +1341,167 @@ impl Window {
     }
     fn save(&mut self, c: Value) -> R {
         config::save(&c)?;
-        self.cfg = c;
-        self.say(SAVED);
+        (self.cfg, self.status) = (c, SAVED);
         Ok(())
     }
-    fn model(&mut self, field: Field, s: &str) -> R {
-        if !model_id(s) {
-            self.say(INVALID_MODEL);
-            return Ok(());
+    fn notice<T: Default>(&mut self, status: Text) -> R<T> {
+        self.status = status;
+        Ok(T::default())
+    }
+    fn write_field(&mut self, field: Field, value: &str) -> R {
+        if !field.secret() && !model_id(value) {
+            return self.notice(INVALID_MODEL);
         }
-        let mut c = config::load()?;
-        if field == Field::Model {
-            c["model"] = json!(s);
-        } else if native(&c) == 0 {
-            self.say(CHOOSE_ENGINE);
-            return Ok(());
+        if field.secret() && value.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return self.notice(INVALID_KEY);
+        }
+        let mut c = if field == Key {
+            draft_config(self.view.draft)?
         } else {
-            c["routes"]["live"]["model_id"] = json!(s);
-        }
-        self.save(c)?;
-        self.remove(Control::Edit(field));
-        Ok(())
-    }
-    fn apply(&mut self, field: Field) -> R {
-        if field == Field::Key && self.step != Step::Key {
-            self.say(CHOOSE_PROVIDER);
-            return Ok(());
-        }
-        let Some(s) = self.read(field) else {
-            self.say(("Сначала откройте поле настройки.", "Open the settings field first."));
-            return Ok(());
+            config::load()?
         };
-        let s = s.trim();
-        if matches!(field, Field::Model | Field::LiveModel) {
-            return self.model(field, s);
-        }
-        if s.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-            self.say(INVALID_KEY);
-            return Ok(());
-        }
-        if field == Field::Key {
-            let mut c = self.draft_config(self.draft)?;
-            if s.is_empty() && self.draft != 6 && !key_saved(&c["key"]) {
-                self.say(INVALID_KEY);
-                return Ok(());
-            }
-            if !s.is_empty() {
-                c["key"] = json!(s);
-            }
-            if self.claude {
-                c["model"] = json!("anthropic/claude-sonnet-4.6");
-            }
-            self.save(c)?;
-            self.clear(Field::Key);
-            self.step = Step::Done;
-        } else {
-            let mut c = config::load()?;
-            let expected = match native(&c) {
-                1 => GOOGLE_WS,
-                2 => OPENAI_WS,
-                _ => {
-                    self.say(CHOOSE_ENGINE);
-                    return Ok(());
-                }
+        if matches!(field, LiveKey | LiveModel) {
+            let Some((_, _, expected, _)) = engine(native(&c)) else {
+                return self.notice(CHOOSE_ENGINE);
             };
-            if c["routes"]["live"]["base_url"].as_str() != Some(expected) {
-                self.say((
+            if field == LiveKey && c["routes"]["live"]["base_url"] != expected {
+                return self.notice((
                     "Выберите стандартный движок Live перед сохранением ключа.",
                     "Select a standard Live engine before saving its key.",
                 ));
-                return Ok(());
             }
-            if s.is_empty() {
-                self.say(INVALID_KEY);
-                return Ok(());
-            }
-            c["routes"]["live"]["api_key"] = json!(s);
-            self.save(c)?;
-            self.clear(Field::LiveKey);
+        }
+        if !value.is_empty() {
+            put(&mut c, field.path(), json!(value));
+        } else if field == LiveKey || (self.view.draft != 6 && !key_saved(&c["key"])) {
+            return self.notice(INVALID_KEY);
+        }
+        if field == Key && self.claude {
+            c["model"] = json!("anthropic/claude-sonnet-4.6");
+        }
+        self.save(c)?;
+        if field.secret() {
+            self.clear(field);
+        } else {
+            self.remove(Control::Edit(field));
+        }
+        if field == Key {
+            self.view.step = Step::Done;
         }
         Ok(())
+    }
+    fn focus_key(&mut self) -> R<Control> {
+        if (self.view.page, self.view.step) == (Page::Home, Step::Key) {
+            return Ok(Control::Edit(Key));
+        }
+        if let Some(i) = provider(&self.cfg) {
+            return self.start_key(i, false);
+        }
+        (self.view.page, self.view.step, self.status) = (Page::Home, Step::Provider, CHOOSE_PROVIDER);
+        Ok(Control::Button(Pick(Provider, 0)))
     }
     fn action(&mut self, hw: HWND, request: Request) -> R<Option<Control>> {
         let action = match request {
             Request::Act(action) => action,
-            Request::Model(field, s) => {
-                self.model(field, &s)?;
-                return Ok(None);
-            }
-            Request::InvalidModel => {
-                self.say(INVALID_MODEL);
-                return Ok(None);
-            }
+            Request::Model(field, s) => return self.write_field(field, &s).map(|()| None),
+            Request::InvalidModel => return self.notice(INVALID_MODEL),
             Request::KeyRequiresManualEntry => {
-                self.say((
+                return self.notice((
                     "Вставьте ключ вручную. Не произносите его вслух.",
                     "Paste the key manually. Don't say it aloud.",
                 ));
-                return Ok(None);
             }
-            Request::Unknown => {
-                self.say(("Неизвестная команда настройки.", "Unknown settings command."));
-                return Ok(None);
-            }
+            Request::Unknown => return self.notice(("Неизвестная команда настройки.", "Unknown settings command.")),
         };
-        let mut focus = None;
-        match action {
-            Act::Page(page) => {
-                if self.page != page {
-                    self.forget_key_edits();
-                    self.page = page;
-                    self.scroll = 0;
+        let focus = match action {
+            Pick(Provider, i) => self.start_key(i, false)?,
+            Claude => self.start_key(1, true)?,
+            Setup => {
+                self.clear(Key);
+                (self.view.page, self.view.step) = (Page::Home, Step::Provider);
+                Control::Button(Pick(Provider, provider(&self.cfg).filter(|i| *i < 3).unwrap_or(0)))
+            }
+            Finish => {
+                if self.view.step != Step::Done {
+                    return self.notice(("Сначала сохраните профиль.", "Save the profile first."));
                 }
+                self.scroll = 0;
+                Control::Button(Pick(Nav, 0))
             }
-            Act::Mode(_)
-            | Act::Language(_)
-            | Act::Speech(_)
-            | Act::Light(_)
-            | Act::Quiet(_)
-            | Act::Spoken(_)
-            | Act::Hints(_)
-            | Act::Hotkey(_)
-            | Act::Activation(_)
-            | Act::Native(_)
-            | Act::Updates(_) => {
-                if cfg!(feature = "microsoft-store") && matches!(action, Act::Updates(_)) {
-                    return Ok(None);
+            Focus(Key) => self.focus_key()?,
+            Focus(field) => {
+                if field != Model && native(&self.cfg) == 0 {
+                    return self.notice(CHOOSE_ENGINE);
                 }
-                let mut c = config::load()?;
-                if preference(&mut c, action) {
-                    self.save(c)?;
+                self.view.page = Page::Pro;
+                Control::Edit(field)
+            }
+            Apply(field) => {
+                if field == Key && self.view.step != Step::Key {
+                    return self.notice(CHOOSE_PROVIDER);
                 }
-                if matches!(action, Act::Native(_)) {
-                    self.clear(Field::LiveKey);
-                    self.remove(Control::Edit(Field::LiveModel));
-                }
-            }
-            Act::Voice(voice) => {
-                memory::set_voice(voice)?;
-                self.voice = memory::voice();
-                self.say(SAVED);
-            }
-            Act::Provider(index) => {
-                self.start_key(index, false)?;
-                focus = Some(Control::Edit(Field::Key));
-            }
-            Act::Claude => {
-                self.start_key(1, true)?;
-                focus = Some(Control::Edit(Field::Key));
-            }
-            Act::Setup(Step::Provider) => {
-                self.clear(Field::Key);
-                self.page = Page::Home;
-                self.step = Step::Provider;
-                focus = Some(Control::Button(Act::Provider(
-                    provider(&self.cfg).filter(|i| *i < 3).unwrap_or(0),
-                )));
-            }
-            Act::Setup(Step::Done) => {
-                if self.step != Step::Done {
-                    self.say(("Сначала сохраните профиль.", "Save the profile first."));
-                } else {
-                    self.scroll = 0;
-                    focus = Some(Control::Button(Act::Page(Page::Home)));
-                }
-            }
-            Act::Setup(Step::Key) => (),
-            Act::Focus(Field::Key) => {
-                if self.page != Page::Home || self.step != Step::Key {
-                    if let Some(index) = provider(&self.cfg) {
-                        self.start_key(index, false)?;
-                    } else {
-                        self.page = Page::Home;
-                        self.step = Step::Provider;
-                        self.say(CHOOSE_PROVIDER);
-                        return Ok(Some(Control::Button(Act::Provider(0))));
-                    }
-                }
-                focus = Some(Control::Edit(Field::Key));
-            }
-            Act::Focus(field) => {
-                if field != Field::Model && native(&self.cfg) == 0 {
-                    self.say(CHOOSE_ENGINE);
-                } else {
-                    self.page = Page::Pro;
-                    focus = Some(Control::Edit(field));
-                }
-            }
-            Act::Apply(field) => {
-                self.apply(field)?;
-                focus = if field == Field::Key && self.step == Step::Done {
-                    Some(Control::Button(Act::Setup(Step::Done)))
-                } else {
-                    Some(Control::Edit(field))
+                let Some(s) = self.read(field) else {
+                    return self.notice(("Сначала откройте поле настройки.", "Open the settings field first."));
                 };
-            }
-            Act::Task(name) => {
-                if name == "update" && cfg!(feature = "microsoft-store") {
-                    return Ok(None);
+                self.write_field(field, s.trim())?;
+                if field == Key && self.view.step == Step::Done {
+                    Control::Button(Finish)
+                } else {
+                    Control::Edit(field)
                 }
+            }
+            _ => return self.command(hw, action).map(|()| None),
+        };
+        Ok(Some(focus))
+    }
+    fn command(&mut self, hw: HWND, action: Act) -> R {
+        match action {
+            Pick(Nav, i) => {
+                let page = [Page::Home, Page::Pro][i];
+                if self.view.page != page {
+                    self.forget_key_edits();
+                    (self.view.page, self.scroll) = (page, 0);
+                }
+            }
+            Pick(Voice, i) => {
+                memory::set_voice(i as i32)?;
+                (self.view.voice, self.status) = (memory::voice(), SAVED);
+            }
+            Pick(Updates, _) | Task("update") if cfg!(feature = "microsoft-store") => (),
+            Pick(group, i) => {
+                let mut c = config::load()?;
+                preference(&mut c, group, i);
+                self.save(c)?;
+                if group == Engine {
+                    self.clear(LiveKey);
+                    self.remove(Control::Edit(LiveModel));
+                }
+            }
+            Task(name) => {
                 crate::task(name);
-                self.say(match name {
+                self.status = match name {
                     "download" => ("Запрошена загрузка моделей.", "Model download requested."),
                     "preview" => ("Запрошено воспроизведение голоса.", "Voice preview requested."),
                     "diagnostics" => ("Запрошена диагностика.", "Diagnostics requested."),
                     _ => ("Запрошена проверка обновлений.", "Update check requested."),
-                });
+                };
             }
-            Act::Folder => {
+            Folder => {
+                use std::os::windows::ffi::OsStrExt;
                 let dir = crate::root().join("Models");
                 std::fs::create_dir_all(&dir)?;
-                use std::os::windows::ffi::OsStrExt;
                 let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
                 shell_open(hw, PCWSTR(path.as_ptr()))?;
             }
-            Act::Guide => shell_open(hw, PCWSTR(wide(GUIDE).as_ptr()))?,
-            Act::Reset => {
+            Guide => shell_open(hw, PCWSTR(wide(GUIDE).as_ptr()))?,
+            Reset => {
                 memory::reset()?;
-                self.voice = memory::voice();
-                self.say(("Память очищена.", "Memory cleared."));
+                self.view.voice = memory::voice();
+                self.status = ("Память очищена.", "Memory cleared.");
             }
+            _ => unreachable!("focus commands are handled before dispatch"),
         }
-        Ok(focus)
+        Ok(())
     }
     fn layout(&mut self, hw: HWND) {
         let mut client = RECT::default();
@@ -1503,12 +1519,13 @@ impl Window {
             for brush in self.brushes {
                 let _ = unsafe { DeleteObject(brush.into()) };
             }
-            self.brushes = [self.p.panel, self.p.field, self.p.bg].map(|c| unsafe { CreateSolidBrush(c) });
+            self.brushes = self.p.backgrounds().map(|c| unsafe { CreateSolidBrush(c) });
         }
         let dc = unsafe { GetDC(Some(hw)) };
         if dc.is_invalid() {
             return;
         }
+        let mut old = std::mem::take(&mut self.scene.children);
         self.scene = compose(
             dc,
             &self.fonts,
@@ -1517,111 +1534,26 @@ impl Window {
             width(client),
             View {
                 cfg: &self.cfg,
-                voice: self.voice,
-                installed: self.installed,
-                page: self.page,
-                step: self.step,
-                draft: self.draft,
-                draft_saved: self.draft_saved,
+                state: self.view,
             },
         );
-        unsafe {
-            ReleaseDC(Some(hw), dc);
-        }
-        let s = |n| scale(n, self.dpi);
-        self.status_h = s(51);
-        self.viewport = (height(client) - self.status_h).max(1);
-        let _ = unsafe {
-            SetWindowPos(
-                self.body,
-                None,
-                0,
-                0,
-                width(client),
-                self.viewport,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-        let mut specs = Vec::new();
         let en = english(&self.cfg);
-        for item in &self.scene.items {
-            match item {
-                Item::Button(r, a, label, active, _) => {
-                    // The accessible name is descriptive even for repeated visual On/Off labels.
-                    let name = if matches!(
-                        a,
-                        Act::Quiet(_)
-                            | Act::Spoken(_)
-                            | Act::Hints(_)
-                            | Act::Updates(_)
-                            | Act::Language(_)
-                            | Act::Speech(_)
-                    ) {
-                        PHRASES
-                            .iter()
-                            .find(|(_, _, id)| id == a)
-                            .map(|(e, r, _)| config::tr(en, r, e))
-                            .unwrap_or(label)
-                    } else {
-                        label
-                    };
-                    let name = if *active {
-                        format!("{name} {}", config::tr(en, "(выбрано)", "(selected)"))
-                    } else {
-                        name.to_owned()
-                    };
-                    specs.push((Control::Button(*a), *r, name));
-                }
-                Item::Input(r, field, label, initial) => {
-                    let edit_h = s(34);
-                    specs.push((
-                        Control::Label(*field),
-                        rect(r.left, r.top, width(*r), height(*r) - edit_h),
-                        label.clone(),
-                    ));
-                    specs.push((
-                        Control::Edit(*field),
-                        rect(r.left, r.bottom - edit_h, width(*r), edit_h),
-                        initial.clone(),
-                    ));
-                }
-                _ => (),
-            }
-        }
-        specs.push((
-            Control::Status,
-            rect(s(14), self.viewport, width(client) - s(28), self.status_h),
-            config::tr(en, self.status.0, self.status.1).into(),
-        ));
-        let mut old = std::mem::take(&mut self.children);
-        for (kind, r, caption) in specs {
-            let wnd = if let Some(i) = old.iter().position(|child| child.kind == kind) {
-                let wnd = old.swap_remove(i).hwnd;
-                if !matches!(kind, Control::Edit(_)) && !has_text(wnd, &caption) {
-                    let _ = unsafe { SetWindowTextW(wnd, PCWSTR(wide(&caption).as_ptr())) };
-                }
-                wnd
-            } else {
-                match make_control(if kind == Control::Status { hw } else { self.body }, kind, &caption) {
-                    Ok(wnd) => wnd,
-                    Err(_) => continue,
-                }
-            };
-            let font = if matches!(kind, Control::Button(_)) {
-                Face::Button
-            } else {
-                Face::Body
-            };
-            unsafe {
-                SendMessageW(
-                    wnd,
-                    WM_SETFONT,
-                    Some(WPARAM(self.fonts.0[font as usize].0 as usize)),
-                    None,
-                );
-            }
-            self.children.push(Child { kind, hwnd: wnd, r });
-        }
+        let s = |n| scale(n, self.dpi);
+        let status = tr(en, self.status);
+        let status_w = width(client) - 2 * s(14);
+        let font = self.fonts.0[Face::Body as usize];
+        let r = text(dc, font, status, rect(0, 0, status_w, 0), self.p.dim, true);
+        let status_h = s(51).max(height(r) + s(8));
+        unsafe { ReleaseDC(Some(hw), dc) };
+        self.viewport = (height(client) - status_h).max(1);
+        place(self.body, None, rect(0, 0, width(client), self.viewport), SWP_NOZORDER);
+        let r = rect(s(14), self.viewport, status_w, status_h);
+        self.scene.children.push(Child::new(Control::Status, r, status));
+        self.scene.children.retain_mut(|child| {
+            let parent = if child.kind == Control::Status { hw } else { self.body };
+            child.connect(parent, &mut old, &self.fonts, en);
+            !child.hwnd.0.is_null()
+        });
         for child in old {
             let _ = unsafe { DestroyWindow(child.hwnd) };
         }
@@ -1636,11 +1568,10 @@ impl Window {
         let si = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
-            nMin: 0,
             nMax: self.scene.h.saturating_sub(1),
             nPage: self.viewport as u32,
             nPos: y,
-            nTrackPos: 0,
+            ..Default::default()
         };
         unsafe {
             SetScrollInfo(hw, SB_VERT, &si, true);
@@ -1648,15 +1579,15 @@ impl Window {
         // Clip with the viewport rather than hiding HWNDs: offscreen controls stay in the UIA tree.
         // Preserve label/edit adjacency in the native sibling order for accessible edit names.
         let mut after = HWND_TOP;
-        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let mut flags = SWP_SHOWWINDOW;
         if !reorder {
             flags |= SWP_NOZORDER;
         }
-        for child in &self.children {
+        for child in &self.scene.children {
             let fixed = child.kind == Control::Status;
             let r = if fixed { child.r } else { shift(child.r, -y) };
             let sibling = if fixed { HWND_TOP } else { after };
-            let _ = unsafe { SetWindowPos(child.hwnd, Some(sibling), r.left, r.top, width(r), height(r), flags) };
+            place(child.hwnd, Some(sibling), r, flags);
             if !fixed {
                 after = child.hwnd;
             }
@@ -1668,27 +1599,99 @@ impl Window {
             }
         }
     }
+    fn kind(&self, hwnd: HWND) -> Option<Control> {
+        self.scene.children.iter().find(|c| c.hwnd == hwnd).map(|c| c.kind)
+    }
+    fn draw_button(&self, draw: &DRAWITEMSTRUCT) -> Option<()> {
+        let child = self.scene.children.iter().find(|c| c.hwnd == draw.hwndItem)?;
+        if !matches!(child.kind, Control::Button(_)) {
+            return None;
+        }
+        let state = |flag: ODS_FLAGS| draw.itemState.0 & flag.0 != 0;
+        let flags = (
+            child.selected,
+            child.primary || state(ODS_HOTLIGHT),
+            state(ODS_SELECTED),
+            state(ODS_FOCUS),
+        );
+        button_paint(
+            draw.hDC,
+            &self.fonts,
+            &self.p,
+            self.dpi,
+            draw.rcItem,
+            &child.caption,
+            flags,
+        );
+        Some(())
+    }
+    fn scroll_bar(&mut self, hw: HWND, command: SCROLLBAR_COMMAND) {
+        let line = scale(38, self.dpi);
+        let page = (self.viewport - line).max(1);
+        let y = match command {
+            SB_LINEUP => self.scroll - line,
+            SB_LINEDOWN => self.scroll + line,
+            SB_PAGEUP => self.scroll - page,
+            SB_PAGEDOWN => self.scroll + page,
+            SB_TOP => 0,
+            SB_BOTTOM => self.scene.h,
+            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                let mut info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    ..Default::default()
+                };
+                if unsafe { GetScrollInfo(hw, SB_VERT, &mut info) }.is_err() {
+                    return;
+                }
+                info.nTrackPos
+            }
+            _ => return,
+        };
+        self.scroll_to(hw, y, false);
+    }
+    fn scroll_wheel(&mut self, hw: HWND, delta: i32) {
+        let mut lines = 3u32;
+        system_param(SPI_GETWHEELSCROLLLINES, &mut lines);
+        self.wheel += delta;
+        let detents = self.wheel / WHEEL_DELTA as i32;
+        self.wheel %= WHEEL_DELTA as i32;
+        let step = if lines == u32::MAX {
+            self.viewport
+        } else {
+            scale(18, self.dpi) * lines.min(100) as i32
+        };
+        self.scroll_to(hw, self.scroll - detents * step, false);
+    }
+    fn refresh(&mut self, hw: HWND) {
+        self.ticks = (self.ticks + 1) % 40;
+        if self.ticks == 0 {
+            self.tray = self.tray || add_tray(hw, self.icon);
+            let installed = crate::pack().is_ok();
+            if self.view.installed != installed {
+                self.view.installed = installed;
+                self.layout(hw);
+            }
+        }
+    }
     fn ensure(&mut self, hw: HWND, wnd: HWND) {
-        let Some(r) = self
+        if let Some(c) = self
+            .scene
             .children
             .iter()
             .find(|c| c.hwnd == wnd && c.kind != Control::Status)
-            .map(|c| c.r)
-        else {
-            return;
-        };
-        let pad = scale(10, self.dpi);
-        if r.top < self.scroll + pad {
-            self.scroll_to(hw, r.top - pad, false);
-        } else if r.bottom > self.scroll + self.viewport - pad {
-            self.scroll_to(hw, r.bottom - self.viewport + pad, false);
+        {
+            let pad = scale(10, self.dpi);
+            let low = c.r.bottom - self.viewport + pad;
+            let high = c.r.top - pad;
+            self.scroll_to(hw, self.scroll.clamp(low.min(high), high), false);
         }
     }
     fn go(&mut self, hw: HWND, request: Request) {
         let focus = match self.action(hw, request) {
             Ok(focus) => focus,
             Err(_) => {
-                self.say(FAILED);
+                self.status = FAILED;
                 None
             }
         };
@@ -1707,29 +1710,27 @@ impl Window {
         if msg.message != WM_KEYDOWN {
             return false;
         }
-        let children = self
-            .children
-            .iter()
-            .filter(|c| matches!(c.kind, Control::Edit(_) | Control::Button(_)))
-            .collect::<Vec<_>>();
         let current = unsafe { GetFocus() };
-        let i = children.iter().position(|c| c.hwnd == current);
         match msg.wParam.0 as u16 {
-            x if x == VK_TAB.0 && !children.is_empty() => {
+            x if x == VK_TAB.0 => {
                 let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let n = children.len();
-                let next = i.map_or(if back { n - 1 } else { 0 }, |i| (i + if back { n - 1 } else { 1 }) % n);
-                let wnd = children[next].hwnd;
+                let from = self
+                    .kind(current)
+                    .filter(|c| matches!(c, Control::Button(_) | Control::Edit(_)));
+                let Ok(wnd) = (unsafe { GetNextDlgTabItem(self.body, from.map(|_| current), back) }) else {
+                    return false;
+                };
                 self.ensure(hw, wnd);
                 let _ = unsafe { SetFocus(Some(wnd)) };
                 true
             }
             x if x == VK_RETURN.0 => {
-                match i.map(|i| children[i].kind) {
-                    Some(Control::Edit(f)) => self.go(hw, Request::Act(Act::Apply(f))),
-                    Some(Control::Button(a)) => self.go(hw, Request::Act(a)),
+                let a = match self.kind(current) {
+                    Some(Control::Edit(f)) => Apply(f),
+                    Some(Control::Button(a)) => a,
                     _ => return false,
-                }
+                };
+                self.go(hw, Request::Act(a));
                 true
             }
             x if x == VK_NEXT.0 || x == VK_PRIOR.0 => {
@@ -1742,14 +1743,12 @@ impl Window {
     }
 }
 
+fn place(wnd: HWND, after: Option<HWND>, r: RECT, flags: SET_WINDOW_POS_FLAGS) {
+    let _ = unsafe { SetWindowPos(wnd, after, r.left, r.top, width(r), height(r), flags | SWP_NOACTIVATE) };
+}
 fn make_control(parent: HWND, kind: Control, text: &str) -> windows::core::Result<HWND> {
     let id = match kind {
-        Control::Button(a) => {
-            100 + PHRASES
-                .iter()
-                .position(|(_, _, action)| *action == a)
-                .unwrap_or(PHRASES.len())
-        }
+        Control::Button(a) => 100 + phrases().position(|(action, _)| a == action).expect("button defined"),
         Control::Label(f) => 200 + f as usize,
         Control::Edit(f) => 210 + f as usize,
         Control::Status => 220,
@@ -1762,11 +1761,7 @@ fn make_control(parent: HWND, kind: Control, text: &str) -> windows::core::Resul
         ),
         Control::Label(_) | Control::Status => (w!("STATIC"), WINDOW_STYLE(0), WINDOW_EX_STYLE(0)),
         Control::Edit(f) => {
-            let pass = if matches!(f, Field::Key | Field::LiveKey) {
-                ES_PASSWORD
-            } else {
-                0
-            };
+            let pass = if f.secret() { ES_PASSWORD } else { 0 };
             (
                 w!("EDIT"),
                 WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | pass) as u32),
@@ -1775,27 +1770,9 @@ fn make_control(parent: HWND, kind: Control, text: &str) -> windows::core::Resul
         }
     };
     unsafe {
-        let wnd = CreateWindowExW(
-            ex,
-            class,
-            PCWSTR(wide(text).as_ptr()),
-            WS_CHILD | style,
-            0,
-            0,
-            0,
-            0,
-            Some(parent),
-            Some(HMENU(std::ptr::without_provenance_mut(id))),
-            None,
-            None,
-        )?;
+        let wnd = child_window(parent, class, PCWSTR(wide(text).as_ptr()), style, ex, id, None)?;
         if let Control::Edit(field) = kind {
-            let size = if matches!(field, Field::Key | Field::LiveKey) {
-                4096
-            } else {
-                192
-            };
-            SendMessageW(wnd, EM_SETLIMITTEXT, Some(WPARAM(size)), None);
+            SendMessageW(wnd, EM_SETLIMITTEXT, Some(WPARAM(field.limit())), None);
         }
         Ok(wnd)
     }
@@ -1874,43 +1851,24 @@ fn add_tray(hw: HWND, icon: HICON) -> bool {
 
 fn tray_menu(hw: HWND, en: bool, wp: WPARAM, event: u32) {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_OPEN as usize,
-            if en {
-                w!("Open WinDive")
-            } else {
-                w!("Открыть WinDive")
-            },
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_EXIT as usize,
-            if en { w!("Exit") } else { w!("Выход") },
-        );
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (id, label) in [
+            (TRAY_OPEN, ("Открыть WinDive", "Open WinDive")),
+            (TRAY_EXIT, ("Выход", "Exit")),
+        ] {
+            let text = wide(tr(en, label));
+            let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(text.as_ptr()));
+        }
         let mut pt = POINT {
             x: wp.0 as i16 as i32,
             y: (wp.0 >> 16) as i16 as i32,
         };
-        if event != WM_CONTEXTMENU || (pt.x == -1 && pt.y == -1) {
+        if event != WM_CONTEXTMENU || (pt.x, pt.y) == (-1, -1) {
             let _ = GetCursorPos(&mut pt);
         }
         let _ = SetForegroundWindow(hw);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            None,
-            hw,
-            None,
-        )
-        .0;
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY;
+        let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, None, hw, None).0;
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(Some(hw), WM_NULL, WPARAM(0), LPARAM(0));
         match cmd {
@@ -1922,7 +1880,6 @@ fn tray_menu(hw: HWND, en: bool, wp: WPARAM, event: u32) {
         }
     }
 }
-
 fn drain(hw: HWND) {
     // A bounded batch leaves room for input and WM_TIMER even with a busy producer.
     for _ in 0..32 {
@@ -1934,6 +1891,13 @@ fn drain(hw: HWND) {
     }
 }
 
+fn painting(hw: HWND, f: impl FnOnce(HDC, RECT)) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        f(BeginPaint(hw, &mut ps), ps.rcPaint);
+        let _ = EndPaint(hw, &ps);
+    }
+}
 unsafe extern "system" fn viewport_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -1944,10 +1908,9 @@ unsafe extern "system" fn viewport_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(hw, &mut ps);
-                ui(|s| paint(dc, &s.fonts, &s.p, &s.scene, s.scroll, s.viewport, false));
-                let _ = EndPaint(hw, &ps);
+                painting(hw, |dc, _| {
+                    ui(|s| paint(dc, &s.fonts, &s.p, &s.scene, s.scroll, s.viewport, false));
+                });
                 return LRESULT(0);
             }
             _ => (),
@@ -1958,240 +1921,110 @@ unsafe extern "system" fn viewport_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        let child = HWND(lp.0 as _);
+        let fallback = || DefWindowProcW(hw, msg, wp, lp);
         match msg {
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hw).max(96);
-                let m = &mut *(lp.0 as *mut MINMAXINFO);
-                m.ptMinTrackSize = POINT {
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
                     x: scale(360, dpi),
                     y: scale(270, dpi),
                 };
-                return LRESULT(0);
             }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as u32;
-                let r = *(lp.0 as *const RECT);
                 ui(|s| {
                     s.scroll = s.scroll * dpi as i32 / s.dpi as i32;
                     s.dpi = dpi;
                     let old = std::mem::replace(&mut s.fonts, Fonts::new(dpi));
-                    for child in &s.children {
-                        let face = if matches!(child.kind, Control::Button(_)) {
-                            Face::Button
-                        } else {
-                            Face::Body
-                        };
-                        SendMessageW(
-                            child.hwnd,
-                            WM_SETFONT,
-                            Some(WPARAM(s.fonts.0[face as usize].0 as usize)),
-                            None,
-                        );
+                    for child in &s.scene.children {
+                        s.fonts.set(child.hwnd, child.kind);
                     }
                     drop(old);
                 });
-                let _ = SetWindowPos(
-                    hw,
-                    None,
-                    r.left,
-                    r.top,
-                    width(r),
-                    height(r),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                place(hw, None, *(lp.0 as *const RECT), SWP_NOZORDER);
                 ui(|s| s.layout(hw));
-                return LRESULT(0);
             }
             WM_SIZE => {
                 if wp.0 != SIZE_MINIMIZED as usize {
                     ui(|s| s.layout(hw));
                 }
-                return LRESULT(0);
             }
-            WM_COMMAND if lp.0 != 0 => {
-                let code = (wp.0 >> 16) as u32;
-                let child = HWND(lp.0 as _);
-                match code {
-                    BN_CLICKED => {
-                        ui(|s| {
-                            if let Some(Control::Button(action)) =
-                                s.children.iter().find(|c| c.hwnd == child).map(|c| c.kind)
-                            {
-                                s.go(hw, Request::Act(action));
-                            }
-                        });
-                    }
-                    BN_SETFOCUS | EN_SETFOCUS => {
-                        // Focus notifications can fire synchronously inside layout/SetFocus.
-                        let _ = PostMessageW(Some(hw), FOCUS, WPARAM(0), lp);
-                    }
-                    _ => (),
+            WM_COMMAND if lp.0 != 0 => match (wp.0 >> 16) as u32 {
+                BN_CLICKED => {
+                    ui(|s| {
+                        if let Some(Control::Button(action)) = s.kind(child) {
+                            s.go(hw, Request::Act(action));
+                        }
+                    });
                 }
-                return LRESULT(0);
-            }
+                BN_SETFOCUS | EN_SETFOCUS => {
+                    // Focus notifications can fire inside layout/SetFocus.
+                    let _ = PostMessageW(Some(hw), FOCUS, WPARAM(0), lp);
+                }
+                _ => (),
+            },
             FOCUS => {
-                let child = HWND(lp.0 as _);
                 if GetFocus() == child {
                     ui(|s| s.ensure(hw, child));
                 }
-                return LRESULT(0);
             }
             WM_DRAWITEM if lp.0 != 0 => {
                 let draw = &*(lp.0 as *const DRAWITEMSTRUCT);
-                let painted = ui(|s| {
-                    let Some(Control::Button(a)) = s.children.iter().find(|c| c.hwnd == draw.hwndItem).map(|c| c.kind)
-                    else {
-                        return false;
-                    };
-                    let Some((caption, selected, primary)) = s.scene.items.iter().find_map(|item| match item {
-                        Item::Button(_, action, label, selected, primary) if *action == a => {
-                            Some((label, *selected, *primary))
-                        }
-                        _ => None,
-                    }) else {
-                        return false;
-                    };
-                    let flags = draw.itemState;
-                    button_paint(
-                        draw.hDC,
-                        &s.fonts,
-                        &s.p,
-                        s.dpi,
-                        draw.rcItem,
-                        caption,
-                        (
-                            selected,
-                            primary || flags.0 & ODS_HOTLIGHT.0 != 0,
-                            flags.0 & ODS_SELECTED.0 != 0,
-                            flags.0 & ODS_FOCUS.0 != 0,
-                        ),
-                    );
-                    true
-                });
-                if painted == Some(true) {
+                if ui(|s| s.draw_button(draw)).flatten().is_some() {
                     return LRESULT(1);
                 }
+                return fallback();
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-                let result = ui(|s| {
-                    let child = HWND(lp.0 as _);
-                    let kind = s.children.iter().find(|c| c.hwnd == child).map(|c| c.kind);
-                    let i = match kind {
+                return ui(|s| {
+                    let i = match s.kind(child) {
                         Some(Control::Edit(_)) => 1,
                         Some(Control::Status) => 2,
                         _ => 0,
                     };
                     let dc = HDC(wp.0 as _);
                     SetTextColor(dc, if i == 2 { s.p.dim } else { s.p.ink });
-                    SetBkColor(dc, [s.p.panel, s.p.field, s.p.bg][i]);
+                    SetBkColor(dc, s.p.backgrounds()[i]);
                     LRESULT(s.brushes[i].0 as isize)
-                });
-                if let Some(brush) = result {
-                    return brush;
-                }
+                })
+                .unwrap_or_else(fallback);
             }
             WM_VSCROLL => {
-                let command = SCROLLBAR_COMMAND((wp.0 & 0xffff) as i32);
-                ui(|s| {
-                    let line = scale(38, s.dpi);
-                    let page = (s.viewport - line).max(1);
-                    let y = match command {
-                        SB_LINEUP => s.scroll - line,
-                        SB_LINEDOWN => s.scroll + line,
-                        SB_PAGEUP => s.scroll - page,
-                        SB_PAGEDOWN => s.scroll + page,
-                        SB_TOP => 0,
-                        SB_BOTTOM => s.scene.h,
-                        SB_THUMBTRACK | SB_THUMBPOSITION => {
-                            let mut info = SCROLLINFO {
-                                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-                                fMask: SIF_TRACKPOS,
-                                ..Default::default()
-                            };
-                            if GetScrollInfo(hw, SB_VERT, &mut info).is_err() {
-                                return;
-                            }
-                            info.nTrackPos
-                        }
-                        _ => return,
-                    };
-                    s.scroll_to(hw, y, false);
-                });
-                return LRESULT(0);
+                ui(|s| s.scroll_bar(hw, SCROLLBAR_COMMAND((wp.0 & 0xffff) as i32)));
             }
             WM_MOUSEWHEEL => {
-                ui(|s| {
-                    let mut lines = 3u32;
-                    let _ = SystemParametersInfoW(
-                        SPI_GETWHEELSCROLLLINES,
-                        0,
-                        Some((&mut lines as *mut u32).cast()),
-                        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                    );
-                    s.wheel += (wp.0 >> 16) as i16 as i32;
-                    let detents = s.wheel / WHEEL_DELTA as i32;
-                    s.wheel %= WHEEL_DELTA as i32;
-                    let step = if lines == u32::MAX {
-                        s.viewport
-                    } else {
-                        scale(18, s.dpi) * lines.min(100) as i32
-                    };
-                    s.scroll_to(hw, s.scroll - detents * step, false);
-                });
-                return LRESULT(0);
+                ui(|s| s.scroll_wheel(hw, (wp.0 >> 16) as i16 as i32));
             }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(hw, &mut ps);
+            WM_PAINT => painting(hw, |dc, r| {
                 ui(|s| {
-                    fill(dc, ps.rcPaint, s.p.bg);
+                    fill(dc, r, s.p.bg);
                     fill(dc, rect(0, s.viewport, s.scene.w, scale(1, s.dpi)), s.p.rule);
                 });
-                let _ = EndPaint(hw, &ps);
-                return LRESULT(0);
-            }
-            WAKE => {
-                drain(hw);
-                return LRESULT(0);
-            }
+            }),
+            WAKE => drain(hw),
             WM_TIMER if wp.0 == TIMER => {
                 crate::tick();
                 drain(hw);
-                ui(|s| {
-                    s.ticks += 1;
-                    if s.ticks == 40 {
-                        s.ticks = 0;
-                        if !s.tray {
-                            s.tray = add_tray(hw, s.icon);
-                        }
-                        let installed = crate::pack().is_ok();
-                        if s.installed != installed {
-                            s.installed = installed;
-                            s.layout(hw);
-                        }
-                    }
-                });
-                return LRESULT(0);
+                ui(|s| s.refresh(hw));
             }
-            TRAY => {
-                let event = (lp.0 & 0xffff) as u32;
-                match event {
-                    NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hw),
-                    WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hw, ui(|s| english(&s.cfg)).unwrap_or(true), wp, event),
-                    _ => (),
+            TRAY => match (lp.0 & 0xffff) as u32 {
+                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hw),
+                event @ (WM_CONTEXTMENU | WM_RBUTTONUP) => {
+                    tray_menu(hw, ui(|s| english(&s.cfg)).unwrap_or(true), wp, event)
                 }
-                return LRESULT(0);
-            }
+                _ => (),
+            },
             WM_CLOSE => {
                 if ui(|s| {
                     s.forget_key_edits();
                     s.tray
-                })
-                .unwrap_or(false)
+                }) == Some(true)
                 {
                     let _ = ShowWindow(hw, SW_HIDE);
-                    return LRESULT(0);
+                } else {
+                    return fallback();
                 }
             }
             WM_DESTROY => {
@@ -2199,27 +2032,56 @@ unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = KillTimer(Some(hw), TIMER);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hw));
                 PostQuitMessage(0);
-                return LRESULT(0);
             }
             _ => {
-                if msg >= 0xc000
-                    && ui(|s| {
-                        if msg == s.taskbar {
-                            s.tray = add_tray(hw, s.icon);
-                            true
-                        } else {
-                            false
+                if msg < 0xc000
+                    || ui(|s| {
+                        if msg != s.taskbar {
+                            return false;
                         }
-                    }) == Some(true)
+                        s.tray = add_tray(hw, s.icon);
+                        true
+                    }) != Some(true)
                 {
-                    return LRESULT(0);
+                    return fallback();
                 }
             }
         }
-        DefWindowProcW(hw, msg, wp, lp)
+        LRESULT(0)
     }
 }
 
+fn child_window(
+    parent: HWND,
+    class: PCWSTR,
+    title: PCWSTR,
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    id: usize,
+    instance: Option<HINSTANCE>,
+) -> windows::core::Result<HWND> {
+    let menu = (id != 0).then(|| HMENU(std::ptr::without_provenance_mut(id)));
+    unsafe {
+        CreateWindowExW(
+            ex,
+            class,
+            title,
+            WS_CHILD | style,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            menu,
+            instance,
+            None,
+        )
+    }
+}
+fn system_param<T>(action: SYSTEM_PARAMETERS_INFO_ACTION, value: &mut T) {
+    let p = (value as *mut T).cast();
+    let _ = unsafe { SystemParametersInfoW(action, 0, Some(p), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+}
 pub fn run() -> R {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -2233,79 +2095,67 @@ pub fn run() -> R {
             lpszClassName: VIEWPORT_CLASS,
             ..Default::default()
         };
+        let main = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: CLASS,
+            hIcon: icon,
+            ..viewport
+        };
         if RegisterClassW(&viewport) == 0 {
             return Err(WinError::from_thread().into());
         }
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            hCursor: cursor,
-            hIcon: icon,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        if RegisterClassW(&class) == 0 {
-            let error = WinError::from_thread();
-            let _ = UnregisterClassW(VIEWPORT_CLASS, Some(instance));
-            return Err(error.into());
-        }
-        let dpi = GetDpiForSystem().max(96);
-        let mut work = rect(0, 0, scale(1060, dpi), scale(760, dpi));
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut work as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        let hw = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            TITLE,
-            STYLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            scale(1060, dpi).min(width(work)),
-            scale(760, dpi).min(height(work)),
-            None,
-            None,
-            Some(instance),
-            None,
-        );
-        let result = hw.map_err(Into::into).and_then(|hw| {
-            let result = pump(hw, instance, icon);
-            if IsWindow(Some(hw)).as_bool() {
-                let _ = DestroyWindow(hw);
-            }
-            UI.with(|s| s.replace(None));
-            // Discard queued commands from a previous GUI lifetime without applying them on restart.
-            if let Ok(rx) = mailbox().1.lock() {
-                while rx.try_recv().is_ok() {}
-            }
+        let result = if RegisterClassW(&main) == 0 {
+            Err(WinError::from_thread().into())
+        } else {
+            let result = run_window(instance, icon);
+            let _ = UnregisterClassW(CLASS, Some(instance));
             result
-        });
-        let _ = UnregisterClassW(CLASS, Some(instance));
+        };
         let _ = UnregisterClassW(VIEWPORT_CLASS, Some(instance));
         result
     }
 }
-
-fn pump(hw: HWND, instance: HINSTANCE, icon: HICON) -> R {
+fn run_window(instance: HINSTANCE, icon: HICON) -> R {
     unsafe {
-        SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE).or_else(|_| SetWindowDisplayAffinity(hw, WDA_MONITOR))?;
-        let body = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            VIEWPORT_CLASS,
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-            0,
-            0,
-            0,
-            0,
-            Some(hw),
+        let dpi = GetDpiForSystem().max(96);
+        let (w, h) = (scale(1060, dpi), scale(760, dpi));
+        let mut work = rect(0, 0, w, h);
+        system_param(SPI_GETWORKAREA, &mut work);
+        let (w, h) = (w.min(width(work)), h.min(height(work)));
+        let pos = CW_USEDEFAULT;
+        let ex = WINDOW_EX_STYLE(0);
+        let hw = CreateWindowExW(
+            ex,
+            CLASS,
+            TITLE,
+            STYLE,
+            pos,
+            pos,
+            w,
+            h,
+            None,
             None,
             Some(instance),
             None,
         )?;
+        let result = pump(hw, icon, instance);
+        if IsWindow(Some(hw)).as_bool() {
+            let _ = DestroyWindow(hw);
+        }
+        UI.with(|s| s.replace(None));
+        // Discard commands queued during the previous GUI lifetime.
+        if let Ok(rx) = mailbox().1.lock() {
+            while rx.try_recv().is_ok() {}
+        }
+        result
+    }
+}
+
+fn pump(hw: HWND, icon: HICON, instance: HINSTANCE) -> R {
+    unsafe {
+        SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE).or_else(|_| SetWindowDisplayAffinity(hw, WDA_MONITOR))?;
+        let style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN;
+        let body = child_window(hw, VIEWPORT_CLASS, w!(""), style, WINDOW_EX_STYLE(0), 0, Some(instance))?;
         let mut state = Window::new(
             config::load(),
             GetDpiForWindow(hw).max(96),
@@ -2342,7 +2192,7 @@ mod tests {
     use super::*;
     #[test]
     fn offline_phrases_match_controls() {
-        for &(en, ru, a) in PHRASES {
+        for (a, (ru, en)) in phrases() {
             for s in [en, ru] {
                 assert_eq!(parse(s), Some(Request::Act(a)), "{s}");
             }
@@ -2354,6 +2204,23 @@ mod tests {
         assert_eq!(parse("how tall is that?"), None);
     }
     #[test]
+    fn mode_flag_stays_in_sync() {
+        let mut cfg = json!({"audio":{"fast_live":true,"spoken":false}});
+        assert_eq!(mode(&cfg), 1);
+        cfg["mode"] = json!("control");
+        assert_eq!(mode(&cfg), 0);
+        for (i, expected) in MODES.iter().enumerate() {
+            preference(&mut cfg, Mode, i);
+            assert_eq!(cfg["mode"], *expected);
+            assert_eq!(cfg["audio"]["fast_live"], i == 1);
+            assert_eq!(mode(&cfg), i);
+        }
+        cfg["audio"]["fast_live"] = json!(true);
+        assert_eq!(mode(&cfg), 2);
+        assert_eq!(cfg["audio"]["spoken"], false);
+    }
+
+    #[test]
     fn labels_fit_both_pages_at_all_scales() {
         let dc = unsafe { CreateCompatibleDC(None) };
         assert!(!dc.is_invalid());
@@ -2361,38 +2228,50 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             let fonts = Fonts::new(dpi);
             for lang in ["en", "ru"] {
-                let cfg = json!({"ui_lang":lang,"endpoint":config::PRESETS[0].1,"routes":{"native":true}});
-                for page in [Page::Home, Page::Pro] {
-                    let view = View {
+                let cfg = json!({"ui_lang":lang,"endpoint":config::PRESETS[0].1,"routes":{"native":true,"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
+                let variants = [
+                    (Page::Home, Step::Provider),
+                    (Page::Home, Step::Key),
+                    (Page::Home, Step::Done),
+                    (Page::Pro, Step::Provider),
+                ];
+                for (page, step) in variants {
+                    let v = View {
                         cfg: &cfg,
-                        voice: 0,
-                        installed: false,
-                        page,
-                        step: Step::Provider,
-                        draft: 0,
-                        draft_saved: false,
+                        state: ViewState {
+                            page,
+                            step,
+                            ..Default::default()
+                        },
                     };
-                    let scene = compose(dc, &fonts, &p, dpi, scale(1060, dpi), view);
-                    for item in scene.items {
-                        let (r, font, s) = match item {
-                            Item::Button(r, _, s, ..) => (
-                                rect(r.left, r.top, width(r) - 2 * scale(14, dpi), height(r)),
-                                Face::Button,
-                                s,
-                            ),
-                            Item::Text(r, f, _, s) => (r, f, s),
-                            Item::Input(mut r, _, s, _) => {
-                                r.bottom -= scale(34, dpi);
-                                (r, Face::Body, s)
+                    for w in [320, 764, 1060] {
+                        let scene = compose(dc, &fonts, &p, dpi, scale(w, dpi), v);
+                        let labels = scene.items.into_iter().filter_map(|item| match item {
+                            Item::Text(r, f, _, s) => Some((r, f, s)),
+                            _ => None,
+                        });
+                        let labels = labels.chain(scene.children.into_iter().filter_map(|c| match c.kind {
+                            Control::Button(_) => Some((inset(c.r, scale(14, dpi)), Face::Button, c.caption)),
+                            Control::Label(_) => Some((c.r, Face::Body, c.caption)),
+                            Control::Edit(_) if !c.caption.is_empty() => {
+                                Some((inset(c.r, scale(8, dpi)), Face::Body, c.caption))
                             }
-                            _ => continue,
-                        };
-                        assert!(r.left >= 0 && r.top >= 0 && r.right <= scene.w && r.bottom <= scene.h);
-                        let need = text(dc, fonts.0[font as usize], &s, r, p.ink, true);
-                        assert!(
-                            width(need) <= width(r) && height(need) <= height(r),
-                            "{dpi} {lang} {s} {need:?} {r:?}"
-                        );
+                            _ => None,
+                        }));
+                        for (r, face, s) in labels {
+                            assert!(r.left >= 0 && r.top >= 0 && r.right <= scene.w && r.bottom <= scene.h);
+                            let need = text(dc, fonts.0[face as usize], &s, r, p.ink, true);
+                            let available_h = height(r)
+                                + if matches!(face, Face::Button) {
+                                    2 * scale(14, dpi)
+                                } else {
+                                    0
+                                };
+                            assert!(
+                                width(need) <= width(r) && height(need) <= available_h,
+                                "{dpi} {lang} {w} {s} {need:?} {r:?}"
+                            );
+                        }
                     }
                 }
             }

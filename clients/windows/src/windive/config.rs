@@ -42,110 +42,30 @@ fn err(s: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
     io::Error::new(io::ErrorKind::InvalidData, s).into()
 }
 
-#[cfg(windows)]
 mod win {
     use super::*;
-    use std::{ffi::c_void, ptr};
-    type Handle = *mut c_void;
-    #[repr(C)]
-    struct Blob {
-        len: u32,
-        data: *mut u8,
-    }
-    #[repr(C)]
-    struct Padding {
-        algorithm: *const u16,
-    }
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptOpenAlgorithmProvider(out: *mut Handle, id: *const u16, implementation: *const u16, flags: u32)
-        -> i32;
-        fn BCryptCloseAlgorithmProvider(handle: Handle, flags: u32) -> i32;
-        fn BCryptHash(
-            handle: Handle,
-            secret: *const u8,
-            secret_len: u32,
-            input: *const u8,
-            input_len: u32,
-            output: *mut u8,
-            output_len: u32,
-        ) -> i32;
-        fn BCryptImportKeyPair(
-            algorithm: Handle,
-            import: Handle,
-            kind: *const u16,
-            key: *mut Handle,
-            input: *const u8,
-            len: u32,
-            flags: u32,
-        ) -> i32;
-        fn BCryptVerifySignature(
-            key: Handle,
-            padding: *const Padding,
-            hash: *const u8,
-            hash_len: u32,
-            signature: *const u8,
-            signature_len: u32,
-            flags: u32,
-        ) -> i32;
-        fn BCryptDestroyKey(key: Handle) -> i32;
-    }
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CryptProtectData(
-            input: *const Blob,
-            description: *const u16,
-            entropy: *const Blob,
-            reserved: Handle,
-            prompt: Handle,
-            flags: u32,
-            output: *mut Blob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            input: *const Blob,
-            description: *mut *mut u16,
-            entropy: *const Blob,
-            reserved: Handle,
-            prompt: Handle,
-            flags: u32,
-            output: *mut Blob,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(memory: Handle) -> Handle;
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-    struct Alg(Handle);
-    impl Drop for Alg {
-        fn drop(&mut self) {
-            unsafe {
-                BCryptCloseAlgorithmProvider(self.0, 0);
-            }
-        }
-    }
-    struct Key(Handle);
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::Cryptography::*,
+            Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+        },
+        core::PCWSTR,
+    };
+
+    struct Key(BCRYPT_KEY_HANDLE);
     impl Drop for Key {
         fn drop(&mut self) {
-            unsafe {
-                BCryptDestroyKey(self.0);
-            }
+            let _ = unsafe { BCryptDestroyKey(self.0) };
         }
-    }
-    fn algorithm(name: &str) -> R<Alg> {
-        let mut h = ptr::null_mut();
-        if unsafe { BCryptOpenAlgorithmProvider(&mut h, crate::wide(name).as_ptr(), ptr::null(), 0) } < 0 {
-            return Err(err("CNG provider unavailable"));
-        }
-        Ok(Alg(h))
     }
     pub fn digest(input: &[u8]) -> R<[u8; 32]> {
-        let len = u32::try_from(input.len()).map_err(|_| err("input too large"))?;
-        let alg = algorithm("SHA256")?;
+        u32::try_from(input.len()).map_err(|_| err("input too large"))?;
         let mut out = [0; 32];
-        if unsafe { BCryptHash(alg.0, ptr::null(), 0, input.as_ptr(), len, out.as_mut_ptr(), 32) } < 0 {
-            return Err(err("CNG hash failed"));
-        }
+        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, input, &mut out) }
+            .ok()
+            .map_err(|_| err("CNG hash failed"))?;
         Ok(out)
     }
     pub fn rsa(message: &[u8], sig: &[u8]) -> R {
@@ -162,7 +82,7 @@ mod win {
         let exponent = field("<Exponent>", "</Exponent>")?;
         let mut blob = Vec::new();
         for x in [
-            0x31415352u32,
+            BCRYPT_RSAPUBLIC_MAGIC.0,
             (modulus.len() * 8) as u32,
             exponent.len() as u32,
             modulus.len() as u32,
@@ -173,104 +93,75 @@ mod win {
         }
         blob.extend_from_slice(&exponent);
         blob.extend_from_slice(&modulus);
-        let alg = algorithm("RSA")?;
-        let mut key = ptr::null_mut();
-        if unsafe {
-            BCryptImportKeyPair(
-                alg.0,
-                ptr::null_mut(),
-                crate::wide("RSAPUBLICBLOB").as_ptr(),
-                &mut key,
-                blob.as_ptr(),
-                blob.len() as u32,
-                0,
-            )
-        } < 0
-        {
-            return Err(err("CNG key import failed"));
-        }
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        unsafe { BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, None, BCRYPT_RSAPUBLIC_BLOB, &mut key, &blob, 0) }
+            .ok()
+            .map_err(|_| err("CNG key import failed"))?;
         let key = Key(key);
         let digest = digest(message)?;
-        let name = crate::wide("SHA256");
-        let padding = Padding {
-            algorithm: name.as_ptr(),
+        let padding = BCRYPT_PKCS1_PADDING_INFO {
+            pszAlgId: BCRYPT_SHA256_ALGORITHM,
         };
-        let len = u32::try_from(sig.len()).map_err(|_| err("invalid signature"))?;
-        if unsafe { BCryptVerifySignature(key.0, &padding, digest.as_ptr(), 32, sig.as_ptr(), len, 2) } < 0 {
-            return Err(err("invalid signature"));
+        u32::try_from(sig.len()).map_err(|_| err("invalid signature"))?;
+        unsafe {
+            BCryptVerifySignature(
+                key.0,
+                Some((&padding as *const BCRYPT_PKCS1_PADDING_INFO).cast()),
+                &digest,
+                sig,
+                BCRYPT_PAD_PKCS1,
+            )
         }
+        .ok()
+        .map_err(|_| err("invalid signature"))?;
         Ok(())
     }
+    // Only this boundary handles DPAPI allocations; decrypted buffers are wiped before LocalFree.
     pub fn protect(input: &[u8], encrypt: bool) -> R<Vec<u8>> {
-        let input = Blob {
-            len: u32::try_from(input.len()).map_err(|_| err("input too large"))?,
-            data: input.as_ptr() as *mut u8,
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(input.len()).map_err(|_| err("input too large"))?,
+            pbData: input.as_ptr() as *mut u8,
         };
-        let mut out = Blob {
-            len: 0,
-            data: ptr::null_mut(),
-        };
-        let ok = unsafe {
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
             if encrypt {
                 CryptProtectData(
                     &input,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    1,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
                     &mut out,
                 )
             } else {
-                CryptUnprotectData(
-                    &input,
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    1,
-                    &mut out,
-                )
+                CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
             }
-        };
-        if ok == 0 {
-            return Err(err("DPAPI operation failed"));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len as usize) }.to_vec();
-        unsafe {
+            .map_err(|_| err("DPAPI operation failed"))?;
+            let bytes = if out.cbData == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
+            };
             if !encrypt {
-                for i in 0..out.len as usize {
-                    ptr::write_volatile(out.data.add(i), 0);
+                for i in 0..out.cbData as usize {
+                    ptr::write_volatile(out.pbData.add(i), 0);
                 }
             }
-            LocalFree(out.data.cast());
+            let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+            Ok(bytes)
         }
-        Ok(bytes)
     }
     pub fn replace(from: &Path, to: &Path) -> R {
-        use std::os::windows::ffi::OsStrExt;
         let a: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
         let b: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
-        if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1 | 8) } == 0 {
-            return Err(io::Error::last_os_error().into());
+        unsafe {
+            MoveFileExW(
+                PCWSTR(a.as_ptr()),
+                PCWSTR(b.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )?;
         }
-        Ok(())
-    }
-}
-#[cfg(not(windows))]
-mod win {
-    use super::*;
-    pub fn digest(_: &[u8]) -> R<[u8; 32]> {
-        Err(err("Windows CNG required"))
-    }
-    pub fn rsa(_: &[u8], _: &[u8]) -> R {
-        Err(err("Windows CNG required"))
-    }
-    pub fn protect(_: &[u8], _: bool) -> R<Vec<u8>> {
-        Err(err("Windows DPAPI required"))
-    }
-    pub fn replace(from: &Path, to: &Path) -> R {
-        fs::rename(from, to)?;
         Ok(())
     }
 }
@@ -360,10 +251,13 @@ fn provider_path(ep: &str) -> R<std::path::PathBuf> {
         .join("providers-v2")
         .join(format!("{}.dpapi", sha(ep.as_bytes())?)))
 }
-fn route_path(ep: &str) -> R<std::path::PathBuf> {
-    Ok(root()
+fn route_path_at(base: &Path, ep: &str) -> R<std::path::PathBuf> {
+    Ok(base
         .join("routes-v3")
         .join(format!("{}.dpapi", sha(ep.trim_end_matches('/').as_bytes())?)))
+}
+fn route_path(ep: &str) -> R<std::path::PathBuf> {
+    route_path_at(&root(), ep)
 }
 fn default_routes(ep: &str) -> V {
     let google = ep.trim_end_matches('/') == PRESETS[4].1;
@@ -448,13 +342,15 @@ fn with_defaults(mut v: V) -> R<V> {
     endpoint(&v)?;
     Ok(v)
 }
-fn load_inner() -> R<V> {
-    let mut v = with_defaults(protected_read(&root().join("active-v2.dpapi"))?.unwrap_or_else(defaults))?;
+fn load_at(base: &Path) -> R<V> {
+    let active = protected_read(&base.join("active-v2.dpapi"))?;
+    let mode_missing = active.as_ref().is_none_or(|v| v.get("mode").is_none());
+    let mut v = with_defaults(active.unwrap_or_else(defaults))?;
     let ep = endpoint(&v)?.to_owned();
-    let routes = protected_read(&route_path(&ep)?)?.unwrap_or_else(|| default_routes(&ep));
+    let routes = protected_read(&route_path_at(base, &ep)?)?.unwrap_or_else(|| default_routes(&ep));
     validate_routes(&routes, &ep)?;
     v["routes"] = routes;
-    v["audio"] = json_read(&root().join("audio-v1.json"), 65536)?
+    v["audio"] = json_read(&base.join("audio-v1.json"), 65536)?
         .unwrap_or_else(|| json!({"spoken":true,"mic":"","hints":true,"fast_live":false}));
     let audio = v["audio"].as_object_mut().ok_or_else(|| err("invalid audio config"))?;
     for (key, value) in [
@@ -465,14 +361,18 @@ fn load_inner() -> R<V> {
     ] {
         audio.entry(key.to_owned()).or_insert(value);
     }
-    let live = read_limited(&root().join("live-provider"), 32)?.unwrap_or_else(|| b"google".to_vec());
+    // The older audio flag is a fallback, never an override of an explicit mode.
+    if mode_missing && v["audio"]["fast_live"] == true {
+        v["mode"] = json!("live");
+    }
+    let live = read_limited(&base.join("live-provider"), 32)?.unwrap_or_else(|| b"google".to_vec());
     v["live_provider"] = match live.as_slice() {
         b"google" => json!("google"),
         b"openai" => json!("openai"),
         _ => return Err(err("invalid live provider")),
     };
-    v["updates"] = json!(!root().join("updates.off").exists());
-    let hotkey = read_limited(&root().join("dictation-hotkey"), 32)?.unwrap_or_else(|| b"Ctrl+Win".to_vec());
+    v["updates"] = json!(!base.join("updates.off").exists());
+    let hotkey = read_limited(&base.join("dictation-hotkey"), 32)?.unwrap_or_else(|| b"Ctrl+Win".to_vec());
     v["hotkey"] = match hotkey.as_slice() {
         b"Ctrl+Win" => json!("Ctrl+Win"),
         b"Ctrl+Alt+D" => json!("Ctrl+Alt+D"),
@@ -482,7 +382,7 @@ fn load_inner() -> R<V> {
 }
 pub fn load() -> R<V> {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
-    let v = load_inner()?;
+    let v = load_at(&root())?;
     crate::memory::migrate_audio()?;
     Ok(v)
 }
@@ -690,6 +590,33 @@ mod tests {
         bad["live"]["base_url"] = json!("wss://api.openai.com/v1/realtime");
         assert!(validate_routes(&bad, PRESETS[0].1).is_err());
     }
+    #[test]
+    fn legacy_fast_live_only_applies_without_an_explicit_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "windive-mode-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let active = dir.join("active-v2.dpapi");
+        let audio = dir.join("audio-v1.json");
+        fs::write(&audio, br#"{"fast_live":true}"#).unwrap();
+        assert_eq!(load_at(&dir).unwrap()["mode"], "live");
+        protected_write(&active, &json!({"key":"test"})).unwrap();
+        assert_eq!(load_at(&dir).unwrap()["mode"], "live");
+        for mode in ["control", "live", "dictation"] {
+            protected_write(&active, &json!({"mode":mode})).unwrap();
+            assert_eq!(load_at(&dir).unwrap()["mode"], mode);
+        }
+        protected_write(&active, &json!({"mode":null})).unwrap();
+        assert!(load_at(&dir).unwrap()["mode"].is_null());
+        protected_write(&active, &json!({})).unwrap();
+        fs::write(&audio, br#"{"fast_live":false}"#).unwrap();
+        assert_eq!(load_at(&dir).unwrap()["mode"], "control");
+        fs::write(&audio, b"{}").unwrap();
+        assert_eq!(load_at(&dir).unwrap()["mode"], "control");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     fn protected_storage_never_writes_plaintext() {
@@ -712,6 +639,13 @@ mod tests {
         let i = broken.len() / 2;
         broken[i] ^= 1;
         fs::write(&path, broken).unwrap();
+        assert!(protected_read(&path).is_err());
+        let at_limit = json!({"data":"x".repeat(65536 - 11)});
+        assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 65536);
+        protected_write(&path, &at_limit).unwrap();
+        assert_eq!(protected_read(&path).unwrap(), Some(at_limit));
+        assert!(protected_write(&path, &json!({"data":"x".repeat(65536 - 10)})).is_err());
+        fs::write(&path, vec![0; 131073]).unwrap();
         assert!(protected_read(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

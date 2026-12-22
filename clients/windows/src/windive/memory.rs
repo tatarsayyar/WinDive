@@ -131,6 +131,12 @@ impl State {
         self.disk = next;
         Ok(())
     }
+    fn update(&mut self, edit: impl FnOnce(&mut Persistent) -> R) -> R {
+        self.prune();
+        let mut next = self.disk.clone();
+        edit(&mut next)?;
+        self.commit(next)
+    }
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> &'static Mutex<State> {
@@ -193,21 +199,19 @@ pub fn set_voice(v: i32) -> R {
     if !matches!(v, 0 | 1) {
         return Err(error("invalid voice"));
     }
-    let mut s = lock()?;
-    s.prune();
-    let mut d = s.disk.clone();
-    d.voice = Some(v);
-    s.commit(d)
+    lock()?.update(|disk| {
+        disk.voice = Some(v);
+        Ok(())
+    })
 }
 pub fn position() -> Option<(i32, i32)> {
     lock().ok().and_then(|s| s.disk.position)
 }
 pub fn set_position(x: i32, y: i32) -> R {
-    let mut s = lock()?;
-    s.prune();
-    let mut d = s.disk.clone();
-    d.position = Some((x, y));
-    s.commit(d)
+    lock()?.update(|disk| {
+        disk.position = Some((x, y));
+        Ok(())
+    })
 }
 pub fn reset() -> R {
     let mut s = lock()?;
@@ -222,15 +226,14 @@ pub fn remember(rule: &str) -> R {
     if rule.is_empty() || rule.len() > 4096 {
         return Err(error("invalid memory law"));
     }
-    let mut s = lock()?;
-    s.prune();
-    let mut d = s.disk.clone();
-    d.laws.retain(|(text, _)| text != rule);
-    if d.laws.len() >= MAX_LAWS {
-        return Err(error("too many memory laws"));
-    }
-    d.laws.push((rule.to_owned(), now()?));
-    s.commit(d)
+    lock()?.update(|disk| {
+        disk.laws.retain(|(text, _)| text != rule);
+        if disk.laws.len() >= MAX_LAWS {
+            return Err(error("too many memory laws"));
+        }
+        disk.laws.push((rule.to_owned(), now()?));
+        Ok(())
+    })
 }
 pub fn push(user: &str, answer: &str) {
     if let Ok(mut s) = lock() {
@@ -278,6 +281,56 @@ mod tests {
         assert_eq!(legacy_voice(&json!("voice_2")), Some(1));
         assert_eq!(legacy_voice(&json!(0)), Some(0));
         assert_eq!(legacy_voice(&json!("wrong")), None);
+    }
+    #[test]
+    fn migration_uses_only_supplied_paths_and_is_transactional() {
+        use std::{
+            fs,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "windive-memory-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let audio = dir.join("audio.json");
+        let memory = dir.join("memory.json");
+        let mut state = State::default();
+        let legacy = br#"{"tts_voice":"voice_2","fast_live":true,"mic":"test"}"#;
+        fs::write(&audio, legacy).unwrap();
+        // A failed memory write must not remove the legacy value or modify in-memory state.
+        fs::create_dir(&memory).unwrap();
+        assert!(migrate_at(&mut state, &audio, &memory).is_err());
+        assert_eq!(fs::read(&audio).unwrap(), legacy);
+        assert_eq!(state.disk.voice, None);
+        fs::remove_dir(&memory).unwrap();
+        migrate_at(&mut state, &audio, &memory).unwrap();
+        assert_eq!(state.disk.voice, Some(1));
+        let persisted: V = serde_json::from_slice(&fs::read(&memory).unwrap()).unwrap();
+        assert_eq!(persisted["voice"], "voice_2");
+        let cleaned: V = serde_json::from_slice(&fs::read(&audio).unwrap()).unwrap();
+        assert_eq!(cleaned, json!({"fast_live":true,"mic":"test"}));
+        let bytes = fs::read(&audio).unwrap();
+        migrate_at(&mut state, &audio, &memory).unwrap();
+        assert_eq!(fs::read(&audio).unwrap(), bytes);
+        // Existing memory wins over a different legacy voice.
+        fs::write(&audio, br#"{"tts_voice":0,"spoken":false}"#).unwrap();
+        migrate_at(&mut state, &audio, &memory).unwrap();
+        assert_eq!(state.disk.voice, Some(1));
+        assert_eq!(fs::read(&memory).unwrap(), serde_json::to_vec(&persisted).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<V>(&fs::read(&audio).unwrap()).unwrap(),
+            json!({"spoken":false})
+        );
+        fs::write(&audio, br#"{"tts_voice":"invalid"}"#).unwrap();
+        let before = fs::read(&audio).unwrap();
+        assert!(migrate_at(&mut state, &audio, &memory).is_err());
+        assert_eq!(fs::read(&audio).unwrap(), before);
+        fs::write(&audio, vec![b' '; 65537]).unwrap();
+        assert!(migrate_at(&mut state, &audio, &memory).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn ring_prunes_expired_turns() {

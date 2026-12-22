@@ -8,7 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+    Foundation::{CloseHandle, HWND, RECT},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    System::{
+        Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    },
     UI::{
         Accessibility::{
             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern, UIA_EditControlTypeId,
@@ -16,6 +21,10 @@ use windows::Win32::{
         },
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, VIRTUAL_KEY,
+        },
+        WindowsAndMessaging::{
+            GetForegroundWindow, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
@@ -140,49 +149,44 @@ fn safe_edit_label(s: &str) -> bool {
     )
 }
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetForegroundWindow() -> isize;
-    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-    fn IsIconic(hwnd: isize) -> i32;
-    fn IsWindowVisible(hwnd: isize) -> i32;
-    fn GetWindowDisplayAffinity(hwnd: isize, affinity: *mut u32) -> i32;
-    fn GetSystemMetrics(index: i32) -> i32;
-}
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
+fn eligible_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    if hwnd.0.is_null()
+        || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0
+        || pid == 0
+        || pid == std::process::id()
+    {
+        None
+    } else {
+        Some(pid)
+    }
 }
 // Windows may make the capture unavailable for protected/elevated surfaces.
 // Fail closed instead of interpreting a failed capture as a change.
-fn fingerprint(hwnd: isize) -> R<u64> {
+fn fingerprint(hwnd: HWND) -> R<u64> {
     const W: i32 = 240;
     const H: i32 = 135;
-    use windows::Win32::{
-        Foundation::{HWND, RECT},
-        Graphics::Gdi::*,
-        UI::WindowsAndMessaging::GetWindowRect,
-    };
+    use windows::Win32::Graphics::Gdi::*;
     let mut r = RECT::default();
     let mut affinity = 0u32;
     let mut cloaked = 0u32;
     if unsafe { GetForegroundWindow() } != hwnd
-        || unsafe { IsIconic(hwnd) } != 0
-        || unsafe { IsWindowVisible(hwnd) } == 0
-        || unsafe { GetWindowRect(HWND(hwnd as _), &mut r) }.is_err()
-        || unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } == 0
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { GetWindowRect(hwnd, &mut r) }.is_err()
+        || unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_err()
         || affinity != 0
-        || unsafe { DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) } < 0
+        || unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4) }.is_err()
         || cloaked != 0
     {
         return Err("foreground capture unavailable".into());
     }
     // Capture the visible desktop, not an application's uncomposited window DC.
     // Clip to the virtual screen, including negative-coordinate monitors.
-    let x = unsafe { GetSystemMetrics(76) };
-    let y = unsafe { GetSystemMetrics(77) };
-    let vw = unsafe { GetSystemMetrics(78) };
-    let vh = unsafe { GetSystemMetrics(79) };
+    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     r.left = r.left.max(x);
     r.top = r.top.max(y);
     r.right = r.right.min(x.saturating_add(vw));
@@ -235,17 +239,12 @@ impl Drop for Com {
 struct Focus {
     automation: IUIAutomation,
     element: IUIAutomationElement,
-    hwnd: isize,
+    hwnd: HWND,
 }
 impl Focus {
     fn inspect(typing: bool) -> R<Self> {
         let hwnd = unsafe { GetForegroundWindow() };
-        let mut pid = 0;
-        if hwnd == 0
-            || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
-            || pid == 0
-            || pid == std::process::id()
-        {
+        if eligible_pid(hwnd).is_none() {
             return Err("no eligible foreground window".into());
         }
         let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
@@ -294,10 +293,7 @@ impl Focus {
         }
         // Renderer PIDs may differ. Revalidate ancestry on every input, including
         // sensitive metadata on each ancestor, rather than trusting a stale HWND.
-        let root = unsafe {
-            self.automation
-                .ElementFromHandle(windows::Win32::Foundation::HWND(self.hwnd as *mut _))?
-        };
+        let root = unsafe { self.automation.ElementFromHandle(self.hwnd)? };
         let walker = unsafe { self.automation.RawViewWalker()? };
         let mut node = current;
         let mut found = false;
@@ -423,6 +419,29 @@ impl Guard {
 }
 static HISTORY: Mutex<Option<Guard>> = Mutex::new(None);
 static EXECUTION: Mutex<()> = Mutex::new(());
+
+fn action_keys(action: Action) -> (u16, u16, u32) {
+    match action {
+        Action::Next => (0x11, 0x09, 1),
+        Action::Previous => (0x11, 0x21, 1),
+        Action::Back => (0x12, 0x25, 1),
+        Action::Forward => (0x12, 0x27, 1),
+        Action::Down => (0, 0x28, 3),
+        Action::Up => (0, 0x26, 3),
+        Action::Top => (0x11, 0x24, 1),
+        Action::Bottom => (0x11, 0x23, 1),
+    }
+}
+fn verify_change(guard: &mut Guard, before: u64, after: u64, now: Instant) -> R {
+    let cycle = guard.record(after, now);
+    if after == before {
+        return Err("no visible change verified".into());
+    }
+    if cycle {
+        return Err("navigation cycle detected".into());
+    }
+    Ok(())
+}
 fn act(action: Action) -> R {
     let _com = Com::new()?;
     let focus = Focus::inspect(false)?;
@@ -432,14 +451,14 @@ fn act(action: Action) -> R {
         let now = Instant::now();
         if guard
             .as_ref()
-            .is_some_and(|g| g.matches(focus.hwnd, action, before, now))
+            .is_some_and(|g| g.matches(focus.hwnd.0 as isize, action, before, now))
         {
             if guard.as_ref().is_some_and(|g| g.blocked) {
                 return Err("repeated navigation cycle stopped".into());
             }
         } else {
             *guard = Some(Guard {
-                hwnd: focus.hwnd,
+                hwnd: focus.hwnd.0 as isize,
                 action,
                 states: vec![before],
                 at: now,
@@ -447,22 +466,15 @@ fn act(action: Action) -> R {
             });
         }
     }
-    let (modifier, vk, count) = match action {
-        Action::Next => (0x11, 0x09, 1),
-        Action::Previous => (0x11, 0x21, 1),
-        Action::Back => (0x12, 0x25, 1),
-        Action::Forward => (0x12, 0x27, 1),
-        Action::Down => (0, 0x28, 3),
-        Action::Up => (0, 0x26, 3),
-        Action::Top => (0x11, 0x24, 1),
-        Action::Bottom => (0x11, 0x23, 1),
-    };
+    let (modifier, vk, count) = action_keys(action);
     for _ in 0..count {
         focus.check(false)?;
         chord(modifier, vk)?;
         thread::sleep(Duration::from_millis(35));
     }
     // One act, bounded observation. Never blindly repeat a navigation chord.
+    // A changed fingerprint is only a visible-change heuristic: animation or
+    // another update can change it without proving a scroll or its direction.
     let mut after = before;
     for _ in 0..10 {
         if CANCEL.load(Ordering::Relaxed) || unsafe { GetForegroundWindow() } != focus.hwnd {
@@ -474,19 +486,16 @@ fn act(action: Action) -> R {
             break;
         }
     }
-    let cycle = HISTORY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .ok_or("navigation guard unavailable")?
-        .record(after, Instant::now());
-    if after == before {
-        return Err("no visible change verified".into());
-    }
-    if cycle {
-        return Err("navigation cycle detected".into());
-    }
-    Ok(())
+    verify_change(
+        HISTORY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or("navigation guard unavailable")?,
+        before,
+        after,
+        Instant::now(),
+    )
 }
 fn dictate(text: &str) -> R {
     if !valid_text(text) {
@@ -577,35 +586,25 @@ unsafe extern "system" {
         reserved: u32,
     ) -> u32;
 }
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
-    fn CloseHandle(handle: isize) -> i32;
-}
-fn browser_pid(hwnd: isize) -> R<u32> {
-    let mut pid = 0;
-    if hwnd == 0
-        || unsafe { GetForegroundWindow() } != hwnd
-        || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
-        || pid == 0
-        || pid == std::process::id()
-    {
+fn browser_pid(hwnd: HWND) -> R<u32> {
+    if unsafe { GetForegroundWindow() } != hwnd {
         return Err("select a browser window first".into());
     }
-    let process = unsafe { OpenProcess(0x1000, 0, pid) };
-    if process == 0 {
-        return Err("cannot inspect selected browser".into());
-    }
+    let pid = eligible_pid(hwnd).ok_or("select a browser window first")?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|_| "cannot inspect selected browser")?;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) };
-    unsafe {
-        CloseHandle(process);
-    }
-    if ok == 0 {
-        return Err("cannot inspect selected browser".into());
-    }
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(process) };
+    result.map_err(|_| "cannot inspect selected browser")?;
     let name = String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase();
     let name = name.rsplit(['\\', '/']).next().unwrap_or("");
     if !["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe"].contains(&name) {
@@ -670,7 +669,7 @@ fn cdp_path(url: &str, port: u16) -> Option<&str> {
     }
     Some(id)
 }
-fn browser_version(port: u16, hwnd: isize, pid: u32) -> R<String> {
+fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
     use std::io::{Read, Write};
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
@@ -779,6 +778,52 @@ mod tests {
         assert_eq!(parse("https://example.org"), None);
         for (id, _) in actions() {
             assert!(parse(id).is_some());
+        }
+    }
+    #[test]
+    fn offline_scroll_matching_and_bounded_verification() {
+        for (text, action, keys) in [
+            ("scroll_down", Action::Down, (0, 0x28, 3)),
+            ("scroll down", Action::Down, (0, 0x28, 3)),
+            ("прокрути вниз", Action::Down, (0, 0x28, 3)),
+            ("вниз", Action::Down, (0, 0x28, 3)),
+            ("scroll_up", Action::Up, (0, 0x26, 3)),
+            ("scroll up", Action::Up, (0, 0x26, 3)),
+            ("прокрути вверх", Action::Up, (0, 0x26, 3)),
+            ("вверх", Action::Up, (0, 0x26, 3)),
+        ] {
+            assert_eq!(parse(text), Some(action), "{text}");
+            assert_eq!(action_keys(action), keys);
+        }
+        for text in [
+            "scroll down and type text",
+            "scroll down; back",
+            "please scroll up",
+            "вниз два раза",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        for action in [Action::Down, Action::Up] {
+            let now = Instant::now();
+            let mut guard = Guard {
+                hwnd: 7,
+                action,
+                states: vec![1],
+                at: now,
+                blocked: false,
+            };
+            assert!(verify_change(&mut guard, 1, 2, now).is_ok());
+            assert_eq!(
+                verify_change(&mut guard, 2, 2, now).unwrap_err().to_string(),
+                "no visible change verified"
+            );
+            assert!(guard.blocked && guard.matches(7, action, 2, now));
+            guard.blocked = false;
+            assert_eq!(
+                verify_change(&mut guard, 2, 1, now).unwrap_err().to_string(),
+                "navigation cycle detected"
+            );
+            assert!(guard.blocked);
         }
     }
     #[test]

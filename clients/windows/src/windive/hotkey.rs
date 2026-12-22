@@ -6,6 +6,15 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use std::thread::{self, JoinHandle};
+use windows::Win32::{
+    Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+        WM_SYSKEYDOWN, WM_SYSKEYUP,
+    },
+};
 
 const LC: u32 = 1;
 const RC: u32 = 2;
@@ -62,75 +71,39 @@ fn transition(old: u32, bit: u32, down: bool, active: bool) -> (u32, u32) {
     (new, out)
 }
 
-#[repr(C)]
-struct Kbd {
-    vk: u32,
-    scan: u32,
-    flags: u32,
-    time: u32,
-    extra: usize,
-}
-#[repr(C)]
-#[derive(Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct Msg {
-    hwnd: isize,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-    time: u32,
-    pt: Point,
-    private: u32,
-}
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn SetWindowsHookExW(
-        id: i32,
-        proc: Option<unsafe extern "system" fn(i32, usize, isize) -> isize>,
-        module: isize,
-        thread: u32,
-    ) -> isize;
-    fn UnhookWindowsHookEx(h: isize) -> i32;
-    fn CallNextHookEx(h: isize, code: i32, wp: usize, lp: isize) -> isize;
-    fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-    fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
-    fn PostThreadMessageW(id: u32, message: u32, wp: usize, lp: isize) -> i32;
-}
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentThreadId() -> u32;
-    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
-}
-
-unsafe extern "system" fn callback(code: i32, wp: usize, lp: isize) -> isize {
-    if code == 0 && lp != 0 && matches!(wp, 0x100 | 0x101 | 0x104 | 0x105) {
-        let k = unsafe { &*(lp as *const Kbd) };
+unsafe extern "system" fn callback(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == 0
+        && lp.0 != 0
+        && wp.0 <= u32::MAX as usize
+        && matches!(wp.0 as u32, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+    {
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         // Ignore all injected events, including our own Unicode/navigation input.
-        if k.flags & 0x10 == 0 {
-            let bit = key_bit(k.vk);
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            let bit = key_bit(k.vkCode);
             if bit != 0 {
                 let old = KEYS.load(Ordering::Relaxed);
                 let (new, signals) = transition(
                     old,
                     bit,
-                    matches!(wp, 0x100 | 0x104),
+                    matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
                     crate::ACTIVE.load(Ordering::Relaxed),
                 );
                 KEYS.store(new, Ordering::Relaxed);
                 if signals != 0 {
-                    unsafe {
-                        PostThreadMessageW(DISPATCH.load(Ordering::Relaxed), NOTICE, signals as usize, 0);
-                    }
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            DISPATCH.load(Ordering::Relaxed),
+                            NOTICE,
+                            WPARAM(signals as usize),
+                            LPARAM(0),
+                        )
+                    };
                 }
             }
         }
     }
-    unsafe { CallNextHookEx(0, code, wp, lp) }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
 struct Shared {
@@ -144,15 +117,21 @@ pub struct Hook {
     _private: (),
 }
 
+// Create the queue before publishing the thread ID, so posts cannot race startup.
+fn message_queue() -> MSG {
+    let mut msg = MSG::default();
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    msg
+}
+fn quit(id: u32) {
+    let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+}
 fn dispatch_loop(start: std::sync::mpsc::SyncSender<u32>) {
-    let mut msg = Msg::default();
-    unsafe {
-        PeekMessageW(&mut msg, 0, 0, 0, 0);
-    }
+    let mut msg = message_queue();
     let _ = start.send(unsafe { GetCurrentThreadId() });
-    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == NOTICE {
-            let mask = msg.wparam;
+            let mask = msg.wParam.0;
             if mask & 1 != 0 {
                 crate::trigger(Trigger::Press);
             }
@@ -169,20 +148,17 @@ fn dispatch_loop(start: std::sync::mpsc::SyncSender<u32>) {
     }
 }
 fn hook_loop(start: std::sync::mpsc::SyncSender<Result<u32, String>>) {
-    let mut msg = Msg::default();
-    unsafe {
-        PeekMessageW(&mut msg, 0, 0, 0, 0);
-    }
-    let h = unsafe { SetWindowsHookExW(13, Some(callback), GetModuleHandleW(std::ptr::null()) as isize, 0) };
-    if h == 0 {
+    let mut msg = message_queue();
+    let module = unsafe { GetModuleHandleW(windows::core::PCWSTR::null()) }
+        .ok()
+        .map(|h| HINSTANCE(h.0));
+    let Ok(h) = (unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }) else {
         let _ = start.send(Err("keyboard hook installation failed".into()));
         return;
-    }
+    };
     let _ = start.send(Ok(unsafe { GetCurrentThreadId() }));
-    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {}
-    unsafe {
-        UnhookWindowsHookEx(h);
-    }
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {}
+    let _ = unsafe { UnhookWindowsHookEx(h) };
 }
 
 pub fn install() -> R<Hook> {
@@ -211,9 +187,7 @@ pub fn install() -> R<Hook> {
     {
         Ok(h) => h,
         Err(e) => {
-            unsafe {
-                PostThreadMessageW(dispatcher_id, 0x12, 0, 0);
-            }
+            quit(dispatcher_id);
             let _ = dispatcher.join();
             DISPATCH.store(0, Ordering::Relaxed);
             return Err(e.into());
@@ -223,9 +197,7 @@ pub fn install() -> R<Hook> {
         Ok(Ok(id)) => id,
         result => {
             let _ = hook.join();
-            unsafe {
-                PostThreadMessageW(dispatcher_id, 0x12, 0, 0);
-            }
+            quit(dispatcher_id);
             let _ = dispatcher.join();
             DISPATCH.store(0, Ordering::Relaxed);
             return Err(match result {
@@ -255,14 +227,10 @@ impl Drop for Hook {
             return;
         }
         let s = guard.take().unwrap();
-        unsafe {
-            PostThreadMessageW(s.hook_id, 0x12, 0, 0);
-        }
+        quit(s.hook_id);
         let _ = s.hook.join();
         DISPATCH.store(0, Ordering::Relaxed);
-        unsafe {
-            PostThreadMessageW(s.dispatcher_id, 0x12, 0, 0);
-        }
+        quit(s.dispatcher_id);
         let _ = s.dispatcher.join();
         KEYS.store(0, Ordering::Relaxed);
     }
@@ -271,6 +239,30 @@ impl Drop for Hook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_mapping_and_mixed_chords() {
+        for (vk, bit) in [
+            (0xa2, LC),
+            (0xa3, RC),
+            (0xa4, LA),
+            (0xa5, RA),
+            (0x5b, LW),
+            (0x5c, RW),
+            (0x44, D),
+            (0x1b, ESC),
+        ] {
+            assert_eq!(key_bit(vk), bit);
+        }
+        let (s, _) = transition(0, D, true, false);
+        let (s, _) = transition(s, RA, true, false);
+        let (s, signals) = transition(s, RC, true, false);
+        assert_eq!(signals, 4);
+        let (s, signals) = transition(s, RW, true, false);
+        assert_eq!(signals, 1);
+        let (s, signals) = transition(s, RC, false, false);
+        assert_eq!(signals, 2);
+        assert_eq!(transition(s, RC, true, false).1, 1 | 4);
+    }
     #[test]
     fn control_edges_and_both_sides() {
         let (s, o) = transition(0, LC, true, false);
@@ -282,6 +274,19 @@ mod tests {
         let (s, o) = transition(s, LC, false, false);
         assert_eq!(o, 0);
         let (_, o) = transition(s, RC, false, false);
+        assert_eq!(o, 2);
+    }
+    #[test]
+    fn win_first_and_both_win_sides() {
+        let (s, o) = transition(0, RW, true, false);
+        assert_eq!(o, 0);
+        let (s, o) = transition(s, RC, true, false);
+        assert_eq!(o, 1);
+        let (s, o) = transition(s, LW, true, false);
+        assert_eq!(o, 0);
+        let (s, o) = transition(s, RW, false, false);
+        assert_eq!(o, 0);
+        let (_, o) = transition(s, LW, false, false);
         assert_eq!(o, 2);
     }
     #[test]
