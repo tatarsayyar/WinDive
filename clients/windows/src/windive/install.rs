@@ -298,17 +298,12 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> windows::core::Result<bool
 
 #[test]
 fn publish_preserves_a_competing_file_and_cleans_staging() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("install-fixture");
-    stage(&fixture, |dest| {
-        let result = publish_image(dest, b"staged", |_| {
-            fs::write(dest, b"winner").map_err(|e| e.to_string())
-        });
-        let winner = fs::read(dest);
-        fs::remove_file(dest).map_err(|_| WRITE_ERR)?;
-        assert_eq!(result, Err(WRITE_ERR.into()));
-        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 0);
-        assert_eq!(winner.unwrap(), b"winner");
-        Ok(())
-    })
-    .unwrap();
+    let scratch = crate::clipboard::test_isolation::Scratch::new();
+    let dest = scratch.path().join("install-fixture");
+    let result = publish_image(&dest, b"staged", |_| {
+        fs::write(&dest, b"winner").map_err(|e| e.to_string())
+    });
+    assert_eq!(result, Err(WRITE_ERR.into()));
+    assert_eq!(fs::read(&dest).unwrap(), b"winner");
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
 }
