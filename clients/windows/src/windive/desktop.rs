@@ -1,33 +1,22 @@
-//! Conservative foreground-only desktop control. Never use the clipboard or
-//! insert cloud-generated text. Capture stays in memory and is reduced to a
-//! fingerprint; no captured pixels, field names, or dictated text are logged.
-use crate::{CANCEL, R, require, speech::audio::Com};
+//! Foreground-only UIA control. No clipboard, pixels or field values in planning.
+use crate::{R, require, speech::audio::Com};
 use serde_json::{Value as V, json};
 use std::{
-    sync::{Mutex, atomic::Ordering},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, RECT},
+    Foundation::{CloseHandle, HWND, LPARAM, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
-    UI::{
-        Accessibility::*,
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, VIRTUAL_KEY,
-        },
-        WindowsAndMessaging::{
-            GetForegroundWindow, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        },
-    },
+    UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-static ACTIONS: &[(&str, &str)] = &[
+pub static ACTIONS: &[(&str, &str)] = &[
     ("next_tab", "Move to the next tab"),
     ("previous_tab", "Move to the previous tab"),
     ("back", "Navigate back"),
@@ -37,9 +26,6 @@ static ACTIONS: &[(&str, &str)] = &[
     ("page_top", "Move to the top of the page"),
     ("page_bottom", "Move to the bottom of the page"),
 ];
-pub fn actions() -> &'static [(&'static str, &'static str)] {
-    ACTIONS
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -54,26 +40,25 @@ enum Action {
     Bottom,
 }
 fn parse(command: &str) -> Option<Action> {
-    let command = command.trim().to_lowercase();
-    Some(match command.trim_end_matches(['.', '!', '?', ' ', '。']) {
-        "открой новую вкладку" | "новая вкладка" | "open new tab" => Action::NewTab,
-        "next_tab"
-        | "next tab"
-        | "следующая вкладка"
-        | "следующую вкладку"
-        | "перейти на следующую вкладку"
-        | "переключись на следующую вкладку" => Action::Next,
-        "previous_tab" | "previous tab" | "предыдущая вкладка" | "предыдущую вкладку" => {
-            Action::Previous
-        }
-        "back" | "go back" | "назад" => Action::Back,
-        "forward" | "go forward" | "вперёд" | "вперед" => Action::Forward,
-        "scroll_down" | "scroll down" | "прокрути вниз" | "вниз" => Action::Down,
-        "scroll_up" | "scroll up" | "прокрути вверх" | "вверх" => Action::Up,
-        "page_top" | "top of page" | "в начало страницы" => Action::Top,
-        "page_bottom" | "bottom of page" | "в конец страницы" => Action::Bottom,
-        _ => return None,
-    })
+    let lower = command.trim().to_lowercase();
+    let cmd = lower.trim_end_matches(['.', '!', '?', ' ', '。']);
+    use Action::*;
+    let next = "next_tab|next tab|следующая вкладка|следующую вкладку|перейти на следующую вкладку|переключись на следующую вкладку";
+    let previous = "previous_tab|previous tab|предыдущая вкладка|предыдущую вкладку";
+    let aliases = [
+        (NewTab, "открой новую вкладку|новая вкладка|open new tab"),
+        (Next, next),
+        (Previous, previous),
+        (Back, "back|go back|назад"),
+        (Forward, "forward|go forward|вперёд|вперед"),
+        (Down, "scroll_down|scroll down|прокрути вниз|вниз"),
+        (Up, "scroll_up|scroll up|прокрути вверх|вверх"),
+        (Top, "page_top|top of page|в начало страницы"),
+        (Bottom, "page_bottom|bottom of page|в конец страницы"),
+    ];
+    aliases
+        .into_iter()
+        .find_map(|(action, names)| names.split('|').any(|s| s == cmd).then_some(action))
 }
 fn sensitive(s: &str) -> bool {
     let s = s.to_lowercase();
@@ -92,7 +77,7 @@ fn valid_text(s: &str) -> bool {
 // Even this allowlist cannot protect against a deliberately misleading provider.
 fn safe_edit_label(s: &str) -> bool {
     let label = s.trim().to_lowercase();
-    "search|search box|search field|find|поиск|найти|message|message input|write a message|comment|reply|\
+    "search|search box|search field|find|query|поиск|запрос|поиск по сайту|найти|message|message input|write a message|comment|reply|\
      сообщение|написать сообщение|комментарий|ответ"
         .split('|')
         .any(|term| term == label)
@@ -105,15 +90,9 @@ fn eligible_pid(hwnd: HWND) -> Option<u32> {
 }
 // Windows may make the capture unavailable for protected/elevated surfaces.
 // Fail closed instead of interpreting a failed capture as a change.
-fn fingerprint(hwnd: HWND) -> R<u64> {
-    const W: i32 = 240;
-    const H: i32 = 135;
-    use windows::Win32::Graphics::Gdi::*;
-    let mut r = RECT::default();
-    let mut affinity = 0u32;
-    let mut cloaked = 0u32;
-    if unsafe { GetForegroundWindow() } != hwnd
-        || unsafe { IsIconic(hwnd) }.as_bool()
+fn surface(hwnd: HWND) -> R<RECT> {
+    let (mut r, mut affinity, mut cloaked) = (RECT::default(), 0u32, 0u32);
+    if unsafe { IsIconic(hwnd) }.as_bool()
         || !unsafe { IsWindowVisible(hwnd) }.as_bool()
         || unsafe { GetWindowRect(hwnd, &mut r) }.is_err()
         || unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_err()
@@ -123,6 +102,13 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
     {
         return Err("foreground capture unavailable".into());
     }
+    Ok(r)
+}
+fn fingerprint(hwnd: HWND) -> R<u64> {
+    let (w_px, h_px) = (240, 135);
+    use windows::Win32::Graphics::Gdi::*;
+    require(unsafe { GetForegroundWindow() } == hwnd, "focus changed")?;
+    let mut r = surface(hwnd)?;
     // Capture the visible desktop, not an application's uncomposited window DC.
     // Clip to the virtual screen, including negative-coordinate monitors.
     let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
@@ -140,17 +126,14 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
     }
     unsafe {
         let mut ok = false;
-        let pixels = crate::overlay::pixels(W, H, |dc| {
+        let pixels = crate::overlay::pixels(w_px, h_px, |dc| {
             let src = GetDC(None);
             if !src.is_invalid() {
-                ok = StretchBlt(dc, 0, 0, W, H, Some(src), r.left, r.top, w, h, SRCCOPY).as_bool();
+                ok = StretchBlt(dc, 0, 0, w_px, h_px, Some(src), r.left, r.top, w, h, SRCCOPY).as_bool();
                 ReleaseDC(None, src);
             }
         })?;
-        require(
-            ok && GetForegroundWindow() == hwnd,
-            "capture unavailable or focus changed",
-        )?;
+        require(ok && GetForegroundWindow() == hwnd, "capture or focus lost")?;
         // Protected or unavailable surfaces can produce a uniform black frame.
         require(pixels.iter().any(|p| p & 0x00ffffff != 0), "blank capture")?;
         let mut hash = 0xcbf29ce484222325u64;
@@ -166,6 +149,17 @@ pub struct Focus {
     element: IUIAutomationElement,
     hwnd: HWND,
     _com: Com,
+}
+const CONTROLS: [(&str, UIA_CONTROLTYPE_ID); 4] = [
+    ("edit", UIA_EditControlTypeId),
+    ("button", UIA_ButtonControlTypeId),
+    ("link", UIA_HyperlinkControlTypeId),
+    ("tab", UIA_TabItemControlTypeId),
+];
+fn usable(e: &IUIAutomationElement) -> R<bool> {
+    unsafe {
+        Ok(!e.CurrentIsPassword()?.as_bool() && e.CurrentIsEnabled()?.as_bool() && !e.CurrentIsOffscreen()?.as_bool())
+    }
 }
 impl Focus {
     fn inspect(typing: bool) -> R<Self> {
@@ -190,36 +184,28 @@ impl Focus {
     fn check(&self, typing: bool) -> R {
         self.active()?;
         let current = unsafe { self.automation.GetFocusedElement()? };
-        if !unsafe { self.automation.CompareElements(&current, &self.element)? }.as_bool()
-            || !unsafe { current.CurrentHasKeyboardFocus()? }.as_bool()
-            || !unsafe { current.CurrentIsEnabled()? }.as_bool()
-            || unsafe { current.CurrentIsPassword()? }.as_bool()
-            || unsafe { current.CurrentIsOffscreen()? }.as_bool()
-        {
-            return Err("unsafe or changed focus".into());
-        }
+        let same = unsafe { self.automation.CompareElements(&current, &self.element)? }.as_bool();
+        let focused = unsafe { current.CurrentHasKeyboardFocus()? }.as_bool();
+        require(same && focused && usable(&current)?, "unsafe or changed focus")?;
         if typing {
             let name = unsafe { current.CurrentName()? }.to_string();
-            // Only accept explicitly labelled non-sensitive edits. UIA providers can
-            // omit or misrepresent security metadata, so unknown edits fail closed.
-            let label = unsafe { current.CurrentLabeledBy() }
-                .ok()
-                .and_then(|e| unsafe { e.CurrentName() }.ok())
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if !(safe_edit_label(&name) || safe_edit_label(&label))
-                || sensitive(&name)
-                || sensitive(&label)
-                || unsafe { current.CurrentControlType()? } != UIA_EditControlTypeId
-            {
-                return Err("unverified or sensitive edit".into());
-            }
+            let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) }
+                .unwrap_or_default()
+                .to_string();
+            let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
+            let known = safe_edit_label(&name) || safe_edit_label(&label);
+            require(
+                edit && known && !sensitive(&name) && !sensitive(&label),
+                "unverified edit",
+            )?;
             let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
             require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
         }
         // Renderer PIDs may differ. Revalidate ancestry on every input, including
         // sensitive metadata on each ancestor, rather than trusting a stale HWND.
-        let root = unsafe { self.automation.ElementFromHandle(self.hwnd)? };
+        let root = self.root()?;
+        let title = unsafe { root.CurrentName()? }.to_string();
+        require(safe_window(&title), "sensitive window")?;
         let walker = unsafe { self.automation.RawViewWalker()? };
         let mut node = current;
         let mut found = false;
@@ -253,17 +239,15 @@ impl Focus {
     }
 }
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
+    let ki = KEYBDINPUT {
+        wVk: VIRTUAL_KEY(vk),
+        wScan: scan,
+        dwFlags: KEYBD_EVENT_FLAGS(flags),
+        ..Default::default()
+    };
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: scan,
-                dwFlags: KEYBD_EVENT_FLAGS(flags),
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+        Anonymous: INPUT_0 { ki },
     }
 }
 fn send(inputs: &[INPUT]) -> R {
@@ -293,17 +277,14 @@ fn send(inputs: &[INPUT]) -> R {
     Ok(())
 }
 fn chord(modifier: u16, vk: u16) -> R {
-    let extended = if matches!(vk, 0x21..=0x28) { 1 } else { 0 };
-    if modifier == 0 {
-        send(&[key(vk, 0, extended), key(vk, 0, extended | 2)])
-    } else {
-        send(&[
-            key(modifier, 0, 0),
-            key(vk, 0, extended),
-            key(vk, 0, extended | 2),
-            key(modifier, 0, 2),
-        ])
-    }
+    let flags = u32::from(matches!(vk, 0x21..=0x28));
+    let keys = [
+        key(modifier, 0, 0),
+        key(vk, 0, flags),
+        key(vk, 0, flags | 2),
+        key(modifier, 0, 2),
+    ];
+    send(if modifier == 0 { &keys[1..3] } else { &keys })
 }
 
 struct Guard {
@@ -314,6 +295,15 @@ struct Guard {
     blocked: bool,
 }
 impl Guard {
+    fn new(hwnd: isize, action: Action, before: u64, at: Instant) -> Self {
+        Self {
+            hwnd,
+            action,
+            states: vec![before],
+            at,
+            blocked: false,
+        }
+    }
     fn matches(&self, hwnd: isize, action: Action, before: u64, now: Instant) -> bool {
         self.hwnd == hwnd
             && self.action == action
@@ -362,13 +352,7 @@ fn act(focus: &Focus, action: Action) -> R {
     let at = Instant::now();
     let guard = match history.as_mut() {
         Some(g) if g.matches(hwnd, action, before, at) => g,
-        _ => history.insert(Guard {
-            hwnd,
-            action,
-            states: vec![before],
-            at,
-            blocked: false,
-        }),
+        _ => history.insert(Guard::new(hwnd, action, before, at)),
     };
     require(!guard.blocked, "repeated navigation cycle stopped")?;
     let (modifier, vk, count) = action_keys(action);
@@ -398,7 +382,6 @@ fn minimize_command(command: &str) -> bool {
     )
 }
 fn minimize() -> R {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
     let focus = Focus::inspect(false)?;
     unsafe { ShowWindowAsync(focus.hwnd, SW_MINIMIZE).ok()? };
     verify(|| Ok(unsafe { IsIconic(focus.hwnd) }.as_bool()))
@@ -423,40 +406,85 @@ pub fn observe() -> R<Focus> {
 impl Focus {
     pub fn kind(&self) -> R<&'static str> {
         let id = unsafe { self.element.CurrentControlType()? };
-        let kinds = [
-            UIA_EditControlTypeId,
-            UIA_DocumentControlTypeId,
-            UIA_ButtonControlTypeId,
-        ];
-        let i = kinds.iter().position(|&k| k == id).unwrap_or(3);
-        Ok(["edit", "document", "button", "other"][i])
+        let mut kinds = CONTROLS.into_iter().chain([("document", UIA_DocumentControlTypeId)]);
+        Ok(kinds.find(|c| c.1 == id).map_or("other", |c| c.0))
     }
     pub fn navigate(&self, id: &str) -> R {
         let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
         self.check(false)?;
         act(self, parse(id).ok_or("unsupported navigation")?)
     }
-    fn elements(&self, id: UIA_CONTROLTYPE_ID) -> R<Vec<IUIAutomationElement>> {
+    // Filter off-screen nodes in the provider before limiting results; fetch names and bounds in one trip.
+    fn elements(&self, root: &IUIAutomationElement, id: UIA_CONTROLTYPE_ID) -> R<Vec<IUIAutomationElement>> {
+        let bounds = surface(self.hwnd)?;
         unsafe {
             let a = &self.automation;
-            let condition = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())?;
-            let root = a.ElementFromHandle(self.hwnd)?;
-            let list = root.FindAll(TreeScope_Descendants, &condition)?;
-            Ok((0..list.Length()?.min(48))
+            let mut condition = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())?;
+            for (property, flag) in [
+                (UIA_IsOffscreenPropertyId, false),
+                (UIA_IsPasswordPropertyId, false),
+                (UIA_IsEnabledPropertyId, true),
+            ] {
+                condition = a.CreateAndCondition(&condition, &a.CreatePropertyCondition(property, &flag.into())?)?;
+            }
+            let cache = a.CreateCacheRequest()?;
+            cache.AddProperty(UIA_NamePropertyId)?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+            cache.AddProperty(UIA_HasKeyboardFocusPropertyId)?;
+            let list = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)?;
+            Ok((0..list.Length()?.min(128))
                 .filter_map(|i| list.GetElement(i).ok())
-                .filter(|e| {
-                    e.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
-                        && e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
-                        && e.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
-                })
+                .filter(|e| e.CachedBoundingRectangle().is_ok_and(|r| intersects(bounds, r)))
                 .collect())
         }
     }
+    fn root(&self) -> R<IUIAutomationElement> {
+        Ok(unsafe { self.automation.ElementFromHandle(self.hwnd)? })
+    }
+    fn page(&self, root: &IUIAutomationElement) -> R<IUIAutomationElement> {
+        let docs = self.elements(root, UIA_DocumentControlTypeId)?;
+        Ok(docs.first().unwrap_or(root).clone())
+    }
+    pub fn read_screen(&self) -> R<String> {
+        self.check(false)?;
+        let title = self.title()?;
+        require(safe_window(&title), "sensitive window")?;
+        let page = self.page(&self.root()?)?;
+        let nodes = self.elements(&page, UIA_TextControlTypeId)?;
+        let text = if nodes.is_empty() && unsafe { page.CurrentControlType()? } == UIA_DocumentControlTypeId {
+            // Text-only document providers may not expose individual Text nodes. Never read a form range.
+            unsafe {
+                let a = &self.automation;
+                let edit = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &UIA_EditControlTypeId.0.into())?;
+                let password = a.CreatePropertyCondition(UIA_IsPasswordPropertyId, &true.into())?;
+                let fields = page.FindAll(TreeScope_Descendants, &a.CreateOrCondition(&edit, &password)?)?;
+                require(fields.Length()? == 0, "cannot read form ranges")?;
+                let pattern: IUIAutomationTextPattern = page.GetCurrentPatternAs(UIA_TextPatternId)?;
+                let ranges = pattern.GetVisibleRanges()?;
+                excerpt(
+                    (0..ranges.Length()?.min(32))
+                        .filter_map(|i| Some(ranges.GetElement(i).ok()?.GetText(1500).ok()?.to_string())),
+                )
+            }
+        } else {
+            excerpt(
+                nodes
+                    .iter()
+                    .filter_map(|e| unsafe { e.CachedName() }.ok().map(|n| n.to_string())),
+            )
+        };
+        self.check(false)?;
+        require(
+            current_page(&title, &self.title()?)? && !text.is_empty(),
+            "unstable text",
+        )?;
+        Ok(text)
+    }
     fn title(&self) -> R<String> {
-        Ok(unsafe { self.automation.ElementFromHandle(self.hwnd)?.CurrentName()? }.to_string())
+        Ok(unsafe { self.root()?.CurrentName()? }.to_string())
     }
     fn scroll(&self, down: bool) -> R {
-        for doc in self.elements(UIA_DocumentControlTypeId)? {
+        for doc in self.elements(&self.root()?, UIA_DocumentControlTypeId)? {
             let Ok(pattern) = (unsafe { doc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) })
             else {
                 continue;
@@ -512,63 +540,169 @@ fn verify(mut changed: impl FnMut() -> R<bool>) -> R {
     }
     Err("no verified desktop change".into())
 }
-// UIA handles, window title and field contents never leave this process. Only
-// fixed labels and focus metadata may be used for planning.
-pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<usize> {
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+fn excerpt(lines: impl Iterator<Item = String>) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let s = line.trim();
+        let left = 1500 - out.chars().count();
+        if left == 0 {
+            break;
+        }
+        if !s.is_empty() && !sensitive(s) {
+            out.extend(s.chars().chain(['\n']).take(left));
+        }
+    }
+    out.trim_end().to_owned()
+}
+fn current_page(old: &str, now: &str) -> R<bool> {
+    require(safe_window(now), "sensitive window")?;
+    Ok(old == now)
+}
+fn safe_window(title: &str) -> bool {
+    !sensitive(title) && !title.trim().eq_ignore_ascii_case("windive")
+}
+type Window = (HWND, u32, String);
+fn window(hwnd: HWND) -> Option<Window> {
+    let pid = eligible_pid(hwnd)?;
+    surface(hwnd).ok()?;
+    let mut buf = [0; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    let title = String::from_utf16(buf.get(..len)?).ok()?;
+    (len < buf.len() - 1 && !title.trim().is_empty() && safe_window(&title)).then_some((hwnd, pid, title))
+}
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+fn named(request: &str, name: &str) -> bool {
+    let name = name.to_lowercase();
+    request.contains(&name) || words(&name).any(|w| w.chars().count() >= 3 && words(request).any(|v| v == w))
+}
+fn windows(request: &str) -> R<Vec<Window>> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        if let Some(w) = window(hwnd) {
+            unsafe { &mut *(data.0 as *mut Vec<Window>) }.push(w);
+        }
+        true.into()
+    }
+    let mut list = Vec::<Window>::new();
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize))? };
+    list.retain(|w| named(request, &w.2));
+    Ok(list)
+}
+fn requested_window<'a>(choices: &'a [Window], title: &str) -> R<&'a Window> {
+    let mut matches = choices.iter().filter(|w| w.2 == title && safe_window(title));
+    let w = matches.next().ok_or("unknown window")?;
+    require(matches.next().is_none(), "ambiguous window")?;
+    Ok(w)
+}
+fn can_click(request: &str, kind: &str, name: &str) -> bool {
+    let asks = |terms: &str| words(request).any(|w| terms.split_whitespace().any(|v| v == w));
+    let search = matches!(
+        name.trim().to_lowercase().as_str(),
+        "search" | "find" | "поиск" | "найти"
+    );
+    let open = asks("открой перейди выбери open select go") || kind == "tab" && asks("переключись переключи switch");
+    !sensitive(name)
+        && (asks("нажми кликни щёлкни щелкни click")
+            || open && (kind == "link" || named(request, name))
+            || kind == "button" && search && asks("найди find"))
+}
+// Pin HWND and PID, not page title. A new title invalidates a pending plan, not the whole task.
+pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<(usize, Focus)> {
     let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
     let hwnd = unsafe { GetForegroundWindow() };
-    let pid = eligible_pid(hwnd).ok_or("no foreground app")?;
+    let mut target = (hwnd, eligible_pid(hwnd).ok_or("no foreground app")?);
     let mut history: Vec<V> = vec![];
     let request = text.to_lowercase();
     let asks = |terms: &str| terms.split_whitespace().any(|s| request.contains(s));
-    for _ in 0..5 {
+    for _ in 0..8 {
         let f = observe()?;
-        require(f.hwnd == hwnd && eligible_pid(hwnd) == Some(pid), "target changed")?;
+        let (hwnd, pid) = target;
+        require(f.hwnd == hwnd && eligible_pid(hwnd) == Some(pid), "focus changed")?;
+        if history.len() == 5 {
+            return Ok((5, f));
+        }
         let title = f.title()?;
-        require(!sensitive(&title), "sensitive window")?;
+        require(safe_window(&title), "sensitive window")?;
+        let root = f.root()?;
+        let page = f.page(&root)?;
         let (mut targets, mut controls) = (vec![], vec![]);
-        for (kind, id) in [("edit", UIA_EditControlTypeId), ("button", UIA_ButtonControlTypeId)] {
-            for e in f.elements(id)? {
-                let name = unsafe { e.CurrentName()? }.to_string().trim().to_lowercase();
-                if (kind == "edit" && safe_edit_label(&name))
-                    || matches!(name.as_str(), "search" | "find" | "поиск" | "найти")
-                {
-                    let focused = unsafe { f.automation.CompareElements(&e, &f.element)? }.as_bool();
+        'controls: for (kind, id) in CONTROLS {
+            for e in f.elements(if kind == "tab" { &root } else { &page }, id)? {
+                let name = unsafe { e.CachedName()? }.to_string();
+                let name = name.trim();
+                if name.chars().any(char::is_alphanumeric) && name.chars().count() <= 160 && !sensitive(name) {
+                    let focused = unsafe { e.CachedHasKeyboardFocus()? }.as_bool();
                     controls.push(json!({"id":targets.len(),"kind":kind,"label":name,"focused":focused}));
-                    targets.push((e, kind));
+                    targets.push((e, kind, id));
+                    if targets.len() == 32 {
+                        break 'controls;
+                    }
                 }
             }
         }
-        let step = plan(json!({"task":text,"focus":f.kind()?,"controls":controls,"verified":history}))?;
+        let switching = asks("переключ switch");
+        let choices = if switching { windows(&request)? } else { vec![] };
+        let titles: Vec<_> = choices.iter().map(|w| &w.2).collect();
+        f.active()?;
+        if !current_page(&title, &f.title()?)? {
+            continue;
+        }
+        f.check(false)?;
+        let mut step = plan(
+            json!({"task":text,"page":title,"focus":f.kind()?,"controls":controls,"windows":titles,"verified":history}),
+        )?;
+        require(eligible_pid(hwnd) == Some(pid), "foreground owner changed")?;
+        f.active()?;
+        if !current_page(&title, &f.title()?)? {
+            continue;
+        }
+        f.check(false)?;
+        require(step.is_object(), "invalid step")?;
+        step["page"] = json!(title);
         let action = step["action"].as_str().ok_or("missing action")?;
         let arg = step["arg"].as_str().unwrap_or("");
-        let repeated = action != "scroll" && history.last() == Some(&step);
-        require(!repeated, "repeated desktop step")?;
-        f.check(false)?;
-        require(title == f.title()? && eligible_pid(hwnd) == Some(pid), "target changed")?;
+        require(action == "scroll" || history.last() != Some(&step), "repeated step")?;
         match action {
-            "done" => break,
+            "done" => return Ok((history.len(), f)),
+            "switch_window" => {
+                let w = requested_window(&choices, arg)?;
+                require(w.0 != hwnd && window(w.0).as_ref() == Some(w), "window changed")?;
+                f.active()?;
+                unsafe { SetForegroundWindow(w.0).ok()? };
+                verify(|| Ok(unsafe { GetForegroundWindow() } == w.0))?;
+                target = (w.0, w.1);
+            }
             "click" | "focus" => {
                 let idx = step["id"].as_u64().ok_or("missing target")? as usize;
-                let (e, kind) = targets.get(idx).ok_or("unknown target")?;
+                let (e, kind, id) = targets.get(idx).ok_or("unknown target")?;
+                let name = unsafe { e.CurrentName()? }.to_string();
+                let same = unsafe { e.CurrentControlType()? } == *id && controls[idx]["label"] == name.trim();
+                require(same && usable(e)?, "control changed")?;
+                f.active()?;
                 if *kind == "edit" {
                     require(controls[idx]["focused"] == false, "already focused")?;
                     unsafe { e.SetFocus()? };
                     verify(|| Ok(unsafe { e.CurrentHasKeyboardFocus()? }.as_bool()))?;
                 } else {
-                    require(action == "click" && asks("нажми кликни click"), "button not requested")?;
-                    let name = unsafe { e.CurrentName()? }.to_string().trim().to_lowercase();
-                    require(controls[idx]["label"] == name, "button changed")?;
+                    require(action == "click" && can_click(&request, kind, &name), "unsafe click")?;
                     let before = fingerprint(hwnd)?;
                     unsafe {
-                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
-                            .Invoke()?
+                        if *kind == "tab" {
+                            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?
+                                .Select()?
+                        } else {
+                            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
+                                .Invoke()?
+                        }
                     };
-                    verify(|| Ok(fingerprint(hwnd)? != before))?;
+                    verify(|| Ok(f.title()? != title || fingerprint(hwnd)? != before))?;
                 }
             }
-            "type" if asks("введи напечатай впиши type enter") && text.contains(arg) && valid_text(arg) =>
-            {
+            "type" if asks("введи напечатай впиши найди type enter find") && valid_text(arg) => {
                 f.check(true)?;
                 let value: IUIAutomationValuePattern = unsafe { f.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
                 let before = unsafe { value.CurrentValue()? };
@@ -592,10 +726,9 @@ pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<usize> {
             }
             _ => return Err("unsupported desktop step".into()),
         }
-        f.active()?;
         history.push(step);
     }
-    Ok(history.len())
+    Err("unstable desktop".into())
 }
 
 /// Execute only a known local action or explicit local dictation. Unknown
@@ -644,14 +777,8 @@ fn browser_pid(hwnd: HWND) -> R<u32> {
         .map_err(|_| "cannot inspect selected browser")?;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-    };
+    let buf = windows::core::PWSTR(path.as_mut_ptr());
+    let result = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), buf, &mut len) };
     let _ = unsafe { CloseHandle(process) };
     result.map_err(|_| "cannot inspect selected browser")?;
     let name = String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase();
@@ -718,14 +845,21 @@ fn cdp_path(url: &str, port: u16) -> Option<&str> {
     }
     Some(id)
 }
+fn connect(port: u16, hwnd: HWND, pid: u32) -> R<std::net::TcpStream> {
+    let timeout = Duration::from_secs(2);
+    let stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
+    crate::check()?;
+    require(
+        browser_pid(hwnd)? == pid && owned_connection(&stream, port, pid)?,
+        "browser connection changed",
+    )?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
+    Ok(stream)
+}
 fn browser_version(port: u16, hwnd: HWND, pid: u32) -> R<String> {
     use std::io::Write;
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-    if CANCEL.load(Ordering::Relaxed) || browser_pid(hwnd)? != pid || !owned_connection(&stream, port, pid)? {
-        return Err("selected browser connection changed".into());
-    }
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut stream = connect(port, hwnd, pid)?;
     stream.write_all(
         format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
     )?;
@@ -743,104 +877,117 @@ fn read_browser_version(stream: &mut std::net::TcpStream, port: u16) -> R<String
             .ok_or("CDP request timed out")?;
         stream.set_read_timeout(Some(remain))?;
         let n = stream.read(&mut buf)?;
-        if data.len() + n > MAX_RESPONSE {
-            return Err("CDP response too large".into());
-        }
+        require(data.len() + n <= MAX_RESPONSE, "CDP response too large")?;
         data.extend_from_slice(&buf[..n]);
         Ok(n != 0)
     };
     let split = loop {
         // Include the last three bytes in case the delimiter straddles reads.
         let start = data.len().saturating_sub(3);
-        if !read_more(&mut data)? {
-            return Err("invalid CDP response".into());
-        }
+        require(read_more(&mut data)?, "invalid CDP response")?;
         if let Some(offset) = data[start..].windows(4).position(|x| x == b"\r\n\r\n") {
             break start + offset;
         }
     };
     let header = std::str::from_utf8(&data[..split])?;
-    if !header
-        .lines()
-        .next()
-        .is_some_and(|x| x == "HTTP/1.1 200 OK" || x == "HTTP/1.0 200 OK")
-        || header.to_ascii_lowercase().contains("transfer-encoding:")
-    {
-        return Err("invalid CDP response".into());
-    }
+    let ok = matches!(header.lines().next(), Some("HTTP/1.1 200 OK" | "HTTP/1.0 200 OK"));
+    require(
+        ok && !header.to_ascii_lowercase().contains("transfer-encoding:"),
+        "invalid CDP response",
+    )?;
     let body_start = split + 4;
     let mut lengths = header.lines().skip(1).filter_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.eq_ignore_ascii_case("content-length").then_some(v.trim())
     });
     let len: usize = lengths.next().ok_or("missing CDP content length")?.parse()?;
-    if lengths.next().is_some() {
-        return Err("invalid CDP response length".into());
-    }
-    if len > MAX_RESPONSE - body_start {
-        return Err("CDP response too large".into());
-    }
+    let bad = "invalid CDP response length";
+    require(lengths.next().is_none() && len <= MAX_RESPONSE - body_start, bad)?;
     let end = body_start + len;
-    // Content-Length frames the response even if the peer keeps the socket open.
+    // Content-Length frames the response even when the socket stays open.
     while data.len() < end {
-        if !read_more(&mut data)? {
-            return Err("invalid CDP response length".into());
-        }
+        require(read_more(&mut data)?, bad)?;
     }
-    if data.len() != end {
-        return Err("invalid CDP response length".into());
-    }
-    let json: serde_json::Value = serde_json::from_slice(&data[body_start..])?;
-    let url = json
-        .get("webSocketDebuggerUrl")
-        .and_then(|x| x.as_str())
-        .ok_or("missing CDP endpoint")?;
-    if cdp_path(url, port).is_none() {
-        return Err("invalid CDP endpoint".into());
-    }
+    require(data.len() == end, bad)?;
+    let json: V = serde_json::from_slice(&data[body_start..])?;
+    let url = json["webSocketDebuggerUrl"].as_str().ok_or("missing CDP endpoint")?;
+    require(cdp_path(url, port).is_some(), "invalid CDP endpoint")?;
     Ok(url.to_owned())
 }
 /// Attach only on explicit user request to a debugger owned by the selected
 /// foreground browser. The caller is responsible for separately authorizing
 /// every CDP operation; this helper sends no CDP commands.
 pub fn attach_local_cdp(port: u16) -> R<tungstenite::WebSocket<std::net::TcpStream>> {
-    if port == 0 || CANCEL.load(Ordering::Relaxed) {
-        return Err("invalid or cancelled CDP request".into());
-    }
+    crate::check()?;
+    require(port != 0, "invalid CDP port")?;
     let hwnd = unsafe { GetForegroundWindow() };
     let pid = browser_pid(hwnd)?;
-    if !owned_listener(port, pid)? {
-        return Err("debug port is not owned by selected browser".into());
-    }
+    let selected = || -> R {
+        crate::check()?;
+        let same = browser_pid(hwnd)? == pid && owned_listener(port, pid)?;
+        require(same, "selected browser changed")
+    };
+    selected()?;
     let url = browser_version(port, hwnd, pid)?;
-    if browser_pid(hwnd)? != pid || !owned_listener(port, pid)? || CANCEL.load(Ordering::Relaxed) {
-        return Err("selected browser changed".into());
-    }
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-    if CANCEL.load(Ordering::Relaxed) || browser_pid(hwnd)? != pid || !owned_connection(&stream, port, pid)? {
-        return Err("selected browser connection changed".into());
-    }
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    selected()?;
+    let stream = connect(port, hwnd, pid)?;
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
     let (socket, _) = tungstenite::client::client_with_config(url.as_str(), stream, Some(config))
         .map_err(|_| "CDP handshake failed")?;
-    if browser_pid(hwnd)? != pid
-        || !owned_listener(port, pid)?
-        || !owned_connection(socket.get_ref(), port, pid)?
-        || CANCEL.load(Ordering::Relaxed)
-    {
-        return Err("selected browser changed".into());
-    }
+    selected()?;
+    require(
+        owned_connection(socket.get_ref(), port, pid)?,
+        "browser connection changed",
+    )?;
+    crate::check()?;
     Ok(socket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn navigation_replans_only_on_safe_titles() -> R {
+        assert!(!current_page("Home", "Article")?);
+        assert!(current_page("Article", "Article")?);
+        for s in ["Password", "Оплата", "WinDive"] {
+            assert!(current_page("Article", s).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn requested_links_and_buttons() {
+        assert!(can_click("открой статью", "link", "Марс"));
+        assert!(can_click("нажми далее", "button", "Далее"));
+        assert!(!can_click("открой статью", "button", "Удалить"));
+        assert!(!can_click("нажми", "link", "Оплата"));
+        assert!(!can_click("введи google", "link", "Далее"));
+    }
+    #[test]
+    fn visible_excerpt_is_bounded() {
+        let rect = |top| RECT {
+            top,
+            bottom: top + 1,
+            left: 0,
+            right: 1,
+        };
+        assert!(intersects(rect(0), rect(0)));
+        assert!(!intersects(rect(0), rect(1)));
+        let text = excerpt([" Первый ".into(), "Password: secret".into(), "🦀".repeat(2000)].into_iter());
+        assert!(text.starts_with("Первый\n🦀"));
+        assert_eq!(text.chars().count(), 1500);
+    }
+    #[test]
+    fn switch_requires_unique_safe_title() {
+        let w = (HWND::default(), 42, "Notes — Блокнот".to_string());
+        assert!(named("переключись на блокнот", &w.2));
+        assert!(!named("переключись на chrome", &w.2));
+        assert!(requested_window(std::slice::from_ref(&w), &w.2).is_ok());
+        assert!(requested_window(&[w.clone(), w.clone()], &w.2).is_err());
+        assert!(requested_window(&[(w.0, w.1, "Billing".into())], "Billing").is_err());
+    }
     #[test]
     fn minimize_only_the_foreground_window() {
         assert!(minimize_command("Сверни окно!"));
@@ -860,53 +1007,34 @@ mod tests {
         assert_eq!(parse("следующую вкладку"), Some(Action::Next));
         assert_eq!(parse("next tab; type secret"), None);
         assert_eq!(parse("https://example.org"), None);
-        for (id, _) in actions() {
+        for (id, _) in ACTIONS {
             assert!(parse(id).is_some());
         }
     }
     #[test]
     fn offline_scroll_matching_and_bounded_verification() {
-        for (text, action, keys) in [
-            ("scroll_down", Action::Down, (0, 0x28, 3)),
-            ("scroll down", Action::Down, (0, 0x28, 3)),
-            ("прокрути вниз", Action::Down, (0, 0x28, 3)),
-            ("вниз", Action::Down, (0, 0x28, 3)),
-            ("scroll_up", Action::Up, (0, 0x26, 3)),
-            ("scroll up", Action::Up, (0, 0x26, 3)),
-            ("прокрути вверх", Action::Up, (0, 0x26, 3)),
-            ("вверх", Action::Up, (0, 0x26, 3)),
+        for (names, action, key) in [
+            ("scroll_down|scroll down|прокрути вниз|вниз", Action::Down, 0x28),
+            ("scroll_up|scroll up|прокрути вверх|вверх", Action::Up, 0x26),
         ] {
-            assert_eq!(parse(text), Some(action), "{text}");
-            assert_eq!(action_keys(action), keys);
+            for text in names.split('|') {
+                assert_eq!(parse(text), Some(action), "{text}");
+            }
+            assert_eq!(action_keys(action), (0, key, 3));
         }
-        for text in [
-            "scroll down and type text",
-            "scroll down; back",
-            "please scroll up",
-            "вниз два раза",
-        ] {
+        for text in "scroll down and type text|scroll down; back|please scroll up|вниз два раза".split('|') {
             assert_eq!(parse(text), None, "{text}");
         }
         for action in [Action::Down, Action::Up] {
             let now = Instant::now();
-            let mut guard = Guard {
-                hwnd: 7,
-                action,
-                states: vec![1],
-                at: now,
-                blocked: false,
-            };
+            let mut guard = Guard::new(7, action, 1, now);
             assert!(verify_change(&mut guard, 1, 2, now).is_ok());
-            assert_eq!(
-                verify_change(&mut guard, 2, 2, now).unwrap_err().to_string(),
-                "no visible change verified"
-            );
+            let error = verify_change(&mut guard, 2, 2, now).unwrap_err();
+            assert_eq!(error.to_string(), "no visible change verified");
             assert!(guard.blocked && guard.matches(7, action, 2, now));
             guard.blocked = false;
-            assert_eq!(
-                verify_change(&mut guard, 2, 1, now).unwrap_err().to_string(),
-                "navigation cycle detected"
-            );
+            let error = verify_change(&mut guard, 2, 1, now).unwrap_err();
+            assert_eq!(error.to_string(), "navigation cycle detected");
             assert!(guard.blocked);
         }
     }
@@ -924,13 +1052,9 @@ mod tests {
         let port = addr.port();
         let url = format!("ws://127.0.0.1:{port}/devtools/browser/a-b7");
         let body = serde_json::json!({"webSocketDebuggerUrl": url}).to_string();
-        write!(
-            server,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-
+        let size = body.len();
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+        write!(server, "{header}{body}").unwrap();
         assert_eq!(read_browser_version(&mut client, port).unwrap(), url);
         drop(server);
     }
@@ -972,26 +1096,14 @@ mod tests {
     #[test]
     fn cycle_guard_and_reset() {
         let now = Instant::now();
-        let mut h = Guard {
-            hwnd: 7,
-            action: Action::Next,
-            states: vec![1],
-            at: now,
-            blocked: false,
-        };
+        let mut h = Guard::new(7, Action::Next, 1, now);
         assert!(!h.record(2, now));
         assert!(!h.record(3, now));
         assert!(h.record(1, now)); // Also catches a cycle longer than two states.
         assert!(h.blocked && h.matches(7, Action::Next, 1, now));
         assert!(!h.matches(7, Action::Previous, 1, now));
         assert!(!h.matches(7, Action::Next, 1, now + Duration::from_secs(11)));
-        let mut h = Guard {
-            hwnd: 7,
-            action: Action::Down,
-            states: vec![1],
-            at: now,
-            blocked: false,
-        };
+        let mut h = Guard::new(7, Action::Down, 1, now);
         assert!(h.record(1, now)); // No visible change also blocks a blind retry.
         for i in 2..30 {
             h.record(i, now);

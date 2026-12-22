@@ -771,7 +771,7 @@ impl Studio {
             say("Готово", "Done");
             return Ok(());
         }
-        if !live && c["key"].as_str().is_none_or(str::is_empty) {
+        if !live && !brain::local_chat(&c) && c["key"].as_str().is_none_or(str::is_empty) {
             say("Команда не распознана", "Unknown command");
             return Ok(());
         }
@@ -828,7 +828,9 @@ impl Studio {
                     })?
                 };
                 check()?;
-                memory::push(text, &answer);
+                if !brain::screen_request(text) {
+                    memory::push(text, &answer);
+                }
                 report("Ответ", "Reply", &answer);
                 Ok(())
             })();
@@ -903,7 +905,7 @@ fn diagnostics() -> R {
     let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     require(config::sha(b"abc")? == expected, "SHA-256")?;
     require(
-        !desktop::actions().is_empty() && end_dictation("Стоп диктовка!"),
+        !desktop::ACTIONS.is_empty() && end_dictation("Стоп диктовка!"),
         "Commands",
     )
 }
