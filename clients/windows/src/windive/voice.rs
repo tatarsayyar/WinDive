@@ -527,13 +527,12 @@ pub(super) fn transcribe_segment(pack: &Path, pcm: &[i16], stop: &AtomicBool) ->
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let busy = LISTENING.load(Ordering::Acquire);
-                if busy || stop.load(Ordering::Acquire) {
-                    cancel.store(true, Ordering::Release);
-                    return Err(if busy { BUSY } else { "Остановлено" }.into());
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let busy = LISTENING.load(Ordering::Acquire);
+        if busy || stop.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+            return Err(if busy { BUSY } else { "Остановлено" }.into());
         }
     }
 }
@@ -548,16 +547,12 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
 
 fn submit(pack: &Path, job: Job) -> Result<(), String> {
     static OWNER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
-    let request = Request { pack: pack.to_owned(), job };
+    let mut request = Request { pack: pack.to_owned(), job };
     let mut sender = OWNER.lock().map_err(|_| NO_WORKER)?;
-    let request = if let Some(tx) = sender.as_ref() {
-        match tx.send(request) {
-            Ok(()) => return Ok(()),
-            Err(e) => e.0,
-        }
-    } else {
-        request
-    };
+    if let Some(tx) = sender.as_ref() {
+        let Err(mpsc::SendError(unsent)) = tx.send(request) else { return Ok(()) };
+        request = unsent;
+    }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("WinDive-Speech".into())
@@ -675,7 +670,9 @@ fn owner(rx: mpsc::Receiver<Request>) {
         // Share the same installed RNN-T weights between commands,
         // dictation and media. CTC remains available for light packs.
         let enhanced = req.pack.join("dictation").is_dir();
-        if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
+        let loaded = if cached.as_ref().is_some_and(|(path, mode, _)| reusable_model(path == &req.pack, *mode, enhanced)) {
+            Ok(cached.as_mut().unwrap())
+        } else {
             cached = None;
             #[cfg(any(feature = "desktop-lab", test))]
             let loading = Instant::now();
@@ -684,39 +681,32 @@ fn owner(rx: mpsc::Receiver<Request>) {
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
             }
-            match loaded {
-                Ok(weights) => cached = Some((req.pack,enhanced, weights)),
-                Err(error) => {
-                    match req.job {
-                        Job::Listen(l) => { let _ = l.events.send(Err(error)); }
-                        Job::Segment { reply, .. } => { let _ = reply.send(Err(error)); }
-                        #[cfg(feature = "desktop-lab")]
-                        Job::Warm => {}
-                    }
-                    continue;
-                }
-            }
-        }
-        if req.job.cancelled() {
+            loaded.map(|weights| cached.insert((req.pack, enhanced, weights)))
+        };
+        if loaded.is_ok() && req.job.cancelled() {
             continue;
         }
-        let Some((_, _, weights)) = cached.as_mut() else { continue };
-        let decoder = weights.as_mut();
+        let decoder = loaded.map(|(_, _, weights)| weights.as_mut());
         match req.job {
             #[cfg(feature = "desktop-lab")]
             Job::Warm => {}
             Job::Segment { pcm, cancel, reply } => {
-                let result = decode_job(decoder, true, |decoder| decode_segment(decoder, &pcm, &cancel));
+                let result = decoder.and_then(|decoder| {
+                    decode_job(decoder, true, |decoder| decode_segment(decoder, &pcm, &cancel))
+                });
                 let _ = reply.send(result);
             }
             Job::Listen(live) => {
-                LISTENING.store(true, Ordering::Release);
-                let _lease = MicLease;
-                // Normal priority: never preempt Raw Input, RDP or the input hook.
-                let result = decode_job(decoder, live.dictate, |decoder| listen_with(decoder, &live));
-                let cancelled = live.cancel.load(Ordering::Acquire);
+                let mut lease = None;
+                let result = decoder.and_then(|decoder| {
+                    LISTENING.store(true, Ordering::Release);
+                    lease = Some(MicLease);
+                    // Normal priority: never preempt Raw Input, RDP or the input hook.
+                    decode_job(decoder, live.dictate, |decoder| listen_with(decoder, &live))
+                });
+                let invalidate = lease.is_some() && !live.cancel.load(Ordering::Acquire);
                 if let Err(err) = result {
-                    if !cancelled {
+                    if invalidate {
                         cached = None;
                     }
                     let _ = live.events.send(Err(err));
@@ -892,15 +882,11 @@ pub fn timed_with_wake(
             }
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return if stop.load(Ordering::Acquire) || cutoff.as_ref().is_some_and(|c| c.get().is_some()) {
-                    Ok(())
-                } else {
-                    Err(NO_WORKER.into())
-                };
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    let expected_shutdown = stop.load(Ordering::Acquire) || cutoff.as_ref().is_some_and(|c| c.get().is_some());
+    expected_shutdown.then_some(()).ok_or_else(|| NO_WORKER.into())
 }
 
 // A mode transition can occur while the previous phrase is in ASR or
@@ -1123,14 +1109,10 @@ impl<'a> Wave<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self, String> {
         const ERROR: &str = "Нужен WAV PCM 16 бит, один канал, 16–48 кГц.";
         let u32le = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
-        let (riff, rest) = bytes.split_at_checked(8).ok_or(ERROR)?;
-        if &riff[..4] != b"RIFF" {
-            return Err(ERROR.into());
-        }
-        let mut chunks = rest
-            .get(..u32le(&riff[4..]) as usize)
-            .and_then(|riff| riff.strip_prefix(b"WAVE"))
-            .ok_or(ERROR)?;
+        let riff = bytes.strip_prefix(b"RIFF").ok_or(ERROR)?;
+        let (size, rest) = riff.split_at_checked(4).ok_or(ERROR)?;
+        let riff = rest.get(..u32le(size) as usize).ok_or(ERROR)?;
+        let mut chunks = riff.strip_prefix(b"WAVE").ok_or(ERROR)?;
         let mut rate = None;
         while let Some((header, rest)) = chunks.split_at_checked(8) {
             let size = u32le(&header[4..]) as usize;
