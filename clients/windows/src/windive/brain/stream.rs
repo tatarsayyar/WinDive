@@ -195,18 +195,17 @@ fn turn(
     {
         return Err(BAD_REPLY.into());
     }
-    let responses = ep.responses(&cfg.model);
     let mut data = payload_encoded(&ep, &cfg.model, &planner.level, INSTRUCTION, prompt, "");
-    let path = if responses {
+    // Route refreshes must not change the shape of an in-flight stream.
+    let responses = data.get("input").is_some();
+    if responses {
         data["input"][0]["content"] = json!(prompt);
         data["max_output_tokens"] = json!(144);
-        "/responses"
     } else {
         data["messages"][1]["content"] = json!(prompt);
         data["max_tokens"] = json!(144);
         data["stream_options"] = json!({"include_usage":true});
-        "/chat/completions"
-    };
+    }
     data["stream"] = json!(true);
     let mut stats = meter::Meter::start(meter::lane(&cfg.endpoint, &cfg.model, false), stop);
     let mut events = Events::default();
@@ -216,7 +215,7 @@ fn turn(
     let mut sink = |bytes: &[u8]| events.push(bytes, &mut accept);
     request_stream(
         &ep,
-        path,
+        completion_path(responses),
         &cfg.key,
         Some(&serde_json::to_vec(&data).map_err(|_| BAD_REPLY)?),
         stop,
