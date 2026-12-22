@@ -1138,11 +1138,11 @@ impl<'a> Wave<'a> {
             match &header[..4] {
                 b"fmt " if size >= 16 && data[..4] == [1, 0, 1, 0] && data[12..16] == [2, 0, 16, 0] => {
                     let hz = u32le(&data[4..]);
-                    if (16_000..=48_000).contains(&hz) && hz % FRAMES_PER_SECOND == 0 {
+                    if (16_000..=48_000).contains(&hz) && hz.is_multiple_of(FRAMES_PER_SECOND) {
                         rate = Some(hz);
                     }
                 }
-                b"data" if size > 0 && size % 2 == 0 => return Ok(Self { rate: rate.ok_or(ERROR)?, pcm: data }),
+                b"data" if size > 0 && size.is_multiple_of(2) => return Ok(Self { rate: rate.ok_or(ERROR)?, pcm: data }),
                 _ => {}
             }
             chunks = rest.get(size % 2..).ok_or(ERROR)?;
@@ -1486,7 +1486,7 @@ pub(crate) fn live_audio(
             return Err("Нужен тестовый WAV 24 кГц до 90 с.".into());
         }
         let start = Instant::now();
-        for (i, chunk) in wave.pcm.chunks_exact(FRAME * 2).enumerate() {
+        for (i, chunk) in wave.pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
             if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
                 return Ok(());
             }
