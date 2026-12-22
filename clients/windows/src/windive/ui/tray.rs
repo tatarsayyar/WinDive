@@ -1,11 +1,14 @@
 //! One shell icon per interactive session. All callbacks run on the UI thread.
+use super::super::{install, update};
 use super::*;
-use windows::core::GUID;
+use crate::platform::win::probe::pid_of;
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT},
-    System::Threading::CreateMutexW,
+    System::Threading::{CreateMutexW, GetCurrentThreadId},
     UI::Shell as shell,
 };
+use windows::core::GUID;
 
 const NIN_KEYSELECT: u32 = shell::NIN_SELECT | 1;
 const EVENT: u32 = WM_APP + 51;
@@ -18,24 +21,31 @@ const ICON_ID: u32 = 1;
 const MACHINE_ICON: GUID = GUID::from_u128(0x45510a47_11fb_44a5_8ff4_77f7fd2a58ad);
 const USER_ICON: GUID = GUID::from_u128(0x17406f07_b644_49cd_b7cb_679395885cec);
 const CHECK_MS: u32 = 30_000;
+
+#[derive(Clone, Copy)]
+struct Registration {
+    guid: Option<GUID>,
+    taskbar_created: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuState {
+    Closed,
+    Pending,
+    Open,
+}
+
 thread_local! {
-    static CREATED: Cell<u32> = const { Cell::new(0) };
+    static REGISTRATION: Cell<Option<Registration>> = const { Cell::new(None) };
+    // Borrowed from the window class or mark; the tray does not destroy it.
     static ICON: Cell<HICON> = Cell::new(HICON::default());
-    static IDENTITY: Cell<Option<GUID>> = const { Cell::new(None) };
-    static ENABLED: Cell<bool> = const { Cell::new(false) };
     static PRESENT: Cell<bool> = const { Cell::new(false) };
     static WAITING: Cell<bool> = const { Cell::new(false) };
-    static V4: Cell<bool> = const { Cell::new(false) };
-    static POPUP: Cell<bool> = const { Cell::new(false) };
-    static PENDING_MENU: Cell<bool> = const { Cell::new(false) };
+    static MENU: Cell<MenuState> = const { Cell::new(MenuState::Closed) };
 }
 
 fn identity(machine: bool, installed: bool) -> Option<GUID> {
-    if machine {
-        Some(MACHINE_ICON)
-    } else {
-        installed.then_some(USER_ICON)
-    }
+    if machine { Some(MACHINE_ICON) } else { installed.then_some(USER_ICON) }
 }
 
 fn icon_rect(hwnd: HWND, guid: Option<GUID>) -> windows::core::Result<RECT> {
@@ -48,6 +58,10 @@ fn icon_rect(hwnd: HWND, guid: Option<GUID>) -> windows::core::Result<RECT> {
     unsafe { shell::Shell_NotifyIconGetRect(&id) }
 }
 
+fn has_area(rect: &RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
 fn geometry(hwnd: HWND) -> Option<(RECT, RECT)> {
     let mut frame = RECT::default();
     let mut info = MONITORINFO {
@@ -57,9 +71,7 @@ fn geometry(hwnd: HWND) -> Option<(RECT, RECT)> {
     unsafe {
         GetWindowRect(hwnd, &mut frame).ok()?;
         let monitor = MonitorFromRect(&frame, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info)
-            .as_bool()
-            .then_some((frame, info.rcWork))
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some((frame, info.rcWork))
     }
 }
 
@@ -69,26 +81,29 @@ fn overlaps(frame: RECT, area: RECT) -> bool {
 }
 
 fn fit_position(frame: RECT, area: RECT) -> (i32, i32) {
-    let x = frame
-        .left
-        .clamp(area.left, (area.right - (frame.right - frame.left)).max(area.left));
-    let y = frame
-        .top
-        .clamp(area.top, (area.bottom - (frame.bottom - frame.top)).max(area.top));
-    (x, y)
+    let fit = |start: i32, end: i32, low: i32, high: i32| start.clamp(low, (high - (end - start)).max(low));
+    (
+        fit(frame.left, frame.right, area.left, area.right),
+        fit(frame.top, frame.bottom, area.top, area.bottom),
+    )
+}
+
+fn visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+fn minimized(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() }
 }
 
 fn keep_in_view(hwnd: HWND) {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return;
-        }
-        if let Some((frame, area)) = geometry(hwnd) {
-            let (x, y) = fit_position(frame, area);
-            if (x, y) != (frame.left, frame.top) {
-                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
+    if !visible(hwnd) || minimized(hwnd) {
+        return;
+    }
+    let Some((frame, area)) = geometry(hwnd) else { return };
+    let (x, y) = fit_position(frame, area);
+    if (x, y) != (frame.left, frame.top) {
+        unsafe { let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
     }
 }
 
@@ -96,7 +111,7 @@ fn keep_in_view(hwnd: HWND) {
 // Explorer may return an overflow anchor. This does not prove user pinning.
 #[cfg(feature = "desktop-lab")]
 pub(crate) fn tray_status() -> serde_json::Value {
-    use crate::platform::win::probe::{image_path, pid_of};
+    use crate::platform::win::probe::image_path;
     let Ok(hwnd) = (unsafe { FindWindowW(w!("WinDiveLiveRust.Tray"), PCWSTR::null()) }) else {
         return serde_json::json!({
             "running": false, "icon_rect_found": false,
@@ -105,55 +120,48 @@ pub(crate) fn tray_status() -> serde_json::Value {
     };
     let pid = pid_of(hwnd);
     let exe = image_path(pid).and_then(|p| std::fs::canonicalize(p).ok());
-    let target = super::super::install::target().ok().and_then(|p| p.canonicalize().ok());
-    let machine = super::super::install::machine_target()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
-    let guid = exe.as_ref().and_then(|a| identity(Some(a) == machine.as_ref(), Some(a) == target.as_ref()));
-    let installed = exe.map(|_| guid.is_some());
+    let target = install::target().ok().and_then(|p| p.canonicalize().ok());
+    let machine = install::machine_target().ok().and_then(|p| p.canonicalize().ok());
+    let guid = exe.as_ref().and_then(|p| identity(Some(p) == machine.as_ref(), Some(p) == target.as_ref()));
     // Older releases registered by HWND + ID even from an installed path.
     let result = icon_rect(hwnd, guid).or_else(|e| if guid.is_some() { icon_rect(hwnd, None) } else { Err(e) });
-    let rect = result
-        .as_ref()
-        .ok()
-        .filter(|r| r.right > r.left && r.bottom > r.top)
-        .map(|r| [r.left, r.top, r.right, r.bottom]);
-    let code = result.err().map(|e| format!("0x{:08X}", e.code().0));
-    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-    let minimized = unsafe { IsIconic(hwnd).as_bool() };
-    let layout = geometry(hwnd);
     let bounds = |r: RECT| [r.left, r.top, r.right, r.bottom];
-    let on_screen = visible && !minimized && layout.is_some_and(|(frame, area)| overlaps(frame, area));
+    let rect = result.as_ref().ok().copied().filter(has_area).map(bounds);
+    let visible = visible(hwnd);
+    let minimized = minimized(hwnd);
+    let layout = geometry(hwnd);
     serde_json::json!({
         "running": pid != 0,
         "pid": pid,
-        "installed": installed,
+        "installed": exe.map(|_| guid.is_some()),
         "window_visible": visible,
         "minimized": minimized,
         "window_rect": layout.map(|(frame, _)| bounds(frame)),
         "work_area": layout.map(|(_, area)| bounds(area)),
-        "on_screen": on_screen,
+        "on_screen": visible && !minimized && layout.is_some_and(|(frame, area)| overlaps(frame, area)),
         "foreground": unsafe { GetForegroundWindow() == hwnd },
         "icon_rect_found": rect.is_some(),
         "rect": rect,
-        "hresult": code,
+        "hresult": result.err().map(|e| format!("0x{:08X}", e.code().0)),
     })
 }
 
 pub(super) struct Instance(HANDLE);
 impl Drop for Instance {
     fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
+        unsafe { let _ = CloseHandle(self.0); }
     }
 }
+
+fn tray_disabled() -> bool {
+    std::env::var_os("WINDIVE_NO_TRAY").is_some_and(|value| value == "1")
+}
+
 // Portable automation may use a private Win32 desktop. Never forward
 // that window to the installed tray, or take its hotkeys. A flag alone
 // cannot create a second instance on the interactive desktop.
 pub(super) fn isolated() -> bool {
-    if std::env::var_os("WINDIVE_NO_TRAY").as_deref() != Some(std::ffi::OsStr::new("1"))
-        || crate::STORE || crate::install::installed_here() {
+    if !tray_disabled() || crate::STORE || install::installed_here() {
         return false;
     }
     #[link(name = "user32")]
@@ -165,59 +173,54 @@ pub(super) fn isolated() -> bool {
     let mut used = 0;
     // SAFETY: borrowed desktop handle, fixed writable buffer measured in bytes.
     unsafe {
-        let h = GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId());
-        GetUserObjectInformationW(h, 2, name.as_mut_ptr().cast(), 128, &mut used) != 0
-            && name.iter().copied().take_while(|&c| c != 0).eq("WinDive.Isolated".encode_utf16())
+        let h = GetThreadDesktop(GetCurrentThreadId());
+        GetUserObjectInformationW(h, 2, name.as_mut_ptr().cast(), size_of_val(&name) as u32, &mut used) != 0
+            && name.into_iter().take_while(|&c| c != 0).eq("WinDive.Isolated".encode_utf16())
     }
 }
 
 pub(super) fn try_claim() -> windows::core::Result<Option<Instance>> {
+    let name = if isolated() { w!("Local\\WinDive.Isolated.Tray") } else { w!("Local\\WinDive.Live.Tray") };
     unsafe {
-        let name = if isolated() { w!("Local\\WinDive.Isolated.Tray") } else { w!("Local\\WinDive.Live.Tray") };
         let guard = Instance(CreateMutexW(None, false, name)?);
         Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(guard))
     }
 }
+
 pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
-    use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(12);
-    unsafe {
-        while Instant::now() < deadline {
-            if let Some(guard) = try_claim()? {
-                return Ok(Some(guard));
+    while Instant::now() < deadline {
+        if let Some(guard) = try_claim()? {
+            return Ok(Some(guard));
+        }
+        if let Ok(hwnd) = unsafe { FindWindowW(class, PCWSTR::null()) } {
+            let pid = pid_of(hwnd);
+            if pid == 0 {
+                continue;
             }
-            if let Ok(hwnd) = FindWindowW(class, PCWSTR::null()) {
-                let mut pid = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == 0 {
+            unsafe { let _ = AllowSetForegroundWindow(pid); }
+            // Post even if the first process is still loading and not pumping messages.
+            let source = WPARAM(install::installed_here() as usize);
+            if let Err(error) = unsafe { PostMessageW(Some(hwnd), RESTORE, source, LPARAM(0)) } {
+                // The previous instance may have destroyed its window. Retry ownership, not a stale HWND.
+                if pid_of(hwnd) != pid {
                     continue;
                 }
-                let _ = AllowSetForegroundWindow(pid);
-                // Preserve the posted request even if the first process is
-                // still loading its profile and has no message pump yet.
-                let launched_installed = super::super::install::installed_here();
-                if let Err(error) = PostMessageW(Some(hwnd), RESTORE, WPARAM(launched_installed as usize), LPARAM(0)) {
-                    // The previous instance may have destroyed its window
-                    // after FindWindowW. Retry ownership, not a stale HWND.
-                    if crate::platform::win::probe::pid_of(hwnd) != pid {
-                        continue;
-                    }
-                    return Err(error);
-                }
-                while Instant::now() < deadline && crate::platform::win::probe::pid_of(hwnd) == pid {
-                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                        return Ok(None);
-                    }
-                    thread::sleep(Duration::from_millis(40));
-                }
+                return Err(error);
             }
-            thread::sleep(Duration::from_millis(60));
+            while Instant::now() < deadline && pid_of(hwnd) == pid {
+                if visible(hwnd) && !minimized(hwnd) {
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
         }
-        Err(windows::core::Error::new(
-            windows::core::HRESULT(0x800705B4u32 as i32),
-            bi("WinDive is not responding. Try again in a few seconds.", "Открытая копия WinDive пока не отвечает. Повторите запуск через несколько секунд."),
-        ))
+        thread::sleep(Duration::from_millis(60));
     }
+    Err(windows::core::Error::new(
+        windows::core::HRESULT(0x800705B4u32 as i32),
+        bi("WinDive is not responding. Try again in a few seconds.", "Открытая копия WinDive пока не отвечает. Повторите запуск через несколько секунд."),
+    ))
 }
 
 pub(super) fn phase(message: &str) -> &'static str {
@@ -236,16 +239,13 @@ pub(super) fn phase(message: &str) -> &'static str {
 }
 
 fn tip(mode: Mode, backup: bool) -> String {
-    if mode.controls_desktop() {
-        let current = if mode == Mode::Live {
-            STATUS.with_borrow(|s| phase(&s.0))
-        } else {
-            bi("Task", "Задача")
-        };
-        let key = if backup { "F10" } else { "Space" };
-        return if i18n::ui() == Lang::Ru { format!("WinDive · {current} · Остановить Ctrl + Shift + {key}") } else { format!("WinDive · {current} · Stop Ctrl + Shift + {key}") };
-    }
     match mode {
+        Mode::Live | Mode::Task => {
+            let current = if mode == Mode::Live { STATUS.with_borrow(|s| phase(&s.0)) } else { bi("Task", "Задача") };
+            let key = if backup { "F10" } else { "Space" };
+            let stop = bi("Stop", "Остановить");
+            return format!("WinDive · {current} · {stop} Ctrl + Shift + {key}");
+        }
         Mode::Idle => {
             let open = bi("Ctrl+Alt+W open", "Ctrl+Alt+W открыть");
             return match hotkey::shortcut() {
@@ -253,7 +253,6 @@ fn tip(mode: Mode, backup: bool) -> String {
                 None => format!("WinDive · {open}"),
             };
         }
-        Mode::Live | Mode::Task => "WinDive",
         Mode::Probe => bi("WinDive · Testing", "WinDive · Проверка"),
         Mode::Update => bi("WinDive · Updating", "WinDive · Обновление"),
         Mode::Download => bi("WinDive · Downloading model", "WinDive · Загрузка модели"),
@@ -263,24 +262,21 @@ fn tip(mode: Mode, backup: bool) -> String {
     .to_owned()
 }
 
-fn notify(hwnd: HWND, action: shell::NOTIFY_ICON_MESSAGE) -> bool {
+fn notify(hwnd: HWND, guid: Option<GUID>, action: shell::NOTIFY_ICON_MESSAGE) -> bool {
     let mut data = shell::NOTIFYICONDATAW {
         cbSize: size_of::<shell::NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: ICON_ID,
-        guidItem: IDENTITY.get().unwrap_or_default(),
-        uFlags: if IDENTITY.get().is_some() { shell::NIF_GUID } else { Default::default() },
-        Anonymous: shell::NOTIFYICONDATAW_0 {
-            uVersion: shell::NOTIFYICON_VERSION_4,
-        },
+        guidItem: guid.unwrap_or_default(),
+        uFlags: if guid.is_some() { shell::NIF_GUID } else { Default::default() },
+        Anonymous: shell::NOTIFYICONDATAW_0 { uVersion: shell::NOTIFYICON_VERSION_4 },
         ..Default::default()
     };
-    if action == shell::NIM_ADD || action == shell::NIM_MODIFY {
+    if matches!(action, shell::NIM_ADD | shell::NIM_MODIFY) {
         data.hIcon = ICON.get();
         data.uCallbackMessage = EVENT;
-        data.uFlags = data.uFlags | shell::NIF_ICON | shell::NIF_MESSAGE | shell::NIF_TIP | shell::NIF_SHOWTIP;
-        let label = tip(MODE.get(), BACKUP.get());
-        for (to, from) in data.szTip.iter_mut().take(127).zip(label.encode_utf16()) {
+        data.uFlags |= shell::NIF_ICON | shell::NIF_MESSAGE | shell::NIF_TIP | shell::NIF_SHOWTIP;
+        for (to, from) in data.szTip.iter_mut().take(127).zip(tip(MODE.get(), BACKUP.get()).encode_utf16()) {
             *to = from;
         }
     }
@@ -294,7 +290,7 @@ pub(super) fn set_icon(icon: HICON) {
     ICON.set(icon);
 }
 pub(super) fn enabled() -> bool {
-    ENABLED.get()
+    REGISTRATION.get().is_some()
 }
 pub(super) fn prepare(hwnd: HWND, icon: HICON) {
     if ICON.get().is_invalid() {
@@ -302,112 +298,90 @@ pub(super) fn prepare(hwnd: HWND, icon: HICON) {
     }
     let exe = std::env::current_exe().ok();
     let name = exe.as_ref().and_then(|p| p.file_name()?.to_str()).unwrap_or_default();
-    let disabled = cfg!(test) || std::env::var_os("WINDIVE_NO_TRAY").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if auto_tray(name, disabled) {
+    if auto_tray(name, cfg!(test) || tray_disabled()) {
         enable(hwnd);
     }
 }
 fn auto_tray(name: &str, disabled: bool) -> bool {
-    if disabled {
-        return false;
-    }
-    name.to_ascii_lowercase().ends_with(".exe")
+    !disabled && name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
 }
 pub(super) fn enable(hwnd: HWND) -> bool {
-    if !ENABLED.replace(true) {
-        use super::super::install;
-        IDENTITY.set(identity(install::machine_here(), install::installed_here()));
-        CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    if !enabled() {
+        REGISTRATION.set(Some(Registration {
+            guid: identity(install::machine_here(), install::installed_here()),
+            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        }));
     }
     sync(hwnd)
 }
 
 pub(super) fn sync(hwnd: HWND) -> bool {
-    if !enabled() || ICON.get().is_invalid() {
+    let Some(Registration { guid, .. }) = REGISTRATION.get() else { return false };
+    if ICON.get().is_invalid() {
         return false;
     }
-    // TaskbarCreated also fires on DPI changes with the old icon intact.
-    // Reattach that icon before considering a new registration.
-    let modified = notify(hwnd, shell::NIM_MODIFY);
-    if PRESENT.get() && modified {
+    // TaskbarCreated also fires on DPI changes. Reattach a surviving icon before adding one.
+    let modified = notify(hwnd, guid, shell::NIM_MODIFY);
+    if modified && available() {
         return true;
     }
-    let ok = modified || notify(hwnd, shell::NIM_ADD);
+    let ok = modified || notify(hwnd, guid, shell::NIM_ADD);
     PRESENT.set(ok);
+    if ok {
+        notify(hwnd, guid, shell::NIM_SETVERSION);
+    }
+    // TaskbarCreated can be missed. Check without redrawing when the icon is present.
     unsafe {
-        if ok {
-            V4.set(notify(hwnd, shell::NIM_SETVERSION));
-            // TaskbarCreated can be missed during shell startup/reconnection.
-            // Query the icon infrequently without redrawing the taskbar.
-            let _ = SetTimer(Some(hwnd), RETRY, CHECK_MS, None);
-        } else {
-            let _ = SetTimer(Some(hwnd), RETRY, 10000, None);
-            if !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-            }
+        let _ = SetTimer(Some(hwnd), RETRY, if ok { CHECK_MS } else { 10_000 }, None);
+        if !ok && !visible(hwnd) {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
         }
     }
     ok
 }
 pub(super) fn remove(hwnd: HWND) {
-    if !ENABLED.replace(false) {
-        ICON.set(HICON::default());
-        return;
+    if let Some(reg) = REGISTRATION.take() {
+        unsafe { let _ = KillTimer(Some(hwnd), RETRY); }
+        cancel_menu(hwnd);
+        PRESENT.set(false);
+        notify(hwnd, reg.guid, shell::NIM_DELETE);
     }
-    unsafe {
-        let _ = KillTimer(Some(hwnd), RETRY);
-        let _ = KillTimer(Some(hwnd), MENU_TIMER);
-    }
-    PENDING_MENU.set(false);
-    PRESENT.set(false);
-    notify(hwnd, shell::NIM_DELETE);
-    IDENTITY.set(None);
-    ICON.set(HICON::default());
-    V4.set(false);
+    set_icon(HICON::default());
 }
 pub(super) fn show(hwnd: HWND) {
     WAITING.set(false);
     unsafe {
-        if IsIconic(hwnd).as_bool() {
+        if minimized(hwnd) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if !IsWindowVisible(hwnd).as_bool() {
+        } else if !visible(hwnd) {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         keep_in_view(hwnd);
         let popup = GetLastActivePopup(hwnd);
-        let target = if popup != hwnd && IsWindowVisible(popup).as_bool() {
-            popup
-        } else {
-            hwnd
-        };
+        let target = if popup != hwnd && visible(popup) { popup } else { hwnd };
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
     }
 }
-fn hide(hwnd: HWND) {
+fn conceal(hwnd: HWND, registered: bool) {
     WAITING.set(false);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+    unsafe { let _ = ShowWindow(hwnd, if registered { SW_HIDE } else { SW_MINIMIZE }); }
 }
 pub(super) fn wait_for_audio(hwnd: HWND, hide_when_ready: bool) {
     // A tray command may start while the main window is already hidden.
-    WAITING.set(hide_when_ready && unsafe { IsWindowVisible(hwnd).as_bool() });
+    WAITING.set(hide_when_ready && visible(hwnd));
 }
 pub(super) fn ready(hwnd: HWND) {
-    // A user who restored the window explicitly must never lose it on a
-    // later reconnect.
+    // Explicit restore cancels hiding on a later reconnect.
     if WAITING.replace(false) && MODE.get() == Mode::Live {
-        if sync(hwnd) {
-            hide(hwnd);
-        } else {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            }
-        }
+        conceal(hwnd, sync(hwnd));
     }
 }
 
+const OPEN_ITEM: i32 = 1;
+const VOICE_ITEM: i32 = 2;
+const STOP_ITEM: i32 = 4;
+const QUIT_ITEM: i32 = 5;
 const DICTATE_ITEM: i32 = 6;
 const CHECK_ITEM: i32 = 7;
 const _: () = assert!(RESTART_ITEM > CHECK_ITEM as usize);
@@ -418,58 +392,46 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             show(hwnd);
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, 1, if i18n::ui() == Lang::Ru { w!("Открыть WinDive") } else { w!("Open WinDive") });
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let russian = i18n::ui() == Lang::Ru;
+        let item = |flags, id: i32, en, ru| {
+            let _ = AppendMenuW(menu, flags, id as usize, if russian { ru } else { en });
+        };
+        let separator = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
+        item(MF_STRING, OPEN_ITEM, w!("Open WinDive"), w!("Открыть WinDive"));
+        separator();
         match MODE.get() {
             Mode::Idle => {
-                let _ = AppendMenuW(menu, MF_STRING, 2, if i18n::ui() == Lang::Ru { w!("Управлять голосом") } else { w!("Voice control") });
-                let _ = AppendMenuW(menu, MF_STRING, DICTATE_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Диктовать текст") } else { w!("Dictate text") });
-                if super::super::update::pending_version().is_some() {
+                item(MF_STRING, VOICE_ITEM, w!("Voice control"), w!("Управлять голосом"));
+                item(MF_STRING, DICTATE_ITEM, w!("Dictate text"), w!("Диктовать текст"));
+                if update::pending_version().is_some() {
                     append_restart(menu);
                 } else {
-                    let _ = AppendMenuW(menu, MF_STRING, CHECK_ITEM as usize, if i18n::ui() == Lang::Ru { w!("Проверить обновления") } else { w!("Check for updates") });
+                    item(MF_STRING, CHECK_ITEM, w!("Check for updates"), w!("Проверить обновления"));
                 }
             }
-            Mode::Live => {
-                let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить голосовой сеанс") } else { w!("Stop voice session") });
-            }
-            Mode::Stopping => {
-                let _ = AppendMenuW(menu, MF_GRAYED, 0, if i18n::ui() == Lang::Ru { w!("Останавливаю…") } else { w!("Stopping…") });
-            }
-            _ => {
-                let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить") } else { w!("Stop") });
-            }
+            Mode::Live => item(MF_STRING, STOP_ITEM, w!("Stop voice session"), w!("Остановить голосовой сеанс")),
+            Mode::Stopping => item(MF_GRAYED, 0, w!("Stopping…"), w!("Останавливаю…")),
+            _ => item(MF_STRING, STOP_ITEM, w!("Stop"), w!("Остановить")),
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 5, if i18n::ui() == Lang::Ru { w!("Выйти из WinDive") } else { w!("Quit WinDive") });
-        let mut pt = POINT {
-            x: wp.0 as i16 as i32,
-            y: (wp.0 >> 16) as i16 as i32,
-        };
+        separator();
+        item(MF_STRING, QUIT_ITEM, w!("Quit WinDive"), w!("Выйти из WinDive"));
+        let mut pt = POINT { x: wp.0 as i16 as i32, y: (wp.0 >> 16) as i16 as i32 };
         if !modern || (pt.x == -1 && pt.y == -1) {
             let _ = GetCursorPos(&mut pt);
         }
         let _ = SetForegroundWindow(hwnd);
-        let result = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        )
-        .0;
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let result = TrackPopupMenu(menu, flags, pt.x, pt.y, None, hwnd, None).0;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         result
     };
     match choice {
         0 => {
-            notify(hwnd, shell::NIM_SETFOCUS);
+            notify(hwnd, REGISTRATION.get().and_then(|r| r.guid), shell::NIM_SETFOCUS);
         }
-        1 => show(hwnd),
-        2 | DICTATE_ITEM if MODE.get() == Mode::Idle => {
+        OPEN_ITEM => show(hwnd),
+        VOICE_ITEM | DICTATE_ITEM if MODE.get() == Mode::Idle => {
             if PREFS.get() || setup::editing() {
                 // Only dispatch from saved settings. Never discard a draft key.
                 show(hwnd);
@@ -483,19 +445,13 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             if SETUP.get() {
                 page(hwnd, false);
             }
-            command(
-                hwnd,
-                match choice {
-                    DICTATE_ITEM => DICTATE,
-                    _ => LIVE,
-                },
-            );
+            command(hwnd, if choice == DICTATE_ITEM { DICTATE } else { LIVE });
             if MODE.get() == Mode::Idle {
                 show(hwnd);
             }
         }
-        4 => stop(hwnd),
-        5 => quit(hwnd),
+        STOP_ITEM => stop(hwnd),
+        QUIT_ITEM => quit(hwnd),
         CHECK_ITEM if MODE.get() == Mode::Idle => {
             show(hwnd);
             ACTION.set("update");
@@ -507,37 +463,36 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
 }
 
 fn callback(wp: WPARAM, lp: LPARAM) -> Option<(u32, bool)> {
-    // Explorer can still deliver a legacy callback immediately after a
-    // restart. Only accept messages carrying our icon ID in either layout.
+    // A legacy callback can arrive just after Explorer restarts. Check the ID in either layout.
     let packed = lp.0 as u32;
-    let id = packed >> 16;
-    if id == ICON_ID {
-        Some((packed & 0xffff, true))
-    } else if id == 0 && wp.0 == ICON_ID as usize {
-        Some((packed, false))
-    } else {
-        None
+    match packed >> 16 {
+        ICON_ID => Some((packed & 0xffff, true)),
+        0 if wp.0 == ICON_ID as usize => Some((packed, false)),
+        _ => None,
     }
 }
 
 fn minimize_requested(msg: u32, wp: WPARAM, registered: bool) -> bool {
     match msg {
         WM_SYSCOMMAND => wp.0 & 0xfff0 == SC_MINIMIZE as usize,
-        // The fallback ShowWindow after a failed sync can synchronously send
-        // WM_SIZE. Keep the taskbar button and leave recovery to the timer.
+        // Fallback ShowWindow can send WM_SIZE synchronously; leave recovery to the timer.
         WM_SIZE => registered && wp.0 == SIZE_MINIMIZED as usize,
         _ => false,
     }
 }
 
-fn open_menu(hwnd: HWND, wp: WPARAM, modern: bool) {
-    PENDING_MENU.set(false);
-    unsafe {
-        let _ = KillTimer(Some(hwnd), MENU_TIMER);
+fn cancel_menu(hwnd: HWND) {
+    if MENU.get() == MenuState::Pending {
+        MENU.set(MenuState::Closed);
     }
-    if !POPUP.replace(true) {
+    unsafe { let _ = KillTimer(Some(hwnd), MENU_TIMER); }
+}
+
+fn open_menu(hwnd: HWND, wp: WPARAM, modern: bool) {
+    cancel_menu(hwnd);
+    if MENU.replace(MenuState::Open) != MenuState::Open {
         popup(hwnd, wp, modern);
-        POPUP.set(false);
+        MENU.set(MenuState::Closed);
     }
 }
 
@@ -546,7 +501,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         RESTORE => {
             show(hwnd);
             sync(hwnd);
-            if wp.0 == 1 && !super::super::install::installed_here() && MODE.get() == Mode::Idle {
+            if wp.0 == 1 && !install::installed_here() && MODE.get() == Mode::Idle {
                 status(
                     hwnd,
                     bi("A portable copy is running. Choose Quit WinDive, then launch from Start.", "Открыта переносная копия. Выберите «Выйти из WinDive», затем запустите программу из «Пуска»."),
@@ -559,45 +514,34 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             return false;
         }
         WM_CLOSE if !enabled() => quit(hwnd),
-        WM_CLOSE if sync(hwnd) => hide(hwnd),
-        WM_CLOSE => {
-            WAITING.set(false);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            }
-        }
-        WM_SIZE | WM_SYSCOMMAND if minimize_requested(msg, wp, available()) && sync(hwnd) => hide(hwnd),
-        WM_TIMER if wp.0 == RETRY && enabled() => {
+        WM_CLOSE => conceal(hwnd, sync(hwnd)),
+        WM_SIZE | WM_SYSCOMMAND if minimize_requested(msg, wp, available()) && sync(hwnd) => conceal(hwnd, true),
+        WM_TIMER if wp.0 == RETRY => {
+            let Some(reg) = REGISTRATION.get() else { return false };
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY
             // distinguishes that case from a genuinely missing registration.
-            if !available() || !icon_rect(hwnd, IDENTITY.get()).is_ok_and(|r| r.right > r.left && r.bottom > r.top) {
+            if !available() || !icon_rect(hwnd, reg.guid).is_ok_and(|r| has_area(&r)) {
                 sync(hwnd);
             }
         }
-        WM_TIMER if wp.0 == MENU_TIMER && PENDING_MENU.get() => open_menu(hwnd, WPARAM(0), false),
-        id if id != 0 && id == CREATED.get() => {
+        WM_TIMER if wp.0 == MENU_TIMER && MENU.get() == MenuState::Pending => open_menu(hwnd, WPARAM(0), false),
+        id if id != 0 && REGISTRATION.get().is_some_and(|r| r.taskbar_created == id) => {
             PRESENT.set(false);
             sync(hwnd);
         }
-        // A failed update does not invalidate callbacks from a surviving icon.
-        // Accept clicks during retry, but never after remove().
-        EVENT if enabled() => {
-            if let Some((event, modern)) = callback(wp, lp) {
-                match event {
-                    shell::NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hwnd),
-                    WM_RBUTTONUP if modern && !POPUP.get() => {
-                        // V4 normally follows with WM_CONTEXTMENU. Fall back
-                        // once if only the raw mouse callback arrives.
-                        PENDING_MENU.set(true);
-                        if unsafe { SetTimer(Some(hwnd), MENU_TIMER, 120, None) } == 0 {
-                            open_menu(hwnd, WPARAM(0), false);
-                        }
-                    }
-                    WM_CONTEXTMENU | WM_RBUTTONUP => open_menu(hwnd, wp, modern),
-                    _ => {}
+        // Accept callbacks from a surviving icon during retry, but never after remove().
+        EVENT if enabled() => match callback(wp, lp) {
+            Some((shell::NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK, _)) => show(hwnd),
+            Some((WM_RBUTTONUP, true)) if MENU.get() != MenuState::Open => {
+                // V4 normally follows with WM_CONTEXTMENU. Fall back once if it doesn't.
+                MENU.set(MenuState::Pending);
+                if unsafe { SetTimer(Some(hwnd), MENU_TIMER, 120, None) } == 0 {
+                    open_menu(hwnd, WPARAM(0), false);
                 }
             }
-        }
+            Some((WM_CONTEXTMENU | WM_RBUTTONUP, modern)) => open_menu(hwnd, wp, modern),
+            _ => {}
+        },
         _ => return false,
     }
     true
@@ -609,11 +553,11 @@ mod tests {
 
     #[test]
     fn renamed_downloads_register_unless_disabled() {
-        for name in ["WinDive.exe", "WINDIVE.EXE", "WinDive (2).exe", "WinDive-test.exe", "portable.exe"] {
+        for name in ["WinDive.exe", "WINDIVE.EXE", "WinDive (2).exe", "WinDive-test.exe", "portable.exe", ".exe", "ВинДайв.ExE"] {
             assert!(auto_tray(name, false));
             assert!(!auto_tray(name, true));
         }
-        for name in ["other.txt", ""] {
+        for name in ["other.txt", "", "exe", "WinDive.exe.txt"] {
             assert!(!auto_tray(name, false));
         }
     }
@@ -624,6 +568,17 @@ mod tests {
         assert_eq!(identity(true, true), Some(MACHINE_ICON));
         assert_eq!(identity(false, true), Some(USER_ICON));
         assert_ne!(MACHINE_ICON, USER_ICON);
+    }
+
+    #[test]
+    fn fit_position_keeps_restored_windows_in_the_work_area() {
+        let area = RECT { left: -1000, top: 20, right: 0, bottom: 620 };
+        let inside = RECT { left: -700, top: 60, right: -300, bottom: 400 };
+        let offscreen = RECT { left: -200, top: -80, right: 200, bottom: 260 };
+        let oversized = RECT { left: -900, top: 60, right: 200, bottom: 760 };
+        assert_eq!(fit_position(inside, area), (-700, 60));
+        assert_eq!(fit_position(offscreen, area), (-400, 20));
+        assert_eq!(fit_position(oversized, area), (-1000, 20));
     }
 
     #[test]
@@ -640,9 +595,9 @@ mod tests {
         let event = || handle(HWND::default(), EVENT, WPARAM(ICON_ID as usize), LPARAM(WM_MOUSEMOVE as isize));
         assert!(!available());
         assert!(!event());
-        ENABLED.set(true);
+        let old = REGISTRATION.replace(Some(Registration { guid: None, taskbar_created: 0 }));
         let received = event();
-        ENABLED.set(false);
+        REGISTRATION.set(old);
         assert!(received);
         assert!(!event());
     }
