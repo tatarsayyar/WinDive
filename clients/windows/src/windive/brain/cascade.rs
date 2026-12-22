@@ -8,6 +8,7 @@ use super::{
 };
 use settings::registry;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ const TERRA: &str = "gpt-6.1-terra";
 const HELIUM: &str = "gemini-helium";
 const LIGHT: &str = "gemini-3.5-flash-lite";
 const STRONG: &str = "gemini-4-hydrogen";
+const ROUTER_HELIUM: &str = "google/gemini-helium";
 const ROUTER_STRONG: &str = "google/gemini-4-hydrogen";
 const COOLDOWN: Duration = Duration::from_secs(90);
 
@@ -31,25 +33,33 @@ static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 // services share an origin, credential or model.
 static PAUSED_DECISIONS: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 
+fn key_denied(error: &str) -> bool {
+    ["HTTP 401", "HTTP 403", "HTTP 429 key"].iter().any(|code| error.contains(code))
+}
+
 fn pause_interval(error: &str, strikes: u8) -> Duration {
-    if ["HTTP 401", "HTTP 403", "HTTP 429 key"].iter().any(|code|error.contains(code)) {
-        return COOLDOWN;
+    if key_denied(error) {
+        COOLDOWN
+    } else if error.contains("HTTP 429") {
+        Duration::from_secs(20)
+    } else if strikes >= 2 {
+        Duration::from_secs(25)
+    } else {
+        Duration::ZERO
     }
-    if error.contains("HTTP 429") { Duration::from_secs(20) }
-    else if strikes >= 2 { Duration::from_secs(25) }
-    else { Duration::ZERO }
 }
 
 pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
     let mut slots = PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let strikes=slots.iter().find(|s|s.endpoint==endpoint && s.model==model
-        && s.until+Duration::from_secs(30)>now).map_or(1,|s|s.strikes.saturating_add(1));
+    let previous = slots.iter().find(|s| s.endpoint == endpoint && s.model == model
+        && s.until + Duration::from_secs(30) > now);
+    let strikes = previous.map_or(1, |s| s.strikes.saturating_add(1));
     slots.retain(|s| s.until + Duration::from_secs(30) > now && !(s.endpoint == endpoint && s.model == model));
     slots.push(Failure {
         endpoint: endpoint.into(),
         model: model.into(),
-        until: now + pause_interval(error,strikes),
+        until: now + pause_interval(error, strikes),
         open: true,
         strikes,
     });
@@ -109,16 +119,16 @@ pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
     let endpoint = origin(endpoint);
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let denied = error.is_some_and(|e| ["HTTP 401","HTTP 403","HTTP 429 key"].iter().any(|code|e.contains(code)));
-    let previous = slots.iter().find(|s| s.endpoint==endpoint && s.model==model && s.until+COOLDOWN>now);
+    let denied = error.is_some_and(key_denied);
+    let previous = slots.iter().find(|s| s.endpoint == endpoint && s.model == model && s.until + COOLDOWN > now);
     let strikes = previous.map_or(1, |s| s.strikes.saturating_add(1));
-    slots.retain(|s| s.until+COOLDOWN > now && !(s.endpoint == endpoint && (s.model == model || model.is_empty() || denied)));
+    slots.retain(|s| s.until + COOLDOWN > now && !(s.endpoint == endpoint && (s.model == model || model.is_empty() || denied)));
     if let Some(e) = error {
         slots.push(Failure {
             endpoint: endpoint.into(),
             model: if denied { String::new() } else { model.into() },
             until: now + backoff(strikes,denied),
-            open: denied || strikes > 1 || network(e) || e.contains("HTTP 429") || e.contains("HTTP 5"),
+            open: denied || strikes > 1 || transient(e),
             strikes,
         });
     }
@@ -166,68 +176,91 @@ fn planner_id(endpoint:&str,default:&str)->String {
 fn role_matches(endpoint:&str,default:&str,actual:&str)->bool {
     default==actual || planner_id(endpoint,default)==actual
 }
+fn profile_at(cfg: &Settings, endpoint: &str) -> bool {
+    // Never infer the destination of a credential from a model ID.
+    cfg.provider == Provider::Api && origin(&cfg.endpoint) == endpoint && !cfg.key.trim().is_empty()
+}
+
 impl Planner {
+    fn selected(cfg: &Settings, native: bool, level: impl Into<String>) -> Self {
+        Self { cfg: cfg.clone(), native, level: level.into() }
+    }
+
+    fn automatic(cfg: &Settings, endpoint: &str, model: &str, native: bool, level: &str) -> Option<Self> {
+        profile_at(cfg, endpoint).then(|| {
+            let mut plan = Self::selected(cfg, native, level);
+            plan.cfg.model = model.into();
+            plan.auto_alias();
+            plan
+        })
+    }
+
+    fn origin(&self) -> &str {
+        origin(&self.cfg.endpoint)
+    }
+
+    fn ready(&self) -> bool {
+        available(&self.cfg.endpoint, &self.cfg.model)
+    }
+
     fn auto_alias(&mut self) {
         let endpoint=origin(&self.cfg.endpoint);
         self.cfg.model=planner_id(endpoint,&self.cfg.model);
         if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
     }
     pub(crate) fn spatial(&self) -> bool {
-        (origin(&self.cfg.endpoint) == settings::OPENAI && role_matches(settings::OPENAI, TERRA, &self.cfg.model))
-            || (origin(&self.cfg.endpoint) == settings::ROUTER && self.cfg.model == ROUTER_STRONG)
+        match self.origin() {
+            settings::OPENAI => role_matches(settings::OPENAI, TERRA, &self.cfg.model),
+            settings::ROUTER => self.cfg.model == ROUTER_STRONG,
+            _ => false,
+        }
     }
+
     fn fast(&self) -> bool {
-        let m = self.cfg.model.as_str();
-        self.cfg.provider == Provider::Api
-            && match origin(&self.cfg.endpoint) {
-                settings::ROUTER => role_matches(settings::ROUTER, settings::DEFAULT_MODEL, m),
-                settings::GO => settings::GO_MODELS[..2]
-                    .iter()
-                    .any(|id| role_matches(settings::GO, id, m)),
-                _ => false,
-            }
+        let model = &self.cfg.model;
+        self.cfg.provider == Provider::Api && match self.origin() {
+            settings::ROUTER => role_matches(settings::ROUTER, settings::DEFAULT_MODEL, model),
+            settings::GO => settings::GO_MODELS[..2].iter().any(|id| role_matches(settings::GO, id, model)),
+            _ => false,
+        }
     }
 }
-fn dedup(plans:&mut Vec<Planner>){
-    let mut seen=std::collections::BTreeSet::new();
-    plans.retain(|p|seen.insert((origin(&p.cfg.endpoint).to_owned(),p.cfg.model.clone())));
+
+fn dedup(plans: &mut Vec<Planner>) {
+    let mut seen = BTreeSet::new();
+    plans.retain(|p| seen.insert((p.origin().to_owned(), p.cfg.model.clone())));
 }
 
 // The UI has resolved the first available leg. Do not reintroduce earlier
 // providers; RouterAI may add its own strong model on the same origin.
 fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<Vec<Planner>, String> {
-    let chain=registry::chain("planner");
-    let mut order:Vec<_>=chain.iter().map(|(host,id)|(*host,id.as_str())).collect();
-    if order.is_empty(){
-        order.extend([(settings::GO,settings::GO_MODELS[0]), (settings::OPENAI,TERRA), (settings::ROUTER,settings::DEFAULT_MODEL)]);
+    let chain = registry::chain("planner");
+    let mut order: Vec<_> = chain.iter().map(|(endpoint, model)| (*endpoint, model.as_str())).collect();
+    if order.is_empty() {
+        order.extend([(settings::GO, settings::GO_MODELS[0]), (settings::OPENAI, TERRA), (settings::ROUTER, settings::DEFAULT_MODEL)]);
     }
+    let selected = origin(&cfg.endpoint);
     let first = order.iter().position(|&(endpoint, model)| {
-        cfg.provider == Provider::Api && origin(&cfg.endpoint) == endpoint && role_matches(endpoint,model,&cfg.model)
-            && !cfg.key.trim().is_empty()
+        profile_at(cfg, endpoint) && role_matches(endpoint, model, &cfg.model)
     }).ok_or("Проверьте подключения быстрого режима.")?;
     let mut plans = Vec::new();
-    let mut profiles = std::collections::BTreeMap::new();
-    let mut primary=Planner{ cfg:cfg.clone(),native:false,level:"none".into() };
-    primary.cfg.model=order[first].1.into();
-    primary.auto_alias();
-    plans.push(primary);
-    for &(endpoint, model) in &order[first + 1..] {
-        if endpoint==settings::GO && origin(&cfg.endpoint)!=settings::GO {continue;}
-        let mut profile = if endpoint==origin(&cfg.endpoint) {cfg.clone()}else{
-            profiles.entry(endpoint).or_insert_with(|| read(endpoint)).clone()
-        };
-        if profile.provider != Provider::Api || origin(&profile.endpoint) != endpoint || profile.key.trim().is_empty() {
+    let mut profiles = BTreeMap::new();
+    for (index, &(endpoint, model)) in order.iter().enumerate().skip(first) {
+        let profile = if endpoint == selected {
+            cfg
+        } else if endpoint == settings::GO {
             continue;
-        }
-        profile.model = model.into();
-        let mut backup=Planner{cfg:profile,native:endpoint==REST,level:"none".into()};
-        backup.auto_alias();
-        plans.push(backup);
+        } else {
+            profiles.entry(endpoint).or_insert_with(|| read(endpoint))
+        };
+        plans.extend(Planner::automatic(profile, endpoint, model, index != first && endpoint == REST, "none"));
     }
     // Router-only fast mode still needs a same-origin strong planner for
     // complex observations. Never borrow or move its credential.
-    if origin(&cfg.endpoint)==settings::ROUTER && role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) {
-        plans.push(Planner { cfg:Settings {model:ROUTER_STRONG.into(),..cfg.clone()}, native:false, level:"low".into() });
+    if selected == settings::ROUTER && role_matches(settings::ROUTER, settings::DEFAULT_MODEL, &cfg.model) {
+        let mut strong = Planner::selected(cfg, false, "low");
+        strong.cfg.model = ROUTER_STRONG.into();
+        plans.push(strong);
     }
     dedup(&mut plans);
     Ok(plans)
@@ -241,6 +274,18 @@ fn google_planner_credential(google: &mut Settings, decision: Option<&Slot>) {
         google.endpoint = REST.into();
         google.key = slot.key.clone();
     }
+}
+
+fn warm_endpoints<'a>(endpoints: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut hosts: Vec<&str> = Vec::new();
+    endpoints.filter(move |endpoint| {
+        let Ok(ep) = super::Endpoint::parse(endpoint) else { return false };
+        if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
+            return false;
+        }
+        hosts.push(ep.host);
+        true
+    })
 }
 
 pub(crate) struct Cascade {
@@ -285,11 +330,7 @@ impl Cascade {
             manual: false,
         };
         if let Some(level) = crate::lab::MEASURE.get().filter(|_|crate::lab::ROUTED.get().is_none()) {
-            c.plans.push(Planner {
-                cfg: cfg.clone(),
-                native: cfg.endpoint == settings::GOOGLE,
-                level: level.clone(),
-            });
+            c.plans.push(Planner::selected(cfg, cfg.endpoint == settings::GOOGLE, level.clone()));
             // A single-provider measurement must never consult saved reserves.
             if let Some((openai, relay)) = crate::lab::HYBRID.get()
                 && origin(&cfg.endpoint) == settings::GO && role_matches(settings::GO,settings::GO_MODELS[0],&cfg.model)
@@ -303,143 +344,103 @@ impl Cascade {
         }
         // Load once: manual and hybrid routes tolerate an unreadable advisory profile,
         // while the ordinary planner also needs its native/effort settings.
+        let endpoint = origin(&cfg.endpoint);
         let profile = Routes::load(cfg);
         c.decision = profile.as_ref().ok().and_then(|r| super::native_router(r.router.clone(), cfg));
         // Explicit accuracy / Russian presets are one-planner routes. Keep
         // the independent advisory veto selected above, including on failure.
         if crate::ui::manual_route()
-            && matches!(origin(&cfg.endpoint), settings::OPENAI | settings::ROUTER)
+            && matches!(endpoint, settings::OPENAI | settings::ROUTER)
         {
             c.manual = true;
-            c.plans.push(Planner { cfg: cfg.clone(), native: false, level: "none".into() });
+            c.plans.push(Planner::selected(cfg, false, "none"));
             return Ok(c);
         }
         if crate::ui::hybrid_route() {
             c.plans = fast_plans(cfg, settings::for_endpoint)?;
             // The generic RouterAI route can prepend Go. Do not re-resolve
             // missing providers after the UI has already selected a fallback.
-            c.manual = origin(&cfg.endpoint) != settings::GO;
+            c.manual = endpoint != settings::GO;
             return Ok(c);
         }
         let profile = profile?;
-        let direct = origin(&cfg.endpoint) == REST;
-        let relay = origin(&cfg.endpoint) == settings::ROUTER;
+        let router_fast = endpoint == settings::ROUTER
+            && role_matches(settings::ROUTER, settings::DEFAULT_MODEL, &cfg.model);
         // Keep the explicit selection until a task requests automatic routing.
         // Task routing changes this local queue only, not the saved profile.
-        c.plans.push(Planner {
-            cfg: cfg.clone(),
-            native: profile.native,
-            level: if super::is_go(&cfg.endpoint) {
-                settings::go_effort(&cfg.model).unwrap_or("low").into()
-            } else if relay && role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) {
-                "none".into()
-            } else {
-                profile.level
-            },
-        });
-        if origin(&cfg.endpoint) == settings::GO && settings::go_effort(&cfg.model).is_some() {
-            let openai = settings::for_endpoint(settings::OPENAI);
-            let relay = settings::for_endpoint(settings::ROUTER);
-            c.reserves(&settings::for_endpoint(settings::GOOGLE), &relay, &openai, false);
-        } else if direct && settings::GOOGLE_MODELS.iter().any(|m|role_matches(REST,m,&cfg.model)) {
-            let backup = settings::for_endpoint(settings::ROUTER);
-            c.reserves(cfg, &backup, &settings::for_endpoint(settings::OPENAI), true);
-        } else if relay
-            && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) || matches!(
-                cfg.model.as_str(),
-                settings::DEFAULT_MODEL
-                    | "google/gemini-helium"
-                    | "google/gemini-3.5-flash-lite"
-                    | ROUTER_STRONG
-            ))
-        {
-            let mut google = settings::for_endpoint(settings::GOOGLE);
-            if google.key.is_empty() {
-                google = settings::for_endpoint(REST);
+        let go_effort = (endpoint == settings::GO).then(|| settings::go_effort(&cfg.model)).flatten();
+        let level = if super::is_go(&cfg.endpoint) {
+            go_effort.unwrap_or("low").into()
+        } else if router_fast {
+            "none".into()
+        } else {
+            profile.level
+        };
+        c.plans.push(Planner::selected(cfg, profile.native, level));
+        let google = match endpoint {
+            settings::GO if go_effort.is_some() => settings::for_endpoint(settings::GOOGLE),
+            REST if settings::GOOGLE_MODELS.iter().any(|m| role_matches(REST, m, &cfg.model)) => cfg.clone(),
+            settings::ROUTER if router_fast || matches!(cfg.model.as_str(),
+                ROUTER_HELIUM | "google/gemini-3.5-flash-lite" | ROUTER_STRONG) => {
+                let mut google = settings::for_endpoint(settings::GOOGLE);
+                if google.key.is_empty() {
+                    google = settings::for_endpoint(REST);
+                }
+                google_planner_credential(&mut google, c.decision.as_ref());
+                google
             }
-            google_planner_credential(&mut google, c.decision.as_ref());
-            c.reserves(&google, cfg, &settings::for_endpoint(settings::OPENAI), false);
-        }
+            _ => return Ok(c),
+        };
+        let relay = if endpoint == settings::ROUTER { cfg.clone() } else { settings::for_endpoint(settings::ROUTER) };
+        c.reserves(&google, &relay, &settings::for_endpoint(settings::OPENAI), endpoint == REST);
         Ok(c)
     }
 
-    fn reserves(&mut self, google: &Settings, relay: &Settings, openai:&Settings, direct: bool) {
-        let go = self.plans.first().is_some_and(|p| origin(&p.cfg.endpoint) == settings::GO);
-        let primary=self.plans.first().map(|p|p.cfg.clone());
-        let mut add = |cfg: &Settings, endpoint:&str, model:&str| {
-            // Never infer the destination of a credential from a model ID.
-            if cfg.provider != Provider::Api || cfg.key.trim().is_empty() || origin(&cfg.endpoint)!=endpoint{
-                return;
-            }
-            let mut p=Planner{
-                cfg:Settings{model:model.into(),..cfg.clone()},
-                native:endpoint==REST,
-                level:if endpoint==REST || model.starts_with("google/") {"low"}else{"none"}.into(),
-            };
-            p.auto_alias();
-            if !self.plans.iter().any(|other| origin(&other.cfg.endpoint)==endpoint && other.cfg.model==p.cfg.model){
-                self.plans.push(p);
-            }
-        };
-        if go && let Some(first)=primary {
-            for (host,id) in registry::chain("planner") {
-                let profile=match host {
-                    settings::GO=>&first,settings::OPENAI=>openai,settings::ROUTER=>relay,REST=>google,_=>continue
-                };
-                add(profile,host,&id);
-            }
-            return;
-        }
-        add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
-        add(openai,settings::OPENAI,TERRA);
-        add(google,REST,LIGHT);
-        if direct {
-            add(google,REST,STRONG);
-            add(google,REST,HELIUM);
+    fn reserves(&mut self, google: &Settings, relay: &Settings, openai: &Settings, direct: bool) {
+        let go = self.plans.first().filter(|p| p.origin() == settings::GO);
+        let signed = go.map_or_else(Vec::new, |_| registry::chain("planner"));
+        let head = [(settings::ROUTER, settings::DEFAULT_MODEL), (settings::OPENAI, TERRA), (REST, LIGHT)];
+        let tail: &[_] = if direct {
+            &[(REST, STRONG), (REST, HELIUM)]
         } else {
-            add(relay, settings::ROUTER,"google/gemini-helium");
-            add(google,REST,STRONG);
-            add(relay, settings::ROUTER,ROUTER_STRONG);
-        }
+            &[(settings::ROUTER, ROUTER_HELIUM), (REST, STRONG), (settings::ROUTER, ROUTER_STRONG)]
+        };
+        let defaults = head.into_iter().chain(tail.iter().copied()).filter(|_| go.is_none());
+        let order = signed.iter().map(|(endpoint, model)| (*endpoint, model.as_str())).chain(defaults);
+        let reserves: Vec<_> = order.filter_map(|(endpoint, model)| {
+            let profile = match endpoint {
+                settings::GO => &go?.cfg,
+                settings::OPENAI => openai,
+                settings::ROUTER => relay,
+                REST => google,
+                _ => return None,
+            };
+            let level = if endpoint == REST || model.starts_with("google/") { "low" } else { "none" };
+            Planner::automatic(profile, endpoint, model, endpoint == REST, level)
+        }).collect();
+        self.plans.extend(reserves);
+        dedup(&mut self.plans);
     }
 
     // Start from the actual routed slot (spatial tasks may start at Terra).
     // Never start a model request or transmit the task just to prime TLS.
     pub(crate) fn preheat(&self) {
-        let mut hosts: Vec<&str> = Vec::with_capacity(2);
-        for p in self.plans.iter().skip(self.active) {
-            let cfg = &p.cfg;
-            if cfg.provider != Provider::Api || cfg.key.is_empty() || !available(&cfg.endpoint, &cfg.model) {
-                continue;
-            }
-            let Ok(ep) = super::Endpoint::parse(&cfg.endpoint) else { continue };
-            if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
-                continue;
-            }
-            hosts.push(ep.host);
-            let endpoint = cfg.endpoint.clone();
+        let endpoints = self.plans.iter().skip(self.active)
+            .filter(|p| p.cfg.provider == Provider::Api && !p.cfg.key.is_empty() && p.ready())
+            .map(|p| p.cfg.endpoint.as_str());
+        for endpoint in warm_endpoints(endpoints).take(2) {
+            let endpoint = endpoint.to_owned();
             let _ = std::thread::Builder::new().name("WinDive TLS".into()).spawn(move || {
                 super::warm(&endpoint, &std::sync::atomic::AtomicBool::new(false));
             });
-            if hosts.len() == 2 { break; }
         }
     }
 
     pub(crate) fn warm_targets(&self) -> Vec<String> {
-        let mut hosts: Vec<&str> = Vec::new();
-        let mut extra = Vec::new();
-        for endpoint in self.plans.iter().map(|p| p.cfg.endpoint.as_str())
-            .chain(self.decision.iter().map(|s| s.url.as_str())) {
-            let Ok(ep) = super::Endpoint::parse(endpoint) else { continue };
-            if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
-                continue;
-            }
-            hosts.push(ep.host);
-            if endpoint != self.plans[0].cfg.endpoint {
-                extra.push(endpoint.to_owned());
-            }
-        }
-        extra
+        let endpoints = self.plans.iter().map(|p| p.cfg.endpoint.as_str())
+            .chain(self.decision.iter().map(|s| s.url.as_str()));
+        warm_endpoints(endpoints).filter(|&endpoint| endpoint != self.plans[0].cfg.endpoint)
+            .map(str::to_owned).collect()
     }
 
     pub fn decision(&self)->Option<Slot>{
@@ -450,40 +451,43 @@ impl Cascade {
     }
 
     pub fn route(&mut self, artwork: bool) {
-        if self.manual || !self.plans[0].fast() { return; }
+        let first = &self.plans[0];
+        if self.manual || !first.fast() {
+            return;
+        }
         if artwork {
-            if let Some(index) = self.plans.iter().position(|p| p.spatial()
-                && available(&p.cfg.endpoint, &p.cfg.model)) {
-                // Keep the original as a last resort if no other slot remains.
-                if index+1 == self.plans.len() {
-                    self.plans.push(self.plans[0].clone());
-                }
-                self.active = index;
+            let Some(index) = self.plans.iter().position(|p| p.spatial() && p.ready()) else { return };
+            // Keep the original as a last resort if no other slot remains.
+            if index + 1 == self.plans.len() {
+                self.plans.push(first.clone());
             }
-        } else if crate::lab::MEASURE.get().is_none()
-            && origin(&self.plans[0].cfg.endpoint) == settings::ROUTER
-            && self.plans[0].cfg.model == registry::id("planner.fast_fallback",settings::DEFAULT_MODEL)
+            self.active = index;
+        } else if crate::lab::MEASURE.get().is_none() && first.origin() == settings::ROUTER
+            && first.cfg.model == planner_id(settings::ROUTER, settings::DEFAULT_MODEL)
         {
-            let cfg = settings::for_endpoint(settings::GO);
-            if cfg.provider == Provider::Api && !cfg.key.is_empty() && super::is_go(&cfg.endpoint) {
-                // A provider key is bound to its configured profile. Signed
-                // role IDs and order replace a second local fallback table.
-                let go=Settings{model:registry::id("planner.fast",settings::GO_MODELS[0]),..cfg};
-                let Ok(mut chain)=fast_plans(&go,settings::for_endpoint) else {return};
+            let mut go = settings::for_endpoint(settings::GO);
+            if super::is_go(&go.endpoint) && profile_at(&go, settings::GO) {
+                // The signed chain chooses reserves without moving a provider's key.
+                go.model = planner_id(settings::GO, settings::GO_MODELS[0]);
+                let Ok(mut chain) = fast_plans(&go, settings::for_endpoint) else { return };
                 chain.append(&mut self.plans);
                 dedup(&mut chain);
-                self.plans=chain;
+                self.plans = chain;
             }
         }
     }
     pub fn go_only(&self) -> bool {
-        self.plans.iter().all(|p| origin(&p.cfg.endpoint) == settings::GO)
+        self.plans.iter().all(|p| p.origin() == settings::GO)
+    }
+
+    fn candidates(&self, start: usize, eligible: impl Fn(usize, &Planner) -> bool) -> impl Iterator<Item = (usize, Planner)> {
+        self.plans.iter().enumerate().skip(start)
+            .filter(move |(i, p)| !self.attempted.contains(i) && eligible(*i, p) && p.ready())
+            .map(|(i, p)| (i, p.clone()))
     }
 
     pub fn hedge(&self, slot: usize) -> Option<hedge::Reserve> {
-        let next:Vec<_>=self.plans.iter().enumerate().skip(slot+1)
-            .filter(|(i,p)|!self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
-            .map(|(i,p)|(i,p.clone())).collect();
+        let next: Vec<_> = self.candidates(slot + 1, |_, _| true).collect();
         (!next.is_empty()).then_some(hedge::Reserve(next))
     }
     pub fn unchanged(&mut self) {
@@ -493,19 +497,9 @@ impl Cascade {
         }
     }
     pub fn pick(&self) -> Option<(usize, Planner)> {
-        self.plans
-            .iter()
-            .enumerate()
-            .skip(self.active)
-            .find(|(i, p)| {
-                !self.attempted.contains(i)
-                    && (*i == self.active
-                        || self.escalate
-                        || origin(&p.cfg.endpoint) != REST
-                        || !role_matches(REST, STRONG, &p.cfg.model))
-                    && available(&p.cfg.endpoint, &p.cfg.model)
-            })
-            .map(|(i, p)| (i, p.clone()))
+        self.candidates(self.active, |i, p| {
+            i == self.active || self.escalate || p.origin() != REST || !role_matches(REST, STRONG, &p.cfg.model)
+        }).next()
     }
     pub fn failed(&mut self, i: usize, e: &str) -> bool {
         let p = &self.plans[i].cfg;
@@ -543,14 +537,15 @@ impl Cascade {
     // A contour, its details and its visual check share one perspective. Do
     // not hand a partially executed gesture list to the text/navigation lane.
     pub fn commit_layer(&mut self, i: usize, key: [u8; 32]) {
-        self.committed.push((i,key));
-        self.active=i;
-        self.accepted(i);
+        self.commit_at(i, key, i);
     }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
+        let release = i > 0 && self.plans[i].spatial() && self.plans[0].fast() && self.plans[0].ready();
+        self.commit_at(i, key, if release { 0 } else { i });
+    }
+    fn commit_at(&mut self, i: usize, key: [u8; 32], active: usize) {
         self.committed.push((i, key));
-        self.active = if i>0 && self.plans[i].spatial() && self.plans[0].fast()
-            && available(&self.plans[0].cfg.endpoint,&self.plans[0].cfg.model) {0} else {i};
+        self.active = active;
         self.accepted(i);
     }
     pub fn accepted(&mut self, i: usize) {
