@@ -1,21 +1,39 @@
 //! Stable channel. Upstream revisions are reviewed in CI, never executed here.
+mod cache;
+#[cfg(test)]
+mod prune;
+mod replace;
+
+use self::replace::replace;
+use super::VERSION;
+use super::i18n::bi;
 use super::settings::{digest, sha256};
 use serde_json::Value;
 use std::{
     ffi::c_void,
     fs,
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{Networking::WinHttp::*, Security::Cryptography::*},
     core::{PCWSTR, w},
 };
+
 const PUBLIC: &str = include_str!("../../desktop/updates.pub");
 const PRODUCT: &str = "WinDive-Rust-Windows-x64";
 const INVALID: &str = "Неверная подпись обновления WinDive";
 const NETWORK: &str = "Не удалось проверить обновление на GitHub";
 const FEED: &str = "/tatarsayyar/WinDive/releases/latest/download/WinDive-Rust.json";
+const MAX_FEED: usize = 8192;
+const MAX_IMAGE: usize = 48 * 1024 * 1024;
+const INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const RETRY: Duration = Duration::from_secs(15 * 60);
+
 struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -34,7 +52,6 @@ fn handle(raw: *mut c_void) -> Result<Handle, String> {
 pub(crate) fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let null = PCWSTR::null();
-    let p = std::ptr::null_mut();
     unsafe {
         let session = handle(WinHttpOpen(
             w!("WinDive/1.0"),
@@ -55,7 +72,7 @@ pub(crate) fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Ve
             WINHTTP_FLAG_SECURE,
         ))?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|_| NETWORK)?;
-        WinHttpReceiveResponse(request.0, p).map_err(|_| NETWORK)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| NETWORK)?;
         let mut status = 0u32;
         WinHttpQueryHeaders(
             request.0,
@@ -66,11 +83,10 @@ pub(crate) fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Ve
             std::ptr::null_mut(),
         )
         .map_err(|_| NETWORK)?;
-        if status == 404 {
-            return Ok(None);
-        }
-        if status != 200 {
-            return Err(NETWORK.into());
+        match status {
+            200 => (),
+            404 => return Ok(None),
+            _ => return Err(NETWORK.into()),
         }
         let mut bytes = Vec::new();
         let mut chunk = [0u8; 32768];
@@ -81,52 +97,39 @@ pub(crate) fn get(path: &str, max: usize, stop: &AtomicBool) -> Result<Option<Ve
             let mut read = 0;
             WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read)
                 .map_err(|_| NETWORK)?;
+            let read = read as usize;
             if read == 0 {
                 break;
             }
-            if bytes.len() + read as usize > max {
+            if bytes.len() + read > max {
                 return Err(INVALID.into());
             }
-            bytes.extend_from_slice(&chunk[..read as usize]);
+            bytes.extend_from_slice(&chunk[..read]);
         }
         Ok(Some(bytes))
     }
 }
 pub(crate) fn verify(payload: &[u8], signature: &str) -> Result<(), String> {
     let decode = |s: &str| data_encoding::BASE64.decode(s.as_bytes()).map_err(|_| INVALID);
-    let modulus = decode(
-        PUBLIC
-            .split_once("<Modulus>")
-            .ok_or(INVALID)?
-            .1
-            .split('<')
-            .next()
-            .ok_or(INVALID)?,
-    )?;
-    let exponent = decode(
-        PUBLIC
-            .split_once("<Exponent>")
-            .ok_or(INVALID)?
-            .1
-            .split('<')
-            .next()
-            .ok_or(INVALID)?,
-    )?;
+    let component = |tag| {
+        let (_, value) = PUBLIC.split_once(tag).ok_or(INVALID)?;
+        decode(value.split('<').next().ok_or(INVALID)?)
+    };
+    let modulus = component("<Modulus>")?;
+    let exponent = component("<Exponent>")?;
     let sig = decode(signature)?;
     if modulus.len() < 256 || modulus.len() != sig.len() {
         return Err(INVALID.into());
     }
-    let mut blob = Vec::new();
-    for n in [
+    let header = [
         0x31415352,
         (modulus.len() * 8) as u32,
         exponent.len() as u32,
         modulus.len() as u32,
         0,
         0,
-    ] {
-        blob.extend(n.to_le_bytes())
-    }
+    ];
+    let mut blob: Vec<_> = header.into_iter().flat_map(u32::to_le_bytes).collect();
     blob.extend(exponent);
     blob.extend(modulus);
     let hash = digest(payload)?;
@@ -168,48 +171,28 @@ fn version(s: &str) -> Result<[u32; 3], String> {
             return Err(INVALID.into());
         }
     }
-    if items.next().is_some() {
-        return Err(INVALID.into());
-    }
-    Ok(v)
+    items.next().is_none().then_some(v).ok_or_else(|| INVALID.into())
 }
 pub fn authenticate(json: &[u8]) -> Result<(String, String), String> {
     let v: Value = serde_json::from_slice(json).map_err(|_| INVALID)?;
     if v["product"] != PRODUCT {
         return Err(INVALID.into());
     }
-    let ver = v["version"].as_str().ok_or(INVALID)?;
-    if let Some((base, n)) = ver.split_once("-rc") {
-        version(base)?;
-        if n.is_empty() || n.len() > 5 || !n.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(INVALID.into());
-        }
-    } else {
-        version(ver)?;
+    let field = |name: &str| v[name].as_str().ok_or(INVALID);
+    let ver = field("version")?;
+    let (base, rc) = ver.split_once("-rc").unzip();
+    version(base.unwrap_or(ver))?;
+    if rc.is_some_and(|n| n.is_empty() || n.len() > 5 || !n.bytes().all(|c| c.is_ascii_digit())) {
+        return Err(INVALID.into());
     }
-    let hash = v["sha256"].as_str().ok_or(INVALID)?;
+    let hash = field("sha256")?;
     if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(INVALID.into());
     }
-    verify(
-        format!("{PRODUCT}\n{ver}\n{hash}").as_bytes(),
-        v["signature"].as_str().ok_or(INVALID)?,
-    )?;
+    verify(format!("{PRODUCT}\n{ver}\n{hash}").as_bytes(), field("signature")?)?;
     Ok((ver.into(), hash.to_lowercase()))
 }
-mod cache;
-#[cfg(test)]
-mod prune;
-mod replace;
-use self::replace::replace;
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
-const MAX_FEED: usize = 8192;
-const MAX_IMAGE: usize = 48 * 1024 * 1024;
-const INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const RETRY: Duration = Duration::from_secs(15 * 60);
+
 struct Prepared {
     version: String,
     bytes: Vec<u8>,
@@ -226,11 +209,9 @@ pub fn pending_version() -> Option<String> {
     PENDING.lock().ok()?.as_ref().map(|p| p.version.clone())
 }
 
-fn profile() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("WinDive"))
+fn profile() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    local.is_absolute().then(|| local.join("WinDive"))
 }
 pub fn auto_enabled() -> bool {
     profile().is_some_and(|p| matches!(p.join("updates.off").try_exists(), Ok(false)))
@@ -246,17 +227,16 @@ pub fn toggle_auto() -> Result<bool, String> {
         if pending.as_ref().is_some_and(|p| p.automatic) {
             pending.take();
         }
-        Ok(false)
-    } else {
-        // Only the explicit user toggle can remove our empty opt-out flag.
-        if !cache::plain(&flag).is_some_and(|m| m.len() == 0 && m.is_file()) {
-            return Err(err.into());
-        }
-        fs::remove_file(flag).map_err(|_| err)?;
-        *NEXT.lock().map_err(|_| err)? = None;
-        background();
-        Ok(true)
+        return Ok(false);
     }
+    // Only the explicit user toggle can remove our empty opt-out flag.
+    if !cache::plain(&flag).is_some_and(|m| m.len() == 0 && m.is_file()) {
+        return Err(err.into());
+    }
+    fs::remove_file(flag).map_err(|_| err)?;
+    *NEXT.lock().map_err(|_| err)? = None;
+    background();
+    Ok(true)
 }
 fn newer(v: &str, current: &str) -> Result<bool, String> {
     let base = current.split('-').next().ok_or(INVALID)?;
@@ -271,10 +251,17 @@ fn current_hash() -> Result<String, String> {
 
 // One timer is shared by idle, hidden and Live windows. No filesystem,
 // networking or signature verification runs on the voice thread.
-fn later(delay: Duration) {
-    if let Ok(mut next) = NEXT.lock() {
-        *next = Some(Instant::now() + delay);
+enum Schedule {
+    Replace,
+    IfDue,
+}
+fn schedule(delay: Duration, mode: Schedule) -> bool {
+    let Ok(mut next) = NEXT.lock() else { return false };
+    if matches!(mode, Schedule::IfDue) && next.is_some_and(|t| t > Instant::now()) {
+        return false;
     }
+    *next = Some(Instant::now() + delay);
+    true
 }
 fn remaining(marker: &Path, current: &str) -> Option<Duration> {
     let meta = cache::plain(marker).filter(|m| m.is_file())?;
@@ -283,46 +270,46 @@ fn remaining(marker: &Path, current: &str) -> Option<Duration> {
     }
     INTERVAL.checked_sub(meta.modified().ok()?.elapsed().ok()?)
 }
-fn restore(root: &Path, current: &str) {
-    if pending_version().is_some() || !root.join("Updates").is_dir() || !auto_enabled() {
-        return;
-    }
-    let Ok(original) = current_hash() else { return };
-    if let Some(p) = cache::load(root, current, &original)
+fn load_cached(root: &Path) -> Result<Option<Prepared>, String> {
+    Ok(cache::load(root, VERSION, &current_hash()?))
+}
+fn restore(root: Option<&Path>) {
+    if let Some(root) = root
+        && pending_version().is_none()
+        && root.join("Updates").is_dir()
+        && auto_enabled()
+        && let Ok(Some(p)) = load_cached(root)
         && let Ok(mut pending) = PENDING.lock()
-        && pending.is_none() && auto_enabled()
+        && pending.is_none()
+        && auto_enabled()
     {
         *pending = Some(p);
     }
 }
 pub fn background() {
-    if crate::STORE { return; }
-    {
-        let Ok(mut next) = NEXT.lock() else { return };
-        if next.is_some_and(|t| t > Instant::now()) {
-            return;
-        }
-        *next = Some(Instant::now() + RETRY);
+    if crate::STORE || !schedule(RETRY, Schedule::IfDue) {
+        return;
     }
     let _ = std::thread::Builder::new().name("release-check".into()).spawn(|| {
-        let Some(dir) = profile() else { return };
-        if !auto_enabled() {
+        let Some(dir) = profile().filter(|_| auto_enabled()) else {
             return;
+        };
+        restore(Some(&dir));
+        if let Some(delay) = remaining(&dir.join("updates.checked"), VERSION) {
+            schedule(delay, Schedule::Replace);
+        } else {
+            let _ = stage(&AtomicBool::new(false), &mut |_| {}, true);
         }
-        restore(&dir, super::VERSION);
-        if let Some(delay) = remaining(&dir.join("updates.checked"), super::VERSION) {
-            later(delay);
-            return;
-        }
-        let _ = stage(&AtomicBool::new(false), &mut |_| {}, true, super::VERSION);
     });
 }
 pub fn check(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
-    if crate::STORE { return Err("Microsoft Store".into()); }
-    stage(stop, emit, false, super::VERSION).map(|_| ())
+    if crate::STORE {
+        return Err("Microsoft Store".into());
+    }
+    stage(stop, emit, false)
 }
 
-fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, current: &str) -> Result<bool, String> {
+fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> Result<(), String> {
     if CHECKING.swap(true, Ordering::AcqRel) {
         return Err("Проверка уже идёт".into());
     }
@@ -333,56 +320,51 @@ fn stage(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, curr
         }
     }
     let _guard = Guard;
-    if let Some(dir) = profile() {
-        restore(&dir, current);
-    }
-    let result = download(stop, emit, automatic, current);
-    if result.is_ok() && auto_enabled() {
-        let durable = PENDING.lock().is_ok_and(|p| p.as_ref().is_none_or(|v| v.cached));
-        if durable && let Some(dir) = profile() {
-            let _ = cache::mark_checked(&dir, current);
+    restore(profile().as_deref());
+    let result = download(stop, emit, automatic);
+    if result.is_err() {
+        schedule(RETRY, Schedule::Replace);
+    } else if auto_enabled() {
+        if PENDING.lock().is_ok_and(|p| p.as_ref().is_none_or(|v| v.cached))
+            && let Some(dir) = profile()
+        {
+            let _ = cache::mark_checked(&dir, VERSION);
         }
-        later(INTERVAL);
-    } else if result.is_err() {
-        later(RETRY);
+        schedule(INTERVAL, Schedule::Replace);
     }
     result
 }
 fn ready_message(version: &str) -> String {
-    if super::i18n::ui() == super::i18n::Lang::Ru {
-        format!("WinDive {version} готов. Выберите «Обновить и перезапустить».")
-    } else {
-        format!("WinDive {version} is ready. Choose Update and restart.")
-    }
+    let en = "is ready. Choose Update and restart.";
+    let ru = "готов. Выберите «Обновить и перезапустить».";
+    format!("WinDive {version} {}", bi(en, ru))
 }
 
-fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, current: &str) -> Result<bool, String> {
-    use super::i18n::bi;
+fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool) -> Result<(), String> {
+    let fetch = |path: &str, max| get(path, max, stop).and_then(|bytes| bytes.ok_or_else(|| NETWORK.into()));
     emit(bi("Checking for WinDive updates…", "Проверяю обновления WinDive…").into());
-    let feed = get(FEED, MAX_FEED, stop)?.ok_or(NETWORK)?;
+    let feed = fetch(FEED, MAX_FEED)?;
     let (v, hash) = authenticate(&feed)?;
     if let Some(old) = pending_version()
         && !newer(&v, &old)?
     {
         emit(ready_message(&old));
-        return Ok(true);
+        return Ok(());
     }
-    if !newer(&v, current)? {
-        emit(format!("WinDive {current} {}", bi("is up to date.", "обновлён до последней версии.")));
-        return Ok(false);
+    if !newer(&v, VERSION)? {
+        let message = bi("is up to date.", "обновлён до последней версии.");
+        emit(format!("WinDive {VERSION} {message}"));
+        return Ok(());
     }
     let original = current_hash()?;
     emit(format!("{} WinDive {v}…", bi("Downloading", "Загружаю")));
-    let bytes = get(
-        &format!("/tatarsayyar/WinDive/releases/download/v{v}/WinDive.exe"),
-        MAX_IMAGE,
-        stop,
-    )?
-    .ok_or(NETWORK)?;
+    let asset = format!("/tatarsayyar/WinDive/releases/download/v{v}/WinDive.exe");
+    let bytes = fetch(&asset, MAX_IMAGE)?;
     if !bytes.starts_with(b"MZ") || sha256(&bytes)? != hash {
         return Err(INVALID.into());
     }
-    let cancelled = || stop.load(Ordering::Acquire) || (automatic && !auto_enabled());
+    let opted_out = || automatic && !auto_enabled();
+    let cancelled = || stop.load(Ordering::Acquire) || opted_out();
     if cancelled() {
         return Err("Отменено".into());
     }
@@ -400,42 +382,41 @@ fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, c
         next.cached = cache::save(&dir, &feed, &next, cancelled).is_ok();
     }
     let mut pending = PENDING.lock().map_err(|_| INVALID)?;
-    if (!next.cached && cancelled()) || (automatic && !auto_enabled()) {
+    if (!next.cached && cancelled()) || opted_out() {
         return Err("Отменено".into());
     }
     *pending = Some(next);
     drop(pending);
     emit(ready_message(&v));
-    Ok(true)
+    Ok(())
 }
-fn install(path: &Path, p: Prepared) -> Result<(), String> {
+fn install(path: &Path, p: Prepared) -> Result<String, String> {
     if image_hash(path)? != p.original {
         return Err("WinDive.exe уже изменён. Обновление пропущено.".into());
     }
-    replace(path, &p.bytes, &p.hash)
+    replace(path, &p.bytes, &p.hash)?;
+    Ok(p.version)
 }
 pub fn apply_machine() -> Result<(), String> {
     if !super::install::machine_here() {
         return Err(INVALID.into());
     }
     let dir = profile().ok_or(INVALID)?;
-    let original = current_hash()?;
     // Re-authenticate the signed feed and the image inside the elevated process.
-    let p = cache::load(&dir, super::VERSION, &original).ok_or(INVALID)?;
+    let p = load_cached(&dir)?.ok_or(INVALID)?;
     let path = super::install::machine_target()?;
-    let version = p.version.clone();
-    install(&path, p)?;
+    let version = install(&path, p)?;
     // The image is already committed. Retry registration from its GUI on restart.
     let _ = super::install::apps::machine(&path, &version);
     Ok(())
 }
 
 pub fn on_exit(requested: bool) -> Result<bool, String> {
-    if crate::STORE { return Ok(false); }
-    // A restart can happen before the first timer fires.
-    if let Some(dir) = profile() {
-        restore(&dir, super::VERSION);
+    if crate::STORE {
+        return Ok(false);
     }
+    // A restart can happen before the first timer fires.
+    restore(profile().as_deref());
     let Some(p) = PENDING.lock().map_err(|_| INVALID)?.take() else {
         return Ok(false);
     };
