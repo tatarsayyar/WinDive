@@ -21,27 +21,25 @@ use super::{Settings, apps, brain, settings};
 pub(super) use agent::sensitive;
 use crate::platform::{
     backend::Input,
+    keys,
     lines::Button,
     plan::PlannedEvent as E,
-
-};
-use crate::platform::{
-    keys,
     win::{
         capture::WinCapture,
         input::WinInput,
-        monitor::{Monitor, interrupt_typing},
+        monitor::{self, Monitor, interrupt_typing},
     },
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -97,37 +95,31 @@ pub fn spoken(raw: &str) -> String { raw.trim().to_owned() }
 
 /// Only standalone key gestures belong here. Free-form tasks have one planner.
 pub fn local(task: &str) -> Option<Vec<Value>> {
+    local_key(task).map(|key| press(&key))
+}
+
+fn local_key(task: &str) -> Option<Cow<'static, str>> {
     let lower = task.trim().to_lowercase();
     let s = lower.trim_end_matches(['.', '!', '?']).trim();
     if s.contains('+') {
-        let parts = s.split('+').map(str::trim).collect::<Vec<_>>();
-        if (2..=4).contains(&parts.len()) && parts[..parts.len()-1].iter()
-            .all(|k|matches!(*k,"ctrl"|"alt"|"shift"|"win"))
-            && parts.iter().all(|k|keys::virtual_key(k).is_ok()) {
-            return Some(press(&parts.join("+")));
-        }
-        return None;
+        let parts: Vec<_> = s.split('+').map(str::trim).collect();
+        let valid = (2..=4).contains(&parts.len())
+            && parts[..parts.len() - 1].iter().all(|k| matches!(*k, "ctrl" | "alt" | "shift" | "win"))
+            && parts.iter().all(|k| keys::virtual_key(k).is_ok());
+        return valid.then(|| Cow::Owned(parts.join("+")));
     }
-    let key = match s {
-        "выдели всё" | "выдели все" | "выделить всё" | "выделить все" => {
-            "ctrl+a"
-        }
+    Some(Cow::Borrowed(match s {
+        "выдели всё" | "выдели все" | "выделить всё" | "выделить все" => "ctrl+a",
         "скопируй" | "копировать" | "скопируй выделенное" => "ctrl+c",
         "громче" | "сделай громче" | "увеличь громкость" => "volumeup",
         "тише" | "сделай тише" | "уменьши громкость" => "volumedown",
         "переключи звук" => "mute",
-        "открой параметры windows" | "открой параметры виндовс" | "открой настройки windows" => {
-            "win+i"
-        }
+        "открой параметры windows" | "открой параметры виндовс" | "открой настройки windows" => "win+i",
         "вставь" | "вставить" => "ctrl+v",
         "сохрани" | "сохранить" => "ctrl+s",
         "отмени действие" | "отмени последнее действие" => "ctrl+z",
-        "подтверди ввод" | "нажми ввод" | "нажми энтер" | "энтер" | "ввод" | "новая строка" => {
-            "enter"
-        }
-        "следующее окно" | "переключи окно" | "переключись на другое окно" => {
-            "alt+tab"
-        }
+        "подтверди ввод" | "нажми ввод" | "нажми энтер" | "энтер" | "ввод" | "новая строка" => "enter",
+        "следующее окно" | "переключи окно" | "переключись на другое окно" => "alt+tab",
         "закрой вкладку" => "ctrl+w",
         "новая вкладка" | "открой новую вкладку" => "ctrl+t",
         "вправо" | "стрелка вправо" => "right",
@@ -144,23 +136,14 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "в конец документа" => "ctrl+end",
         "обнови" | "обнови страницу" | "обновить страницу" => "f5",
         "назад" | "страница назад" => "alt+left",
-        "вперёд" | "вперед" | "страница вперёд" | "страница вперед" => {
-            "alt+right"
-        }
+        "вперёд" | "вперед" | "страница вперёд" | "страница вперед" => "alt+right",
         "закрой окно" => "alt+f4",
         "сверни окно" => "win+down",
         "разверни окно" => "win+up",
-        "ctrl+f" | "ctrl + f" | "control+f" | "нажми ctrl+f" | "нажми ctrl + f"
-        | "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => {
-            "ctrl+f"
-        }
+        "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => "ctrl+f",
         "перейди в адресную строку" | "адресная строка" => "ctrl+l",
-        _ => "",
-    };
-    if !key.is_empty() {
-        return Some(press(key));
-    }
-    None
+        _ => return None,
+    }))
 }
 #[test]
 fn explicit_hotkeys_only() {
@@ -193,73 +176,54 @@ fn explicit_hotkeys_only() {
 fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
     let kind = a["action"].as_str().ok_or("Нет действия")?;
     let v = a["value"].as_str().unwrap_or("");
-    let mut out = Vec::new();
     match kind {
-        "type" if !v.is_empty() && !v.contains('\0') => out.push(E::Unicode { text: v.into() }),
+        "type" if !v.is_empty() && !v.contains('\0') => Ok(vec![E::Unicode { text: v.into() }]),
         "press" => {
             let combo = v.to_ascii_lowercase();
-            let names = combo
+            let names: Vec<_> = combo
                 .split('+')
-                .map(|k| match k.trim() {
+                .map(|key| match key.trim() {
                     "delete" => "forwarddelete",
                     "control" => "ctrl",
                     "windows" => "win",
-                    x => x,
+                    key => key,
                 })
-                .collect::<Vec<_>>();
-            if names.len() > 6 || names.is_empty() {
+                .collect();
+            if names.len() > 6 {
                 return Err("Неизвестное сочетание клавиш".into());
             }
-            let codes = names
-                .iter()
-                .map(|s| keys::virtual_key(s))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "Неизвестное сочетание клавиш".to_string())?;
+            let codes = names.iter().map(|name| keys::virtual_key(name))
+                .collect::<Result<Vec<_>, _>>().map_err(|_| "Неизвестное сочетание клавиш")?;
             if keys::forbidden_system_chord(&codes) {
                 return Err("Системное сочетание недоступно".into());
             }
-            for name in &names {
-                out.push(E::KeyDown { key: name.to_string() })
-            }
-            for name in names.iter().rev() {
-                out.push(E::KeyUp { key: name.to_string() })
-            }
+            let down = names.iter().map(|&key| E::KeyDown { key: key.into() });
+            let up = names.iter().rev().map(|&key| E::KeyUp { key: key.into() });
+            Ok(down.chain(up).collect())
         }
         "scroll" => {
-            let n = v
-                .parse::<i64>()
-                .ok()
-                .filter(|v| (-30..=30).contains(v))
-                .ok_or("Прокрутка")?;
-            out.push(E::Scroll { dx: 0, dy: n })
+            let dy = v.parse::<i64>().ok().filter(|n| (-30..=30).contains(n)).ok_or("Прокрутка")?;
+            Ok(vec![E::Scroll { dx: 0, dy }])
         }
         "click" | "move" | "right_click" | "double_click" => {
-            let axis = |k: &str, i: usize| -> Result<f64, String> {
-                let n = a[k]
-                    .as_u64()
-                    .filter(|n| *n <= 1000)
-                    .ok_or("Координата за границей экрана")?;
+            let axis = |k: &str, i: usize| -> Result<f64, &str> {
+                let n = a[k].as_u64().filter(|n| *n <= 1000).ok_or("Координата за границей экрана")?;
                 Ok(bounds[i] + (n as f64 * (bounds[i + 2] - 1.) / 1000.).round())
             };
-            out.push(E::MouseMove {
-                x: axis("x", 0)?,
-                y: axis("y", 1)?,
-            });
-            let button = if kind == "right_click" {
-                Button::Right
-            } else {
-                Button::Left
+            let mut out = vec![E::MouseMove { x: axis("x", 0)?, y: axis("y", 1)? }];
+            let (button, clicks) = match kind {
+                "move" => (Button::Left, 0),
+                "right_click" => (Button::Right, 1),
+                "double_click" => (Button::Left, 2),
+                _ => (Button::Left, 1),
             };
-            if kind != "move" {
-                for _ in 0..if kind == "double_click" { 2 } else { 1 } {
-                    out.push(E::MouseDown { button });
-                    out.push(E::MouseUp { button })
-                }
+            for _ in 0..clicks {
+                out.extend([E::MouseDown { button }, E::MouseUp { button }]);
             }
+            Ok(out)
         }
-        _ => return Err("Неизвестное действие".into()),
+        _ => Err("Неизвестное действие".into()),
     }
-    Ok(out)
 }
 #[test]
 fn system_chord_guard_checks_key_codes_and_preserves_dictation() {
@@ -277,24 +241,17 @@ fn system_chord_guard_checks_key_codes_and_preserves_dictation() {
 pub fn dispatch(input: &mut dyn Input, a: &Value, bounds: [f64; 4]) -> Result<(), String> {
     let kind = a["action"].as_str().ok_or("Нет команды")?;
     let v = a["value"].as_str().unwrap_or("");
-    if matches!(kind, "open" | "switch") {
-        if v.trim().is_empty() || v.to_lowercase().starts_with("switch to ") || v.contains(['\\', '/', ':', '"']) {
-            return Err("Нужно имя программы".into());
-        }
-        input.open_app(&if kind == "switch" {
-            format!("Switch to {v}")
-        } else {
-            v.into()
-        })?;
-    } else {
-        let ev = events(a, bounds)?;
-        let res = input.post(&ev);
-        let released = input.release_all();
-        res?;
-        released?;
+    if !matches!(kind, "open" | "switch") {
+        let posted = input.post(&events(a, bounds)?);
+        return posted.and(input.release_all());
     }
-    Ok(())
+    if v.trim().is_empty() || v.to_lowercase().starts_with("switch to ") || v.contains(['\\', '/', ':', '"']) {
+        return Err("Нужно имя программы".into());
+    }
+    let target = if kind == "switch" { Cow::Owned(format!("Switch to {v}")) } else { Cow::Borrowed(v) };
+    input.open_app(&target).map(|_| ())
 }
+
 // Local utterances run in order. A correction invalidates an in-flight cloud
 // plan. Explicit cancellation or dictation handoff invalidates both queues.
 fn superseded(remote: bool, id: u64, latest: u64, epoch: u64, active: u64) -> bool {
@@ -326,6 +283,20 @@ fn supersession_preserves_next_input_but_never_masks_takeover() {
     }
     assert_eq!(interruption(false, false, false), None);
 }
+fn clear_capture_caches() {
+    crate::duplex::clear_focus_cache();
+    crate::panorama::clear_jpeg();
+}
+
+// A missing input counter cannot authorize a remote step or a bound edit.
+fn input_unchanged(snapshot: u64) -> bool {
+    snapshot != u64::MAX && monitor::user_input_count() == snapshot
+}
+
+fn confidential(text: &str, cfg: &Settings) -> bool {
+    private_text(text) || (!cfg.key.is_empty() && text.contains(&cfg.key))
+}
+
 pub struct Drive {
     pub stop: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
@@ -359,8 +330,7 @@ impl Drop for Drive {
         let _ = self.input.release_all();
         // A worker can outlive its Drive. Keep the COM caches warm within a
         // session, but release them before the next user or window takes over.
-        crate::duplex::clear_focus_cache();
-        crate::panorama::clear_jpeg();
+        clear_capture_caches();
     }
 }
 impl Drive {
@@ -398,7 +368,7 @@ impl Drive {
     pub(crate) fn held_count(&self)->usize {self.input.held().len()}
     pub(crate) fn release_for_lab(&mut self) -> Result<usize, String> {
         self.input.release_all()?;
-        Ok(self.input.held().len())
+        Ok(self.held_count())
     }
     pub fn check(&mut self, busy: bool) -> Result<(), String> {
         if busy && self.memory_generation != crate::memory::generation() {
@@ -408,8 +378,7 @@ impl Drive {
         if stop { self.stop.store(true,SeqCst); }
         // A steering interrupt also changes the counter. Hook events and Esc
         // still take priority, even when a newer command has already arrived.
-        let input_changed = busy && self.remote
-            && (self.physical == u64::MAX || crate::platform::win::monitor::user_input_count() != self.physical);
+        let input_changed = busy && self.remote && !input_unchanged(self.physical);
         let stale = busy && superseded(
             self.remote, self.current, self.sequence.load(SeqCst),
             self.epoch, self.generation.load(SeqCst),
@@ -435,8 +404,8 @@ impl Drive {
         Ok(())
     }
     fn wait(&mut self, ms: u64) -> Result<(), String> {
-        let until = std::time::Instant::now() + Duration::from_millis(ms.min(5000));
-        while std::time::Instant::now() < until {
+        let until = Instant::now() + Duration::from_millis(ms.min(5000));
+        while Instant::now() < until {
             self.check(true)?;
             thread::sleep(Duration::from_millis(10))
         }
@@ -510,9 +479,7 @@ impl Drive {
     }
     pub(super) fn insert_bound(&mut self, text: &str, field: &super::duplex::TextWitness) -> Result<(), String> {
         self.remote = false;
-        self.verified_note = false;
-        self.sent_text = false;
-        self.result = None;
+        self.clear_outcome();
         self.check(false)?;
         let valid = || self.local_only && !self.stop.load(SeqCst)
             && self.origin.as_ref().is_some_and(|o| o.hotkey && o.valid())
@@ -526,21 +493,30 @@ impl Drive {
     }
     pub fn insert_literal(&mut self, text: &str) -> Result<(), String> {
         self.remote = false;
-        self.verified_note = false;
-        self.sent_text = false;
-        self.result = None;
+        self.clear_outcome();
         if !self.local_only || !self.origin.as_ref().is_some_and(|o| o.valid()) {
             return Err("Диктовка приостановлена".into());
         }
         self.execute(&action("type", text), [0.; 4])
     }
+    fn clear_outcome(&mut self) {
+        self.verified_note = false;
+        self.sent_text = false;
+        self.result = None;
+    }
+
+    fn report(&mut self, label: impl Into<String>, emit: &mut impl FnMut(String)) {
+        let label = label.into();
+        self.result = Some(label.clone());
+        emit(label);
+    }
+
     fn clear_session(&mut self) {
         self.session_memory = crate::memory::Memory::default();
         self.browser = Default::default();
         self.preview = None;
         crate::brain::new_go_session();
-        crate::duplex::clear_focus_cache();
-        crate::panorama::clear_jpeg();
+        clear_capture_caches();
         self.nav.cancel();
     }
     pub(crate) fn refresh_memory(&mut self) {
@@ -551,72 +527,65 @@ impl Drive {
         }
     }
     fn run_once(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         self.refresh_memory();
         self.caption = None;
         self.annotation = None;
         self.planned = false;
-        self.text_proof=None;
-        if let Some(action) = crate::settings_cmd::parse(task) {
-            self.physical = crate::platform::win::monitor::user_input_count();
-            self.check(false)?;
+        self.text_proof = None;
+        let setting = crate::settings_cmd::parse(task);
+        let cdp_request = task.trim().strip_prefix("/cdp ");
+        if setting.is_none() && cdp_request.is_none() && self.clear_requested(task) {
+            self.clear_session();
+            self.clear_outcome();
+            self.report("Память сеанса очищена.", emit);
+            return Ok(());
+        }
+
+        self.physical = monitor::user_input_count();
+        // The ordinary path still finalizes a failed initial check.
+        let ready = self.check(false).map(|()| self.clear_outcome());
+        if let Some(action) = setting {
+            ready?;
             self.remote = false;
-            self.verified_note = false;
-            self.sent_text = false;
-            self.result = None;
-            if sensitive(task) || private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key)) {
+            if sensitive(task) || confidential(task, cfg) {
                 return Err("Конфиденциальные данные не переданы.".into());
             }
             let label = crate::ui::request_setting(action)?;
             self.nav.restore_speech();
             crate::overlay::answer(crate::scene::window(), &label, None);
-            self.result = Some(label.clone());
-            emit(label);
+            self.report(label, emit);
             return Ok(());
         }
-        if let Some(request) = task.trim().strip_prefix("/cdp ") {
-            self.physical = crate::platform::win::monitor::user_input_count();
-            self.check(false)?;
-            self.result = None;
-            self.sent_text = false;
-            self.verified_note = false;
-            if self.local_only || sensitive(request) || private_text(request)
-                || (!cfg.key.is_empty() && request.contains(&cfg.key)) {
+        if let Some(request) = cdp_request {
+            ready?;
+            if self.local_only || sensitive(request) || confidential(request, cfg) {
                 return Err("Проверьте адрес, сетевой режим и отсутствие личных данных.".into());
             }
-            emit(crate::i18n::bi("Opening isolated browser…","Открываю изолированный браузер…").into());
+            emit(crate::i18n::bi("Opening isolated browser…", "Открываю изолированный браузер…").into());
             let stop = self.stop.clone();
             let reply = cdp::run(request, cfg, &stop, || self.check(true))?;
             self.result = Some(reply.clone());
             emit(format!("Ответ · {reply}"));
             return Ok(());
         }
-        if session::reset(task) {
-            self.clear_session();
-            self.result = Some("Память сеанса очищена.".into());
-            self.sent_text = false;
-            self.verified_note = false;
-            emit(self.result.clone().unwrap());
-            return Ok(());
+        let result = ready.and_then(|()| self.execute_inner(cfg, task, emit));
+        if self.epoch == self.generation.load(SeqCst)
+            && self.memory_generation == crate::memory::generation()
+            && password::request(task).is_none()
+        {
+            let summary = match self.result.as_deref() {
+                _ if result.is_err() => "not completed",
+                Some(label) => label,
+                None if self.planned => "AI task completed",
+                None if window::command(task) == Some(window::Action::Show) => "WinDive shown",
+                None if own_command(task) => "WinDive minimized",
+                None if local_key(task).is_some() => "shortcut sent",
+                None => "local action completed",
+            };
+            self.session_memory.remember(task, &cfg.key, summary);
         }
-        let result = self.execute_inner(cfg, task, emit);
-        if self.epoch==self.generation.load(SeqCst) && self.memory_generation == crate::memory::generation()
-            && password::request(task).is_none() {
-            let summary = if result.is_err() {"not completed"} else if self.planned {
-                "AI task completed"
-            }
-                else if let Some(window::Action::Show) = window::command(task) {"WinDive shown"}
-                else if own_command(task) {"WinDive minimized"}
-                else if let Some(action) = local(task).and_then(|list|list.into_iter().next()) {
-                    match action["action"].as_str() {
-                        Some("open"|"open_url") => "opened", Some("switch") => "switched window",
-                        Some("press") => "shortcut sent", _ => "local action completed"
-                    }
-                } else {"local action completed"};
-            let result=if result.is_ok(){self.result.as_deref().unwrap_or(summary)}else{summary};
-            self.session_memory.remember(task, &cfg.key, result);
-        }
-        if result.is_ok() && self.physical == crate::platform::win::monitor::user_input_count() {
+        if result.is_ok() && self.physical == monitor::user_input_count() {
             if let Some((owner, label, mark)) = self.caption.take() {
                 self.annotation = mark;
                 crate::overlay::answer(owner, &label, mark);
@@ -626,7 +595,7 @@ impl Drive {
         } else if let Err(e) = &result
             && self.origin.is_some()
             && !self.stop.load(SeqCst)
-            && self.physical == crate::platform::win::monitor::user_input_count()
+            && self.physical == monitor::user_input_count()
             && !e.contains("прервано") {
             // Only fixed local labels. Do not echo provider text or credentials.
             let label = if e.contains("заблокировано") {
@@ -643,12 +612,7 @@ impl Drive {
         result
     }
     fn execute_inner(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
-        self.physical = crate::platform::win::monitor::user_input_count();
-        self.check(false)?;
         self.remote = false;
-        self.verified_note = false;
-        self.sent_text = false;
-        self.result = None;
         if sensitive(task) {
             return Err("Опасное действие заблокировано.".into());
         }
@@ -663,74 +627,63 @@ impl Drive {
             return Ok(());
         }
         let password = password::request(task);
-        if password.is_none() && (private_text(task) || (!cfg.key.is_empty() && task.contains(&cfg.key))) {
+        if password.is_none() && confidential(task, cfg) {
             return Err("Конфиденциальные данные не отправлены. Для локального ввода выберите поле пароля.".into());
         }
         // Minimize only our own UI, then bind input to the newly verified foreground.
         self.leave_window()?;
         if let Some(value) = password {
             self.password(value)?;
-            if let Some(label) = &self.result { emit(label.clone()); }
-            return Ok(());
-        }
-        if let Some(label) = agent::browsing::relative_tab_task(self, task)? {
-            self.caption=Some((crate::scene::window(),label.into(),None));
-            self.result=Some(label.into());
-            emit(label.into());
-            return Ok(());
-        }
-        if let Some((action, app)) = window::registry::explicit(task) {
-            let _motion = crate::platform::win::monitor::watch_motion();
+        } else if let Some(label) = agent::browsing::relative_tab_task(self, task)? {
+            self.caption = Some((crate::scene::window(), label.into(), None));
+            self.result = Some(label.into());
+        } else if let Some((action, app)) = window::registry::explicit(task) {
+            let _motion = monitor::watch_motion();
             let registry = window::registry::WindowRegistry::read();
             self.window_tool(&registry, action, app, task)?;
-            let status = crate::i18n::bi("Window state verified.", "Состояние окна подтверждено.");
-            self.result = Some(status.into());
-            emit(status.into());
+            self.report(crate::i18n::bi("Window state verified.", "Состояние окна подтверждено."), emit);
             return Ok(());
-        }
-        if crate::excel::foreground() && let Some((cell, number)) = crate::excel::number_edit(task) {
+        } else if crate::excel::foreground() && let Some((cell, number)) = crate::excel::number_edit(task) {
             let physical = self.physical;
-            crate::excel::write_number(&cell, number, || !self.stop.load(SeqCst)
-                && self.epoch == self.generation.load(SeqCst)
-                && physical != u64::MAX && physical == crate::platform::win::monitor::user_input_count())?;
-            let status = format!("Excel {cell} · {number}");
-            self.result = Some(status.clone());
-            emit(status);
-            return Ok(());
-        }
-        if let Some(literal) = find_literal(task)
-            && window::registry::is_browser(crate::scene::window()) {
+            crate::excel::write_number(&cell, number, || {
+                !self.stop.load(SeqCst) && self.epoch == self.generation.load(SeqCst) && input_unchanged(physical)
+            })?;
+            self.result = Some(format!("Excel {cell} · {number}"));
+        } else if let Some(literal) = find_literal(task) && window::registry::is_browser(crate::scene::window()) {
             self.find_in_browser(literal)?;
-            if let Some(status) = self.result.as_ref() {emit(status.clone());}
-            return Ok(());
-        }
-        if let Some(steps)=local(task) {
-            for a in steps {
-                self.check_activation(&a,task)?;
-                self.execute(&a,[0.;4])?;
+        } else if let Some(key) = local_key(task) {
+            let step = action("press", &key);
+            self.check_activation(&step, task)?;
+            return self.execute(&step, [0.; 4]);
+        } else {
+            let use_local = self.local_only || settings::ui_route() == 4 || cfg.key.trim().is_empty() || !ai_configured(cfg);
+            if !use_local || !self.local_uia(task)? {
+                return self.execute_remote(cfg, task, emit);
             }
-            return Ok(());
         }
-        if (self.local_only || settings::ui_route() == 4 || cfg.key.trim().is_empty() || !ai_configured(cfg))
-            && self.local_uia(task)?
-        {
-            if let Some(label) = &self.result { emit(label.clone()); }
-            return Ok(());
+        if let Some(label) = &self.result {
+            emit(label.clone());
         }
-        if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ в настройках.".into()); }
+        Ok(())
+    }
+
+    fn execute_remote(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
+        if self.local_only || settings::ui_route() == 4 {
+            return Err("Для этой команды подключите ИИ в настройках.".into());
+        }
         self.check(true)?;
         validate_planner(cfg)?;
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());
         self.planned = true;
         self.remote = true;
-        let _motion = crate::platform::win::monitor::watch_motion();
+        let _motion = monitor::watch_motion();
         let result = self.agent(cfg, task, emit);
         let release = self.input.release_all();
         if self.trace {
-            if let Some(us) = crate::platform::win::monitor::takeover_delay_us() {
+            if let Some(us) = monitor::takeover_delay_us() {
                 println!("takeover_to_release_us={us}");
             }
-            println!("release_all={} held={}", release.is_ok(), self.input.held().len());
+            println!("release_all={} held={}", release.is_ok(), self.held_count());
         }
         self.remote = false;
         result.and(release.map(|_| ()))
@@ -751,36 +704,34 @@ fn find_literal(task: &str) -> Option<&str> {
 impl Drive {
     fn find_in_browser(&mut self, literal:&str) -> Result<(),String> {
         let owner=crate::scene::window();
-        let _motion=crate::platform::win::monitor::watch_motion();
+        let _motion=monitor::watch_motion();
         let physical=self.physical;
         self.execute(&action("press","ctrl+f"),[0.;4])?;
-        let started=std::time::Instant::now();
+        let started=Instant::now();
         let field=loop {
             self.check(false)?;
             if crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
             if let Some(f)=crate::duplex::BrowserFind::focused(owner) {break f;}
-            if started.elapsed()>std::time::Duration::from_millis(450) {
+            if started.elapsed()>Duration::from_millis(450) {
                 return Err("Строка Ctrl+F не подтверждена. Текст не введён.".into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
         };
-        let stable=||physical!=u64::MAX && crate::platform::win::monitor::user_input_count()==physical && field.current(owner);
+        let stable = || input_unchanged(physical) && field.current(owner);
         if !stable() {return Err("Строка поиска больше не активна.".into());}
         self.execute(&action("press","ctrl+a"),[0.;4])?;
         let stop=&self.stop;
         self.input.type_dictation(literal,true,||!stop.load(SeqCst) && stable())?;
-        let start=std::time::Instant::now();
-        while stable() && start.elapsed()<std::time::Duration::from_millis(600) {
+        let start=Instant::now();
+        while stable() && start.elapsed()<Duration::from_millis(600) {
             if field.matched(literal) && stable() {
                 self.result=Some("Совпадение на странице подтверждено.".into());
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
         }
         Err("Поиск выполнен, совпадение не подтверждено.".into())
     }
-}
 
-impl Drive {
     pub(crate) fn clear_requested(&self, task: &str) -> bool { session::reset(task) }
 }
