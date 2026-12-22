@@ -417,7 +417,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{
-        Condvar, Mutex,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     thread,
@@ -438,7 +438,16 @@ pub fn root() -> PathBuf {
     PathBuf::from(env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("WinDive")
 }
 fn pack() -> R<PathBuf> {
+    // Resolve a shared local Models junction once. Pins still opens the resolved
+    // tree without following links and verifies every loaded binary by hash.
     let dir = root().join("Models");
+    let dir = fs::read_link(&dir).unwrap_or(dir);
+    use std::path::{Component, Prefix};
+    require(
+        dir.is_absolute()
+            && matches!(dir.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))),
+        "Local models required",
+    )?;
     let usable = |p: &Path| {
         p.join("network/streaming.json").is_file()
             && p.join("dictation/streaming.json").is_file()
@@ -473,14 +482,7 @@ struct Queue {
     held: Option<Instant>,
     quit: bool,
 }
-static QUEUE: Mutex<Queue> = Mutex::new(Queue {
-    running: None,
-    pending: None,
-    stopping: false,
-    finish: false,
-    held: None,
-    quit: false,
-});
+static QUEUE: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(Mutex::default);
 static WAKE: Condvar = Condvar::new();
 impl Queue {
     fn enqueue(&mut self, job: Job) {
@@ -555,6 +557,10 @@ fn tick() {
         _ => (),
     }
 }
+fn meaningful(text: &str) -> bool {
+    let word: String = text.chars().filter(|c| c.is_alphanumeric()).take(4).collect();
+    word.chars().count() == 4 || ["да", "нет", "ок", "yes", "no", "ok", "up"].contains(&word.to_lowercase().as_str())
+}
 fn end_dictation(s: &str) -> bool {
     let folded = s.to_lowercase();
     let mut words = folded.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
@@ -576,13 +582,14 @@ struct Studio {
     path: PathBuf,
 }
 impl Studio {
-    fn speak(&mut self, s: &str, player: &mut audio::Player) -> R {
+    fn speak(&mut self, s: &str, player: &mut audio::Player, playback: &OnceLock<Instant>) -> R {
         check()?;
         if self.voice.is_none() {
             self.voice = Some(Voice::new(&self.path)?)
         }
         let mut ok = true;
         self.voice.as_mut().unwrap().speak(s, memory::voice(), &mut |pcm| {
+            playback.get_or_init(Instant::now);
             ok = player.play(pcm).is_ok();
             ok
         })?;
@@ -626,12 +633,11 @@ impl Studio {
                 ..Self::default()
             }
         }
+        let playback = OnceLock::new();
         if job == Job::Task("preview") {
             let mut p = audio::Player::new()?;
-            self.speak(
-                config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?"),
-                &mut p,
-            )?;
+            let sample = config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?");
+            self.speak(sample, &mut p, &playback)?;
             return p.drain();
         }
         let Job::Listen(forced) = job else {
@@ -706,14 +712,26 @@ impl Studio {
         }
         check()?;
         let text = text.trim();
-        if text.is_empty() || end_dictation(text) {
+        let spoken = c["audio"]["spoken"] != false;
+        if text.is_empty() || end_dictation(text) || (!dictate && !meaningful(text)) {
             status("", quiet);
             return Ok(());
         }
-        if !dictate && let Some(rule) = text.strip_prefix("запомни ").or_else(|| text.strip_prefix("remember "))
+        if !dictate
+            && let Some((command, rule)) = text.split_once(char::is_whitespace)
+            && matches!(
+                command.trim_end_matches([':', ',']).to_lowercase().as_str(),
+                "запомни" | "remember"
+            )
         {
             memory::remember(rule)?;
             say("Запомнил", "Saved");
+            if spoken {
+                let mut p = audio::Player::new()?;
+                let prefix = config::tr(command.is_ascii(), "Запомнил", "Saved");
+                self.speak(&format!("{prefix}: {rule}"), &mut p, &playback)?;
+                p.drain()?;
+            }
             return Ok(());
         }
         if desktop::execute(text, dictate)? {
@@ -725,7 +743,7 @@ impl Studio {
             return Ok(());
         }
         report("Думаю…", "Thinking…", text);
-        let spoken = c["audio"]["spoken"] != false;
+
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
             if live && spoken {
@@ -735,12 +753,13 @@ impl Studio {
                         if done.load(SeqCst) {
                             return Ok(true);
                         }
-                        if loud(b, 4200) {
-                            loud_samples += b.len()
+                        let ready = playback.get().is_some_and(|t| t.elapsed().as_millis() >= 350);
+                        loud_samples = if ready && loud(b, 4200) {
+                            loud_samples + b.len()
                         } else {
-                            loud_samples = 0
-                        }
-                        if loud_samples >= 2400 {
+                            0
+                        };
+                        if loud_samples >= 4800 {
                             trigger(Trigger::Press);
                             trigger(Trigger::Release);
                             return Ok(true);
@@ -752,11 +771,11 @@ impl Studio {
             let result = (|| -> R {
                 if native {
                     let mut p = audio::Player::new()?;
-                    let mut start = Some(speak);
                     brain::native(&c, &pcm, |b| {
-                        if let Some(announce) = start.take() {
-                            announce("");
-                        }
+                        playback.get_or_init(|| {
+                            speak("");
+                            Instant::now()
+                        });
                         p.play(b)
                     })?;
                     p.drain()?;
@@ -774,7 +793,7 @@ impl Studio {
                     if player.is_none() {
                         player = Some(audio::Player::new()?)
                     }
-                    self.speak(s, player.as_mut().unwrap())
+                    self.speak(s, player.as_mut().unwrap(), &playback)
                 })?;
                 if let Some(mut p) = player {
                     p.drain()?
@@ -848,13 +867,12 @@ fn gui() -> R {
 fn diagnostics() -> R {
     let _ = config::registries()?;
     let _ = config::load()?;
-    if config::sha(b"abc")? != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
-        return Err("SHA-256".into());
-    }
-    if desktop::actions().is_empty() || !end_dictation("Стоп диктовка!") {
-        return Err("Commands".into());
-    }
-    Ok(())
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    require(config::sha(b"abc")? == expected, "SHA-256")?;
+    require(
+        !desktop::actions().is_empty() && end_dictation("Стоп диктовка!"),
+        "Commands",
+    )
 }
 fn run(args: &[String]) -> R {
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or("Missing argument");
@@ -914,6 +932,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filter_asr_fragments() {
+        for s in ["e", "s!", "oy", "eah", "а.", "у", "...", " e a h "] {
+            assert!(!meaningful(s));
+        }
+        for s in ["вверх", "вниз", "назад", "стоп", "Да!", "НЕТ.", "Привет"] {
+            assert!(meaningful(s));
+        }
+    }
     #[test]
     fn unicode_terminated() {
         assert_eq!(wide("Я🦀"), [1071, 55358, 56704, 0]);

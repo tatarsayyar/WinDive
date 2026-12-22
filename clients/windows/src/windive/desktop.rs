@@ -1,7 +1,8 @@
 //! Conservative foreground-only desktop control. Never use the clipboard or
 //! insert cloud-generated text. Capture stays in memory and is reduced to a
 //! fingerprint; no captured pixels, field names, or dictated text are logged.
-use crate::{CANCEL, R};
+use crate::{CANCEL, R, require, speech::audio::Com};
+use serde_json::{Value as V, json};
 use std::{
     sync::{Mutex, atomic::Ordering},
     thread,
@@ -15,10 +16,7 @@ use windows::Win32::{
         Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{
-        Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern, UIA_EditControlTypeId,
-            UIA_ValuePatternId,
-        },
+        Accessibility::*,
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, VIRTUAL_KEY,
         },
@@ -79,47 +77,12 @@ fn parse(command: &str) -> Option<Action> {
 }
 fn sensitive(s: &str) -> bool {
     let s = s.to_lowercase();
-    [
-        "password",
-        "passwd",
-        "passcode",
-        "one-time",
-        "otp",
-        "pin code",
-        "pin-code",
-        "security answer",
-        "verification code",
-        "security code",
-        "credit card",
-        "debit card",
-        "card number",
-        "cardholder",
-        "card holder",
-        "cc-number",
-        "cc-exp",
-        "cc-csc",
-        "expiry",
-        "expiration",
-        "payment",
-        "billing",
-        "checkout",
-        "платёж",
-        "платеж",
-        "оплат",
-        "cvv",
-        "cvc",
-        "iban",
-        "bank account",
-        "парол",
-        "код подтверждения",
-        "защитный код",
-        "номер карты",
-        "банковск",
-        "счёт",
-        "счет",
-    ]
-    .iter()
-    .any(|x| s.contains(x))
+    "password|passwd|passcode|one-time|otp|pin code|pin-code|security answer|verification code|security code|\
+     credit card|debit card|card number|cardholder|card holder|cc-number|cc-exp|cc-csc|expiry|expiration|payment|\
+     billing|checkout|платёж|платеж|оплат|cvv|cvc|iban|bank account|парол|код подтверждения|защитный код|\
+     номер карты|банковск|счёт|счет"
+        .split('|')
+        .any(|term| s.contains(term))
 }
 fn valid_text(s: &str) -> bool {
     !s.is_empty() && s.encode_utf16().count() <= 1024 && s.chars().all(|c| !c.is_control())
@@ -128,37 +91,17 @@ fn valid_text(s: &str) -> bool {
 // An unknown or unlabelled edit is therefore not sufficient authorization.
 // Even this allowlist cannot protect against a deliberately misleading provider.
 fn safe_edit_label(s: &str) -> bool {
-    matches!(
-        s.trim().to_lowercase().as_str(),
-        "search"
-            | "search box"
-            | "search field"
-            | "find"
-            | "поиск"
-            | "найти"
-            | "message"
-            | "message input"
-            | "write a message"
-            | "comment"
-            | "reply"
-            | "сообщение"
-            | "написать сообщение"
-            | "комментарий"
-            | "ответ"
-    )
+    let label = s.trim().to_lowercase();
+    "search|search box|search field|find|поиск|найти|message|message input|write a message|comment|reply|\
+     сообщение|написать сообщение|комментарий|ответ"
+        .split('|')
+        .any(|term| term == label)
 }
 
 fn eligible_pid(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
-    if hwnd.0.is_null()
-        || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0
-        || pid == 0
-        || pid == std::process::id()
-    {
-        None
-    } else {
-        Some(pid)
-    }
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (tid != 0 && pid != 0 && pid != std::process::id()).then_some(pid)
 }
 // Windows may make the capture unavailable for protected/elevated surfaces.
 // Fail closed instead of interpreting a failed capture as a change.
@@ -204,13 +147,12 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
                 ReleaseDC(None, src);
             }
         })?;
-        if !ok || GetForegroundWindow() != hwnd {
-            return Err("capture unavailable or focus changed".into());
-        }
+        require(
+            ok && GetForegroundWindow() == hwnd,
+            "capture unavailable or focus changed",
+        )?;
         // Protected or unavailable surfaces can produce a uniform black frame.
-        if pixels.iter().all(|p| p & 0x00ffffff == 0) {
-            return Err("blank capture".into());
-        }
+        require(pixels.iter().any(|p| p & 0x00ffffff != 0), "blank capture")?;
         let mut hash = 0xcbf29ce484222325u64;
         for p in pixels {
             hash = (hash ^ (p & 0x00ffffff) as u64).wrapping_mul(0x100000001b3);
@@ -219,31 +161,34 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
     }
 }
 
-struct Focus {
+pub struct Focus {
     automation: IUIAutomation,
     element: IUIAutomationElement,
     hwnd: HWND,
+    _com: Com,
 }
 impl Focus {
     fn inspect(typing: bool) -> R<Self> {
         let hwnd = unsafe { GetForegroundWindow() };
-        if eligible_pid(hwnd).is_none() {
-            return Err("no eligible foreground window".into());
-        }
+        eligible_pid(hwnd).ok_or("no eligible foreground window")?;
+        let _com = Com::new(false)?;
         let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
         let element = unsafe { automation.GetFocusedElement()? };
         let f = Self {
             automation,
             element,
             hwnd,
+            _com,
         };
         f.check(typing)?;
         Ok(f)
     }
+    fn active(&self) -> R {
+        crate::check()?;
+        require(unsafe { GetForegroundWindow() } == self.hwnd, "focus changed")
+    }
     fn check(&self, typing: bool) -> R {
-        if CANCEL.load(Ordering::Relaxed) || unsafe { GetForegroundWindow() } != self.hwnd {
-            return Err("cancelled or focus changed".into());
-        }
+        self.active()?;
         let current = unsafe { self.automation.GetFocusedElement()? };
         if !unsafe { self.automation.CompareElements(&current, &self.element)? }.as_bool()
             || !unsafe { current.CurrentHasKeyboardFocus()? }.as_bool()
@@ -270,9 +215,7 @@ impl Focus {
                 return Err("unverified or sensitive edit".into());
             }
             let value: IUIAutomationValuePattern = unsafe { current.GetCurrentPatternAs(UIA_ValuePatternId)? };
-            if unsafe { value.CurrentIsReadOnly()? }.as_bool() {
-                return Err("read-only field".into());
-            }
+            require(!unsafe { value.CurrentIsReadOnly()? }.as_bool(), "read-only field")?;
         }
         // Renderer PIDs may differ. Revalidate ancestry on every input, including
         // sensitive metadata on each ancestor, rather than trusting a stale HWND.
@@ -288,13 +231,9 @@ impl Focus {
                     unsafe { node.CurrentHelpText()? },
                     unsafe { node.CurrentAriaProperties()? },
                 ] {
-                    if sensitive(&text.to_string()) {
-                        return Err("sensitive context".into());
-                    }
+                    require(!sensitive(&text.to_string()), "sensitive context")?;
                 }
-                if unsafe { node.CurrentIsPassword()? }.as_bool() {
-                    return Err("sensitive context".into());
-                }
+                require(!unsafe { node.CurrentIsPassword()? }.as_bool(), "sensitive context")?;
             }
             if unsafe { self.automation.CompareElements(&node, &root)? }.as_bool() {
                 found = true;
@@ -302,23 +241,15 @@ impl Focus {
             }
             node = unsafe { walker.GetParentElement(&node)? };
         }
-        if !found {
-            return Err("focused element is outside foreground window".into());
-        }
-        if [0x10, 0x11, 0x12, 0x5b, 0x5c]
-            .iter()
-            .any(|&k| unsafe { GetAsyncKeyState(k) } < 0)
-        {
-            return Err("release modifier keys first".into());
-        }
-        if CANCEL.load(Ordering::Relaxed) || unsafe { GetForegroundWindow() } != self.hwnd {
-            return Err("cancelled or focus changed".into());
-        }
+        require(found, "focused element is outside foreground window")?;
+        let held = [0x10, 0x11, 0x12, 0x5b, 0x5c]
+            .into_iter()
+            .any(|k| unsafe { GetAsyncKeyState(k) } < 0);
+        require(!held, "release modifier keys first")?;
+        self.active()?;
         let focused = unsafe { self.automation.GetFocusedElement()? };
-        if !unsafe { self.automation.CompareElements(&focused, &self.element)? }.as_bool() {
-            return Err("focus changed".into());
-        }
-        Ok(())
+        let same = unsafe { self.automation.CompareElements(&focused, &self.element)? };
+        require(same.as_bool(), "focus changed")
     }
 }
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
@@ -418,41 +349,28 @@ fn action_keys(action: Action) -> (u16, u16, u32) {
 }
 fn verify_change(guard: &mut Guard, before: u64, after: u64, now: Instant) -> R {
     let cycle = guard.record(after, now);
-    if after == before {
-        return Err("no visible change verified".into());
-    }
-    if cycle {
-        return Err("navigation cycle detected".into());
-    }
-    Ok(())
+    require(after != before, "no visible change verified")?;
+    require(!cycle, "navigation cycle detected")
 }
-fn act(action: Action) -> R {
-    let _com = crate::speech::audio::Com::new(false)?;
-    let focus = Focus::inspect(false)?;
+fn act(focus: &Focus, action: Action) -> R {
     if action == Action::NewTab {
         browser_pid(focus.hwnd)?;
     }
     let before = fingerprint(focus.hwnd)?;
-    {
-        let mut guard = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if guard
-            .as_ref()
-            .is_some_and(|g| g.matches(focus.hwnd.0 as isize, action, before, now))
-        {
-            if guard.as_ref().is_some_and(|g| g.blocked) {
-                return Err("repeated navigation cycle stopped".into());
-            }
-        } else {
-            *guard = Some(Guard {
-                hwnd: focus.hwnd.0 as isize,
-                action,
-                states: vec![before],
-                at: now,
-                blocked: false,
-            });
-        }
-    }
+    let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let hwnd = focus.hwnd.0 as isize;
+    let at = Instant::now();
+    let guard = match history.as_mut() {
+        Some(g) if g.matches(hwnd, action, before, at) => g,
+        _ => history.insert(Guard {
+            hwnd,
+            action,
+            states: vec![before],
+            at,
+            blocked: false,
+        }),
+    };
+    require(!guard.blocked, "repeated navigation cycle stopped")?;
     let (modifier, vk, count) = action_keys(action);
     for _ in 0..count {
         focus.check(false)?;
@@ -464,25 +382,14 @@ fn act(action: Action) -> R {
     // another update can change it without proving a scroll or its direction.
     let mut after = before;
     for _ in 0..10 {
-        if CANCEL.load(Ordering::Relaxed) || unsafe { GetForegroundWindow() } != focus.hwnd {
-            return Err("cancelled or focus changed".into());
-        }
+        focus.active()?;
         thread::sleep(Duration::from_millis(70));
         after = fingerprint(focus.hwnd)?;
         if after != before {
             break;
         }
     }
-    verify_change(
-        HISTORY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .ok_or("navigation guard unavailable")?,
-        before,
-        after,
-        Instant::now(),
-    )
+    verify_change(guard, before, after, Instant::now())
 }
 fn minimize_command(command: &str) -> bool {
     matches!(
@@ -492,23 +399,12 @@ fn minimize_command(command: &str) -> bool {
 }
 fn minimize() -> R {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
-    let _com = crate::speech::audio::Com::new(false)?;
     let focus = Focus::inspect(false)?;
     unsafe { ShowWindowAsync(focus.hwnd, SW_MINIMIZE).ok()? };
-    for _ in 0..10 {
-        if unsafe { IsIconic(focus.hwnd) }.as_bool() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    Err("window did not minimize".into())
+    verify(|| Ok(unsafe { IsIconic(focus.hwnd) }.as_bool()))
 }
-fn dictate(text: &str) -> R {
-    if !valid_text(text) {
-        return Err("invalid dictation length or control characters".into());
-    }
-    let _com = crate::speech::audio::Com::new(false)?;
-    let focus = Focus::inspect(true)?;
+fn dictate(focus: &Focus, text: &str) -> R {
+    require(valid_text(text), "invalid dictation length or control characters")?;
     for ch in text.chars() {
         focus.check(true)?;
         let mut utf16 = [0u16; 2];
@@ -521,40 +417,185 @@ fn dictate(text: &str) -> R {
     }
     Ok(())
 }
-/// A fixed-vocabulary snapshot, with no titles, text, IDs, URLs or pixels.
-/// Actions are supported commands, not a guarantee they will succeed.
-pub fn observe() -> R<String> {
-    fn snapshot() -> R<String> {
-        use windows::Win32::UI::Accessibility::*;
-        let _com = crate::speech::audio::Com::new(false)?;
-        let focus = Focus::inspect(false)?;
-        let control = unsafe { focus.element.CurrentControlType()? };
-        let kind = [
-            (UIA_EditControlTypeId, "edit"),
-            (UIA_ButtonControlTypeId, "button"),
-            (UIA_CheckBoxControlTypeId, "checkbox"),
-            (UIA_ComboBoxControlTypeId, "combobox"),
-            (UIA_DocumentControlTypeId, "document"),
-            (UIA_HyperlinkControlTypeId, "link"),
-            (UIA_ListControlTypeId, "list"),
-            (UIA_ListItemControlTypeId, "list"),
-            (UIA_MenuControlTypeId, "menu"),
-            (UIA_MenuItemControlTypeId, "menu"),
-            (UIA_TabControlTypeId, "tab"),
-            (UIA_TabItemControlTypeId, "tab"),
-            (UIA_TextControlTypeId, "text"),
-            (UIA_TreeControlTypeId, "tree"),
-            (UIA_TreeItemControlTypeId, "tree"),
-        ]
-        .iter()
-        .find_map(|(id, kind)| (*id == control).then_some(*kind))
-        .unwrap_or("other");
-        focus.check(false)?;
-        Ok(serde_json::json!({"focus_kind":kind,"supported_actions":
-            actions().iter().map(|(id, _)| *id).collect::<Vec<_>>()})
-        .to_string())
+pub fn observe() -> R<Focus> {
+    Focus::inspect(false)
+}
+impl Focus {
+    pub fn kind(&self) -> R<&'static str> {
+        let id = unsafe { self.element.CurrentControlType()? };
+        let kinds = [
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_ButtonControlTypeId,
+        ];
+        let i = kinds.iter().position(|&k| k == id).unwrap_or(3);
+        Ok(["edit", "document", "button", "other"][i])
     }
-    snapshot().map_err(|_| "desktop observation unavailable".into())
+    pub fn navigate(&self, id: &str) -> R {
+        let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
+        self.check(false)?;
+        act(self, parse(id).ok_or("unsupported navigation")?)
+    }
+    fn elements(&self, id: UIA_CONTROLTYPE_ID) -> R<Vec<IUIAutomationElement>> {
+        unsafe {
+            let a = &self.automation;
+            let condition = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())?;
+            let root = a.ElementFromHandle(self.hwnd)?;
+            let list = root.FindAll(TreeScope_Descendants, &condition)?;
+            Ok((0..list.Length()?.min(48))
+                .filter_map(|i| list.GetElement(i).ok())
+                .filter(|e| {
+                    e.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                        && e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                        && e.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
+                })
+                .collect())
+        }
+    }
+    fn title(&self) -> R<String> {
+        Ok(unsafe { self.automation.ElementFromHandle(self.hwnd)?.CurrentName()? }.to_string())
+    }
+    fn scroll(&self, down: bool) -> R {
+        for doc in self.elements(UIA_DocumentControlTypeId)? {
+            let Ok(pattern) = (unsafe { doc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) })
+            else {
+                continue;
+            };
+            let before = unsafe { pattern.CurrentVerticalScrollPercent()? };
+            if before < 0. {
+                continue;
+            }
+            self.check(false)?;
+            let direction = [ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement];
+            unsafe { pattern.Scroll(ScrollAmount_NoAmount, direction[usize::from(down)])? };
+            return verify(|| {
+                let after = unsafe { pattern.CurrentVerticalScrollPercent()? };
+                Ok(after >= 0. && if down { after > before } else { after < before })
+            });
+        }
+        let before = fingerprint(self.hwnd)?;
+        self.check(false)?;
+        chord(0, if down { 0x22 } else { 0x21 })?;
+        verify(|| Ok(fingerprint(self.hwnd)? != before))
+    }
+    fn open(&self, url: &str, title: &str) -> R {
+        browser_pid(self.hwnd)?;
+        self.check(false)?;
+        chord(0x11, 0x4c)?;
+        thread::sleep(Duration::from_millis(120));
+        let bar = observe()?;
+        let name = unsafe { bar.element.CurrentName()? }.to_string().to_lowercase();
+        let address = matches!(
+            name.as_str(),
+            "address and search bar" | "адресная строка и строка поиска" | "адресная строка" | "address bar"
+        );
+        require(
+            bar.hwnd == self.hwnd && bar.kind()? == "edit" && address,
+            "address bar unavailable",
+        )?;
+        let value: IUIAutomationValuePattern = unsafe { bar.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
+        bar.check(false)?;
+        unsafe { value.SetValue(&windows::core::BSTR::from(url))? };
+        require(unsafe { value.CurrentValue()? } == url, "address mismatch")?;
+        bar.check(false)?;
+        chord(0, 13)?;
+        verify(|| Ok(self.title()? != title))
+    }
+}
+fn verify(mut changed: impl FnMut() -> R<bool>) -> R {
+    for _ in 0..15 {
+        thread::sleep(Duration::from_millis(70));
+        crate::check()?;
+        if changed()? {
+            return Ok(());
+        }
+    }
+    Err("no verified desktop change".into())
+}
+// UIA handles, window title and field contents never leave this process. Only
+// fixed labels and focus metadata may be used for planning.
+pub fn agent(text: &str, mut plan: impl FnMut(V) -> R<V>) -> R<usize> {
+    let _lock = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
+    let hwnd = unsafe { GetForegroundWindow() };
+    let pid = eligible_pid(hwnd).ok_or("no foreground app")?;
+    let mut history: Vec<V> = vec![];
+    let request = text.to_lowercase();
+    let asks = |terms: &str| terms.split_whitespace().any(|s| request.contains(s));
+    for _ in 0..5 {
+        let f = observe()?;
+        require(f.hwnd == hwnd && eligible_pid(hwnd) == Some(pid), "target changed")?;
+        let title = f.title()?;
+        require(!sensitive(&title), "sensitive window")?;
+        let (mut targets, mut controls) = (vec![], vec![]);
+        for (kind, id) in [("edit", UIA_EditControlTypeId), ("button", UIA_ButtonControlTypeId)] {
+            for e in f.elements(id)? {
+                let name = unsafe { e.CurrentName()? }.to_string().trim().to_lowercase();
+                if (kind == "edit" && safe_edit_label(&name))
+                    || matches!(name.as_str(), "search" | "find" | "поиск" | "найти")
+                {
+                    let focused = unsafe { f.automation.CompareElements(&e, &f.element)? }.as_bool();
+                    controls.push(json!({"id":targets.len(),"kind":kind,"label":name,"focused":focused}));
+                    targets.push((e, kind));
+                }
+            }
+        }
+        let step = plan(json!({"task":text,"focus":f.kind()?,"controls":controls,"verified":history}))?;
+        let action = step["action"].as_str().ok_or("missing action")?;
+        let arg = step["arg"].as_str().unwrap_or("");
+        let repeated = action != "scroll" && history.last() == Some(&step);
+        require(!repeated, "repeated desktop step")?;
+        f.check(false)?;
+        require(title == f.title()? && eligible_pid(hwnd) == Some(pid), "target changed")?;
+        match action {
+            "done" => break,
+            "click" | "focus" => {
+                let idx = step["id"].as_u64().ok_or("missing target")? as usize;
+                let (e, kind) = targets.get(idx).ok_or("unknown target")?;
+                if *kind == "edit" {
+                    require(controls[idx]["focused"] == false, "already focused")?;
+                    unsafe { e.SetFocus()? };
+                    verify(|| Ok(unsafe { e.CurrentHasKeyboardFocus()? }.as_bool()))?;
+                } else {
+                    require(action == "click" && asks("нажми кликни click"), "button not requested")?;
+                    let name = unsafe { e.CurrentName()? }.to_string().trim().to_lowercase();
+                    require(controls[idx]["label"] == name, "button changed")?;
+                    let before = fingerprint(hwnd)?;
+                    unsafe {
+                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
+                            .Invoke()?
+                    };
+                    verify(|| Ok(fingerprint(hwnd)? != before))?;
+                }
+            }
+            "type" if asks("введи напечатай впиши type enter") && text.contains(arg) && valid_text(arg) =>
+            {
+                f.check(true)?;
+                let value: IUIAutomationValuePattern = unsafe { f.element.GetCurrentPatternAs(UIA_ValuePatternId)? };
+                let before = unsafe { value.CurrentValue()? };
+                dictate(&f, arg)?;
+                verify(|| {
+                    let now = unsafe { value.CurrentValue()? };
+                    Ok(now != before && now.to_string().contains(arg))
+                })?;
+            }
+            "scroll" if asks("прокрут пролист вверх вниз scroll") && matches!(arg, "down" | "up") => {
+                f.scroll(arg == "down")?
+            }
+            "hotkey"
+                if asks("вкладк перей переключ назад вперед вперёд начало конец tab back forward top bottom")
+                    && ACTIONS.iter().any(|(id, _)| *id == arg) =>
+            {
+                act(&f, parse(arg).ok_or("invalid key")?)?
+            }
+            "open_url" if asks("открой перейди open") && crate::brain::requested_url(text, arg) => {
+                f.open(arg, &title)?
+            }
+            _ => return Err("unsupported desktop step".into()),
+        }
+        f.active()?;
+        history.push(step);
+    }
+    Ok(history.len())
 }
 
 /// Execute only a known local action or explicit local dictation. Unknown
@@ -562,12 +603,10 @@ pub fn observe() -> R<String> {
 pub fn execute(command: &str, dictation: bool) -> R<bool> {
     let _guard = EXECUTION.lock().unwrap_or_else(|e| e.into_inner());
     if dictation {
-        dictate(command)?;
+        dictate(&Focus::inspect(true)?, command)?;
         return Ok(true);
     }
-    if CANCEL.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
+    crate::check()?;
     if crate::ui::settings_cmd(command) {
         return Ok(true);
     }
@@ -578,7 +617,7 @@ pub fn execute(command: &str, dictation: bool) -> R<bool> {
     let Some(action) = parse(command) else {
         return Ok(false);
     };
-    act(action)?;
+    act(&observe()?, action)?;
     Ok(true)
 }
 

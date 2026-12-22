@@ -62,10 +62,11 @@ enum Field {
     Model,
     LiveModel,
     LiveKey,
+    RouterKey,
 }
 impl Field {
     fn secret(self) -> bool {
-        matches!(self, Self::Key | Self::LiveKey)
+        matches!(self, Self::Key | Self::LiveKey | Self::RouterKey)
     }
     fn limit(self) -> usize {
         if self.secret() { 4096 } else { 192 }
@@ -76,6 +77,7 @@ impl Field {
             Self::Model => &["model"],
             Self::LiveModel => &["routes", "live", "model_id"],
             Self::LiveKey => &["routes", "live", "api_key"],
+            Self::RouterKey => &["routes", "router", "api_key"],
         }
     }
 }
@@ -155,10 +157,10 @@ const CHOICES: [&[Caption]; Updates as usize + 1] = [
         cap(("Мужской голос", "Male voice")),
     ],
     &[
-        Caption(same("RouterAI"), ("провайдер роутер аи", "provider routerai")),
+        Caption(same("OpenCode Go"), ("провайдер опенкод го", "provider opencode go")),
         Caption(same("OpenRouter"), ("провайдер опенроутер", "provider openrouter")),
         Caption(same("DeepSeek"), ("провайдер дипсик", "provider deepseek")),
-        Caption(same("OpenCode Go"), ("провайдер опенкод го", "provider opencode go")),
+        Caption(same("RouterAI"), ("провайдер роутер аи", "provider routerai")),
         Caption(same("Google"), ("провайдер гугл", "provider google")),
         Caption(same("OpenAI"), ("провайдер опен аи", "provider openai")),
         Caption(same("LM Studio"), ("провайдер лм студио", "provider lm studio")),
@@ -235,6 +237,14 @@ const COMMANDS: &[(Act, Caption)] = &[
     (Apply(LiveModel), cap(("Сохранить модель лайв", "Save Live model"))),
     (Focus(LiveKey), cap(("ввести ключ лайв", "enter live key"))),
     (Apply(LiveKey), cap(("Сохранить ключ лайв", "Save Live key"))),
+    (
+        Focus(RouterKey),
+        Caption(
+            ("Ключ RouterAI · Decision 2", "RouterAI key · Decision 2"),
+            ("ввести ключ роутер аи", "enter routerai key"),
+        ),
+    ),
+    (Apply(RouterKey), cap(("Сохранить ключ RouterAI", "Save RouterAI key"))),
     (
         Claude,
         Caption(
@@ -366,14 +376,10 @@ const ENGINES: [(&str, &str, &str, &str); 2] = [
     ("openai", "openai-realtime", OPENAI_WS, "gpt-realtime"),
 ];
 fn native(c: &Value) -> usize {
-    if c["routes"]["native"] == true {
-        if c["routes"]["live"]["protocol"] == ENGINES[1].1 {
-            2
-        } else {
-            1
-        }
-    } else {
-        0
+    match &c["routes"] {
+        r if r["native"] != true => 0,
+        r if r["live"]["protocol"] == ENGINES[1].1 => 2,
+        _ => 1,
     }
 }
 fn engine(n: usize) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
@@ -448,6 +454,9 @@ fn provider(c: &Value) -> Option<usize> {
     config::PRESETS
         .iter()
         .position(|(_, endpoint, _)| url == endpoint.trim_end_matches('/'))
+}
+fn go_router(c: &Value) -> bool {
+    provider(c) == Some(0) && c["routes"]["router"]["protocol"] == config::ROUTER_BEARER
 }
 fn key_saved(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
@@ -836,7 +845,7 @@ const PRO_LEFT: &[Card] = &[
         1,
         ("ПРОФИЛЬ", "PROFILE"),
         ("Провайдер и модель", "Provider and model"),
-        |f| f.rows(PROFILE_ROWS),
+        profile_card,
     ),
     Card(2, same("LIVE"), ("Движок разговора", "Conversation engine"), live_card),
 ];
@@ -871,6 +880,18 @@ const PROFILE_ROWS: &[Row] = &[
     Input(Model, ("ID модели ответа", "Reply model ID")),
     Commands(&[Apply(Model), Focus(Key)]),
 ];
+fn profile_card(f: &mut Flow<'_>) {
+    f.rows(PROFILE_ROWS);
+    if go_router(f.view.cfg) {
+        let saved = key_saved(at(f.view.cfg, RouterKey.path()));
+        let label = if saved {
+            same("RouterAI · Decision 2 ✓")
+        } else {
+            caption(Focus(RouterKey)).0
+        };
+        f.rows(&[Input(RouterKey, label), Commands(&[Apply(RouterKey)])]);
+    }
+}
 const WORKSPACE_ROWS: &[Row] = &[
     choices(Interface, ("Интерфейс", "Interface")),
     choices(Theme, ("Тема", "Theme")),
@@ -1118,7 +1139,7 @@ pub fn gallery(dir: &Path) -> R {
             let p = Palette::new(light);
             for lang in ["en", "ru"] {
                 let cfg = json!({"ui_lang":lang, "light":light, "endpoint":config::PRESETS[0].1, "model":config::PRESETS[0].2,
-                    "routes":{"native":true,"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
+                    "routes":{"native":true,"router":{"protocol":config::ROUTER_BEARER},"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
                 for (name, page) in [("home", Page::Home), ("pro", Page::Pro)] {
                     let state = ViewState {
                         page,
@@ -1150,6 +1171,10 @@ const INVALID_KEY: Text = (
 );
 const INVALID_MODEL: Text = ("Введите корректный ID модели.", "Enter a valid model ID.");
 const CHOOSE_PROVIDER: Text = ("Сначала выберите провайдера.", "Choose a provider first.");
+const NO_GO_ROUTER: Text = (
+    "Ключ Decision 2 доступен для маршрута RouterAI в OpenCode Go.",
+    "The Decision 2 key is available for the RouterAI route in OpenCode Go.",
+);
 const CHOOSE_ENGINE: Text = (
     "Сначала выберите нативный движок Live.",
     "Choose a native Live engine first.",
@@ -1158,12 +1183,7 @@ const CHOOSE_ENGINE: Text = (
 fn draft_config(index: usize) -> R<Value> {
     let mut c = config::load()?;
     if provider(&c) != Some(index) {
-        // These are workspace preferences, not provider account settings.
-        let prefs = ["light", "activation"].map(|k| (k, c[k].clone()));
         config::select(&mut c, index)?;
-        for (key, value) in prefs {
-            c[key] = value;
-        }
         // The Live route is per endpoint; the live-provider marker is global.
         if let Some((provider, ..)) = engine(native(&c)) {
             c["live_provider"] = json!(provider);
@@ -1239,6 +1259,7 @@ impl Window {
     fn forget_key_edits(&self) {
         self.clear(Field::Key);
         self.clear(Field::LiveKey);
+        self.clear(RouterKey);
     }
     fn remove(&mut self, kind: Control) {
         if let Some(i) = self.scene.children.iter().position(|c| c.kind == kind) {
@@ -1283,6 +1304,9 @@ impl Window {
         } else {
             config::load()?
         };
+        if field == RouterKey && !go_router(&c) {
+            return self.notice(NO_GO_ROUTER);
+        }
         if matches!(field, LiveKey | LiveModel) {
             let Some((_, _, expected, _)) = engine(native(&c)) else {
                 return self.notice(CHOOSE_ENGINE);
@@ -1296,7 +1320,7 @@ impl Window {
         }
         if !value.is_empty() {
             put(&mut c, field.path(), json!(value));
-        } else if field == LiveKey || (self.view.draft != 6 && !key_saved(&c["key"])) {
+        } else if matches!(field, LiveKey | RouterKey) || (self.view.draft != 6 && !key_saved(&c["key"])) {
             return self.notice(INVALID_KEY);
         }
         if field == Key && self.claude {
@@ -1337,7 +1361,6 @@ impl Window {
             Request::Unknown => return self.notice(("Неизвестная команда настройки.", "Unknown settings command.")),
         };
         let focus = match action {
-            Pick(Provider, i) => self.start_key(i, false)?,
             Claude => self.start_key(1, true)?,
             Setup => {
                 self.clear(Key);
@@ -1352,6 +1375,14 @@ impl Window {
                 Control::Button(Pick(Nav, 0))
             }
             Focus(Key) => self.focus_key()?,
+            Pick(Provider, config::ROUTERAI) | Focus(RouterKey) => {
+                if !go_router(&self.cfg) {
+                    return self.notice(NO_GO_ROUTER);
+                }
+                self.view.page = Page::Pro;
+                Control::Edit(RouterKey)
+            }
+            Pick(Provider, i) => self.start_key(i, false)?,
             Focus(field) => {
                 if field != Model && native(&self.cfg) == 0 {
                     return self.notice(CHOOSE_ENGINE);
@@ -2111,7 +2142,7 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             let fonts = Fonts::new(dpi);
             for lang in ["en", "ru"] {
-                let cfg = json!({"ui_lang":lang,"endpoint":config::PRESETS[0].1,"routes":{"native":true,"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
+                let cfg = json!({"ui_lang":lang,"endpoint":config::PRESETS[0].1,"routes":{"native":true,"router":{"protocol":config::ROUTER_BEARER},"live":{"protocol":"google-live","model_id":"gemini-4-live"}}});
                 let variants = [
                     (Page::Home, Step::Provider),
                     (Page::Home, Step::Key),

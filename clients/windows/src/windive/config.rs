@@ -1,5 +1,5 @@
 //! Configuration, protected storage and verification of the bundled trust roots.
-use crate::{R, root};
+use crate::{R, require, root};
 use data_encoding::BASE64;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value as V, json};
@@ -14,24 +14,16 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const GO: &str = "https://opencode.ai/inference/go/openai/v1";
+const GOOGLE: &str = "https://generativelanguage.googleapis.com";
+pub const ROUTERAI: usize = 3;
+pub const ROUTER_BEARER: &str = "google-decisions-bearer";
 pub const PRESETS: &[(&str, &str, &str)] = &[
-    (
-        "RouterAI",
-        "https://routerai.ru/api/v1",
-        "deepseek/deepseek-v4.1-flash-1214",
-    ),
+    ("OpenCode Go", GO, "deepseek-v4.1-flash-fast"),
     ("OpenRouter", "https://openrouter.ai/api/v1", "google/gemini-3.5-flash"),
     ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
-    (
-        "OpenCode Go",
-        "https://opencode.ai/inference/go/openai/v1",
-        "deepseek-v4.1-flash",
-    ),
-    (
-        "Google",
-        "https://generativelanguage.googleapis.com",
-        "gemini-3.5-flash-lite",
-    ),
+    ("RouterAI", "https://routerai.ru/api/v1", "google/gemini-decision-2"),
+    ("Google", GOOGLE, "gemini-3.5-flash-lite"),
     ("OpenAI", "https://api.openai.com/v1", "gpt-4o"),
     ("LM Studio", "http://127.0.0.1:1234/v1", "local-model"),
 ];
@@ -246,89 +238,70 @@ fn endpoint(v: &V) -> R<&str> {
         .filter(|s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control))
         .ok_or_else(|| err("invalid endpoint"))
 }
-fn provider_path(ep: &str) -> R<std::path::PathBuf> {
-    Ok(root()
-        .join("providers-v2")
-        .join(format!("{}.dpapi", sha(ep.as_bytes())?)))
+fn profile_path(base: &Path, dir: &str, ep: &str) -> R<std::path::PathBuf> {
+    Ok(base.join(dir).join(format!("{}.dpapi", sha(ep.as_bytes())?)))
+}
+fn provider_at(base: &Path, ep: &str) -> R<Option<V>> {
+    let record = protected_read(&profile_path(base, "providers-v2", ep)?)?;
+    if let Some(v) = &record
+        && endpoint(v)? != ep
+    {
+        return Err(err("provider endpoint mismatch"));
+    }
+    Ok(record)
 }
 fn route_path_at(base: &Path, ep: &str) -> R<std::path::PathBuf> {
-    Ok(base
-        .join("routes-v3")
-        .join(format!("{}.dpapi", sha(ep.trim_end_matches('/').as_bytes())?)))
-}
-fn route_path(ep: &str) -> R<std::path::PathBuf> {
-    route_path_at(&root(), ep)
+    profile_path(base, "routes-v3", ep.trim_end_matches('/'))
 }
 fn default_routes(ep: &str) -> V {
-    let google = ep.trim_end_matches('/') == PRESETS[4].1;
-    let (protocol, base, model) = if google {
-        (
-            "google-decisions",
-            "https://generativelanguage.googleapis.com",
-            "gemini-decision-2",
-        )
-    } else {
-        (
-            "google-decisions-bearer",
-            "https://routerai.ru/api/v1",
-            "google/gemini-decision-2",
-        )
-    };
-    json!({"endpoint":ep,"router":{"protocol":protocol,"base_url":base,"api_key":"","model_id":model},"live":{"protocol":"google-live","base_url":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent","api_key":"","model_id":"gemini-4-live"},"native":false,"level":"none"})
+    let (_, base, model) = PRESETS[ROUTERAI];
+    json!({"endpoint":ep,"router":{"protocol":ROUTER_BEARER,"base_url":base,"api_key":"","model_id":model},"live":{"protocol":"google-live","base_url":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent","api_key":"","model_id":"gemini-4-live"},"native":false,"level":"none"})
 }
 fn valid_service_url(url: &str, scheme: &str, host: &str) -> bool {
-    if url.is_empty() {
-        return true;
-    }
-    if url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#')) {
-        return false;
-    }
-    let Some(rest) = url.strip_prefix(scheme) else {
-        return false;
-    };
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
-    authority.eq_ignore_ascii_case(host) || authority.eq_ignore_ascii_case(&format!("{host}:443"))
+    url.is_empty()
+        || (url.len() <= 2048 && url.starts_with(scheme) && crate::brain::origin_matches(url, host, scheme == "wss://"))
 }
 fn validate_routes(v: &V, ep: &str) -> R {
     if v["endpoint"].as_str().map(|s| s.trim_end_matches('/')) != Some(ep.trim_end_matches('/')) {
         return Err(err("route endpoint mismatch"));
     }
-    if !matches!(
-        v["router"]["protocol"].as_str(),
-        Some("off" | "google-decisions" | "google-decisions-bearer")
-    ) || !matches!(v["live"]["protocol"].as_str(), Some("google-live" | "openai-realtime"))
-        || !matches!(
-            v["level"].as_str(),
-            Some("none" | "minimal" | "low" | "medium" | "high")
-        )
-        || !v["native"].is_boolean()
-    {
-        return Err(err("unsupported route configuration"));
-    }
-    for route in [&v["router"], &v["live"]] {
-        for name in ["base_url", "api_key", "model_id"] {
-            if !route[name].is_string() {
-                return Err(err("invalid route configuration"));
-            }
-        }
-    }
-    let router_host = match v["router"]["protocol"].as_str().unwrap() {
-        "google-decisions" => Some("generativelanguage.googleapis.com"),
-        "google-decisions-bearer" => Some("routerai.ru"),
-        _ => None,
-    };
-    if router_host.is_some_and(|host| !valid_service_url(v["router"]["base_url"].as_str().unwrap(), "https://", host)) {
-        return Err(err("router service mismatch"));
-    }
-    let live_host = if v["live"]["protocol"] == "google-live" {
-        "generativelanguage.googleapis.com"
-    } else {
-        "api.openai.com"
-    };
-    if !valid_service_url(v["live"]["base_url"].as_str().unwrap(), "wss://", live_host) {
-        return Err(err("live service mismatch"));
+    let levels = ["none", "minimal", "low", "medium", "high"];
+    let valid = v["native"].is_boolean() && levels.iter().any(|&l| v["level"] == l);
+    require(valid, "unsupported route configuration")?;
+    for (name, scheme) in [("router", "https://"), ("live", "wss://")] {
+        let route = &v[name];
+        let url = route["base_url"].as_str().ok_or("invalid route URL")?;
+        let valid = route["api_key"].is_string() && route["model_id"].is_string();
+        require(valid, "invalid route")?;
+        let host = match (name, route["protocol"].as_str()) {
+            ("router", Some("off")) => continue,
+            ("router", Some(ROUTER_BEARER)) => "routerai.ru",
+            ("router", Some("google-decisions")) | ("live", Some("google-live")) => "generativelanguage.googleapis.com",
+            ("live", Some("openai-realtime")) => "api.openai.com",
+            _ => return Err(err("unsupported route configuration")),
+        };
+        require(valid_service_url(url, scheme, host), "route service mismatch")?;
     }
     Ok(())
+}
+fn fill_router_key(base: &Path, ep: &str, routes: &mut V) {
+    // A missing or invalid legacy chat profile must not prevent Go from loading.
+    if ep.trim_end_matches('/') == PRESETS[0].1
+        && routes["router"]["protocol"] == ROUTER_BEARER
+        && routes["router"]["api_key"] == ""
+        && let Ok(Some(mut saved)) = provider_at(base, PRESETS[ROUTERAI].1)
+        && saved["key"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        routes["router"]["api_key"] = saved["key"].take();
+    }
+}
+fn routes_at(base: &Path, ep: &str) -> R<V> {
+    let mut routes = protected_read(&route_path_at(base, ep)?)?.unwrap_or_else(|| default_routes(ep));
+    validate_routes(&routes, ep)?;
+    fill_router_key(base, ep, &mut routes);
+    Ok(routes)
 }
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 fn defaults() -> V {
@@ -346,65 +319,49 @@ fn load_at(base: &Path) -> R<V> {
     let active = protected_read(&base.join("active-v2.dpapi"))?;
     let mode_missing = active.as_ref().is_none_or(|v| v.get("mode").is_none());
     let mut v = with_defaults(active.unwrap_or_else(defaults))?;
-    let ep = endpoint(&v)?.to_owned();
-    let routes = protected_read(&route_path_at(base, &ep)?)?.unwrap_or_else(|| default_routes(&ep));
-    validate_routes(&routes, &ep)?;
-    v["routes"] = routes;
-    v["audio"] = json_read(&base.join("audio-v1.json"), 65536)?
-        .unwrap_or_else(|| json!({"spoken":true,"mic":"","hints":true,"fast_live":false}));
-    let audio = v["audio"].as_object_mut().ok_or_else(|| err("invalid audio config"))?;
-    for (key, value) in [
-        ("spoken", json!(true)),
-        ("mic", json!("")),
-        ("hints", json!(true)),
-        ("fast_live", json!(false)),
-    ] {
-        audio.entry(key.to_owned()).or_insert(value);
+    v["routes"] = routes_at(base, endpoint(&v)?)?;
+    let mut audio = json!({"spoken":true,"mic":"","hints":true,"fast_live":false});
+    if let Some(saved) = json_read(&base.join("audio-v1.json"), 65536)? {
+        let V::Object(saved) = saved else {
+            return Err(err("invalid audio config"));
+        };
+        audio.as_object_mut().unwrap().extend(saved);
     }
+    v["audio"] = audio;
     // The older audio flag is a fallback, never an override of an explicit mode.
     if mode_missing && v["audio"]["fast_live"] == true {
         v["mode"] = json!("live");
     }
-    let live = read_limited(&base.join("live-provider"), 32)?.unwrap_or_else(|| b"google".to_vec());
-    v["live_provider"] = match live.as_slice() {
-        b"google" => json!("google"),
-        b"openai" => json!("openai"),
-        _ => return Err(err("invalid live provider")),
-    };
     v["updates"] = json!(!base.join("updates.off").exists());
-    let hotkey = read_limited(&base.join("dictation-hotkey"), 32)?.unwrap_or_else(|| b"Ctrl+Win".to_vec());
-    v["hotkey"] = match hotkey.as_slice() {
-        b"Ctrl+Win" => json!("Ctrl+Win"),
-        b"Ctrl+Alt+D" => json!("Ctrl+Alt+D"),
-        _ => return Err(err("invalid hotkey")),
-    };
+    for (key, file, choices) in MARKERS {
+        let bytes = read_limited(&base.join(file), 32)?;
+        let s = std::str::from_utf8(bytes.as_deref().unwrap_or(choices[0].as_bytes()))?;
+        require(choices.contains(&s), "invalid preference")?;
+        v[key] = json!(s);
+    }
     Ok(v)
 }
+const MARKERS: [(&str, &str, [&str; 2]); 2] = [
+    ("live_provider", "live-provider", ["google", "openai"]),
+    ("hotkey", "dictation-hotkey", ["Ctrl+Win", "Ctrl+Alt+D"]),
+];
 pub fn load() -> R<V> {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
     let v = load_at(&root())?;
     crate::memory::migrate_audio()?;
     Ok(v)
 }
-fn save_inner(v: &V) -> R {
+pub fn save(v: &V) -> R {
+    let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
     let ep = endpoint(v)?;
     validate_routes(&v["routes"], ep)?;
     let audio = &v["audio"];
-    if !audio["spoken"].is_boolean()
-        || !audio["mic"].is_string()
-        || !audio["hints"].is_boolean()
-        || !audio["fast_live"].is_boolean()
-    {
-        return Err(err("invalid audio config"));
+    let toggles = ["spoken", "hints", "fast_live"];
+    let valid = toggles.iter().all(|&k| audio[k].is_boolean()) && audio["mic"].is_string();
+    require(valid, "invalid audio config")?;
+    for (key, _, choices) in MARKERS {
+        require(choices.iter().any(|&s| v[key] == s), "invalid preference")?;
     }
-    let live = v["live_provider"]
-        .as_str()
-        .filter(|s| matches!(*s, "google" | "openai"))
-        .ok_or_else(|| err("invalid live provider"))?;
-    let hotkey = v["hotkey"]
-        .as_str()
-        .filter(|s| matches!(*s, "Ctrl+Win" | "Ctrl+Alt+D"))
-        .ok_or_else(|| err("invalid hotkey"))?;
     let updates = v["updates"].as_bool().ok_or_else(|| err("invalid update preference"))?;
     if !matches!(v["mode"].as_str(), Some("control" | "live" | "dictation")) || !v["quiet"].is_boolean() {
         return Err(err("invalid mode"));
@@ -417,12 +374,14 @@ fn save_inner(v: &V) -> R {
     let clean_audio =
         json!({"spoken":audio["spoken"],"mic":audio["mic"],"hints":audio["hints"],"fast_live":audio["fast_live"]});
     // Persist the active record last, so partial failures cannot associate an old key with a new endpoint.
-    protected_write(&provider_path(ep)?, &active)?;
-    protected_write(&route_path(ep)?, &v["routes"])?;
-    atomic(&root().join("audio-v1.json"), &serde_json::to_vec(&clean_audio)?)?;
-    atomic(&root().join("live-provider"), live.as_bytes())?;
-    atomic(&root().join("dictation-hotkey"), hotkey.as_bytes())?;
-    let marker = root().join("updates.off");
+    let base = root();
+    protected_write(&profile_path(&base, "providers-v2", ep)?, &active)?;
+    protected_write(&route_path_at(&base, ep)?, &v["routes"])?;
+    atomic(&base.join("audio-v1.json"), &serde_json::to_vec(&clean_audio)?)?;
+    for (key, file, _) in MARKERS {
+        atomic(&base.join(file), v[key].as_str().unwrap().as_bytes())?;
+    }
+    let marker = base.join("updates.off");
     if updates {
         match fs::remove_file(marker) {
             Ok(()) => (),
@@ -432,47 +391,30 @@ fn save_inner(v: &V) -> R {
     } else {
         atomic(&marker, b"")?;
     }
-    protected_write(&root().join("active-v2.dpapi"), &active)
-}
-pub fn save(v: &V) -> R {
-    let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
-    save_inner(v)
+    protected_write(&base.join("active-v2.dpapi"), &active)
 }
 pub fn select(v: &mut V, index: usize) -> R {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
+    select_at(&root(), v, index)
+}
+fn select_at(base: &Path, v: &mut V, index: usize) -> R {
     let &(_, ep, model) = PRESETS.get(index).ok_or_else(|| err("invalid provider index"))?;
     if v["endpoint"].as_str() == Some(ep) {
+        if let Some(routes) = v.get_mut("routes") {
+            validate_routes(routes, ep)?;
+            fill_router_key(base, ep, routes);
+        }
         return Ok(());
     }
-    let mut next = if let Some(p) = protected_read(&provider_path(ep)?)? {
-        if endpoint(&p)? != ep {
-            return Err(err("provider endpoint mismatch"));
-        }
-        with_defaults(p)?
-    } else {
-        let mut p = defaults();
-        p["endpoint"] = json!(ep);
-        p["model"] = json!(model);
-        p
-    };
-    for k in [
-        "speech",
-        "lang",
-        "ui_lang",
-        "mode",
-        "quiet",
-        "audio",
-        "live_provider",
-        "updates",
-        "hotkey",
-    ] {
+    let profile = provider_at(base, ep)?.unwrap_or_else(|| json!({"endpoint":ep,"model":model}));
+    let mut next = with_defaults(profile)?;
+    let workspace = "speech lang ui_lang mode quiet audio live_provider updates hotkey light activation";
+    for k in workspace.split_whitespace() {
         if let Some(x) = v.get(k) {
             next[k] = x.clone();
         }
     }
-    let r = protected_read(&route_path(ep)?)?.unwrap_or_else(|| default_routes(ep));
-    validate_routes(&r, ep)?;
-    next["routes"] = r;
+    next["routes"] = routes_at(base, ep)?;
     *v = next;
     Ok(())
 }
@@ -482,14 +424,9 @@ fn b64(s: &V, key: &str) -> R<Vec<u8>> {
     Ok(BASE64.decode(s.as_bytes())?)
 }
 pub fn version(s: &str) -> Option<[u32; 3]> {
-    let mut p = s.split('.');
-    let a = p.next()?.parse().ok()?;
-    let b = p.next()?.parse().ok()?;
-    let c = p.next()?.parse().ok()?;
-    if p.next().is_some() {
-        return None;
-    }
-    Some([a, b, c])
+    let mut parts = s.split('.').map(str::parse);
+    let v = [parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?];
+    parts.next().is_none().then_some(v)
 }
 fn registry(envelope: &[u8], domain: &str, expected: &[u8], revision: u64, schema: V) -> R<V> {
     if envelope.len() > 131072 {
@@ -541,38 +478,52 @@ pub fn registries() -> R<(V, V)> {
         registry(routes, "WinDive-Routes-v1", routes, 6, json!("WinDive-Routes-v2"))?,
     ))
 }
+#[cfg(any(test, not(feature = "microsoft-store")))]
 pub fn verify_update(feed: &[u8], exe: &[u8]) -> R<String> {
-    if feed.len() > 8192 || exe.len() > 48 * 1024 * 1024 {
-        return Err(err("update too large"));
-    }
+    require(feed.len() <= 8192 && exe.len() <= 48 * 1024 * 1024, "update too large")?;
     let v: V = serde_json::from_slice(feed).map_err(|_| err("invalid update feed"))?;
-    let product = v["product"]
-        .as_str()
-        .filter(|s| *s == "WinDive-Rust-Windows-x64")
-        .ok_or_else(|| err("invalid update product"))?;
-    let ver = v["version"]
-        .as_str()
-        .filter(|s| version(s).is_some())
-        .ok_or_else(|| err("invalid update version"))?;
-    let hash = v["sha256"]
-        .as_str()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| err("invalid update hash"))?;
+    let product = "WinDive-Rust-Windows-x64";
+    require(v["product"] == product, "invalid update product")?;
+    let ver = v["version"].as_str().ok_or("missing version")?;
+    require(version(ver).is_some(), "invalid update version")?;
+    let hash = v["sha256"].as_str().ok_or("missing update hash")?;
+    let hex = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    require(hex, "invalid update hash")?;
     win::rsa(format!("{product}\n{ver}\n{hash}").as_bytes(), &b64(&v, "signature")?)?;
-    if !sha(exe)?.eq_ignore_ascii_case(hash) {
-        return Err(err("update hash mismatch"));
-    }
+    require(sha(exe)?.eq_ignore_ascii_case(hash), "update hash mismatch")?;
     Ok(ver.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn temp() -> std::path::PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("windive-config-{}-{seq}", std::process::id()))
+    }
     #[test]
     fn languages_and_presets() {
         assert_eq!(tr(false, "да", "yes"), "да");
         assert_eq!(tr(true, "да", "yes"), "yes");
         assert_eq!(PRESETS.len(), 7);
+    }
+    #[test]
+    fn go_borrows_only_the_decision_key() -> R {
+        let dir = temp();
+        let ep = PRESETS[ROUTERAI].1;
+        let provider = profile_path(&dir, "providers-v2", ep)?;
+        protected_write(&provider, &json!({"endpoint":ep,"key":"decision"}))?;
+        protected_write(&dir.join("active-v2.dpapi"), &json!({"key":"go"}))?;
+        let mut c = load_at(&dir)?;
+        assert_eq!(c["key"], "go");
+        assert_eq!(c["routes"]["router"]["api_key"], "decision");
+        c["routes"]["router"]["api_key"] = json!("override");
+        select_at(&dir, &mut c, 0)?;
+        assert_eq!(c["routes"]["router"]["api_key"], "override");
+        select_at(&dir, &mut c, 1)?;
+        assert_eq!(c["routes"]["router"]["api_key"], "");
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn route_validation() {
@@ -592,11 +543,7 @@ mod tests {
     }
     #[test]
     fn legacy_fast_live_only_applies_without_an_explicit_mode() {
-        let dir = std::env::temp_dir().join(format!(
-            "windive-mode-test-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = temp();
         fs::create_dir(&dir).unwrap();
         let active = dir.join("active-v2.dpapi");
         let audio = dir.join("audio-v1.json");
@@ -617,14 +564,9 @@ mod tests {
         assert_eq!(load_at(&dir).unwrap()["mode"], "control");
         fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(windows)]
     #[test]
     fn protected_storage_never_writes_plaintext() {
-        let dir = std::env::temp_dir().join(format!(
-            "windive-dpapi-test-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = temp();
         let path = dir.join("profile.dpapi");
         let v = json!({"endpoint":"https://example.invalid", "key":"TEST_SECRET_SENTINEL"});
         protected_write(&path, &v).unwrap();
@@ -649,7 +591,6 @@ mod tests {
         assert!(protected_read(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(windows)]
     #[test]
     fn signed_update_fixture_and_tampering() {
         let feed = include_bytes!("../../packaging/out/WinDive-3.2.1/WinDive-Rust.json");
@@ -660,7 +601,6 @@ mod tests {
         changed["version"] = json!("9.9.9");
         assert!(verify_update(&serde_json::to_vec(&changed).unwrap(), exe).is_err());
     }
-    #[cfg(windows)]
     #[test]
     fn real_signed_assets_and_hash() {
         assert_eq!(
@@ -671,7 +611,6 @@ mod tests {
         assert_eq!(m["revision"], 3);
         assert_eq!(r["revision"], 6);
     }
-    #[cfg(windows)]
     #[test]
     fn tampering_is_rejected() {
         let data = include_bytes!("giga/models.json");

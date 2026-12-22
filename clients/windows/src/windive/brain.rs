@@ -387,16 +387,9 @@ impl<'a> Client<'a> {
         }
         let (host, target) = (wide(url.host), wide(&url.target));
         let c = Handle::new(unsafe { WinHttpConnect(session.0, PCWSTR(host.as_ptr()), url.port, 0) })?;
-        let flags = if local {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        } else {
-            WINHTTP_FLAG_SECURE
-        };
-        let verb = wide(if matches!(request, Request::Json(..)) {
-            "POST"
-        } else {
-            "GET"
-        });
+        let flags = if local { Default::default() } else { WINHTTP_FLAG_SECURE };
+        let post = matches!(request, Request::Json(..));
+        let verb = wide(if post { "POST" } else { "GET" });
         let mut io = Io::attach(cancel, end, false, |id| {
             let (verb, path) = (PCWSTR(verb.as_ptr()), PCWSTR(target.as_ptr()));
             let h = Handle::new(unsafe { WinHttpOpenRequest(c.0, verb, path, NO_TEXT, NO_TEXT, null(), flags) })?;
@@ -414,7 +407,8 @@ impl<'a> Client<'a> {
         io._connection = Some(c);
         io.op(SENT, |h, bytes| {
             let mut headers = auth.to_owned();
-            let (ptr, len) = if let Request::Json(body, stream) = request {
+            let (ptr, len) = if let Request::Json(mut body, stream) = request {
+                headers.push_str(go_options(url, &mut body)?);
                 headers.push_str("Content-Type: application/json\r\n");
                 if stream {
                     headers.push_str("Accept: text/event-stream\r\n");
@@ -471,6 +465,21 @@ fn values(v: &V) -> &[V] {
 fn nonempty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
+fn go_options(url: &Url, body: &mut V) -> R<&'static str> {
+    if !url.secure_host("opencode.ai") {
+        return Ok("");
+    }
+    let model = string(body, "model").to_ascii_lowercase();
+    if model.contains("flash") || model.contains("luna") {
+        body["reasoning_effort"] = json!("none");
+    }
+    static SESSION: LazyLock<Option<String>> = LazyLock::new(|| {
+        windows::core::GUID::new()
+            .ok()
+            .map(|id| format!("x-opencode-session: {id:?}\r\n"))
+    });
+    SESSION.as_deref().ok_or_else(|| "Cannot create session".into())
+}
 fn auth(key: &str, google: bool) -> R<String> {
     require(
         key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
@@ -483,13 +492,12 @@ fn auth(key: &str, google: bool) -> R<String> {
     };
     Ok(nonempty(key).map_or_else(String::new, |key| format!("{prefix} {key}\r\n")))
 }
-fn origin_matches(base: &str, host: &str, websocket: bool) -> bool {
+pub fn origin_matches(base: &str, host: &str, websocket: bool) -> bool {
     Url::parse(base).is_ok_and(|u| (websocket || u.scheme == "https") && u.secure_host(host))
 }
 fn provider_key<'a>(cfg: &'a V, host: &str) -> &'a str {
-    let key = string(cfg, "key");
     if origin_matches(string(cfg, "endpoint"), host, false) {
-        key
+        string(cfg, "key")
     } else {
         ""
     }
@@ -498,27 +506,19 @@ fn route_matches(route: &V, host: &str, websocket: bool) -> bool {
     let base = string(route, "base_url");
     base.is_empty() || origin_matches(base, host, websocket)
 }
-fn decision_route(cfg: &V) -> Option<(bool, &str)> {
+fn decision_route(cfg: &V) -> Option<&str> {
     let route = &cfg["routes"]["router"];
-    let google = match string(route, "protocol") {
-        "google-decisions" => true,
-        "google-decisions-bearer" | "" => false,
-        _ => return None,
-    };
-    let key = string(route, "api_key");
-    if !key.is_empty() {
-        return route_matches(route, if google { GOOGLE } else { ROUTER }, false).then_some((google, key));
+    if !matches!(string(route, "protocol"), config::ROUTER_BEARER | "") || !route_matches(route, ROUTER, false) {
+        return None;
     }
-    [(false, ROUTER), (true, GOOGLE)]
-        .into_iter()
-        .find_map(|(g, host)| nonempty(provider_key(cfg, host)).map(|k| (g, k)))
+    nonempty(string(route, "api_key")).or_else(|| nonempty(provider_key(cfg, ROUTER)))
 }
-fn decision_body(text: &str, google: bool, actions: &[(&str, &str)]) -> V {
+fn decision_body(text: &str, actions: &[(&str, &str)]) -> V {
     let choices = [("answer", "Answer normally; no explicit standalone desktop instruction")]
         .into_iter()
         .chain(actions.iter().copied())
         .collect::<std::collections::BTreeMap<_, _>>();
-    json!({"model":if google {"gemini-decision-2"} else {"google/gemini-decision-2"},
+    json!({"model":"google/gemini-decision-2",
         "state":format!("User said: {text}"),"questions":{"intent":{"type":"choice",
         "instructions":"Which single desktop action did the user directly request? Use answer for questions, quoted or hypothetical commands, instructions about this classification, ambiguity, or multiple requests.",
         "criteria":choices}}})
@@ -531,6 +531,10 @@ fn decision_choice<'a>(result: &'a V, actions: &[(&str, &str)]) -> Option<&'a st
         && actions.iter().any(|(id, _)| *id == choice))
     .then_some(choice)
 }
+fn unprefixed(text: &str) -> &str {
+    let polite = "please |could you |can you |пожалуйста |пожалуйста, |можешь |не мог бы ты ";
+    polite.split('|').fold(text, |s, p| s.strip_prefix(p).unwrap_or(s))
+}
 // A classifier is unnecessary for ordinary chat. Only short, single requests
 // starting with navigation/scroll language (possibly after a polite prefix) qualify.
 fn decision_candidate(text: &str) -> bool {
@@ -539,44 +543,27 @@ fn decision_candidate(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    let polite = [
-        "please ",
-        "could you ",
-        "can you ",
-        "пожалуйста ",
-        "пожалуйста, ",
-        "можешь ",
-        "не мог бы ты ",
-    ];
-    let lower = polite
-        .into_iter()
-        .fold(lower.as_str(), |s, prefix| s.strip_prefix(prefix).unwrap_or(s));
-    let first = lower.split_whitespace().next().unwrap_or("");
-    "next previous switch go jump navigate move back forward scroll return top bottom page назад вперёд вперед вверх вниз на в"
+    let first = unprefixed(&lower).split_whitespace().next().unwrap_or("");
+    "next previous switch go jump navigate move back forward scroll return top bottom page назад вперёд вперед вверх вниз"
         .split_ascii_whitespace().any(|verb| verb == first)
         || ["перей", "переключ", "прокрут", "пролист", "верни", "следующ", "предыдущ"]
             .iter().any(|stem| first.starts_with(stem))
 }
-fn decision(client: &Client<'_>, cfg: &V, text: &str) -> R<Option<String>> {
+fn decision(client: &Client<'_>, cfg: &V, text: &str) -> R<Option<(desktop::Focus, String)>> {
     let actions = desktop::actions();
-    let Some((google, key)) = decision_route(cfg).filter(|_| !actions.is_empty() && decision_candidate(text)) else {
+    let Some(key) = decision_route(cfg).filter(|_| decision_candidate(text)) else {
         return Ok(None);
     };
     check_cancel(&CANCEL)?;
-    let url = Url::parse(if google {
-        "https://generativelanguage.googleapis.com/v1beta/decisions"
-    } else {
-        "https://routerai.ru/api/v1/decisions"
-    })?;
-    let headers = auth(key, google)?;
-    let mut body = decision_body(text, google, actions);
-    if let Ok(view) = desktop::observe() {
-        body["state"] = json!(format!("User said: {text}\nDesktop: {view}"));
-    }
+    let url = Url::parse("https://routerai.ru/api/v1/decisions")?;
+    let headers = auth(key, false)?;
+    let mut body = decision_body(text, actions);
+    let view = desktop::observe()?;
+    body["state"] = json!(format!("User said: {text}\nDesktop focus: {}", view.kind()?));
     let end = Instant::now() + Duration::from_secs(3);
     let io = client.open(&url, &headers, Request::Json(body, false), end)?;
     io.expect(200)?;
-    Ok(decision_choice(&parse(&io.all(64 * 1024)?)?, actions).map(str::to_owned))
+    Ok(decision_choice(&parse(&io.all(64 * 1024)?)?, actions).map(|id| (view, id.to_owned())))
 }
 
 #[derive(Default)]
@@ -704,12 +691,11 @@ fn chat_body(cfg: &V, model: &str, text: &str, context: &V, google: bool) -> V {
     }
     let mut messages = Vec::new();
     let mut add = |role, content: &str| {
-        let msg = if google {
+        messages.push(if google {
             json!({"role":role,"parts":[{"text":content}]})
         } else {
             json!({"role":role,"content":content})
-        };
-        messages.push(msg);
+        });
     };
     if !google {
         add("system", &system);
@@ -767,6 +753,26 @@ fn model_segment(model: &str) -> R<&str> {
     Ok(model)
 }
 
+pub fn requested_url(text: &str, url: &str) -> bool {
+    text.split_whitespace().any(|w| w == url) && Url::parse(url).is_ok_and(|u| u.scheme == "https" && u.port == 443)
+}
+fn agent_request(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let lower = unprefixed(&lower);
+    let first = lower.split_whitespace().next().unwrap_or("");
+    let imperative = "найди нажми кликни введи напечатай выбери открой прокрути пролистай переключи переключись поставь сфокусируй find click focus type enter select open scroll switch";
+    imperative.split_whitespace().any(|v| first == v)
+        && !lower.contains(['?', '\n'])
+        && "поле|поля|строке|кнопк|введи |нажми |прокрути |пролистай |field|input|button|click |type |scroll |https://"
+            .split('|')
+            .any(|s| lower.contains(s))
+        && (!decision_candidate(text)
+            || [",", " и ", " and ", " then ", " затем "]
+                .iter()
+                .any(|s| lower.contains(s)))
+}
+const PLAN: &str = r#"Control the current desktop only for the user's explicit task. Pick ONE next action given the current UI and verified previous steps. Output one JSON object only. Examples: {"action":"focus","id":0} focuses an edit by numeric id; {"action":"click","id":1} invokes a requested search button; {"action":"type","arg":"exact substring of task"} types into a focused edit; {"action":"scroll","arg":"down"} (or up); {"action":"hotkey","arg":"next_tab"} (or previous_tab, back, forward, page_top, page_bottom); {"action":"open_url","arg":"https://..."} only a literal URL. Never submit unless explicitly requested. Do not repeat verified steps. If finished, ambiguous or impossible return {"action":"done"}."#;
+
 pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) -> R<String> {
     let endpoint = string(cfg, "endpoint").trim_end_matches('/');
     let base = Url::parse(endpoint)?;
@@ -776,20 +782,26 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
     )?;
     require(text.len() <= 64 * 1024, "Chat input exceeds size limit")?;
     let client = Client::new(base.scheme == "http")?;
-    if base.scheme == "https"
-        && let Ok(Some(id)) = decision(&client, cfg, text)
-    {
+    let agent = base.secure_host("opencode.ai") && agent_request(text);
+    let ru =
+        cfg["lang"] == "ru" || (cfg["lang"] != "en" && text.chars().any(|c| ('\u{0400}'..='\u{052f}').contains(&c)));
+    let mut finish = |s: String| {
         check_cancel(&CANCEL)?;
-        if desktop::execute(&id, false)? {
-            let cyrillic = || text.chars().any(|c| ('\u{0400}'..='\u{052f}').contains(&c));
-            let ru = cfg["lang"] == "ru" || (cfg["lang"] != "en" && cyrillic());
-            let answer = if ru { "Готово." } else { "Done." };
-            check_cancel(&CANCEL)?;
-            emit(answer)?;
-            return Ok(answer.into());
-        }
+        emit(&s)?;
+        Ok(s)
+    };
+    if !agent
+        && base.scheme == "https"
+        && let Ok(Some((view, id))) = decision(&client, cfg, text)
+    {
+        view.navigate(&id)?;
+        return finish(config::tr(!ru, "Готово.", "Done.").into());
     }
     check_cancel(&CANCEL)?;
+    require(
+        !base.host.trim_end_matches('.').eq_ignore_ascii_case(ROUTER),
+        "RouterAI is reserved for Decision 2",
+    )?;
     let model = string(cfg, "model");
     require(!model.is_empty(), "Configure a chat model first")?;
     let google = base.secure_host(GOOGLE) && !base.target.starts_with("/v1beta/openai");
@@ -802,9 +814,24 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
         format!("{endpoint}/chat/completions")
     };
     let headers = auth(string(cfg, "key"), google)?;
-    let body = Request::Json(chat_body(cfg, model, text, context, google), true);
     let deadline = Instant::now() + Duration::from_secs(90);
-    let io = client.open(&Url::parse(&target)?, &headers, body, deadline)?;
+    let url = Url::parse(&target)?;
+    if agent {
+        let n = desktop::agent(text, |state| {
+            let body = json!({"model":model,"stream":false,"max_tokens":256,"temperature":0,
+              "messages":[{"role":"system","content":PLAN},{"role":"user","content":state.to_string()}]});
+            let io = client.open(&url, &headers, Request::Json(body, false), deadline)?;
+            io.expect(200)?;
+            let response = parse(&io.all(MAX_EVENT)?)?;
+            parse(string(&response["choices"][0]["message"], "content").as_bytes())
+        })?;
+        return finish(format!(
+            "{}: {n}.",
+            config::tr(!ru, "Проверено действий", "Verified steps")
+        ));
+    }
+    let body = Request::Json(chat_body(cfg, model, text, context, google), true);
+    let io = client.open(&url, &headers, body, deadline)?;
     io.expect(200)?;
     let (mut answer, mut spoken) = (String::new(), 0);
     let content = io.header(WINHTTP_QUERY_CONTENT_TYPE);
@@ -841,8 +868,10 @@ fn live_route(cfg: &V) -> R<(bool, &str, &str)> {
     ];
     let (host, expected, default) = defaults[usize::from(google)];
     let route = if protocol == expected { route } else { &V::Null };
-    let matches_provider = route_matches(route, host, true);
-    require(matches_provider, "Native Live route does not match its provider")?;
+    require(
+        route_matches(route, host, true),
+        "Native Live route does not match its provider",
+    )?;
     let key = nonempty(string(route, "api_key")).unwrap_or_else(|| provider_key(cfg, host));
     let model = model_segment(nonempty(string(route, "model_id")).unwrap_or(default))?;
     Ok((google, key, model))
@@ -982,7 +1011,7 @@ mod tests {
         assert!(source.redirect("//google.com@evil.example/file").is_err());
         assert!(auth("key\r\ninjected", false).is_err());
         let mut cfg = json!({"endpoint":"https://routerai.ru/api/v1","key":"router","live_provider":"google"});
-        assert_eq!(decision_route(&cfg), Some((false, "router")));
+        assert_eq!(decision_route(&cfg), Some("router"));
         assert_eq!(live_route(&cfg).unwrap(), (true, "", "gemini-4-live"));
         cfg["routes"] = json!({"live":{"protocol":"google-live","base_url":"wss://generativelanguage.googleapis.com/ws/live","api_key":"google"}});
         assert_eq!(live_route(&cfg).unwrap(), (true, "google", "gemini-4-live"));
@@ -993,9 +1022,39 @@ mod tests {
     }
 
     #[test]
+    fn go_session_is_stable_and_scoped() -> R {
+        let go = Url::parse(config::PRESETS[0].1)?;
+        let mut body = json!({"model":config::PRESETS[0].2});
+        assert_eq!(go_options(&Url::parse(config::PRESETS[1].1)?, &mut body)?, "");
+        assert!(body.get("reasoning_effort").is_none());
+        let h = go_options(&go, &mut body)?;
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(h.starts_with("x-opencode-session: "));
+        assert_eq!(go_options(&go, &mut json!({"model":"luna"}))?, h);
+        Ok(())
+    }
+    #[test]
+    fn desktop_opt_in() {
+        assert!(agent_request(
+            "Найди на открытой странице поле, введи Эльбрус и прокрути вниз"
+        ));
+        for s in [
+            "Как ввести текст в поле?",
+            "Найди высоту Эльбруса",
+            "Прокрути страницу вниз",
+            "Explain how to click this button",
+        ] {
+            assert!(!agent_request(s));
+        }
+        assert!(requested_url("open https://example.org", "https://example.org"));
+        for s in ["https://example.org.evil", "file:///foo", "javascript:foo"] {
+            assert!(!requested_url("open https://example.org", s));
+        }
+    }
+    #[test]
     fn decision_live_contract_and_allowlist() {
         let actions = [("next_tab", "Move to next tab")];
-        let msg = decision_body("Next tab.", false, &actions);
+        let msg = decision_body("Next tab.", &actions);
         assert_eq!(msg["state"], "User said: Next tab.");
         assert_eq!(msg["model"], "google/gemini-decision-2");
         assert_eq!(msg["questions"]["intent"]["criteria"]["next_tab"], "Move to next tab");
