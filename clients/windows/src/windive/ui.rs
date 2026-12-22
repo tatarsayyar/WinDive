@@ -487,9 +487,7 @@ fn paint_button(item: &DrawItem) {
             && (id == VOICE) == VOICE_DOWNLOAD.get();
     let (bg, fg, border) = if item.state & ODS_DISABLED != 0 {
         (p.panel, p.muted, p.edge)
-    } else if item.state & ODS_SELECTED != 0 {
-        (p.stop_bg, p.on_red, p.red)
-    } else if is_stop {
+    } else if item.state & ODS_SELECTED != 0 || is_stop {
         (p.stop_bg, p.on_red, p.red)
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)

@@ -99,10 +99,10 @@ fn multiline_answers_have_no_corner_wave_at_100_and_150_percent() {
             let mut rows=0;
             let mut last=false;
             for row in frame.bytes().chunks_exact(frame.size.cx as usize*4) {
-                let ink=row.chunks_exact(4).any(|p|p[0]>180 && p[1]>180 && p[2]>180 && p[3]>230);
+                let ink=row.as_chunks::<4>().0.iter().any(|p|p[0]>180 && p[1]>180 && p[2]>180 && p[3]>230);
                 if ink && !last { rows+=1; }
                 last=ink;
-                assert!(!row.chunks_exact(4).any(|p|p[2]>100 && p[2]>p[1].saturating_mul(2) && p[2]>p[0].saturating_mul(2)));
+                assert!(!row.as_chunks::<4>().0.iter().any(|p|p[2]>100 && p[2]>p[1].saturating_mul(2) && p[2]>p[0].saturating_mul(2)));
             }
             assert!(rows>=lines,"missing text lines at scale {scale}: {rows}/{lines}");
         }
@@ -246,7 +246,7 @@ fn premultiplied_surfaces() {
             ("arrow", Surface::mark(Mark::Arrow(0, 0), s).unwrap().1),
         ] {
             let mut levels = [false; 256];
-            for p in frame.bytes().chunks_exact(4) {
+            for p in frame.bytes().as_chunks::<4>().0 {
                 assert!(p[..3].iter().all(|&v| v <= p[3]));
                 levels[p[3] as usize] = true;
             }
@@ -331,7 +331,8 @@ fn two_layers_on_desktop() {
         let before = capture();
         assert!(
             before
-                .chunks_exact(4)
+                .as_chunks::<4>().0
+                .iter()
                 .filter(|p| p[0] > 230 && p[1] > 230 && p[2] > 230)
                 .count()
                 > before.len() / 5
@@ -412,7 +413,7 @@ fn localized_capsules() {
     for lang in i18n::ALL {
         let text = format!("{}  ·  {}", lang.name(), i18n::tr(lang, Key::Listening));
         let frame = Surface::bubble(&text, Kind::Status, lang, 1.5, 1000, 1., 0.).unwrap();
-        assert!(frame.bytes().chunks_exact(4).filter(|p| p[0] > 160).count() > 120);
+        assert!(frame.bytes().as_chunks::<4>().0.iter().filter(|p| p[0] > 160).count() > 120);
         if let Some(dir) = std::env::var_os("WINDIVE_RENDER_DUMP") {
             let path =
                 std::path::PathBuf::from(dir).join(format!("{}-{}-{}.bgra", lang.code(), frame.size.cx, frame.size.cy));
@@ -453,7 +454,7 @@ fn progress_grows_at_fixed_origin_without_repositioning_the_target() {
         let mut count=0;
         for ms in [0,48,104,184,244,304] {
             let (point,frame)=Surface::animated(mark,1.5,"Here",work,ms).unwrap();
-            let next=frame.bytes().chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
+            let next=frame.bytes().as_chunks::<4>().0.iter().map(|p|u64::from(p[3])).sum::<u64>();
             assert!(next>count || ms==0 && next==0);
             count=next;
             let bounds=(point.x,point.y,frame.size.cx,frame.size.cy);
@@ -470,15 +471,15 @@ fn mixed_dpi_drag_progress_and_negative_origin() {
         for t in [16,72,142,304] {
             let (pos,img)=Surface::animated(Mark::Drag((-300,-140),(-680,-357)),scale,"Рисую",work,t).unwrap();
             assert!(pos.x>=work.left && pos.y>=work.top && pos.x+img.size.cx<=work.right && pos.y+img.size.cy<=work.bottom);
-            assert!(img.bytes().chunks_exact(4).any(|p|p[3]>80));
+            assert!(img.bytes().as_chunks::<4>().0.iter().any(|p|p[3]>80));
         }
         let (pos,img)=Surface::flight(POINT{x:-710,y:-260},POINT{x:-300,y:-140},scale,71).unwrap();
         assert_eq!(pos.x+img.size.cx/2,-505);
         assert_eq!(pos.y+img.size.cy/2,-200);
         for opacity in [0.,0.5,1.] {
-            let bubble=Surface::progress_bubble("Проверяю",Kind::Topic(Instant::now()),Lang::Ru,scale,720,1.,0.5,"Шаг 2 · Ищу статью",opacity).unwrap();
+            let bubble=Surface::progress_bubble("Проверяю",Kind::Topic(Instant::now()),Lang::Ru,scale,720,(1.,0.5),("Шаг 2 · Ищу статью",opacity)).unwrap();
             assert!(bubble.size.cx<=720);
-            assert!(bubble.bytes().chunks_exact(4).all(|p|p[..3].iter().all(|&v|v<=p[3])));
+            assert!(bubble.bytes().as_chunks::<4>().0.iter().all(|p|p[..3].iter().all(|&v|v<=p[3])));
         }
     }
 }

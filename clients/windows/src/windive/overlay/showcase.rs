@@ -63,7 +63,7 @@ pub(crate) fn draw(path: &std::path::Path) -> Option<()> {
                     }
                     _=>{
                         for (j,caption) in [(0,"Ищу сведения…"),(1,"Проверяю ответ…")] {
-                            let frame=Surface::progress_bubble(caption,Kind::Topic(Instant::now()),Lang::Ru,1.5,438,1.,0.5,"",0.)?;
+                            let frame=Surface::progress_bubble(caption,Kind::Topic(Instant::now()),Lang::Ru,1.5,438,(1.,0.5),("",0.))?;
                             blit(&frame,x+(440-frame.size.cx)/2,y+20+j*150)?;
                         }
                     }
@@ -101,7 +101,7 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
             let center_frame=|frame:&Surface,y:f32|blit(frame,center-frame.size.cx/2,px(y));
             let strip=Surface::meter(8,lang,s,7,0.2)?;
             center_frame(&strip,64.)?;
-            let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,"",0.);
+            let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),(1.,0.65),("",0.));
             center_frame(&bubble(local("Проверил расписание.","I checked the schedule."),Kind::Answer)?,150.)?;
             let answers=if is_ru {&ANSWERS_RU} else {&ANSWERS_EN};
             for (text,y) in answers.iter().zip([230.,355.,500.]) {

@@ -184,10 +184,10 @@ pub fn install() -> Result<String, String> {
     let menu = folder(&FOLDERID_Programs, true)?;
     // Do not follow a junction below the known LocalAppData root.
     for path in [dir.parent().unwrap(), &dir] {
-        if let Err(e) = fs::create_dir(path) {
-            if e.kind() != ErrorKind::AlreadyExists {
-                return Err(WRITE_ERR.into());
-            }
+        if let Err(e) = fs::create_dir(path)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(WRITE_ERR.into());
         }
         let meta = fs::symlink_metadata(path).map_err(|_| WRITE_ERR)?;
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -281,7 +281,7 @@ fn same_path(actual: &Path, expected: &Path) -> bool {
         && n < long.len()
         && actual
             .as_os_str()
-            .eq_ignore_ascii_case(&OsString::from_wide(&long[..n]))
+            .eq_ignore_ascii_case(OsString::from_wide(&long[..n]))
 }
 
 // Read back the serialized shortcut with a fresh COM object. Never resolve or run it.

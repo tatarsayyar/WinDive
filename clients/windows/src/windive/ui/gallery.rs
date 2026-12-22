@@ -27,6 +27,8 @@ fn release_gallery() {
         };
         assert_ne!(RegisterClassW(&wc), 0);
         for lang in [Lang::En, Lang::Ru] {
+            DPI.set(192);
+            THEME.replace(Theme::new(DARK));
             SETUP.set(false);
             PREFS.set(false);
             i18n::select(Some(lang), Some(lang));
@@ -128,34 +130,51 @@ fn release_gallery() {
             check_accessibility(h, lang);
 
             frame(h, &dir.join(format!("{}-settings.bgr", lang.code())));
-            if lang==Lang::Ru && let Some(out)=std::env::var_os("WINDIVE_UI_SHOWCASE"){
-                let mut panels=Vec::new();
-                for dpi in [96,120,144,192] {
+            let showcase = (lang == Lang::Ru).then(|| std::env::var_os("WINDIVE_UI_SHOWCASE")).flatten();
+            let frames = std::env::var_os("WINDIVE_UI_FRAMES");
+            if let Some(ref output) = frames { assert_eq!(Path::new(output), dir); }
+            if showcase.is_some() || frames.is_some() {
+                let mut panels = Vec::new();
+                let dpis: &[i32] = if showcase.is_some() { &[96, 120, 144, 192] } else { &[120] };
+                for &dpi in dpis {
                     DPI.set(dpi);
-                    let old=THEME.replace(Theme::new(palette()));
-                    for &(id,_,area) in CONTROLS{
-                        let [x,y,w,height]=control_bounds(id,page_bounds(id,area,PREFS.get()));
-                        let ctrl=child(h,id);
-                        SendMessageW(ctrl,WM_SETFONT,Some(WPARAM(THEME.with_borrow(|t|t.fonts[1].0 as usize))),None);
-                        MoveWindow(ctrl,px(x),px(y),px(w),px(height),false).unwrap();
+                    let old = THEME.replace(Theme::new(palette()));
+                    for &(id, _, area) in CONTROLS {
+                        let [x, y, w, height] = control_bounds(id, page_bounds(id, area, PREFS.get()));
+                        let ctrl = child(h, id);
+                        SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(THEME.with_borrow(|t| t.fonts[1].0 as usize))), None);
+                        MoveWindow(ctrl, px(x), px(y), px(w), px(height), false).unwrap();
                     }
                     layout_answer(h);
                     drop(old);
                     mark::reload(h);
-                    for light in [false,true] {
-                        apply_theme(h,light);
-                        page(h,false);
-                        status(h,bi("Ready", "Готов к работе"),false);
-                        let home=pixels(h);
-                        command(h,TAB);
-                        assert!(PREFS.get());
-                        let settings=pixels(h);
-                        if dpi==120 {panels.extend([home,settings]);}
-                        command(h,TAB);
+                    for light in [false, true] {
+                        apply_theme(h, light);
+                        page(h, false);
+                        status(h, bi("Ready", "Готов к работе"), false);
+                        assert!(!PREFS.get() && !SETUP.get() && LIGHT_MODE.get() == light);
+                        assert_eq!(text(child(h, TAB)), bi("For pros", "Для профи"));
+                        assert!(visible(CONNECT_PROVIDER, false) && !visible(ENDPOINT, false));
+                        let home = pixels(h);
+                        command(h, TAB);
+                        assert!(PREFS.get() && !SETUP.get() && LIGHT_MODE.get() == light);
+                        assert!(visible(ENDPOINT, true) && visible(MODEL, true) && !visible(CONNECT_PROVIDER, true));
+                        let pro = pixels(h);
+                        if dpi == 120 {
+                            if frames.is_some() {
+                                let theme = if light { "light" } else { "dark" };
+                                fs::write(dir.join(format!("ui-home-{}-{theme}.bgr", lang.code())), &home).unwrap();
+                                fs::write(dir.join(format!("ui-pro-{}-{theme}.bgr", lang.code())), &pro).unwrap();
+                            }
+                            if showcase.is_some() { panels.extend([home, pro]); }
+                        }
+                        command(h, TAB);
                     }
                 }
-                assert_eq!(panels.len(),4);
-                crate::overlay::ui_sheet(Path::new(&out),&panels,(WIDTH*120+48)/96,(HEIGHT*120+48)/96).unwrap();
+                if let Some(out) = showcase {
+                    assert_eq!(panels.len(), 4);
+                    crate::overlay::ui_sheet(Path::new(&out), &panels, (WIDTH*120+48)/96, (HEIGHT*120+48)/96).unwrap();
+                }
             }
             DestroyWindow(h).unwrap();
         }

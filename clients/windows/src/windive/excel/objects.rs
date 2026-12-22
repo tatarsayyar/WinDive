@@ -134,6 +134,7 @@ impl Table {
             })
     }
 }
+#[cfg(test)]
 pub(crate) fn local_document(path: &std::path::Path, ext: &str) -> bool {
     use std::path::{Component, Prefix};
     let mut parts = path.components();

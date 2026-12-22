@@ -127,17 +127,17 @@ fn filled(center: Point, radius: i32, l: &impl Fn(i32,i32)->u8) -> bool {
 
 impl Tools {
     pub fn trajectory(&self,a:&Value)->Option<Vec<Point>>{
-        let knots=a["knots"].as_array()?;
-        if knots.len()%2!=0 || !(4..=56).contains(&knots.len()) || self.ribbon.is_none(){return None;}
+        let (knots, rest) = a["knots"].as_array()?.as_chunks::<2>();
+        if !rest.is_empty() || !(2..=28).contains(&knots.len()) || self.ribbon.is_none(){return None;}
         let unit=(f64::from(self.width-20)/1000.).min(f64::from(self.height-20)/600.);
-        let point=|v:&[Value]|{
-            let x=v[0].as_u64().filter(|n|*n<=1000)?;
-            let y=v[1].as_u64().filter(|n|*n<=600)?;
+        let point=|[x,y]: &[Value;2]|{
+            let x=x.as_u64().filter(|n|*n<=1000)?;
+            let y=y.as_u64().filter(|n|*n<=600)?;
             let q=(self.origin.0+self.width/2+((x as f64-500.)*unit).round() as i32,
                    self.origin.1+self.height/2+((y as f64-300.)*unit).round() as i32);
             self.contains(q).then_some(q)
         };
-        let screen=knots.chunks_exact(2).map(point).collect::<Option<Vec<_>>>()?;
+        let screen=knots.iter().map(point).collect::<Option<Vec<_>>>()?;
         if a["part"]=="spot" {
             if screen.len()!=2 { return None; }
             let path=stipple(screen[0],screen[1])?;
@@ -429,7 +429,7 @@ impl Tools {
             else {
                 continue;
             };
-            if x < 35 || x > 190 {
+            if !(35..=190).contains(&x) {
                 continue;
             }
             let len = (x..w).take_while(|&u| pixel(u, y) > 240).count() as i32;

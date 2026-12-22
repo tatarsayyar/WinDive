@@ -95,10 +95,10 @@ fn encode(rt: &Runtime, src: &Source, path: &Path, cuts: &[Cut], mix: &super::su
                         Nv12::planes(data, src.width as usize, src.height as usize, src.stride)?.sample(rt, data)?
                     } else if !mix.envelopes.is_empty() {
                         let mut pcm = data.to_vec();
-                        for (n, d) in pcm.chunks_exact_mut(2).enumerate() {
+                        for (n, d) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                             let ms = (lo + (n / src.channels) as u64 * 10_000_000 / src.hz as u64) / TICKS;
-                            let x = i16::from_le_bytes([d[0], d[1]]);
-                            d.copy_from_slice(&mix.apply(ms, x).to_le_bytes());
+                            let x = i16::from_le_bytes(*d);
+                            *d = mix.apply(ms, x).to_le_bytes();
                         }
                         rt.sample(&pcm)?
                     } else {

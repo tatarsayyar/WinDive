@@ -1,5 +1,8 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
+#[cfg(test)]
+#[path = "speech_phase_b.rs"]
+mod speech_phase_b;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
@@ -324,6 +327,7 @@ pub(super) fn track_for_check(done: &AtomicBool) {
     capture::track_owners(done)
 }
 impl Origin {
+    #[cfg(feature = "desktop-lab")]
     pub(super) fn current_for_check() -> Self {
         Self {
             hotkey: false,
@@ -1037,10 +1041,10 @@ fn stream(
                 continue;
             };
             pulse=None;
-            if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                if gate.addressed == wake.load(Ordering::SeqCst) {
-                    emit(generation, text, last_voice, gate.onset, gate.addressed);
-                }
+            if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
+                && gate.addressed == wake.load(Ordering::SeqCst)
+            {
+                emit(generation, text, last_voice, gate.onset, gate.addressed);
             }
         }
         // Flush only the already-started phrase. Synthetic quiet drives the

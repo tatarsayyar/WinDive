@@ -7,6 +7,25 @@ const BINS: usize=FFT/2+1;
 const HOP: usize=160;
 const WINDOW: usize=320;
 const MELS: usize=64;
+// Match the active voice VAD's minimum RMS, on PCM before resampling.
+const ACTIVE_RMS_FLOOR: f32=75.0;
+
+// A recurrent result spans 10 mel hops, not just the latest PCM block.
+// A block of silence in a syllable must not re-arm an old endpoint.
+#[derive(Default)]
+struct QuietWindow(usize);
+
+impl QuietWindow {
+    fn observe(&mut self, status: &mut Option<bool>, pcm: &[i16]) {
+        let active = pcm.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>()
+            > pcm.len() as f32 * ACTIVE_RMS_FLOOR.powi(2);
+        // Each resampled block contributes 320 samples (two 10 ms hops).
+        self.0 = if active { 0 } else { (self.0 + 2).min(10) };
+        if self.0 < 10 && *status == Some(true) {
+            *status = Some(false);
+        }
+    }
+}
 
 pub(super) struct Detector {
     model: Session,
@@ -14,6 +33,7 @@ pub(super) struct Detector {
     audio: Vec<f32>,
     frames: Vec<f32>,
     status: Option<bool>,
+    quiet: QuietWindow,
     twiddle: Vec<(f32,f32)>,
     window: Vec<f32>,
     mel: Vec<Vec<(usize,f32)>>,
@@ -57,19 +77,20 @@ impl Detector {
             (weight>0.0).then_some((i,weight))
         }).collect()).collect();
         Ok(Self{model,hidden:None,audio:Vec::with_capacity(640),
-            frames:Vec::with_capacity(640),status:None,twiddle,window,mel,noise:12345,
+            frames:Vec::with_capacity(640),status:None,quiet:QuietWindow::default(),twiddle,window,mel,noise:12345,
             _pin:pin,_dirs:dirs})
     }
 
     pub(super) fn reset(&mut self) {
         self.hidden=None;
         self.status=None;
+        self.quiet=QuietWindow::default();
         self.audio.clear();
         self.frames.clear();
     }
 
-    pub(super) fn feed(&mut self,pcm:&[i16;320])->R<Option<bool>> {
-        self.audio.extend(pcm.iter().map(|&x|{
+    pub(super) fn feed(&mut self,pcm:&[i16])->R<Option<bool>> {
+        self.audio.extend(crate::voice::resample(pcm).iter().map(|&x|{
             // The SDK dithers by around 1e-8 before pre-emphasis.
             self.noise=self.noise.wrapping_mul(1664525).wrapping_add(1013904223);
             f32::from(x)/32768.0 + 1e-8*(self.noise as f32/(u32::MAX as f32)-0.5)
@@ -119,6 +140,38 @@ impl Detector {
                 self.hidden=Some((h,c));
             }
         }
+        // A positive applies only to the quiet interval that produced it.
+        // Clear the cache itself so it cannot reappear on the next quiet block.
+        self.quiet.observe(&mut self.status,pcm);
         Ok(self.status)
     }
+}
+
+#[test]
+fn resumed_speech_invalidates_eou_until_a_fresh_decision() {
+    let quiet=[0;480];
+    let speech=std::array::from_fn::<_,480,_>(|i|if i%2==0 {200} else {-200});
+    let mut window = QuietWindow::default();
+    let mut status=None;
+    window.observe(&mut status,&speech);
+    assert_eq!(status,None);
+
+    for _ in 0..4 { window.observe(&mut status, &quiet); }
+    status=Some(true);
+    window.observe(&mut status,&quiet);
+    assert_eq!(status,Some(true));
+    window.observe(&mut status,&speech);
+    assert_eq!(status,Some(false));
+    window.observe(&mut status,&quiet);
+    assert_eq!(status,Some(false));
+
+    // A delayed recurrent score during the short gap must not re-arm it.
+    for _ in 0..3 {
+        status = Some(true);
+        window.observe(&mut status, &quiet);
+        assert_eq!(status, Some(false));
+    }
+    status=Some(true); // The next positive model decision can end the new phrase.
+    window.observe(&mut status,&quiet);
+    assert_eq!(status,Some(true));
 }

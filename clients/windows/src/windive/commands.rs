@@ -169,16 +169,15 @@ pub fn parse(s: &str) -> Option<Intent> {
                 Set(v.into(), false)
             } else if let Some(v) = s.strip_prefix("открой вкладку ").filter(|v| !v.is_empty()) {
                 Press(format!("вкладку {v}"))
-            } else if let Some(v) = strip(
-                s,
-                &["нажми на ", "нажми ", "нажать ", "кликни по ", "кликни ", "выбери "],
-            ) {
-                    if matches!(v, "ввод" | "энтер" | "ctrl+f" | "ctrl + f") {
+            } else {
+                let v = strip(
+                    s,
+                    &["нажми на ", "нажми ", "нажать ", "кликни по ", "кликни ", "выбери "],
+                )?;
+                if matches!(v, "ввод" | "энтер" | "ctrl+f" | "ctrl + f") {
                     return None;
                 }
                 Press(v.into())
-            } else {
-                return None;
             }
         }
     })
@@ -281,9 +280,11 @@ pub fn score(n: &LiveControl, query: &str) -> u8 {
     }
     0
 }
+#[cfg(feature = "desktop-lab")]
 pub fn matches(nodes: &[LiveControl], q: &str, field: bool) -> Vec<LiveControl> {
     filtered(nodes, q, field, false)
 }
+#[cfg(feature = "desktop-lab")]
 pub fn filtered(nodes: &[LiveControl], q: &str, field: bool, toggle: bool) -> Vec<LiveControl> {
     let mut best = 1u8;
     let mut out = Vec::new();

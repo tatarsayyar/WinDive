@@ -24,6 +24,8 @@ use windows::{
 };
 
 mod render;
+#[cfg(feature = "desktop-lab")]
+pub(super) mod stress;
 #[cfg(test)]
 pub(crate) use render::showcase::ui_sheet;
 use render::{Surface, ribbon};
@@ -32,13 +34,16 @@ pub enum Mark {
     Rect(BoxPx),
     Ring(i32, i32),
     Arrow(i32, i32),
+    #[cfg(test)]
     Drag((i32,i32),(i32,i32)),
 }
 impl Mark {
     fn origin(self) -> POINT {
         let (x, y) = match self {
             Self::Rect([l, t, r, b]) => ((l + r) / 2, (t + b) / 2),
-            Self::Ring(x, y) | Self::Arrow(x, y) | Self::Drag((x,y),_) => (x, y),
+            Self::Ring(x, y) | Self::Arrow(x, y) => (x, y),
+            #[cfg(test)]
+            Self::Drag((x,y),_) => (x,y),
         };
         POINT { x, y }
     }
@@ -259,7 +264,9 @@ impl Indicator {
     }
 
     fn pointer(&self) -> POINT {
-        let p=match self.mark {Mark::Drag(_,(x,y))=>POINT{x,y}, _=>self.mark.origin()};
+        let p=self.mark.origin();
+        #[cfg(test)]
+        let p=match self.mark {Mark::Drag(_,(x,y))=>POINT{x,y}, _=>p};
         match self.last {Some((dx,dy,_))=>POINT{x:p.x+dx,y:p.y+dy},None=>p}
     }
     fn update(&mut self, popup:&mut Popup) -> Option<()> {
@@ -275,6 +282,7 @@ impl Indicator {
                 Mark::Rect([l,t,r,b])=>Mark::Rect([l+dx,t+dy,r+dx,b+dy]),
                 Mark::Ring(x,y)=>Mark::Ring(x+dx,y+dy),
                 Mark::Arrow(x,y)=>Mark::Arrow(x+dx,y+dy),
+                #[cfg(test)]
                 Mark::Drag((x,y),(u,v))=>Mark::Drag((x+dx,y+dy),(u+dx,v+dy)),
             };
             let (work,dpi)=monitor(moved.origin())?;
@@ -534,7 +542,7 @@ impl Popup {
         if self.last == Some((pos, alpha)) {
             return Some(());
         }
-        image.upload(self.h, pos, alpha)?;
+        image.upload(self.h, pos, alpha).ok()?;
         PRESENTED.fetch_add(1, Ordering::Relaxed);
         if self.last.is_none() && !unsafe { IsWindowVisible(self.h).as_bool() } {
             if !excluded(self.h) {
@@ -687,9 +695,8 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
         i18n::hints(),
         dpi,
         work.right - work.left,
-        reveal,
-        pulse,
-        line, fade,
+        (reveal, pulse),
+        (line, fade),
     )?;
     let pos = POINT {
         x: work.left + (work.right - work.left - image.size.cx) / 2,
@@ -800,7 +807,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             } else {
                 dropped=cursor().map_or(press,|pt|press.drag(pt)).last;
             }
-            released=!held;
+            released = !held;
         } else {
             released=false;
         }
@@ -977,5 +984,5 @@ fn adaptive_message_time_is_bounded(){
     assert_eq!(answer_ms("ёж"),5120);
     assert_eq!(answer_ms(&"я".repeat(500)),14000);
     assert!(Kind::Coach.lifetime("")>90_000);
-    assert!(DONE_MS>=3000 && STATUS_MS>=4000);
+    const { assert!(DONE_MS>=3000 && STATUS_MS>=4000) };
 }

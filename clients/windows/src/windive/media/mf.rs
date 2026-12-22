@@ -307,7 +307,7 @@ impl<'a> Nv12<'a> {
             return Err(bad());
         }
         let rows = raw.len() * 2 / (3 * pitch);
-        if rows < height || rows > height + 64 || rows % 2 != 0 || rows * pitch * 3 / 2 != raw.len() {
+        if rows < height || rows > height + 64 || !rows.is_multiple_of(2) || rows * pitch * 3 / 2 != raw.len() {
             return Err(bad());
         }
         let visible = height * pitch;
@@ -378,7 +378,8 @@ pub(super) fn decode(path: &Path, stop: &AtomicBool) -> Result<Decoded, String> 
             let frame = bytes(&s, |raw| sheet::thumbnail(&src, raw, t / TICKS))?;
             let luma: Vec<_> = frame
                 .bgra
-                .chunks_exact(4)
+                .as_chunks::<4>().0
+                .iter()
                 .step_by(7)
                 .map(|p| ((29 * u16::from(p[0]) + 150 * u16::from(p[1]) + 77 * u16::from(p[2])) >> 8) as u8)
                 .collect();
@@ -431,7 +432,7 @@ pub(super) fn decode(path: &Path, stop: &AtomicBool) -> Result<Decoded, String> 
 // Area downsample and channel average. Anchor each packet to its PTS so
 // rounding a packet never accumulates into transcript drift.
 fn audio(raw: &[u8], hz: usize, ch: usize, t: u64, out: &mut Vec<i16>) -> M<()> {
-    if raw.len() % (ch * 2) != 0 {
+    if !raw.len().is_multiple_of(ch * 2) {
         return Err(bad());
     }
     let start = (t / 625) as usize;
@@ -448,8 +449,9 @@ fn audio(raw: &[u8], hz: usize, ch: usize, t: u64, out: &mut Vec<i16>) -> M<()> 
         let b = (((i + 1) * hz / 16000).max(a + 1)).min(count);
         let samples = &raw[a * ch * 2..b * ch * 2];
         let sum = samples
-            .chunks_exact(2)
-            .map(|p| i64::from(i16::from_le_bytes([p[0], p[1]])))
+            .as_chunks::<2>().0
+            .iter()
+            .map(|p| i64::from(i16::from_le_bytes(*p)))
             .sum::<i64>();
         out.push((sum / (samples.len() / 2) as i64) as i16);
     }
@@ -554,8 +556,8 @@ pub(super) fn export_wave(
                     block.clear();
                     for (i, row) in chunk.chunks_exact(frame).enumerate() {
                         let ms = (from + i as u64) * 1000 / hz;
-                        for v in row.chunks_exact(2) {
-                            block.extend_from_slice(&mix.apply(ms, i16::from_le_bytes([v[0], v[1]])).to_le_bytes());
+                        for &v in row.as_chunks::<2>().0 {
+                            block.extend_from_slice(&mix.apply(ms, i16::from_le_bytes(v)).to_le_bytes());
                         }
                     }
                     out.write_all(&block).map_err(|_| bad())?;

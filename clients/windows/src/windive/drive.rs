@@ -2,7 +2,7 @@ pub(crate) mod agent;
 mod cdp;
 pub(crate) use cdp::browser_path;
 pub(crate) mod steer;
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature = "desktop-lab")]
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
@@ -442,6 +442,7 @@ impl Drive {
         }
         Ok(())
     }
+    #[cfg(feature = "desktop-lab")]
     pub(super) fn active_calculator() -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
         let pid = crate::platform::win::probe::owner_of(hwnd).0;
@@ -710,11 +711,11 @@ impl Drive {
             }
             return Ok(());
         }
-        if self.local_only || settings::ui_route() == 4 || cfg.key.trim().is_empty() || !ai_configured(cfg) {
-            if self.local_uia(task)? {
-                if let Some(label) = &self.result { emit(label.clone()); }
-                return Ok(());
-            }
+        if (self.local_only || settings::ui_route() == 4 || cfg.key.trim().is_empty() || !ai_configured(cfg))
+            && self.local_uia(task)?
+        {
+            if let Some(label) = &self.result { emit(label.clone()); }
+            return Ok(());
         }
         if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ в настройках.".into()); }
         self.check(true)?;

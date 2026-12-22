@@ -288,12 +288,11 @@ fn restore(root: &Path, current: &str) {
         return;
     }
     let Ok(original) = current_hash() else { return };
-    if let Some(p) = cache::load(root, current, &original) {
-        if let Ok(mut pending) = PENDING.lock() {
-            if pending.is_none() && auto_enabled() {
-                *pending = Some(p);
-            }
-        }
+    if let Some(p) = cache::load(root, current, &original)
+        && let Ok(mut pending) = PENDING.lock()
+        && pending.is_none() && auto_enabled()
+    {
+        *pending = Some(p);
     }
 }
 pub fn background() {
@@ -362,11 +361,11 @@ fn download(stop: &AtomicBool, emit: &mut impl FnMut(String), automatic: bool, c
     emit(bi("Checking for WinDive updates…", "Проверяю обновления WinDive…").into());
     let feed = get(FEED, MAX_FEED, stop)?.ok_or(NETWORK)?;
     let (v, hash) = authenticate(&feed)?;
-    if let Some(old) = pending_version() {
-        if !newer(&v, &old)? {
-            emit(ready_message(&old));
-            return Ok(true);
-        }
+    if let Some(old) = pending_version()
+        && !newer(&v, &old)?
+    {
+        emit(ready_message(&old));
+        return Ok(true);
     }
     if !newer(&v, current)? {
         emit(format!("WinDive {current} {}", bi("is up to date.", "обновлён до последней версии.")));

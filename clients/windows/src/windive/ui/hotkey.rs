@@ -40,10 +40,38 @@ struct Chord {
     others: [u64; 4],
 }
 impl Chord {
+    fn input(
+        &mut self,
+        vk: u32,
+        down: bool,
+        tag: usize,
+        mut held: impl FnMut(u32) -> bool,
+    ) -> (bool, Option<VIRTUAL_KEY>) {
+        // A different hook can consume a key-up; discard stale tracked keys.
+        if vk < 256 && tag != crate::platform::keys::EXTRA_INFO {
+            self.reconcile_modifiers(&mut held);
+            if down && self.modifiers == 0 && matches!(vk, 17 | 162 | 163 | 91 | 92) {
+                // At installation or after a lost down, keys may already be held.
+                // Suppress an incomplete chord rather than interpreting a repeat
+                // as its first press. The hook sees state before this keydown.
+                for (bit, key) in [(1, 162), (2, 163), (4, 91), (8, 92)] {
+                    if held(key) {
+                        self.modifiers |= bit;
+                    }
+                }
+                self.blocked |= self.modifiers != 0;
+                self.sample_others(&mut held);
+            }
+        }
+        self.transition(vk, down, tag)
+    }
+
     fn reconcile_modifiers(&mut self, mut held: impl FnMut(u32) -> bool) {
         let before = self.modifiers;
         for (bit, vk) in [(1, 162), (2, 163), (4, 91), (8, 92)] {
-            if self.modifiers & bit != 0 && !held(vk) { self.modifiers &= !bit; }
+            if self.modifiers & bit != 0 && !held(vk) {
+                self.modifiers &= !bit;
+            }
         }
         if before != self.modifiers {
             // Never fire a chord whose release was lost. If one modifier is
@@ -53,11 +81,14 @@ impl Chord {
         }
     }
 
-    fn reconcile_others(&mut self, mut held: impl FnMut(u32) -> bool) {
+    fn sample_others(&mut self, mut held: impl FnMut(u32) -> bool) {
+        self.others = [0; 4];
         for vk in 0..256 {
-            let word = &mut self.others[(vk / 64) as usize];
-            let bit = 1_u64 << (vk % 64);
-            if *word & bit != 0 && !held(vk) { *word &= !bit; }
+            // Mouse buttons are not keyboard chord members. Generic Ctrl and
+            // its left/right variants, plus Win, are tracked separately.
+            if !matches!(vk, 1..=6 | 17 | 91 | 92 | 162 | 163) && held(vk) {
+                self.others[(vk / 64) as usize] |= 1_u64 << (vk % 64);
+            }
         }
     }
 
@@ -127,7 +158,13 @@ thread_local! {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Toggle { Start, Finish, StopOther, Pending(bool), Busy }
+pub(super) enum Toggle {
+    Start,
+    Finish,
+    StopOther,
+    Pending(bool),
+    Busy,
+}
 
 fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bool {
     let key = |vk, flags| INPUT {
@@ -157,7 +194,8 @@ fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bo
 }
 
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.get() == Choice::CtrlWin
+    if code == HC_ACTION as i32
+        && ACTIVE.get() == Choice::CtrlWin
         && GATE.with_borrow(|gate| gate.as_ref().is_none_or(|gate| gate.load(Ordering::Acquire)))
     {
         // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
@@ -167,23 +205,19 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
             return unsafe { CallNextHookEx(None, code, wp, lp) };
         }
-        // A different hook can consume a foreign key-up. Do not let that
-        // stale bit poison every later chord; retain keys still physically held.
-        if down && event.dwExtraInfo != crate::platform::keys::EXTRA_INFO {
-            chord.reconcile_modifiers(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
-            if chord.modifiers == 0 && matches!(event.vkCode, 17 | 162 | 163 | 91 | 92) {
-                chord.reconcile_others(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
-            }
-        }
-        let (fire, mask) = chord.transition(event.vkCode, down, event.dwExtraInfo);
+        let (fire, mask) = chord.input(
+            event.vkCode,
+            down,
+            event.dwExtraInfo,
+            |vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
+        );
         CHORD.set(chord);
         // Publish state before SendInput can re-enter this hook. On failure
         // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
-        let replaced = mask.is_some_and(|win| {
-            replace_win_up(win, |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) })
-        });
+        let replaced = mask
+            .is_some_and(|win| replace_win_up(win, |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }));
         if fire && super::coaching() {
-            #[cfg(feature="desktop-lab")]
+            #[cfg(feature = "desktop-lab")]
             super::coach::toggle();
         } else if fire {
             let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(TOKEN.get()), LPARAM(0)) };
@@ -234,31 +268,40 @@ fn install_worker(hwnd: HWND) -> Result<(u32, usize, Arc<AtomicBool>), &'static 
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let enabled = Arc::new(AtomicBool::new(true));
     let gate = enabled.clone();
-    let error = bi("Cannot enable Ctrl+Win. Try Ctrl+Alt+D.", "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.");
+    let error = bi(
+        "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
+        "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
+    );
     let owner = hwnd.0 as isize;
     let (tx, rx) = mpsc::sync_channel(0);
-    thread::Builder::new().name("WinDive dictation shortcut".into()).spawn(move || unsafe {
-        let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).ok();
-        let Some(hook) = hook else { let _ = tx.send(None); return; };
-        let mut msg = MSG::default();
-        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        OWNER.set(HWND(owner as _));
-        TOKEN.set(token);
-        GATE.replace(Some(gate));
-        CHORD.set(Chord::default());
-        ACTIVE.set(Choice::CtrlWin);
-        let id = windows::Win32::System::Threading::GetCurrentThreadId();
-        if tx.send(Some(id)).is_ok() {
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+    thread::Builder::new()
+        .name("WinDive dictation shortcut".into())
+        .spawn(move || unsafe {
+            let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).ok();
+            let Some(hook) = hook else {
+                let _ = tx.send(None);
+                return;
+            };
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            OWNER.set(HWND(owner as _));
+            TOKEN.set(token);
+            GATE.replace(Some(gate));
+            CHORD.set(Chord::default());
+            ACTIVE.set(Choice::CtrlWin);
+            let id = windows::Win32::System::Threading::GetCurrentThreadId();
+            if tx.send(Some(id)).is_ok() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
-        }
-        ACTIVE.set(Choice::Off);
-        CHORD.set(Chord::default());
-        let _ = UnhookWindowsHookEx(hook);
-    }).map_err(|_| error)?;
+            ACTIVE.set(Choice::Off);
+            CHORD.set(Chord::default());
+            let _ = UnhookWindowsHookEx(hook);
+        })
+        .map_err(|_| error)?;
     match rx.recv_timeout(std::time::Duration::from_secs(2)) {
         Ok(Some(id)) => Ok((id, token, enabled)),
         _ => Err(error), // A late worker sees a disconnected receiver and unhooks.
@@ -290,7 +333,11 @@ fn detach(hwnd: HWND, choice: Choice) {
 fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
     let old = ACTIVE.get();
     if next == old {
-        return if persist { save_choice(next).map_err(|_| save_error()) } else { Ok(()) };
+        return if persist {
+            save_choice(next).map_err(|_| save_error())
+        } else {
+            Ok(())
+        };
     }
     // Keep the old binding if the other application already owns Ctrl+Alt+D
     // or the selected preference cannot be committed.
@@ -300,8 +347,12 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
                 if super::coaching() {
                     // The acceptance harness pumps this thread and owns its toggle latch.
                     let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0)
-                        .map_err(|_| bi("Cannot enable Ctrl+Win. Try Ctrl+Alt+D.", "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D."))?;
+                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map_err(|_| {
+                        bi(
+                            "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
+                            "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
+                        )
+                    })?;
                     HOOK.set(Some(hook));
                 } else {
                     WORKER.replace(Some(install_worker(hwnd)?));
@@ -334,11 +385,17 @@ fn save_error() -> &'static str {
     bi("Cannot save the shortcut.", "Не удалось сохранить сочетание клавиш.")
 }
 
-pub(super) fn accepts_alt() -> bool { ACTIVE.get() == Choice::CtrlAltD }
+pub(super) fn accepts_alt() -> bool {
+    ACTIVE.get() == Choice::CtrlAltD
+}
 
 pub(super) fn accepts(token: usize) -> bool {
-    ACTIVE.get() == Choice::CtrlWin && WORKER.with_borrow(|worker|
-        worker.as_ref().is_some_and(|(_, current, gate)| *current == token && gate.load(Ordering::Acquire)))
+    ACTIVE.get() == Choice::CtrlWin
+        && WORKER.with_borrow(|worker| {
+            worker
+                .as_ref()
+                .is_some_and(|(_, current, gate)| *current == token && gate.load(Ordering::Acquire))
+        })
 }
 
 pub(super) fn shortcut() -> Option<&'static str> {
@@ -370,6 +427,7 @@ pub(super) fn caption() -> String {
     bi("Sound and shortcuts ▾", "Звук и клавиши ▾").to_owned()
 }
 
+#[cfg(feature = "desktop-lab")]
 pub(super) fn coach_hook() -> Result<(), &'static str> {
     apply(HWND::default(), Choice::CtrlWin, false)
 }
@@ -409,16 +467,27 @@ pub(super) fn choose(hwnd: HWND) {
             let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(title).as_ptr()));
         };
-        let divider = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
+        let divider = || {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
         divider();
-        item(11, pref.mic.is_empty(), bi("Microphone · system default", "Микрофон · как в Windows"));
+        item(
+            11,
+            pref.mic.is_empty(),
+            bi("Microphone · system default", "Микрофон · как в Windows"),
+        );
         for (i, (id, label)) in mics.iter().enumerate() {
             item(100 + i, id == &pref.mic, &label.replace('&', "&&"));
         }
         item(12, false, bi("Microphone privacy…", "Доступ к микрофону…"));
         divider();
-        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Dictation shortcut", "Клавиши диктовки")).as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_DISABLED,
+            0,
+            PCWSTR(wide(bi("Dictation shortcut", "Клавиши диктовки")).as_ptr()),
+        );
         for item in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
             let flags = if item == ACTIVE.get() {
                 MF_STRING | MF_CHECKED
@@ -428,16 +497,26 @@ pub(super) fn choose(hwnd: HWND) {
             let _ = AppendMenuW(menu, flags, item as usize, PCWSTR(wide(item.label()).as_ptr()));
         }
     }) else {
-        return status(hwnd, bi("Cannot show the shortcuts.", "Не удалось открыть список сочетаний."), true);
+        return status(
+            hwnd,
+            bi("Cannot show the shortcuts.", "Не удалось открыть список сочетаний."),
+            true,
+        );
     };
-    if result == 0 { return; }
-    if result == 12 { return setup::privacy(hwnd); }
+    if result == 0 {
+        return;
+    }
+    if result == 12 {
+        return setup::privacy(hwnd);
+    }
     if result >= 10 {
         let action = match result {
             10 => Setting::Spoken(!pref.spoken),
             11 => Setting::MicrophoneDevice(String::new()),
             id if id >= 100 => {
-                let Some((device, _)) = mics.get((id - 100) as usize) else { return; };
+                let Some((device, _)) = mics.get((id - 100) as usize) else {
+                    return;
+                };
                 Setting::MicrophoneDevice(device.clone())
             }
             _ => return,
@@ -448,8 +527,12 @@ pub(super) fn choose(hwnd: HWND) {
 }
 
 pub(super) fn select_setting(hwnd: HWND, shortcut: crate::settings_cmd::Shortcut) -> Result<String, String> {
-    use crate::settings_cmd::Shortcut::{CtrlWin, CtrlAltD, Off};
-    let choice = match shortcut { CtrlWin => Choice::CtrlWin, CtrlAltD => Choice::CtrlAltD, Off => Choice::Off };
+    use crate::settings_cmd::Shortcut::{CtrlAltD, CtrlWin, Off};
+    let choice = match shortcut {
+        CtrlWin => Choice::CtrlWin,
+        CtrlAltD => Choice::CtrlAltD,
+        Off => Choice::Off,
+    };
     save_setting(hwnd, choice)
 }
 
@@ -466,6 +549,10 @@ fn save_setting(hwnd: HWND, choice: Choice) -> Result<String, String> {
     };
     crate::settings_cmd::confirm(message, crate::settings::audio().spoken)
 }
+
+#[cfg(test)]
+#[path = "hotkey_property_tests.rs"]
+mod property_tests;
 
 #[cfg(test)]
 mod tests {
@@ -510,11 +597,16 @@ mod tests {
                     MODE.set(Mode::Idle);
                     DICTATING.set(false);
                     for action in [Toggle::Start, Toggle::Finish, Toggle::Start, Toggle::Finish] {
-                        for key in [ctrl, win] { assert_eq!(chord.transition(key.0.into(), true, 0), (false, None)); }
+                        for key in [ctrl, win] {
+                            assert_eq!(chord.transition(key.0.into(), true, 0), (false, None));
+                        }
                         // Unicode insertion and the Win-up mask are tagged and cannot arm or poison the chord.
                         for key in [VIRTUAL_KEY(0xE7), VIRTUAL_KEY(0xE8), win] {
                             for down in [true, false] {
-                                assert_eq!(chord.transition(key.0.into(), down, crate::platform::keys::EXTRA_INFO), (false, None));
+                                assert_eq!(
+                                    chord.transition(key.0.into(), down, crate::platform::keys::EXTRA_INFO),
+                                    (false, None)
+                                );
                             }
                         }
                         let releases = if reverse { [win, ctrl] } else { [ctrl, win] };
@@ -522,7 +614,11 @@ mod tests {
                         assert!(chord.transition(releases[1].0.into(), false, 0).0);
                         assert_eq!(dictation_action(true), action);
                         DICTATING.set(action == Toggle::Start);
-                        MODE.set(if action == Toggle::Start { Mode::Live } else { Mode::Idle });
+                        MODE.set(if action == Toggle::Start {
+                            Mode::Live
+                        } else {
+                            Mode::Idle
+                        });
                     }
                     assert_eq!(chord.modifiers, 0);
                     assert!(!chord.armed && !chord.blocked && DICTATION_DRAINING.get().is_none());
@@ -544,14 +640,28 @@ mod tests {
             assert!(chord.event(VK_LCONTROL.0.into(), false, 0));
             assert_eq!(dictation_action(true), Toggle::Pending(want));
         }
-        assert!(take_dictation_restart(Mode::Stopping, true, true, Some(Clean), false, 0));
+        assert!(take_dictation_restart(
+            Mode::Stopping,
+            true,
+            true,
+            Some(Clean),
+            false,
+            0
+        ));
         MODE.set(Mode::Idle);
         DICTATING.set(false);
         assert_eq!(dictation_action(true), Toggle::Start);
         MODE.set(Mode::Live);
         DICTATING.set(true);
         assert_eq!(dictation_action(true), Toggle::Finish);
-        assert!(!take_dictation_restart(Mode::Stopping, true, true, Some(Clean), false, 0));
+        assert!(!take_dictation_restart(
+            Mode::Stopping,
+            true,
+            true,
+            Some(Clean),
+            false,
+            0
+        ));
         DICTATING.set(false);
         MODE.set(Mode::Idle);
     }
@@ -562,16 +672,20 @@ mod tests {
         assert_quiet(&mut c, &[VK_D, VK_LCONTROL, VK_LWIN], true);
         assert_quiet(&mut c, &[VK_LWIN, VK_LCONTROL], false);
         // A genuinely held foreign key still blocks the next chord.
-        c.reconcile_others(|vk| vk == u32::from(VK_D.0));
+        c.sample_others(|vk| vk == u32::from(VK_D.0));
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], true);
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], false);
         // Its key-up may have been consumed by another hook.
-        c.reconcile_others(|_| false);
+        c.sample_others(|_| false);
         assert_quiet(&mut c, &[VK_LCONTROL, VK_LWIN], true);
         assert!(!c.event(VK_LWIN.0.into(), false, 0));
         assert!(c.event(VK_LCONTROL.0.into(), false, 0));
         CHORD.set(c);
-        CHORD.set({ let mut dirty = c; dirty.event(VK_D.0.into(), true, 0); dirty });
+        CHORD.set({
+            let mut dirty = c;
+            dirty.event(VK_D.0.into(), true, 0);
+            dirty
+        });
         detach(HWND::default(), Choice::Off);
         let reset = CHORD.get();
         assert_eq!(reset.others, [0; 4]);
@@ -620,19 +734,25 @@ mod tests {
             let replaced = replace_win_up(VK_RWIN, |inputs| {
                 calls += 1;
                 // SAFETY: replace_win_up initializes only the keyboard union arm.
-                let keys: Vec<_> = inputs.iter().map(|input| {
-                    assert_eq!(input.r#type, INPUT_KEYBOARD);
-                    let k = unsafe { input.Anonymous.ki };
-                    assert_eq!(k.dwExtraInfo, crate::platform::keys::EXTRA_INFO);
-                    (k.wVk, k.dwFlags)
-                }).collect();
+                let keys: Vec<_> = inputs
+                    .iter()
+                    .map(|input| {
+                        assert_eq!(input.r#type, INPUT_KEYBOARD);
+                        let k = unsafe { input.Anonymous.ki };
+                        assert_eq!(k.dwExtraInfo, crate::platform::keys::EXTRA_INFO);
+                        (k.wVk, k.dwFlags)
+                    })
+                    .collect();
                 let mask = VIRTUAL_KEY(0xE8);
                 if calls == 1 {
-                    assert_eq!(keys, [
-                        (mask, KEYBD_EVENT_FLAGS::default()),
-                        (mask, KEYEVENTF_KEYUP),
-                        (VK_RWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-                    ]);
+                    assert_eq!(
+                        keys,
+                        [
+                            (mask, KEYBD_EVENT_FLAGS::default()),
+                            (mask, KEYEVENTF_KEYUP),
+                            (VK_RWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                        ]
+                    );
                 } else {
                     assert_eq!(keys, [(mask, KEYEVENTF_KEYUP)]);
                 }

@@ -108,7 +108,8 @@ macro_rules! vocabulary {
     ($($key:ident => $row:expr,)+) => {
         #[derive(Clone, Copy, Debug)]
         #[repr(u8)]
-        pub enum Key { $($key,)+ }
+        pub enum MessageKey { $($key,)+ }
+        pub use MessageKey as Key;
         static WORDS: &[[&str; 10]] = &[$($row,)+];
     }
 }

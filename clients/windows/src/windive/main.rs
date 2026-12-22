@@ -201,7 +201,7 @@ enum DictationCompletion { Clean, Incomplete }
 
 impl DictationCompletion {
     fn from_code(code: &str, finished: bool) -> Option<Self> {
-        finished.then(|| if matches!(code, "verified" | "copied" | "no_speech" | "stopped") {
+        finished.then_some(if matches!(code, "verified" | "copied" | "no_speech" | "stopped") {
             Self::Clean
         } else {
             Self::Incomplete

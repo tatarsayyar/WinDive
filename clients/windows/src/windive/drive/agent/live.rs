@@ -450,6 +450,7 @@ impl Session {
         }
     }
 }
+#[cfg(feature = "desktop-lab")]
 pub(crate) fn probe(cfg: &Settings) -> ResultOf<()> {
     let session = Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}"))?;
     drop(session);
@@ -646,10 +647,9 @@ impl Snapshot {
             if d.trace {
                 let doc = serde_json::from_str::<Value>(plan).unwrap_or_default();
                 let a = doc.pointer("/steps/0").or_else(|| doc.get(0)).unwrap_or(&doc);
-                let kind = match a["action"].as_str() {
-                    Some(k @ ("press"|"ax"|"hotkey"|"select_all"|"type"|"key"|"shortcut")) => k,
-                    _ => "other"
-                };
+                let kind = a["action"].as_str()
+                    .filter(|k| matches!(*k, "press" | "ax" | "hotkey" | "select_all" | "type" | "key" | "shortcut"))
+                    .unwrap_or("other");
                 println!("live plan_rejected reason={} kind={kind} array={} value={} keys={} spaces={}",
                     brain::invalid_reason(plan), doc.is_array(), a["value"].is_string(), a.get("keys").is_some(),
                     a["value"].as_str().is_some_and(|v|v.contains(' ')));
@@ -1155,10 +1155,8 @@ fn loop_io(
             } else {
                 None
             }
-        }) {
-            if transcript.len() < 65536 {
-                transcript.push_str(text);
-            }
+        }) && transcript.len() < 65536 {
+            transcript.push_str(text);
         }
         if task.is_none() {
             let mut pcm = |b64: &str| {

@@ -110,6 +110,7 @@ impl Book {
     fn same(&self) -> bool {
         unsafe { GetForegroundWindow() == self.top && probe::pid_of(self.top) == self.pid }
     }
+    #[cfg(feature = "desktop-lab")]
     fn address(&self) -> R<String> {
         let addr = string(&prop(&self.window, "ActiveCell")?, "Address")?;
         Ok(addr.replace('$', "").to_ascii_uppercase())

@@ -1,4 +1,6 @@
 //! Share observations only with configured provider profiles, each using its own key.
+#[cfg(test)]
+mod adversarial;
 mod hedge;
 use super::{
     BAD_REPLY, INVALID_ACTION, Routes, Slot,
@@ -170,14 +172,20 @@ impl Planner {
         self.cfg.model=planner_id(endpoint,&self.cfg.model);
         if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
     }
-    pub(crate) fn spatial(&self)->bool {
-        role_matches(settings::OPENAI,TERRA,&self.cfg.model)
-            || (origin(&self.cfg.endpoint)==settings::ROUTER && self.cfg.model==ROUTER_STRONG)
+    pub(crate) fn spatial(&self) -> bool {
+        (origin(&self.cfg.endpoint) == settings::OPENAI && role_matches(settings::OPENAI, TERRA, &self.cfg.model))
+            || (origin(&self.cfg.endpoint) == settings::ROUTER && self.cfg.model == ROUTER_STRONG)
     }
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
-        self.cfg.provider == Provider::Api && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,m)
-            || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m)))
+        self.cfg.provider == Provider::Api
+            && match origin(&self.cfg.endpoint) {
+                settings::ROUTER => role_matches(settings::ROUTER, settings::DEFAULT_MODEL, m),
+                settings::GO => settings::GO_MODELS[..2]
+                    .iter()
+                    .any(|id| role_matches(settings::GO, id, m)),
+                _ => false,
+            }
     }
 }
 fn dedup(plans:&mut Vec<Planner>){
@@ -491,7 +499,10 @@ impl Cascade {
             .skip(self.active)
             .find(|(i, p)| {
                 !self.attempted.contains(i)
-                    && (*i == self.active || p.cfg.model != STRONG || self.escalate)
+                    && (*i == self.active
+                        || self.escalate
+                        || origin(&p.cfg.endpoint) != REST
+                        || !role_matches(REST, STRONG, &p.cfg.model))
                     && available(&p.cfg.endpoint, &p.cfg.model)
             })
             .map(|(i, p)| (i, p.clone()))
@@ -597,55 +608,61 @@ fn auto_alias_keeps_manual_model_and_origin() {
 
 #[test]
 fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
-    let mut cfg = settings::for_endpoint("https://sample.invalid");
-    cfg.key = "fixture".into();
-    cfg.model = settings::GO_MODELS[0].into();
-    let mut c = Cascade::new(&cfg).unwrap();
-    for model in [TERRA, settings::DEFAULT_MODEL] {
-        c.plans.push(Planner {
-            cfg: Settings { model: model.into(), ..cfg.clone() },
-            level: "none".into(), native: false,
-        });
-    }
+    let plan = |endpoint, model| adversarial::planner(endpoint, model, "fixture");
+    let mut c = Cascade {
+        plans: vec![
+            plan(settings::GO, settings::GO_MODELS[0]),
+            plan(settings::OPENAI, TERRA),
+            plan(settings::ROUTER, settings::DEFAULT_MODEL),
+        ],
+        decision: None,
+        attempted: vec![],
+        escalate: false,
+        committed: vec![],
+        active: 0,
+        rejected: None,
+        manual: false,
+    };
     c.route(false);
-    assert_eq!(c.pick().unwrap().0,0);
+    assert_eq!(c.pick().unwrap().0, 0);
     c.route(true);
-    assert_eq!(c.pick().unwrap().0,1);
+    assert_eq!(c.pick().unwrap().0, 1);
     assert!(!c.plans[1].fast()); // sequential failover, no speculative request
-    c.active=0;
-    assert_eq!(c.hedge(0).unwrap().0[0].0,1);
-    c.commit(0,[1;32]);
+    c.active = 0;
+    assert_eq!(c.hedge(0).unwrap().0[0].0, 1);
+    c.commit(0, [1; 32]);
     c.unchanged();
-    assert_eq!(c.pick().unwrap().0,1);
-    c.commit_layer(1,[9;32]);
-    assert_eq!(c.pick().unwrap().0,1);
-    assert!(c.replay(0,[9;32]));
-    c.commit(1,[2;32]);
-    assert_eq!(c.pick().unwrap().0,0);
+    assert_eq!(c.pick().unwrap().0, 1);
+    c.commit_layer(1, [9; 32]);
+    assert_eq!(c.pick().unwrap().0, 1);
+    assert!(c.replay(0, [9; 32]));
+    c.commit(1, [2; 32]);
+    assert_eq!(c.pick().unwrap().0, 0);
     c.plans.remove(1);
     c.active = 0;
-    assert_eq!(c.hedge(0).unwrap().0[0].1.cfg.model,settings::DEFAULT_MODEL);
+    assert_eq!(c.hedge(0).unwrap().0[0].1.cfg.model, settings::DEFAULT_MODEL);
 }
 
 #[test]
-fn terra_rescues_rejected_step_then_releases_to_fast_route(){
-    let mut relay=settings::for_endpoint("https://example.invalid");
-    relay.endpoint=settings::ROUTER.into();
-    relay.key="local".into();
-    relay.model=settings::DEFAULT_MODEL.into();
-    let mut c=Cascade::new(&relay).unwrap();
+fn terra_rescues_rejected_step_then_releases_to_fast_route() {
+    let mut relay = settings::for_endpoint("https://example.invalid");
+    relay.endpoint = settings::ROUTER.into();
+    relay.key = "local".into();
+    relay.model = settings::DEFAULT_MODEL.into();
+    let mut c = Cascade::new(&relay).unwrap();
     c.plans.truncate(1);
-    let mut openai=relay.clone();
-    openai.endpoint=settings::OPENAI.into();
-    c.reserves(&relay,&relay,&openai,false);
-    assert_eq!(c.plans[1].cfg.model,TERRA);
-    assert_eq!(c.plans[1].level,"none");
-    assert_eq!(c.plans[2].cfg.model,"google/gemini-helium");
-    for (i,p) in c.plans.iter_mut().enumerate(){p.cfg.endpoint=format!("https://test-{i}.invalid");}
-    assert_eq!(c.pick().unwrap().0,0);
-    c.commit(0,[1;32]);
-    assert!(c.rejected(0));assert_eq!(c.pick().unwrap().0,1);
-    c.commit(1,[2;32]);assert_eq!(c.pick().unwrap().0,0);
+    let mut openai = relay.clone();
+    openai.endpoint = settings::OPENAI.into();
+    c.reserves(&relay, &relay, &openai, false);
+    assert_eq!(c.plans[1].cfg.model, TERRA);
+    assert_eq!(c.plans[1].level, "none");
+    assert_eq!(c.plans[2].cfg.model, "google/gemini-helium");
+    assert_eq!(c.pick().unwrap().0, 0);
+    c.commit(0, [1; 32]);
+    assert!(c.rejected(0));
+    assert_eq!(c.pick().unwrap().0, 1);
+    c.commit(1, [2; 32]);
+    assert_eq!(c.pick().unwrap().0, 0);
 }
 
 #[test]
@@ -757,13 +774,16 @@ fn failover_and_cancel() {
         [settings::DEFAULT_MODEL, LIGHT, "google/gemini-helium", STRONG, ROUTER_STRONG]
     );
     let (first, second) = crate::drive::agent::edit_keys();
+    // Keep production-origin breakers untouched by the injected timeout.
+    for (i, p) in trial.plans.iter_mut().enumerate() {
+        p.cfg.endpoint = format!("https://trial-{i}.invalid");
+    }
     assert_eq!(trial.pick().unwrap().0, 0);
     trial.commit(0, first);
     assert!(trial.failed(0, "WinHTTP 12002"));
     let (backup, model) = trial.pick().unwrap();
     assert_eq!(model.cfg.model, LIGHT);
     assert!(trial.replay(backup, first) && !trial.replay(backup, second));
-    record(settings::ROUTER, "", None);
     println!("slot0=deepseek timeout_fallback=flash-lite distinct_fields=true");
     c.commit(0, first);
     thread::scope(|scope| {

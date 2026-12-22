@@ -52,7 +52,7 @@ pub(super) fn analyze(audio: &[i16]) -> Result<Timeline, String> {
     let mut prev = [0f32; 3];
     let mut base = 0f32;
     let mut last = 0;
-    for (i, row) in audio.chunks_exact(320).enumerate() {
+    for (i, row) in audio.as_chunks::<320>().0.iter().enumerate() {
         let ms = i as u64 * 20;
         let mut p = 0_f32;
         let mut sum = 0.;

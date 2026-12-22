@@ -42,7 +42,7 @@ const DIGITS: [[u8; 5]; 11] = [
 ];
 fn tile(img: &mut Bgra, frame: &Frame, x: usize, y: usize) {
     let stride = img.width as usize;
-    for (row, line) in frame.bgra.chunks_exact(W * 4).enumerate() {
+    for (row, line) in frame.bgra.as_chunks::<{ W * 4 }>().0.iter().enumerate() {
         let offset = ((y + row) * stride + x) * 4;
         img.data[offset..offset + W * 4].copy_from_slice(line);
     }

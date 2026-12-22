@@ -546,6 +546,7 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     // Model availability is decided by the configured endpoint, not a build date.
     Ok(())
 }
+#[cfg(feature = "desktop-lab")]
 pub fn save(s: &Settings) -> Result<(), String> {
     save_at(&local()?, s)
 }

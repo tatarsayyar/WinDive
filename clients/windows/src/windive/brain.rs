@@ -186,6 +186,7 @@ fn encode_image(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, prompt: &str, jpeg: &[u8]) -> Value {
     payload_encoded(ep,model,level,instruction,prompt,&encode_image(jpeg))
 }
@@ -252,6 +253,7 @@ fn usage(stats: &Value) -> String {
         field("/completion_tokens_details/reasoning_tokens", "/output_tokens_details/reasoning_tokens"))
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn extract(response: &[u8], responses: bool) -> Result<String, String> { extract_meter(response,responses,None,false) }
 fn extract_meter(response:&[u8], responses:bool, meter:Option<&mut meter::Meter<'_>>,tools:bool) -> Result<String,String>{
     let doc: Value = serde_json::from_slice(response).map_err(|_| BAD_REPLY)?;
@@ -410,11 +412,12 @@ fn query_content(
         "/chat/completions"
     };
     let mut count=meter::Meter::start(image.auxiliary.unwrap_or_else(||meter::lane(endpoint,model,false)),stop);
-    let reply = request_inner(&ep, path, key, Some(&bytes), stop, false, image.budget(), false).inspect_err(|e|count.failed(e))?;
+    let reply = request_inner(&ep, path, key, Some(&bytes), stop, false, image.budget()).inspect_err(|e|count.failed(e))?;
     extract_meter(&reply, responses,Some(&mut count),structured && caps.tools && !caps.schema)
 }
 
 /// Read-only diagnostic. No vision payload, window title, or executable path.
+#[cfg(feature = "desktop-lab")]
 pub(crate) fn identify(cfg:&super::Settings, image:&str)->Result<String,String> {
     if !image.ends_with(".exe") || image.len()>48 ||
         !image.bytes().all(|c|c.is_ascii_alphanumeric()||b"._-".contains(&c)) {return Err(BAD_REPLY.into());}
@@ -1074,10 +1077,11 @@ fn pencil_paths(doc: &Value) -> Result<Vec<Value>, String> {
             flat=p[2..].iter().flat_map(|q|[q[0].clone(),q[1].clone()]).collect::<Vec<_>>();
             flat.as_slice()
         } else { &p[2..] };
+        let (pairs, rest) = coords.as_chunks::<2>();
         if !matches!(p[0].as_str(),Some("curve"|"edge"))
-            || coords.len()<4 || coords.len()%2!=0
-            || coords.chunks_exact(2).any(|q| q[0].as_u64().is_none_or(|x|x>1000) || q[1].as_u64().is_none_or(|y|y>600))
-            || coords[2..].chunks_exact(2).all(|q|q==&coords[..2]) {
+            || pairs.len()<2 || !rest.is_empty()
+            || pairs.iter().any(|[x,y]| x.as_u64().is_none_or(|x|x>1000) || y.as_u64().is_none_or(|y|y>600))
+            || pairs[1..].iter().all(|q|q==&pairs[0]) {
             return Err(BAD_REPLY.into());
         }
         Ok(json!({"action":"drag","value":"pencil","ink":p[1],"curve":p[0]=="curve","knots":coords,
@@ -1519,8 +1523,9 @@ pub(crate) fn normalize_plan(reply: &str) -> Result<Vec<Value>, String> {
             }
             // Compile paired pre/expect contracts into the same local witness
             // as explicit wait_for. Do not silently ignore unknown conditions.
-            if let Some(pre)=item.get("pre") {
-                if pre!="field" || !matches!(act,"type"|"type_text") || i==0 || arr[i-1]["expect"]!="field"{return Err(INVALID_ACTION.into());}
+            if let Some(pre)=item.get("pre")
+                && (pre!="field" || !matches!(act,"type"|"type_text") || i==0 || arr[i-1]["expect"]!="field") {
+                return Err(INVALID_ACTION.into());
             }
             if let Some(expect)=item.get("expect"){
                 if expect!="field" || !matches!(act,"press"|"click"|"ax"|"double_click")
@@ -2048,7 +2053,7 @@ pub(crate) fn warm(endpoint: &str, stop: &AtomicBool) -> bool {
     let Some(_probe) = Warming::begin(ep.host) else { return false; };
     if IDLE.lock().is_ok_and(|v|v.iter().any(|s|s.last_used.elapsed() < Duration::from_secs(15)
         && s.matches(&ep))) { return true; }
-    request_inner(&ep,"/models","",None,stop,false,HttpBudget::Quick,true).is_ok()
+    request_stream(&ep,"/models","",None,stop,false,HttpBudget::Quick,true,None).is_ok()
 }
 
 fn quota_scope(go: bool, body: &[u8]) -> &'static str {
@@ -2067,7 +2072,7 @@ fn quota_scope(go: bool, body: &[u8]) -> &'static str {
 }
 
 fn request(ep:&Endpoint<'_>, path:&str,key:&str,body:Option<&[u8]>,stop:&AtomicBool,google_auth:bool,quick:bool)->Result<Vec<u8>,String>{
-    request_inner(ep,path,key,body,stop,google_auth,if quick {HttpBudget::Quick} else {HttpBudget::Standard},false)
+    request_inner(ep,path,key,body,stop,google_auth,if quick {HttpBudget::Quick} else {HttpBudget::Standard})
 }
 
 #[derive(Clone,Copy,PartialEq)]
@@ -2082,9 +2087,8 @@ fn request_inner(
     stop: &AtomicBool,
     google_auth: bool,
     budget: HttpBudget,
-    warm:bool,
 ) -> Result<Vec<u8>, String> {
-    request_stream(ep,path,key,body,stop,google_auth,budget,warm,None)
+    request_stream(ep,path,key,body,stop,google_auth,budget,false,None)
 }
 type Listener<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(),String>;
 #[allow(clippy::too_many_arguments)]

@@ -6,7 +6,7 @@ mod feedback;
 mod arithmetic;
 pub(super) mod browsing;
 mod sketch;
-mod scroll;
+pub(super) mod scroll;
 pub(super) mod qa;
 use super::*;
 use crate::{navigator, panorama, scene};
@@ -2180,8 +2180,8 @@ impl Drive {
                     started.elapsed().as_millis()
                 );
             }
-            if previous_slot.replace(slot).is_some_and(|old| old!=slot) {
-                if self.trace { println!("planner_switch slot={slot}"); }
+            if previous_slot.replace(slot).is_some_and(|old| old!=slot) && self.trace {
+                println!("planner_switch slot={slot}");
             }
             crate::overlay::working(window,None);
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));
@@ -2388,7 +2388,6 @@ impl Drive {
                     continue 'observe;
                 }
             }
-            let mut steps=steps;
             if tools.is_some() && steps.len()>1 && steps.iter().all(|s|s["action"]=="drag") {
                 if !continuation.is_empty() {return Err(STALE.into());}
                 strokes=steps.iter().cloned().collect();
@@ -2650,15 +2649,14 @@ impl Drive {
                     witnessed = field;
                     continue;
                 }
-                if a["action"]=="press" && let Some(expected)=witnessed.as_ref() {
-                    if let Err(e)=self.confirm_edit(&guard,expected,task,350) {
-                        if transient_uia(&e) && transient<6 {
-                            retries=retries.saturating_sub(1);
-                            transient+=1;
-                            continue 'observe;
-                        }
-                        return Err(e);
+                if a["action"]=="press" && let Some(expected)=witnessed.as_ref()
+                    && let Err(e)=self.confirm_edit(&guard,expected,task,350) {
+                    if transient_uia(&e) && transient<6 {
+                        retries=retries.saturating_sub(1);
+                        transient+=1;
+                        continue 'observe;
                     }
+                    return Err(e);
                 }
                 // A focus witness belongs only to the immediately following step.
                 if title_mismatch && !guide_only && browsing::final_reply(&a) {
@@ -2700,7 +2698,7 @@ impl Drive {
                         let start=Instant::now();
                         let mut recovered=false;
                         let url=a["value"].as_str().unwrap_or("");
-                        let browser=address_batch.then(||exe_of(window)).unwrap_or_default();
+                        let browser = if address_batch { exe_of(window) } else { String::new() };
                         let top=ax.bounds[1] as i32;
                         loop {
                             if let Some(n)=crate::duplex::focused_edit(window)
@@ -2948,10 +2946,10 @@ impl Drive {
                         }
                         return Ok(());
                     }
-                    _ => match {
+                    _ => {
                         progress.clicks.before(&mut scene,&ax,&a)?;
                         if edit {self.verified_note=false;}
-                        if let Some(p)=&path {
+                        let result = if let Some(p)=&path {
                             self.active()?;
                             self.check_activation(&a,task)?;
                             if !guard.valid() || !scene.current(){return Err(STALE.into());}
@@ -2960,27 +2958,28 @@ impl Drive {
                             navigator::pencil(&mut self.input,&guard,p).inspect_err(|e| {
                                 if self.trace {println!("stroke_qa={}",qa::input_failure(e,guard.valid()));}
                             })
-                        } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())}
-                    } {
-                        Err(e) if matches!(kind.as_str(),"type"|"ax")
-                            && e == crate::duplex::TextWitness::ADDRESS_BUSY && guard.valid()
-                            && address_recaptures < 2 => {
-                            self.active()?;
-                            address_recaptures += 1;
-                            if self.trace {println!("omnibox_unconfirmed");}
-                            feedback::note(&mut notes,"pending_focus","No text entered. Address bar could not be verified. Re-focus with Ctrl+L before typing the requested URL. Do not use another field.");
-                            continue 'observe;
+                        } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())};
+                        match result {
+                            Err(e) if matches!(kind.as_str(),"type"|"ax")
+                                && e == crate::duplex::TextWitness::ADDRESS_BUSY && guard.valid()
+                                && address_recaptures < 2 => {
+                                self.active()?;
+                                address_recaptures += 1;
+                                if self.trace {println!("omnibox_unconfirmed");}
+                                feedback::note(&mut notes,"pending_focus","No text entered. Address bar could not be verified. Re-focus with Ctrl+L before typing the requested URL. Do not use another field.");
+                                continue 'observe;
+                            }
+                            Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
+                                feedback::note(&mut notes,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
+                                cascade.rejected(slot);
+                                continue 'observe;
+                            }
+                            Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
+                                fallback=true;try_alternative(&mut notes);continue 'observe;
+                            }
+                            result=>result?,
                         }
-                        Err(e) if kind=="switch" && matches!(e.as_str(),"fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused")=>{
-                            feedback::note(&mut notes,"unavailable","No unique matching window. Inspect current foreground. Use only the exact document title fragment given by user. Never open a new window.");
-                            cascade.rejected(slot);
-                            continue 'observe;
-                        }
-                        Err(e) if !fallback && matches!(kind.as_str(),"open"|"switch") && e.starts_with("open_not_found:")=>{
-                            fallback=true;try_alternative(&mut notes);continue 'observe;
-                        }
-                        result=>result?,
-                    },
+                    }
                 }
                 if kind=="switch" {
                     if self.trace && crate::lab::MEASURE.get().is_some() {

@@ -171,40 +171,70 @@ impl State {
     fn router_decision_id(&self, default: &str) -> String {
         let role = "decision.router";
         // A live revision that removes the optional role must not resurrect it.
-        if self.active["not_after"].as_u64().is_none_or(|t| t <= now())
-            || self.active["roles"][role].is_object()
-        {
+        if self.active["not_after"].as_u64().is_none_or(|t| t <= now()) || self.active["roles"][role].is_object() {
             let i = ROLES.iter().position(|r| r.0 == role).expect("router role");
             let entry = self.current(i);
-            if entry["deprecated"] != true && let Some(id) = entry["model_id"].as_str() {
-                return id.to_owned();
+            if entry["deprecated"] != true
+                && let Some(id) = entry["model_id"].as_str()
+            {
+                return super::routes::router_decision_model(id).to_owned();
             }
         }
-        let i = ROLES.iter().position(|r| r.0 == "decision.default").expect("required role");
-        self.current(i)["model_id"].as_str().unwrap_or(default).to_owned()
+        let i = ROLES
+            .iter()
+            .position(|r| r.0 == "decision.default")
+            .expect("required role");
+        let id = self.current(i)["model_id"].as_str().unwrap_or(default);
+        if id.contains('/') {
+            id.to_owned()
+        } else {
+            format!("google/{id}")
+        }
     }
     fn update(&mut self, doc: Value) {
         self.previous = std::mem::replace(&mut self.active, doc);
         self.failures = [0; ROLES.len()];
     }
+    fn model_matches(role: &str, entry: &Value, model: &str) -> bool {
+        entry["model_id"].as_str().is_some_and(|id| {
+            let id = if role == "decision.router" {
+                super::routes::router_decision_model(id)
+            } else {
+                id
+            };
+            id == model
+        })
+    }
     fn route(&self, endpoint: &str, model: &str) -> Option<&Value> {
         let url = origin(endpoint);
-        ROLES.iter().enumerate().filter(|(_, p)| p.1 == url).find_map(|(i, _)| {
-            let entry = self.current(i);
-            (entry["model_id"] == model).then_some(entry)
-        }).or_else(|| {
-            // Existing manually selected IDs retain signed capabilities.
-            let base=bundled();
-            if base["not_after"].as_u64()? <= now(){return None}
-            base["roles"].as_object()?.values().find(|a| a["endpoint"]==url && a["model_id"]==model)
-        })
+        ROLES
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.1 == url)
+            .find_map(|(i, (role, _, _))| {
+                let entry = self.current(i);
+                Self::model_matches(role, entry, model).then_some(entry)
+            })
+            .or_else(|| {
+                // Existing manually selected IDs retain signed capabilities.
+                let base = bundled();
+                if base["not_after"].as_u64()? <= now() {
+                    return None;
+                }
+                base["roles"]
+                    .as_object()?
+                    .iter()
+                    .find_map(|(role, a)| (a["endpoint"] == url && Self::model_matches(role, a, model)).then_some(a))
+            })
     }
     fn observe(&mut self, endpoint: &str, model: &str, outcome: Outcome) {
         for (i, &(role, url, _)) in ROLES.iter().enumerate() {
             let active = &self.active["roles"][role];
             let prior = &self.previous["roles"][role];
             let fallback = role == "decision.default" && self.active["roles"]["decision.fallback"].is_object();
-            if endpoint == url && active["model_id"] == model && self.failures[i] < 2
+            if endpoint == url
+                && Self::model_matches(role, active, model)
+                && self.failures[i] < 2
                 && ((prior.is_object() && active != prior) || fallback || (i >= REQUIRED && !prior.is_object()))
             {
                 self.failures[i] = match outcome {
@@ -410,26 +440,50 @@ pub(super) fn deprecated(endpoint: &str, model: &str) -> bool {
 }
 #[test]
 fn signed_router_decision_role_is_origin_and_protocol_bound() {
-    let mut d=parse(BASE).unwrap();
-    let mut role=d["roles"]["decision.default"].clone();
-    role["endpoint"]=Value::from(ROUTER);
-    role["protocol"]=Value::from("google-decisions-bearer");
-    role["model_id"]=Value::from("google/gemini-decision-2-new");
-    d["roles"]["decision.router"]=role;
-    assert!(valid(&d,0,now()));
-    let mut s=State::default();
+    let mut d = parse(BASE).unwrap();
+    let mut role = d["roles"]["decision.default"].clone();
+    role["endpoint"] = Value::from(ROUTER);
+    role["protocol"] = Value::from("google-decisions-bearer");
+    role["model_id"] = Value::from("google/gemini-decision-2-new");
+    d["roles"]["decision.router"] = role;
+    assert!(valid(&d, 0, now()));
+    let mut s = State::default();
     s.update(d.clone());
-    assert_eq!(s.router_decision_id(super::DECISION),"google/gemini-decision-2-new");
-    let mut newer=d.clone();
+    assert_eq!(s.router_decision_id(super::DECISION), "google/gemini-decision-2-new");
+    let mut newer = d.clone();
     newer["roles"].as_object_mut().unwrap().remove("decision.router");
-    newer["roles"]["decision.default"]["model_id"]=Value::from("new-default");
-    assert!(valid(&newer,0,now()));
+    newer["roles"]["decision.default"]["model_id"] = Value::from("new-default");
+    assert!(valid(&newer, 0, now()));
     s.update(newer);
-    assert_eq!(s.current(4)["model_id"],"new-default");
-    assert_eq!(s.router_decision_id(super::DECISION),"new-default");
-    for (key,value) in [("endpoint","https://example.invalid"),("protocol","google-decisions")] {
-        let mut invalid=d.clone(); invalid["roles"]["decision.router"][key]=Value::from(value);
-        assert!(!valid(&invalid,0,now()));
+    assert_eq!(s.current(4)["model_id"], "new-default");
+    assert_eq!(s.router_decision_id(super::DECISION), "google/new-default");
+    for (saved, expected) in [
+        (super::DECISION, "google/gemini-decision-2"),
+        ("other/custom", "other/custom"),
+        ("explicit-bare", "explicit-bare"),
+    ] {
+        let mut doc = d.clone();
+        doc["roles"]["decision.router"]["model_id"] = Value::from(saved);
+        assert!(valid(&doc, 0, now()));
+        let mut state = State::default();
+        state.update(doc);
+        assert_eq!(state.router_decision_id(super::DECISION), expected);
+        assert!(state.route(ROUTER, expected).is_some());
+        assert!(state.route(REST, expected).is_none());
+        state.observe(REST, expected, Outcome::NotFound);
+        assert_eq!(state.router_decision_id(super::DECISION), expected);
+        state.observe(ROUTER, expected, Outcome::Malformed);
+        state.observe(ROUTER, expected, Outcome::Malformed);
+        assert_eq!(state.failures[ROLES.len() - 1], 2);
+        assert_eq!(state.router_decision_id(super::DECISION), "google/gemini-decision-2");
+    }
+    for (key, value) in [
+        ("endpoint", "https://example.invalid"),
+        ("protocol", "google-decisions"),
+    ] {
+        let mut invalid = d.clone();
+        invalid["roles"]["decision.router"][key] = Value::from(value);
+        assert!(!valid(&invalid, 0, now()));
     }
 }
 

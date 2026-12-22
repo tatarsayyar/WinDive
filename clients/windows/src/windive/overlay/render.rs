@@ -316,7 +316,7 @@ impl Surface {
     }
     #[cfg(test)]
     pub(super) fn bubble(text:&str,kind:Kind,lang:Lang,s:f32,max_width:i32,reveal:f32,pulse:f32)->Option<Self>{
-        Self::progress_bubble(text,kind,lang,s,max_width,reveal,pulse,"",0.)
+        Self::progress_bubble(text,kind,lang,s,max_width,(reveal,pulse),("",0.))
     }
     pub(super) fn progress_bubble(
         text: &str,
@@ -324,9 +324,8 @@ impl Surface {
         lang: Lang,
         s: f32,
         max_width: i32,
-        reveal: f32,
-        pulse: f32,
-        line:&str,fade:f32,
+        (reveal, pulse): (f32, f32),
+        (line, fade): (&str, f32),
     ) -> Option<Self> {
         let answer = matches!(kind, Kind::Answer | Kind::Coach);
         #[cfg(test)]
@@ -450,6 +449,7 @@ impl Surface {
         let (left, top, w, h) = match mark {
             Mark::Rect([l, t, r, b]) if r > l && b > t => (l - 3, t - 3, r - l + 6, b - t + 6),
             Mark::Rect(_) => return None,
+            #[cfg(test)]
             Mark::Drag((x,y),(u,v)) => {
                 let gap=(14.*s).ceil() as i32;
                 (x.min(u)-gap,y.min(v)-gap,(x-u).abs()+2*gap,(y-v).abs()+2*gap)
@@ -501,6 +501,7 @@ impl Surface {
                     }
                     path
                 }
+                #[cfg(test)]
                 Mark::Drag((x,y),(u,v))=>{
                     let path=Path::new()?;
                     let (vx,vy)=((u-x) as f32,(v-y) as f32);
@@ -540,7 +541,7 @@ impl Surface {
         })?;
         Some((pos, image))
     }
-    pub fn upload(&self, h: HWND, pos: POINT, opacity: u8) -> Option<()> {
+    pub fn upload(&self, h: HWND, pos: POINT, opacity: u8) -> windows::core::Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -559,7 +560,6 @@ impl Surface {
                 Some(&blend),
                 ULW_ALPHA,
             )
-            .ok()
         }
     }
 }

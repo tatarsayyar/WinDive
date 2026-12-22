@@ -31,13 +31,13 @@ pub fn downscale_ref(src: &Bgra, limit: u32) -> Bgra {
     let mut out = Bgra::black(w as _, h as _);
     for (row, dst) in out.data.chunks_exact_mut(4 * w).enumerate() {
         let rows = row * sh / h..(row + 1) * sh / h;
-        for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let l = x * sw / w;
             let r = (x + 1) * sw / w;
             let area = ((r - l) * rows.len()) as u32;
             let mut rgb = [0u32; 3];
             for y in rows.clone() {
-                for p in src.data[(y * sw + l) * 4..(y * sw + r) * 4].chunks_exact(4) {
+                for p in src.data[(y * sw + l) * 4..(y * sw + r) * 4].as_chunks::<4>().0 {
                     for k in 0..3 {
                         rgb[k] += u32::from(p[k])
                     }
@@ -56,4 +56,15 @@ fn box_filter() {
     let mut b = Bgra::black(2, 2);
     b.data[0] = 200;
     assert_eq!(downscale(b, 1).data, [50, 0, 0, 255]);
+}
+#[test]
+fn box_filter_uneven() {
+    let mut b = Bgra::black(3, 2);
+    for (i, pixel) in b.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel[0] = i as u8 * 10;
+    }
+    b.data.extend_from_slice(&[1, 2]);
+    let scaled = downscale(b, 2);
+    assert_eq!((scaled.width, scaled.height), (2, 1));
+    assert_eq!(scaled.data, [15, 0, 0, 255, 30, 0, 0, 255]);
 }

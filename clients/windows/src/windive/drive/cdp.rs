@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -33,7 +36,7 @@ const MAX: usize = 4 * 1024 * 1024;
 
 pub(crate) struct OwnedBrowser {
     child: Child,
-    job: Option<std::os::windows::io::OwnedHandle>,
+    job: Option<OwnedHandle>,
     _run: Run,
 }
 impl OwnedBrowser {
@@ -62,6 +65,7 @@ impl OwnedBrowser {
         }
         Ok(owned)
     }
+    #[cfg(feature = "desktop-lab")]
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }
@@ -71,15 +75,37 @@ impl OwnedBrowser {
 }
 impl Drop for OwnedBrowser {
     fn drop(&mut self) {
-        self.job.take();
+        if let Some(job) = &self.job {
+            let _ = unsafe { TerminateJobObject(HANDLE(job.as_raw_handle()), 1) };
+        }
         if !self.exited() {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
-        // The OS can still be draining subprocess handles after job termination.
-        // Run::drop owns only this new profile.
+        // Reap workers as well as the browser before Run drops the profile.
+        if let Some(job) = self.job.take() {
+            let until = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < until && job_active(&job).is_some_and(|n| n != 0) {
+                sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
+fn job_active(job: &OwnedHandle) -> Option<u32> {
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    unsafe {
+        QueryInformationJobObject(
+            Some(HANDLE(job.as_raw_handle())),
+            JobObjectBasicAccountingInformation,
+            (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+            None,
+        )
+        .ok()?;
+    }
+    Some(info.ActiveProcesses)
+}
+
 pub(crate) fn browser_path() -> Option<&'static Path> {
     find_browser(Path::is_file)
 }
@@ -99,18 +125,25 @@ fn find_browser(available: impl Fn(&Path) -> bool) -> Option<&'static Path> {
 #[test]
 fn browser_fallback() {
     assert!(find_browser(|_| true).unwrap().ends_with("chrome.exe"));
-    assert!(find_browser(|p| p.ends_with("msedge.exe")).unwrap().ends_with("msedge.exe"));
+    assert!(
+        find_browser(|p| p.ends_with("msedge.exe"))
+            .unwrap()
+            .ends_with("msedge.exe")
+    );
     assert!(find_browser(|_| false).is_none());
 }
 
 fn spawn(visible: bool) -> Result<OwnedBrowser> {
+    spawn_at(browser_path().ok_or("Установите Chrome или Edge.")?, visible, &[])
+}
+
+fn spawn_at(exe: &Path, visible: bool, flags: &[&str]) -> Result<OwnedBrowser> {
     let run = Run::new()?;
     runtime_tmp::check_space(run.path(), 100 * 1024 * 1024)?;
-    let exe = browser_path()
-    .ok_or("Установите Chrome или Edge.")?;
     let profile = run.path().join("profile");
     std::fs::create_dir(&profile).map_err(|_| BAD)?;
     let child = Command::new(exe)
+        .args(flags)
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([
             if visible {
@@ -144,6 +177,7 @@ fn localhost(port: u16) -> SocketAddr {
 fn tcp(port: u16) -> Result<TcpStream> {
     let s = TcpStream::connect_timeout(&localhost(port), Duration::from_millis(700))
         .map_err(|_| "CDP: порт браузера недоступен.")?;
+    s.set_nodelay(true).map_err(|_| BAD)?;
     s.set_read_timeout(Some(Duration::from_millis(700))).map_err(|_| BAD)?;
     s.set_write_timeout(Some(Duration::from_millis(700))).map_err(|_| BAD)?;
     Ok(s)
@@ -250,27 +284,34 @@ impl Tab {
             let (p, u) = started(&child, check)?;
             (p, u, Some(child))
         };
+        Self::connect(port, &url, owned, check)
+    }
+    fn socket(port: u16, url: &str, owned: Option<OwnedBrowser>) -> Result<Self> {
         let s = tcp(port)?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX))
             .max_frame_size(Some(MAX));
-        let (ws, _) = client_with_config(url.as_str(), s, Some(config)).map_err(|_| BAD)?;
+        let (ws, _) = client_with_config(url, s, Some(config)).map_err(|_| BAD)?;
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_millis(65)))
             .map_err(|_| BAD)?;
-        let mut t = Self {
+        Ok(Self {
             ws,
             session: None,
             serial: 0,
             context: None,
             owned,
-        };
-        let id = t.call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
-            .as_str()
-            .ok_or(BAD)?
-            .to_owned();
+        })
+    }
+    fn connect(port: u16, url: &str, owned: Option<OwnedBrowser>, check: &mut Check) -> Result<Self> {
+        let mut t = Self::socket(port, url, owned)?;
+        let id =
+            t.browser_call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
+                .as_str()
+                .ok_or(BAD)?
+                .to_owned();
         t.context = Some(id);
-        t.call(
+        t.browser_call(
             "Browser.setDownloadBehavior",
             json!({"behavior":"deny","browserContextId":t.context}),
             check,
@@ -279,23 +320,33 @@ impl Tab {
         Ok(t)
     }
     fn add(&mut self, check: &mut Check) -> Result<()> {
-        let t = self;
-        let target = t.call(
+        let target = self.browser_call(
             "Target.createTarget",
-            json!({"url":"about:blank","browserContextId":t.context}),
+            json!({"url":"about:blank","browserContextId":self.context}),
             check,
         )?;
         let id = target["targetId"].as_str().ok_or(BAD)?;
-        let link = t.call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
-        t.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
-        t.call("Page.enable", json!({}), check)?;
+        let link = self.browser_call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
+        self.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
+        self.call("Page.enable", json!({}), check)?;
         Ok(())
     }
+    fn browser_call(&mut self, method: &'static str, params: Value, check: &mut Check) -> Result<Value> {
+        self.exchange(method, params, check, true)
+    }
     fn call(&mut self, method: &'static str, params: Value, check: &mut Check) -> Result<Value> {
+        self.exchange(method, params, check, false)
+    }
+    fn exchange(&mut self, method: &'static str, params: Value, check: &mut Check, browser: bool) -> Result<Value> {
         check()?;
+        let session = if browser {
+            None
+        } else {
+            Some(self.session.as_deref().ok_or(BAD)?)
+        };
         self.serial += 1;
         let mut cmd = json!({"id":self.serial,"method":method,"params":params});
-        if let Some(sid) = &self.session {
+        if let Some(sid) = session {
             cmd["sessionId"] = json!(sid);
         }
         self.ws.send(Message::Text(cmd.to_string().into())).map_err(|_| BAD)?;
@@ -308,10 +359,7 @@ impl Tab {
                     if v["id"].as_u64() != Some(self.serial) {
                         continue;
                     }
-                    if v.get("error").is_some()
-                        || v["sessionId"].as_str() != self.session.as_deref()
-                        || !v["result"].is_object()
-                    {
+                    if v.get("error").is_some() || v["sessionId"].as_str() != session || !v["result"].is_object() {
                         return Err(BAD.into());
                     }
                     return Ok(v["result"].take());
@@ -328,7 +376,7 @@ impl Tab {
         Err(TIMEOUT.into())
     }
 
-    fn eval(&mut self, expr: &'static str, check: &mut Check) -> Result<Value> {
+    fn eval(&mut self, expr: &str, check: &mut Check) -> Result<Value> {
         let mut v = self.call(
             "Runtime.evaluate",
             json!({"expression":expr,"returnByValue":true,"timeout":1300}),
@@ -398,26 +446,13 @@ impl Tab {
         {
             return Err(DENIED.into());
         }
-        let pos = self.eval(SEARCH, check)?;
-        if pos.is_null() {
-            return Err("CDP: единственное доступное поле поиска не найдено.".into());
+        // The only dynamic part is a JSON string literal. Check, focus,
+        // recheck, and fill the same element in one renderer task. A later
+        // overlay or focus change cannot redirect keyboard input to another field.
+        if self.eval(&format!("({SEARCH})({})", json!(text)), check)? != true {
+            return Err("CDP: ввод в единственное доступное поле поиска не подтверждён.".into());
         }
-        let (x, y) = (pos["x"].as_f64().ok_or(DENIED)?, pos["y"].as_f64().ok_or(DENIED)?);
-        for action in ["mousePressed", "mouseReleased"] {
-            self.call(
-                "Input.dispatchMouseEvent",
-                json!({"type":action,"x":x,"y":y,"button":"left","clickCount":1}),
-                check,
-            )?;
-        }
-        if self.eval(FOCUSED, check)? != true {
-            return Err("CDP: фокус поля поиска не подтверждён.".into());
-        }
-        self.call("Input.insertText", json!({"text":text}), check)?;
-        if self.eval(LENGTH, check)?.as_u64() != Some(text.encode_utf16().count() as u64) {
-            return Err("CDP: ввод в поиск не подтверждён.".into());
-        }
-        Ok("Ввод в поле поиска подтверждён. Форма не отправлялась.".into())
+        Ok("Ввод в поле поиска подтверждён. Команда отправки формы не выполнялась.".into())
     }
 }
 // The caller cannot pass script, selector, target ID, frame, mouse coordinates,
@@ -427,28 +462,54 @@ const READ: &str = r#"(()=>{
  if(document.querySelector('input[type=password],input[autocomplete*=password],input[autocomplete^=cc-],input[autocomplete=one-time-code]'))return {protected:true};
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
  const pre=[...document.querySelectorAll('pre')].find(visible);
- const text=(root)=>{if(!root)return '';let a=[],n=0,i=0,w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);while(w.nextNode()&&++i<5000&&n<6500){let e=w.currentNode.parentElement;if(!e||e.closest('script,style,noscript,template,input,select,textarea,form,[contenteditable],[hidden],[aria-hidden=true]')||!visible(e))continue;let s=w.currentNode.textContent.slice(0,6500-n).trim();if(s){a.push(s);n+=s.length}}return a.join('\n')};
+ const clip=(s,n)=>{
+   let v=s.slice(0,n);
+   if(/[\uD800-\uDBFF]$/.test(v)&&/[\uDC00-\uDFFF]/.test(s.charAt(n)))v=v.slice(0,-1);
+   return v.replace(/[\uD800-\uDFFF]/gu,'\uFFFD');
+ };
+ const text=(root)=>{
+   if(!root)return '';
+   let a=[],n=0,i=0,w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+   while(w.nextNode()&&++i<5000&&n<6500){
+     let e=w.currentNode.parentElement;
+     if(!e||e.closest('script,style,noscript,template,input,select,textarea,form,[contenteditable],[hidden],[aria-hidden=true]')||!visible(e))continue;
+     let separator=Number(a.length>0),s=clip(w.currentNode.textContent,6500-n-separator).trim();
+     if(s){a.push(s);n+=s.length+separator}
+   }
+   return a.join('\n');
+ };
  const heading=[...document.querySelectorAll('h1,[role=heading][aria-level="1"],pre .h1')].find(visible);
  const title=document.title.trim()||text(heading);
  const dates=[...document.querySelectorAll('time[itemprop="datePublished"]')].filter(visible);
  const date=dates.length===1?text(dates[0]):'';
- return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre)};
+ return {ready:true,visible:document.visibilityState==='visible',date,title:clip(title,240),body:text(document.body),pre:text(pre)};
 })()"#;
-const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
-const SEARCH: &str = r#"(()=>{
- const q=[];
- for(const e of document.querySelectorAll('input[type=search],input[role=searchbox],form[role=search] input[type=text]')){
-   if(!e.getClientRects().length || e.value || e.disabled || e.readOnly || !['search','text'].includes(e.type))continue;
-   const b=e.getBoundingClientRect();
-   for(const f of [.5,.25,.75]){
-     const x=b.x+b.width*f,y=b.y+b.height/2;
-     if(document.elementFromPoint(x,y)===e){q.push({x,y});break}
-   }
- }
- return q.length===1?q[0]:null
-})()"#;
-const FOCUSED: &str = r#"(()=>{let e=document.activeElement;return e.matches('input[type=search],input[role=searchbox],form[role=search] input[type=text]')&&['text','search'].includes(e.type)&&!e.readOnly&&!e.disabled&&!e.value})()"#;
-const LENGTH: &str = "['text','search'].includes(document.activeElement.type)?document.activeElement.value.length:-1";
+const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],input[autocomplete*=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
+const SEARCH: &str = r#"(text)=>{
+ const selector='input[type=search],input[role=searchbox],form[role=search] input[type=text]';
+ const protectedForm='input[type=password],input[autocomplete*=password],input[autocomplete^=cc-],input[autocomplete=one-time-code]';
+ const modal='dialog[open], [role=dialog][aria-modal=true]';
+ const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
+ const candidates=()=>{
+   if(document.querySelector(protectedForm))return [];
+   const dialogs=[...document.querySelectorAll(modal)].filter(visible);
+   return [...document.querySelectorAll(selector)].filter(e=>{
+     if(!visible(e)||e.value||e.matches(':disabled')||e.readOnly||!['search','text'].includes(e.type)||dialogs.some(d=>!d.contains(e)))return false;
+     if(e.maxLength>=0&&text.length>e.maxLength)return false;
+     const b=e.getBoundingClientRect();
+     return [.5,.25,.75].some(f=>document.elementFromPoint(b.x+b.width*f,b.y+b.height/2)===e);
+   });
+ };
+ const [field,other]=candidates();
+ if(!field||other)return false;
+ field.focus({preventScroll:true});
+ const [focused,extra]=candidates();
+ if(focused!==field||extra||document.activeElement!==field)return false;
+ Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,text);
+ if(field.value!==text)return false;
+ field.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertText',data:text}));
+ return field.isConnected&&field.value===text;
+}"#;
 
 fn web_url(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
@@ -513,13 +574,30 @@ fn plain(v: &str, max: usize) -> String {
 mod session_browser;
 pub(super) use session_browser::{Browser, read_request};
 fn publication(date: &str, q: &str) -> Option<String> {
-    let months = ["january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december"];
+    let months = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
     let month = q.contains("месяц") || q.contains("month");
-    if !month && !q.contains("год") && !q.contains("year") { return None; }
+    if !month && !q.contains("год") && !q.contains("year") {
+        return None;
+    }
     let mut parts = date.split(|c: char| !c.is_alphanumeric()).filter(|t| {
-        if month { months.iter().any(|m| m.eq_ignore_ascii_case(t)) }
-        else { t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n)) }
+        if month {
+            months.iter().any(|m| m.eq_ignore_ascii_case(t))
+        } else {
+            t.len() == 4 && t.parse::<i32>().is_ok_and(|n| (1500..=2200).contains(&n))
+        }
     });
     let value = parts.next()?;
     parts.next().is_none().then(|| value.to_owned())
@@ -529,20 +607,23 @@ fn public_heading(raw: &str) -> String {
     // A transfer *amount* matters, a document number or protocol version
     // does not. Always check the intact title for credentials and cards first.
     let mut after_standard = false;
-    let screened = title.split_whitespace().filter(|word| {
-        let id = word.trim_matches(['(', ')', '[', ']', ',', ':']);
-        let reference = after_standard && id.bytes().all(|b| b.is_ascii_digit());
-        after_standard = matches!(id.to_ascii_lowercase().as_str(), "rfc" | "iso" | "iec");
-        let version = id.split_once('/').is_some_and(|(name, ver)| {
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())
-                && ver.contains('.') && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        });
-        !reference && !version
-    }).collect::<Vec<_>>().join(" ");
-    if super::private_display(&title)
-        || super::session::denied(&screened, "")
-        || title.chars().any(char::is_control)
-    {
+    let screened = title
+        .split_whitespace()
+        .filter(|word| {
+            let id = word.trim_matches(['(', ')', '[', ']', ',', ':']);
+            let reference = after_standard && id.bytes().all(|b| b.is_ascii_digit());
+            after_standard = matches!(id.to_ascii_lowercase().as_str(), "rfc" | "iso" | "iec");
+            let version = id.split_once('/').is_some_and(|(name, ver)| {
+                !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_alphabetic())
+                    && ver.contains('.')
+                    && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            });
+            !reference && !version
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if super::private_display(&title) || super::session::denied(&screened, "") || title.chars().any(char::is_control) {
         return String::new();
     }
     title.chars().take(180).collect()
@@ -657,6 +738,9 @@ fn respond(
     }
     Ok(reply)
 }
+#[cfg(all(test, feature = "desktop-lab"))]
+mod web_lab;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,9 +779,13 @@ mod tests {
     }
     #[test]
     fn read_only_terms_do_not_authorize_secrets() {
-        for s in ["JSON Web Token (JWT)", "Hypertext Transfer Protocol -- HTTP/1.1",
-            "RFC 7230: Document Transfer Protocol", "RFC 7519: Identity Token (JWT)",
-            "RFC 2616: Hypertext Transfer Protocol -- HTTP/1.1"] {
+        for s in [
+            "JSON Web Token (JWT)",
+            "Hypertext Transfer Protocol -- HTTP/1.1",
+            "RFC 7230: Document Transfer Protocol",
+            "RFC 7519: Identity Token (JWT)",
+            "RFC 2616: Hypertext Transfer Protocol -- HTTP/1.1",
+        ] {
             assert_eq!(public_heading(s), s)
         }
         for s in [
@@ -705,8 +793,11 @@ mod tests {
             "JSON Web Token (JWT) password: private",
             "Hypertext Transfer Protocol -- HTTP/1.1 4111 1111 1111 1111",
             "Transfer 1000",
-            "Token = private", "Identity Token : private", "RFC 7519 key = private",
-            "RFC 7230 Transfer 1000", r#"{"key":"private"}"#,
+            "Token = private",
+            "Identity Token : private",
+            "RFC 7519 key = private",
+            "RFC 7230 Transfer 1000",
+            r#"{"key":"private"}"#,
         ] {
             assert!(public_heading(s).is_empty())
         }

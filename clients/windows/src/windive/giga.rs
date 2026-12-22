@@ -496,19 +496,19 @@ impl Fft320 {
             *slot = (c as f32, s as f32);
         }
         let mut tw320 = [[(0.0f32, 0.0f32); 64]; 5];
-        for n1 in 0..5 {
-            for k2 in 0..64 {
+        for (n1, row) in tw320.iter_mut().enumerate() {
+            for (k2, slot) in row.iter_mut().enumerate() {
                 let angle = -std::f64::consts::TAU * (n1 * k2) as f64 / 320.0;
                 let (s, c) = angle.sin_cos();
-                tw320[n1][k2] = (c as f32, s as f32);
+                *slot = (c as f32, s as f32);
             }
         }
         let mut tw5 = [[(0.0f32, 0.0f32); 5]; 5];
-        for k1 in 0..5 {
-            for n1 in 0..5 {
+        for (k1, row) in tw5.iter_mut().enumerate() {
+            for (n1, slot) in row.iter_mut().enumerate() {
                 let angle = -std::f64::consts::TAU * (k1 * n1) as f64 / 5.0;
                 let (s, c) = angle.sin_cos();
-                tw5[k1][n1] = (c as f32, s as f32);
+                *slot = (c as f32, s as f32);
             }
         }
         Ok(Self {
@@ -549,11 +549,10 @@ impl Fft320 {
 
     pub(crate) fn power(&self, audio: &[i16], out: &mut [f32; 161]) {
         let mut sub = [[(0.0f32, 0.0f32); 64]; 5];
-        for n1 in 0..5 {
-            let row = &mut sub[n1];
-            for n2 in 0..64 {
+        for (n1, row) in sub.iter_mut().enumerate() {
+            for (n2, slot) in row.iter_mut().enumerate() {
                 let idx = 5 * n2 + n1;
-                row[n2] = (audio[idx] as f32 * (1.0 / 32768.0) * self.window[idx], 0.0);
+                *slot = (audio[idx] as f32 * (1.0 / 32768.0) * self.window[idx], 0.0);
             }
             self.fft64(row);
             if n1 > 0 {
@@ -739,8 +738,10 @@ impl Giga {
                 return Err(INVALID.into());
             }
             bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>().0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect()
         } else {
             Vec::new()
@@ -784,7 +785,7 @@ impl Giga {
             self.endpoint=Some(endpoint::Detector::load(&self.env).ok());
         }
         let detector=self.endpoint.as_mut()?.as_mut()?;
-        match detector.feed(&crate::voice::resample(pcm)) {
+        match detector.feed(pcm) {
             Ok(status)=>status,
             Err(_)=>{self.endpoint=Some(None);None}
         }
@@ -893,7 +894,7 @@ impl Giga {
             let audio = &self.pcm[index * 160..][..320];
             self.fft.power(audio, &mut power);
             let mut bands = [0f32; 64];
-            for (&p, filters) in power.iter().zip(self.mel.chunks_exact(64)) {
+            for (&p, filters) in power.iter().zip(self.mel.as_chunks::<64>().0) {
                 for (band, f) in bands.iter_mut().zip(filters) {
                     *band += f * p;
                 }
@@ -1002,7 +1003,7 @@ impl Giga {
             for t in 0..rows {
                 let mut best = 0;
                 let mut high = f32::NEG_INFINITY;
-                for (k, w) in weight.chunks_exact(768).enumerate() {
+                for (k, w) in weight.as_chunks::<768>().0.iter().enumerate() {
                     let score = w
                         .iter()
                         .enumerate()

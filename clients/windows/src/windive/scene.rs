@@ -79,7 +79,7 @@ enum Request {
     Act(
         LiveControl,
         LiveAction,
-        Guard,
+        Box<Guard>,
         Instant,
         SyncSender<Result<bool, String>>,
     ),
@@ -160,7 +160,7 @@ impl Watcher {
             .try_send(Request::Act(
                 n,
                 operation,
-                g,
+                Box::new(g),
                 Instant::now() + Duration::from_millis(240),
                 tx,
             ))

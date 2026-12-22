@@ -15,7 +15,10 @@ if ($Store) {
 }
 $paths=@('ui.rs','i18n.rs')+@(Get-ChildItem "$ui/ui/*.rs" -File | Sort-Object Name | ForEach-Object { "ui/$($_.Name)" })
 $source=($paths | ForEach-Object { [IO.File]::ReadAllText("$ui/$_").Replace("`r`n","`n") }) -join "`n"
-$stamp=$version+' '+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
+# Keep the read-only -Check path available in Windows PowerShell as well.
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $stamp = $version + ' ' + [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '') }
+finally { $sha.Dispose() }
 $manifest=Join-Path $dest 'gallery.txt'
 if ($Check) {
     if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -First 1) -cne $stamp) {

@@ -172,7 +172,7 @@ impl Reference {
                 let mut sums = [0u64; 3];
                 for row in rows.clone() {
                     let line = &src[4 * (row * stride + a)..4 * (row * stride + z)];
-                    for px in line.chunks_exact(4) {
+                    for px in line.as_chunks::<4>().0 {
                         for c in 0..3 {
                             sums[c] += u64::from(px[c]);
                         }

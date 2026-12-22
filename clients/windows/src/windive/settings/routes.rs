@@ -11,10 +11,31 @@ pub struct Slot {
 }
 pub(crate) const REALTIME: &str = "wss://api.openai.com/v1/realtime";
 
+pub(super) fn router_decision_model(model: &str) -> &str {
+    // Migrate only the old built-in ID. Explicit custom overrides stay literal.
+    if model == DECISION {
+        "google/gemini-decision-2"
+    } else {
+        model
+    }
+}
+
 pub(crate) fn set_live_provider(google:bool)->Result<(),String>{
     write_bytes(&local()?.join(r"WinDive\live-provider"), if google {b"google".to_vec()} else {b"openai".to_vec()})
 }
 impl Slot {
+    pub(crate) fn is_router_decision(&self) -> bool {
+        self.protocol == "google-decisions-bearer" && self.url == ROUTER
+    }
+
+    pub(crate) fn decision_model(&self) -> &str {
+        if self.is_router_decision() {
+            router_decision_model(&self.model)
+        } else {
+            &self.model
+        }
+    }
+
     fn use_saved_key(&mut self, root:&Path, cfg:&Settings) {
         if !self.key.is_empty() { return; }
         // Only the exact, built-in websocket may borrow its own provider key.
@@ -27,6 +48,7 @@ impl Slot {
             self.key=read_api(root,endpoint).key;
         }
     }
+    #[cfg(feature = "desktop-lab")]
     fn json(&self) -> Value {
         json!({"protocol":self.protocol,"base_url":self.url,"api_key":self.key,"model_id":self.model})
     }
@@ -56,28 +78,46 @@ impl Slot {
         if s.key.is_empty() {
             return Err("Для другого адреса укажите отдельный ключ.".into());
         }
+        if s.model != s.decision_model() {
+            s.model = s.decision_model().to_owned();
+        }
         Ok(s)
     }
 }
 fn automatic_decision(root: &Path, cfg: &Settings) -> Slot {
     let slot = |endpoint: &str, key: String| {
         if endpoint == ROUTER {
-            Slot { protocol:"google-decisions-bearer".into(), url:ROUTER.into(), key, model:registry::router_decision_id(DECISION) }
+            Slot {
+                protocol: "google-decisions-bearer".into(),
+                url: ROUTER.into(),
+                key,
+                model: registry::router_decision_id(DECISION),
+            }
         } else {
-            Slot { protocol:"google-decisions".into(), url:REST.into(), key, model:registry::id("decision.default", DECISION) }
+            Slot {
+                protocol: "google-decisions".into(),
+                url: REST.into(),
+                key,
+                model: registry::id("decision.default", DECISION),
+            }
         }
     };
     if !cfg.key.is_empty() && matches!(cfg.endpoint.as_str(), ROUTER | GOOGLE | REST) {
         return slot(&cfg.endpoint, cfg.key.clone());
     }
     for endpoint in [ROUTER, GOOGLE] {
-        if cfg.endpoint == endpoint { continue; }
+        if cfg.endpoint == endpoint {
+            continue;
+        }
         let saved = read_api(root, endpoint);
         if saved.provider == Provider::Api && saved.endpoint == endpoint && !saved.key.is_empty() {
             return slot(endpoint, saved.key);
         }
     }
-    Slot { protocol:"off".into(), ..Slot::default() }
+    Slot {
+        protocol: "off".into(),
+        ..Slot::default()
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +186,9 @@ impl Routes {
                 ("google-decisions-bearer", ROUTER) => registry::router_decision_id(DECISION),
                 _ => self.router.model.clone(),
             };
+        }
+        if self.router.model != self.router.decision_model() {
+            self.router.model = self.router.decision_model().to_owned();
         }
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
@@ -236,6 +279,7 @@ impl Routes {
         }
         Ok(())
     }
+    #[cfg(feature = "desktop-lab")]
     pub fn save(&self, cfg: &Settings) -> Result<(), String> {
         self.validate()?;
         let root = local()?;
@@ -247,6 +291,7 @@ impl Routes {
 }
 
 /// Import explicit credentials from a pipe. Never reuse a stored secret for an imported URL.
+#[cfg(feature = "desktop-lab")]
 pub fn import(profile: &Value) -> Result<(), String> {
     let planner = Slot::parse(&profile["planner"])?;
     if !planner.url.starts_with("https://") || !matches!(planner.protocol.as_str(), "google-rest" | "openai") {
@@ -278,7 +323,7 @@ fn automatic_decisions_use_only_the_own_provider_profile() {
         let chosen=automatic_decision(&dir,&planner);
         assert_eq!(chosen.url,ROUTER); assert_eq!(chosen.key,relay.key);
         assert_ne!(chosen.key,planner.key);
-        assert_eq!(chosen.model,registry::router_decision_id(DECISION));
+        assert_eq!(chosen.model, "google/gemini-decision-2");
     }
     let chosen=automatic_decision(&dir,&google);
     assert_eq!(chosen.url,REST); assert_eq!(chosen.key,google.key);
@@ -315,20 +360,52 @@ fn automatic_decisions_use_only_the_own_provider_profile() {
 #[test]
 fn saved_ids_survive_auto_resolution_and_switching_provider_drops_credentials() {
     let mut r = Routes {
-        router: Slot { protocol:"google-decisions".into(), url:REST.into(), model:"manual-decision".into(), ..Slot::default() },
-        live: Slot { protocol:"google-live".into(), url:WS.into(), model:"manual-live".into(), key:"test-only".into() },
+        router: Slot {
+            protocol: "google-decisions".into(),
+            url: REST.into(),
+            model: "manual-decision".into(),
+            ..Slot::default()
+        },
+        live: Slot {
+            protocol: "google-live".into(),
+            url: WS.into(),
+            model: "manual-live".into(),
+            key: "test-only".into(),
+        },
         native: false,
         level: "none".into(),
     };
-    r.resolve_auto(Some(("google-live",WS)));
+    r.resolve_auto(Some(("google-live", WS)));
     assert_eq!(r.live.model, "manual-live");
     assert_eq!(r.router.model, "manual-decision");
     assert!(!r.live.key.is_empty());
-    r.router.model="Auto".into();
-    r.resolve_auto(Some(("openai-realtime",REALTIME)));
+    r.router.model = "Auto".into();
+    r.resolve_auto(Some(("openai-realtime", REALTIME)));
     assert!(r.live.key.is_empty());
-    assert_eq!(r.live.model, registry::id("live.openai","gpt-realtime"));
-    assert_eq!(r.router.model, registry::id("decision.default",DECISION));
+    assert_eq!(r.live.model, registry::id("live.openai", "gpt-realtime"));
+    assert_eq!(r.router.model, registry::id("decision.default", DECISION));
+
+    let cfg = Settings {
+        key: "inherited-fixture".into(),
+        ..empty(ROUTER)
+    };
+    for (stored, expected) in [
+        ("Auto", "google/gemini-decision-2"),
+        (DECISION, "google/gemini-decision-2"),
+        ("google/gemini-decision-2", "google/gemini-decision-2"),
+        ("explicit-bare", "explicit-bare"),
+        ("custom/decision", "custom/decision"),
+    ] {
+        let saved = json!({"protocol":"google-decisions-bearer","base_url":ROUTER,
+            "model_id":stored,"api_key":""});
+        r.router = Slot::parse(&saved).unwrap();
+        r.resolve_auto(None);
+        assert_eq!(r.router.model, expected);
+        let resolved = r.router.resolved(&cfg).unwrap();
+        assert_eq!(resolved.model, expected);
+        assert_eq!(resolved.key, cfg.key);
+        assert!(r.router.resolved(&empty(GOOGLE)).is_err());
+    }
 }
 
 #[test]

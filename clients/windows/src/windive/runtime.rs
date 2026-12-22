@@ -1,8 +1,14 @@
-use super::{Apartment, Settings, brain, drive, load, settings, sha256, update};
+use super::{Settings, brain, drive, settings};
+#[cfg(any(test, not(feature = "desktop-lab")))]
+use super::Apartment;
+#[cfg(not(feature = "desktop-lab"))]
+use super::{load, sha256, update};
 use crate::platform::{backend::Input, plan::PlannedEvent as E};
 use crate::platform::{frame::Bgra, win::jpeg::Jpeg};
 use serde_json::{Value, json};
-use std::{ffi::OsString, path::Path, time::Instant};
+use std::time::Instant;
+#[cfg(not(feature = "desktop-lab"))]
+use std::ffi::OsString;
 
 pub(crate) fn fixture() -> Result<Vec<u8>, String> {
     let mut img = Bgra::black(512, 164);
@@ -113,26 +119,26 @@ fn packaged_self_test() {
     }
     assert!(drive::local("Открой сайт example.org и закрой вкладку").is_none());
 }
+#[cfg(not(feature = "desktop-lab"))]
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+#[cfg(not(feature = "desktop-lab"))]
 pub(crate) static ROUTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+#[cfg(not(feature = "desktop-lab"))]
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 // Only the explicitly requested hybrid measurement may use stored backup profiles.
+#[cfg(not(feature = "desktop-lab"))]
 pub(super) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync::OnceLock::new();
 
 
+#[cfg(not(feature = "desktop-lab"))]
 pub(super) type Trial<'a> = &'a std::convert::Infallible;
+#[cfg(not(feature = "desktop-lab"))]
 pub(crate) const fn baseline()->bool { false }
+#[cfg(not(feature = "desktop-lab"))]
 pub(crate) const fn bound_pid()->Option<u32>{None}
-pub(super) static SPLIT: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> {
-    let path = Path::new(&cfg.speech);
-    if !super::speech_setup::selected(path) {
-        return Err("Выберите автономный пакет GigaAM v4 в настройках речи.".into());
-    }
-    Ok(path.to_path_buf())
-}
 
+#[cfg(not(feature = "desktop-lab"))]
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}

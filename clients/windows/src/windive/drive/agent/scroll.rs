@@ -4,23 +4,75 @@ use super::*;
 use crate::platform::win::monitor;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer,
-    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
+};
+
+const MIN_GAP: Duration = Duration::from_millis(25);
+const SMOOTH_PERIOD: Duration = Duration::from_millis(30);
+const TAKEOVER_POLL: Duration = Duration::from_millis(3);
 
 // Keep sub-tick waits local to this gesture. Changing the system timer
 // resolution would affect other applications and the RDP session.
-struct WheelTimer(Option<HANDLE>);
+pub(in crate::drive) struct WheelTimer {
+    handle: Option<HANDLE>,
+    period: Duration,
+    deadline: Instant,
+}
 impl WheelTimer {
-    fn new() -> Self {
-        Self(unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok())
+    pub(in crate::drive) fn new(smooth: bool) -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                windows::core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self {
+            handle,
+            period: if smooth { SMOOTH_PERIOD } else { MIN_GAP },
+            deadline: Instant::now(),
+        }
     }
-    fn wait(&self, remaining: Duration) {
-        let interval = remaining.min(Duration::from_millis(3));
-        if let Some(timer) = self.0 {
-            let relative = -(interval.as_nanos().div_ceil(100).max(1) as i64);
+
+    pub(in crate::drive) fn wait_next(&self, mut check: impl FnMut() -> ResultOf<()>) -> ResultOf<()> {
+        loop {
+            check()?;
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.wait_slice(left);
+        }
+    }
+
+    pub(in crate::drive) fn dispatched(&mut self, at: Instant) {
+        let next = self.deadline + self.period;
+        // Absorb small wake-up delays, but discard the old phase if it would
+        // require a burst. Anchor the floor to the completed send, not its start.
+        self.deadline = if next >= at + MIN_GAP { next } else { at + self.period };
+    }
+
+    #[cfg(all(test, feature = "desktop-lab"))]
+    pub(in crate::drive) fn period(&self) -> Duration {
+        self.period
+    }
+
+    #[cfg(all(test, feature = "desktop-lab"))]
+    pub(in crate::drive) fn high_res(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    pub(in crate::drive) fn wait_slice(&self, interval: Duration) {
+        let interval = interval.min(TAKEOVER_POLL);
+        if let Some(timer) = self.handle {
+            let relative = -(interval.as_nanos().div_ceil(100) as i64);
             if unsafe { SetWaitableTimer(timer, &relative, 0, None, None, false) }.is_ok()
-                && unsafe { WaitForSingleObject(timer, 10) } == WAIT_OBJECT_0 {
+                && unsafe { WaitForSingleObject(timer, 10) } == WAIT_OBJECT_0
+            {
                 return;
             }
         }
@@ -29,10 +81,27 @@ impl WheelTimer {
 }
 impl Drop for WheelTimer {
     fn drop(&mut self) {
-        if let Some(timer) = self.0.take() {
+        if let Some(timer) = self.handle.take() {
             let _ = unsafe { CloseHandle(timer) };
         }
     }
+}
+
+#[test]
+fn wheel_cadence_keeps_phase_without_catching_up_after_a_stall() {
+    let mut clock = WheelTimer::new(true);
+    let start = clock.deadline;
+    clock.dispatched(start + Duration::from_millis(5));
+    assert_eq!(clock.deadline, start + Duration::from_millis(30));
+    let late = start + Duration::from_millis(100);
+    clock.dispatched(late);
+    assert_eq!(clock.deadline, late + Duration::from_millis(30));
+
+    let mut clock = WheelTimer::new(false);
+    let at = clock.deadline + Duration::from_millis(5);
+    clock.dispatched(at);
+    assert_eq!(clock.deadline, at + Duration::from_millis(25));
+    assert_eq!(clock.wait_next(|| Err("cancelled".into())), Err("cancelled".into()));
 }
 
 fn visible(nodes: &[LiveControl], needle: &str, [x, y, w, h]: [f64; 4]) -> bool {
@@ -150,16 +219,14 @@ impl Drive {
         let lines = count(step)?;
         let until = step["until"].as_str().map(str::to_lowercase);
         let started = Instant::now();
-        let period = Duration::from_millis(if smooth { 32 } else { 25 });
-        let mut deadline = started;
         let mut edge = Boundary::default();
         let mut sent = 0;
         let _motion = monitor::watch_motion();
-        let clock = WheelTimer::new();
+        let mut clock = WheelTimer::new(smooth);
         while sent < lines.unsigned_abs() {
             // Do not queue events in Windows. On takeover no wheel event is
             // outstanding. Poll the cheap physical latch, not UIA, in pauses.
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            clock.wait_next(|| {
                 if guard.physical != monitor::user_input_count()
                     || guard.stop.load(SeqCst)
                     || guard.generation.load(SeqCst) != guard.epoch
@@ -172,8 +239,8 @@ impl Drive {
                     }
                     return Err("Прокрутка прервана".into());
                 }
-                clock.wait(remaining);
-            }
+                Ok(())
+            })?;
             if let Some(target) = until.as_ref() {
                 if sent == 0 && visible(&ax.nodes, target, ax.bounds) {
                     break;
@@ -197,9 +264,7 @@ impl Drive {
             }
             self.input.wheel_frame(guard.window, guard.physical, lines.signum())?;
             sent += 1;
-            // Pay for validation and capture within the frame period.
-            // A delayed frame is never followed by a burst.
-            deadline = (deadline + period).max(Instant::now() + Duration::from_millis(24));
+            clock.dispatched(Instant::now());
         }
         if self.trace {
             println!(

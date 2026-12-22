@@ -1,6 +1,7 @@
 //! Offline checks plus explicit, isolated desktop and live microphone acceptance runs.
 pub(crate) mod acoustic;
 mod full;
+mod exe_stress;
 mod session;
 use super::{Apartment, Settings, drive, load, settings, sha256, update, voice};
 use serde_json::{Value,json};
@@ -375,6 +376,10 @@ pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> 
 }
 
 pub fn cli(args: &[OsString]) -> Result<(), String> {
+    if args.first().is_some_and(|flag| flag == "--exe-stress-child") {
+        let [_, token, round] = args else { return Err("Use Invoke-WinDiveExeStress.ps1".into()) };
+        return exe_stress::run(token, round);
+    }
     let _com = Apartment::new()?;
     if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}
     if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}

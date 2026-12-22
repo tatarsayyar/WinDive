@@ -153,7 +153,7 @@ fn scale_pixels(frame:&Frame,limit:u32,bgr:&[u8])->Result<Vec<u8>,String>{
     }
     let w = (frame.width * limit / side).max(1);
     let mut pixels = Bgra::black(frame.width, frame.height);
-    for (dst, src) in pixels.data.chunks_exact_mut(4).zip(bgr.chunks_exact(3)) {
+    for (dst, src) in pixels.data.as_chunks_mut::<4>().0.iter_mut().zip(bgr.as_chunks::<3>().0) {
         dst[..3].copy_from_slice(src);
     }
     let small = downscale(pixels, w);
@@ -297,6 +297,7 @@ fn grab(cap: &mut WinCapture, display: u32, bounds: [f64; 4]) -> Result<Frame, S
     cap.grab(display,bounds)
 }
 impl Scene {
+    #[cfg(feature = "desktop-lab")]
     pub fn capture(cap: &mut WinCapture, requested: u32) -> Result<(Self, Frame), String> {
         Self::capture_mode(cap,requested,false)
     }
@@ -387,8 +388,8 @@ impl Scene {
                 let end = y * width + right;
                 let offset=(y-dy)*stride+left-dx;
                 for (pixel, bgr) in dst.data[offset * 4..(offset+right-left)*4]
-                    .chunks_exact_mut(4)
-                    .zip(src[start * 3..end * 3].chunks_exact(3))
+                    .as_chunks_mut::<4>().0.iter_mut()
+                    .zip(src[start * 3..end * 3].as_chunks::<3>().0)
                 {
                     pixel[..3].copy_from_slice(bgr);
                 }
@@ -523,16 +524,16 @@ impl Scene {
         {
             return Err(MOVED.into());
         }
-        if now.jpeg != self.reference.jpeg {
-            if changed(
+        if now.jpeg != self.reference.jpeg
+            && changed(
                 self.pixels()?,
                 &decode(&now)?,
                 now.width as usize,
                 x,
                 y,
-            ) {
-                return Err(CHANGED.into());
-            }
+            )
+        {
+            return Err(CHANGED.into());
         }
         self.check(cap)
     }

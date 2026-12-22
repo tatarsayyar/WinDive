@@ -13,7 +13,7 @@ pub(super) fn one_relative_move(s:&str)->bool {
         !["дважды","два раза","ещё","еще","затем","twice","again","then"].iter().any(|x|s.contains(x))
 }
 
-fn relative_tab_key(task: &str) -> Option<&'static str> {
+pub(in crate::drive) fn relative_tab_key(task: &str) -> Option<&'static str> {
     let request = task.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let words = request.split_whitespace().collect::<Vec<_>>().join(" ");
     match words.as_str() {
@@ -77,14 +77,14 @@ impl TabState {
     }
 }
 
-pub(super) struct SwitchCycle<T> { visited: Vec<T>, pending: bool }
+pub(in crate::drive) struct SwitchCycle<T> { visited: Vec<T>, pending: bool }
 impl<T: Eq> SwitchCycle<T> {
-    pub(super) fn new() -> Self {Self {visited: Vec::new(), pending:false}}
-    pub(super) fn dispatched(&mut self, before: T) {
+    pub(in crate::drive) fn new() -> Self {Self {visited: Vec::new(), pending:false}}
+    pub(in crate::drive) fn dispatched(&mut self, before: T) {
         if self.visited.last() != Some(&before) {self.visited.push(before);}
         self.pending = true;
     }
-    pub(super) fn observed(&mut self, after: impl FnOnce() -> T) -> bool {
+    pub(in crate::drive) fn observed(&mut self, after: impl FnOnce() -> T) -> bool {
         if !std::mem::take(&mut self.pending) {return false;}
         let after=after();
         // Selecting the current tab is not a traversal. The existing
@@ -116,6 +116,29 @@ pub(super) fn switches_window(step:&Value) -> bool {
         matches!(value.to_ascii_lowercase().replace(' ', "").as_str(), "alt+tab" | "alt+shift+tab" | "shift+alt+tab"))
 }
 
+// Keep the dispatch budget and confirmation policy independent of the input
+// backend. An acknowledged dispatch without a changed selection is not success.
+pub(in crate::drive) fn switch_tab_once<C, Before>(
+    context: &mut C,
+    key: &str,
+    confirmed_tabs: usize,
+    dispatch: impl FnOnce(&mut C, &Value) -> ResultOf<Before>,
+    mut changed: impl FnMut(&mut C, &Before) -> ResultOf<bool>,
+) -> ResultOf<()> {
+    if confirmed_tabs < 2 {
+        return Err(crate::i18n::bi("Two browser tabs could not be confirmed.", "Не удалось подтвердить две вкладки браузера.").into());
+    }
+    let before = dispatch(context, &action("press", key))?;
+    let until = Instant::now() + Duration::from_millis(650);
+    loop {
+        if changed(context, &before)? { return Ok(()); }
+        if Instant::now() >= until {
+            return Err(crate::i18n::bi("Tab change could not be confirmed.", "Смена вкладки не подтверждена.").into());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub(in crate::drive) fn relative_tab_task(drive: &mut Drive, task: &str) -> ResultOf<Option<&'static str>> {
     let owner = scene::window();
     let Some(key) = relative_tab_key(task).filter(|_| browser(owner)) else {return Ok(None)};
@@ -124,29 +147,30 @@ pub(in crate::drive) fn relative_tab_task(drive: &mut Drive, task: &str) -> Resu
         && crate::platform::win::monitor::user_input_count() == physical;
     let frame = drive.nav.observer().read(640)?;
     if frame.window != owner || !frame.valid() || !check(drive.physical) {return Err(STALE.into());}
-    if browser_tabs(&frame.nodes,owner).count() < 2 {
-        return Err(crate::i18n::bi("Two browser tabs could not be confirmed.", "Не удалось подтвердить две вкладки браузера.").into());
-    }
-    let initial_title = caption(owner);
-    let selected = selected_browser_tab(&frame.nodes,owner).map(<[i32]>::to_vec);
-    drive.check(true)?;
-    if !check(drive.physical) {return Err(STALE.into());}
-    drive.execute(&action("press", key), [0.; 4])?;
-    let until = Instant::now() + Duration::from_millis(650);
-    loop {
-        drive.check(true)?;
-        if !check(drive.physical) {return Err(STALE.into());}
-        let current = caption(owner);
-        if !current.is_empty() && current != initial_title {break;}
-        if let Some(old) = selected.as_deref()
-            && let Ok(current) = drive.nav.observer().read(140)
-            && current.window == owner && current.valid()
-            && selected_browser_tab(&current.nodes,owner).is_some_and(|new| new != old) {break;}
-        if Instant::now() >= until {
-            return Err(crate::i18n::bi("Tab change could not be confirmed.", "Смена вкладки не подтверждена.").into());
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
+    switch_tab_once(
+        drive,
+        key,
+        browser_tabs(&frame.nodes, owner).count(),
+        |drive, step| {
+            let initial_title = caption(owner);
+            let selected = selected_browser_tab(&frame.nodes, owner).map(<[i32]>::to_vec);
+            drive.check(true)?;
+            if !check(drive.physical) {return Err(STALE.into());}
+            drive.execute(step, [0.; 4])?;
+            Ok((initial_title, selected))
+        },
+        |drive, (initial_title, selected)| {
+            drive.check(true)?;
+            if !check(drive.physical) {return Err(STALE.into());}
+            let current = caption(owner);
+            if !current.is_empty() && current != *initial_title {return Ok(true);}
+            Ok(selected.as_deref().is_some_and(|old| {
+                drive.nav.observer().read(140).is_ok_and(|current|
+                    current.window == owner && current.valid()
+                        && selected_browser_tab(&current.nodes, owner).is_some_and(|new| new != old))
+            }))
+        },
+    )?;
     if drive.trace { println!("relative_tab moves=1 confirmed=true held={}", drive.held_count()); }
     Ok(Some(crate::i18n::bi("Tab switched.", "Вкладка переключена.")))
 }

@@ -54,6 +54,7 @@ pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<S
 
 // In text-only mode even "Компьютер, открой почту" is prose.
 // Explicit mode selections are handled before prose is committed.
+#[cfg(any(test, feature = "desktop-lab"))]
 pub(super) fn dictated(raw: &str) -> Option<Speech> {
     let text = raw.trim();
     if text.is_empty() || raw.chars().any(char::is_control) {
@@ -260,6 +261,7 @@ fn browser_witness_requires_an_exact_label(){
 }
 
 // QA only. Compare the proposed literal inside UIA, never retrieve field contents.
+#[cfg(feature = "desktop-lab")]
 pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
     let Some(edit) = focused_edit(window) else {return false};
     let name = edit.name.to_lowercase();

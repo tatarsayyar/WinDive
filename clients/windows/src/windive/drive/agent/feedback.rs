@@ -70,7 +70,7 @@ pub(super) fn sanitize(a: &mut Value, field: Option<&LiveControl>, task: &str) {
     let private = private_text(v)
         || sensitive(v)
         || field.is_some_and(|n| !safe(n, task))
-        || (v.contains("://") && (v.contains(['?', '#', '@', '%']) || v.split('/').any(|p| private_text(p))));
+        || (v.contains("://") && (v.contains(['?', '#', '@', '%']) || v.split('/').any(private_text)));
     let redact=private || kind == "open_path" || (kind == "open_url" && destination(a).is_err()) || v.len() > 512;
     if edit && !private {
         let target = a["id"].as_str().unwrap_or("focused control");

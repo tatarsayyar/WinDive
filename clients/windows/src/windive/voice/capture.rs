@@ -54,12 +54,15 @@ impl Drop for ComGuard {
 #[derive(Clone, Copy)]
 enum MixFormat {
     DirectPcm16Mono24k,
-    Convert {
-        channels: usize,
-        rate: u32,
-        bits: u16,
-        float: bool,
-    },
+    Convert(PcmFormat),
+}
+
+#[derive(Clone, Copy)]
+struct PcmFormat {
+    channels: usize,
+    rate: u32,
+    bits: u16,
+    float: bool,
 }
 
 struct Capture {
@@ -185,12 +188,12 @@ fn parse_mix_format(fmt: *const WAVEFORMATEX) -> Option<MixFormat> {
         if !float && bits == 16 && channels == 1 && rate == RATE {
             Some(MixFormat::DirectPcm16Mono24k)
         } else {
-            Some(MixFormat::Convert {
+            Some(MixFormat::Convert(PcmFormat {
                 channels,
                 rate,
                 bits,
                 float,
-            })
+            }))
         }
     }
 }
@@ -198,13 +201,11 @@ fn parse_mix_format(fmt: *const WAVEFORMATEX) -> Option<MixFormat> {
 fn convert_to_24k_mono(
     raw: &[u8],
     frames: usize,
-    channels: usize,
-    rate: u32,
-    bits: u16,
-    float: bool,
+    format: PcmFormat,
     scratch: &mut Vec<i16>,
     out: &mut VecDeque<i16>,
 ) {
+    let PcmFormat { channels, rate, bits, float } = format;
     let bytes_per_sample = (bits / 8) as usize;
     let frame_bytes = channels.saturating_mul(bytes_per_sample);
     if frame_bytes == 0 || raw.len() < frames.saturating_mul(frame_bytes) {
@@ -354,33 +355,19 @@ impl Capture {
                                 self.pending.extend(std::iter::repeat_n(0i16, n));
                             } else {
                                 let raw = std::slice::from_raw_parts(data_ptr, n * 2);
-                                for pair in raw.chunks_exact(2) {
-                                    self.pending.push_back(i16::from_le_bytes([pair[0], pair[1]]));
+                                for &pair in raw.as_chunks::<2>().0 {
+                                    self.pending.push_back(i16::from_le_bytes(pair));
                                 }
                             }
                         }
-                        MixFormat::Convert {
-                            channels,
-                            rate,
-                            bits,
-                            float,
-                        } => {
+                        MixFormat::Convert(format) => {
                             if silent {
-                                let out_n = ((n as u64 * RATE as u64) / rate as u64).max(1) as usize;
+                                let out_n = ((n as u64 * RATE as u64) / format.rate as u64).max(1) as usize;
                                 self.pending.extend(std::iter::repeat_n(0i16, out_n));
                             } else {
-                                let bytes = n * channels * (bits / 8) as usize;
+                                let bytes = n * format.channels * (format.bits / 8) as usize;
                                 let raw = std::slice::from_raw_parts(data_ptr, bytes);
-                                convert_to_24k_mono(
-                                    raw,
-                                    n,
-                                    channels,
-                                    rate,
-                                    bits,
-                                    float,
-                                    &mut self.resample_acc,
-                                    &mut self.pending,
-                                );
+                                convert_to_24k_mono(raw, n, format, &mut self.resample_acc, &mut self.pending);
                             }
                         }
                     }
@@ -854,9 +841,7 @@ pub(super) fn run_draining(
         let mut connection = Connection::default();
         let mut handoff = Handoff::starting(started);
         let res = capture_loop(
-            stop,
-            quit,
-            epoch,
+            CaptureControl { stop, quit, epoch },
             send,
             remote,
             |now| {
@@ -933,16 +918,22 @@ fn reopen_backoff(restarts: u32) -> Duration {
 fn interrupted_pcm(remote: bool, streaming: bool, elapsed: Duration) -> bool {
     remote && streaming && elapsed >= Duration::from_millis(800)
 }
+
+struct CaptureControl<'a> {
+    stop: &'a AtomicBool,
+    quit: &'a AtomicBool,
+    epoch: &'a AtomicU64,
+}
+
 fn capture_loop<T>(
-    stop: &AtomicBool,
-    quit: &AtomicBool,
-    epoch: &AtomicU64,
+    control: CaptureControl<'_>,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
     remote: bool,
     mut other_capture: impl FnMut(Instant) -> bool,
     open: impl Fn() -> Result<T, String>,
     next: impl Fn(&mut T) -> Result<Option<Samples>, String>,
 ) -> Result<(), String> {
+    let CaptureControl { stop, quit, epoch } = control;
     let mut resume = Instant::now();
     let mut mic: Option<T> = None;
     let mut last = resume;

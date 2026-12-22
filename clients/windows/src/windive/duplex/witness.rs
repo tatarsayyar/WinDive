@@ -243,7 +243,7 @@ fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant
         }
         let size = i32::try_from(text.encode_utf16().count()).ok()?;
         let actual = length.GetText(size + 1).ok()?;
-        Some(actual == BSTR::from(text))
+        Some(actual == text)
     }
 }
 

@@ -134,6 +134,7 @@ impl Playback {
         self.started.map(|at| at.checked_duration_since(reference).ok_or(FAILED))
     }
 
+    #[cfg(feature = "desktop-lab")]
     fn result(self, ticket: u64, reference: Instant) -> Option<Result<(Duration, Duration), String>> {
         if self.ticket != ticket {
             return Some(Err(STOPPED.into()));
@@ -188,6 +189,7 @@ fn unfinished_stream_does_not_report_audio_failure() {
 
 /// Diagnostic path only. The live executor waits for the matching stream to
 /// consume PCM data, never for playback completion.
+#[cfg(feature = "desktop-lab")]
 pub fn playback_after(end: Instant, timeout: Duration) -> Result<(Duration, Duration), String> {
     let ticket = REQUESTED.get().ok_or(FAILED)?;
     let since = Instant::now();
@@ -705,11 +707,11 @@ impl Stream {
         self.pending.clear();
     }
     pub fn push(&mut self, pcm: &[u8]) -> Result<(), String> {
-        if pcm.len() % 2 != 0 || self.pending.len() + pcm.len() / 2 > 24_000 * 45 {
+        let (samples, tail) = pcm.as_chunks::<2>();
+        if !tail.is_empty() || self.pending.len() + samples.len() > 24_000 * 45 {
             return Err("Неверный буфер Live PCM".into());
         }
-        self.pending
-            .extend(pcm.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])));
+        self.pending.extend(samples.iter().copied().map(i16::from_le_bytes));
         self.pump()
     }
     pub fn pump(&mut self) -> Result<(), String> {

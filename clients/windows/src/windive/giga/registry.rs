@@ -54,10 +54,10 @@ fn policy(d: &Value, signer: &[u8], now: u64) -> R<()> {
     if d.get("key_id").is_some() && !field(d, "key_id")?.eq_ignore_ascii_case(&crate::sha256(signer)?) {
         return Err(SIGNATURE.into());
     }
-    if let Some(expiry) = d.get("not_after") {
-        if now >= expiry.as_u64().ok_or(INVALID)? {
-            return Err("Срок действия реестра GigaAM истёк.".into());
-        }
+    if let Some(expiry) = d.get("not_after")
+        && now >= expiry.as_u64().ok_or(INVALID)?
+    {
+        return Err("Срок действия реестра GigaAM истёк.".into());
     }
     if d.get("min_app_version").is_some()
         && version(field(d, "min_app_version")?)? > version(crate::VERSION.split('-').next().ok_or(INVALID)?)?
