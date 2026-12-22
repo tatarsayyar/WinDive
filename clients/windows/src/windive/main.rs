@@ -532,6 +532,9 @@ fn status(text: &str, quiet: bool) {
     *STATUS.lock().unwrap() = Some((text.to_string(), quiet, None))
 }
 fn tick() {
+    if ACTIVE.load(SeqCst) {
+        overlay::pulse();
+    }
     let mut item = STATUS.lock().unwrap();
     let Some((text, quiet, until)) = item.as_mut() else {
         return;
@@ -637,6 +640,17 @@ impl Studio {
         };
         let dictate = forced || (c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
         let live = !dictate && c["mode"] == "live";
+        let mode = match (dictate, live) {
+            (true, _) => config::tr(en, "Диктовка", "Dictation"),
+            (_, true) => config::tr(en, "Быстрый Live", "Fast Live"),
+            _ => config::tr(en, "Управление", "Control"),
+        };
+        let report = |ru: &str, eng: &str, body: &str| {
+            status(&format!("{mode}   ·   {}\n{body}", config::tr(en, ru, eng)), quiet)
+        };
+        let listen = |s: &str| report("Слушаю…", "Listening…", s);
+        let speak = |s: &str| report("Говорю…", "Speaking…", s);
+        let say = |ru: &str, eng: &str| report(ru, eng, "");
         let native = live && c["routes"]["native"] == true;
         let mic = c["audio"]["mic"].as_str().unwrap_or("");
         let mut engine = match self.engine.take() {
@@ -644,7 +658,8 @@ impl Studio {
             _ => Engine::new(&self.path, dictate)?,
         };
         check()?;
-        say("Слушаю…", "Listening…");
+        listen("");
+        let mut shown = 0;
         let mut pcm = Vec::new();
         let mut last = 0;
         let mut n = 0;
@@ -657,6 +672,10 @@ impl Studio {
                 last = n
             }
             let ended = engine.feed(buf)?;
+            if engine.partial().len() != shown {
+                shown = engine.partial().len();
+                listen(engine.partial());
+            }
             let q = QUEUE.lock().unwrap();
             let held = q.held.is_some() && c["activation"] != "toggle";
             Ok(q.finish
@@ -693,7 +712,7 @@ impl Studio {
             say("Команда не распознана", "Unknown command");
             return Ok(());
         }
-        say("Думаю…", "Thinking…");
+        report("Думаю…", "Thinking…", text);
         let spoken = c["audio"]["spoken"] != false;
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -721,13 +740,26 @@ impl Studio {
             let result = (|| -> R {
                 if native {
                     let mut p = audio::Player::new()?;
-                    brain::native(&c, &pcm, |b| p.play(b))?;
-                    return p.drain();
+                    let mut started = false;
+                    brain::native(&c, &pcm, |b| {
+                        if !started {
+                            speak("");
+                            started = true;
+                        }
+                        p.play(b)
+                    })?;
+                    p.drain()?;
+                    say("Готово", "Done");
+                    return Ok(());
                 }
                 let mut player = None;
                 let answer = brain::reply(&c, text, &memory::context(), |s| {
                     check()?;
-                    status(s, quiet);
+                    if spoken {
+                        speak(s);
+                    } else {
+                        report("Ответ", "Reply", s);
+                    }
                     if spoken {
                         if player.is_none() {
                             player = Some(audio::Player::new()?)
@@ -741,7 +773,7 @@ impl Studio {
                 }
                 check()?;
                 memory::push(text, &answer);
-                status(&answer, quiet);
+                report("Ответ", "Reply", &answer);
                 Ok(())
             })();
             done.store(true, SeqCst);

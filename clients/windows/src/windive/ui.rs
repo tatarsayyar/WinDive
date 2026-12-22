@@ -17,7 +17,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{Error as WinError, PCWSTR, w},
+    core::{Error as WinError, Owned, PCWSTR, w},
 };
 
 #[link(name = "kernel32")]
@@ -449,7 +449,7 @@ fn key_saved(v: &Value) -> bool {
 }
 
 // The scene has no HWND dependencies: the same physical-pixel layout feeds both render paths.
-const ACCENT: COLORREF = rgb(250, 22, 34);
+pub const ACCENT: COLORREF = rgb(250, 22, 34);
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
 }
@@ -470,20 +470,15 @@ impl Palette {
         [self.panel, self.field, self.bg]
     }
     fn new(light: bool) -> Self {
-        let [bg, panel, field, ink, dim, rule] = if light {
-            [244, 255, 250, 20, 84, 151]
-        } else {
-            [18, 28, 23, 247, 179, 113]
-        }
-        .map(gray);
-        let red = if light { rgb(186, 10, 23) } else { rgb(255, 111, 119) };
+        let [bg, field, ink, dim] = if light { [246, 249, 18, 89] } else { [11, 28, 248, 177] }.map(gray);
+        let red = if light { rgb(192, 12, 26) } else { rgb(255, 103, 115) };
         Self {
             bg,
-            panel,
             field,
             ink,
             dim,
-            rule,
+            panel: if light { gray(255) } else { rgb(19, 19, 22) },
+            rule: if light { rgb(226, 226, 231) } else { rgb(36, 36, 41) },
             red,
         }
     }
@@ -496,29 +491,26 @@ enum Face {
     Button,
     Index,
 }
-const FACES: [(&str, i32, i32); 5] = [
-    ("Georgia", 47, 400),
-    ("Georgia", 23, 400),
-    ("Segoe UI", 15, 400),
-    ("Segoe UI", 15, 600),
-    ("Consolas", 14, 700),
-];
-struct Fonts([HFONT; 5]);
+pub fn font(dpi: u32, h: i32, weight: i32) -> Owned<HFONT> {
+    let mut request = LOGFONTW {
+        lfHeight: -scale(h, dpi),
+        lfWeight: weight,
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    for (to, from) in request.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+        *to = from;
+    }
+    unsafe { Owned::new(CreateFontIndirectW(&request)) }
+}
+struct Fonts([Owned<HFONT>; 5]);
 impl Fonts {
     fn new(dpi: u32) -> Self {
-        Self(FACES.map(|(name, h, weight)| {
-            let mut request = LOGFONTW {
-                lfHeight: -scale(h, dpi),
-                lfWeight: weight,
-                lfCharSet: DEFAULT_CHARSET,
-                lfQuality: CLEARTYPE_QUALITY,
-                ..Default::default()
-            };
-            for (to, from) in request.lfFaceName.iter_mut().zip(name.encode_utf16()) {
-                *to = from;
-            }
-            unsafe { CreateFontIndirectW(&request) }
-        }))
+        Self([(36, 800), (22, 700), (15, 400), (15, 600), (13, 600)].map(|(h, w)| font(dpi, h, w)))
+    }
+    fn get(&self, face: Face) -> HFONT {
+        *self.0[face as usize]
     }
     fn set(&self, wnd: HWND, kind: Control) {
         let face = if matches!(kind, Control::Button(_)) {
@@ -526,19 +518,10 @@ impl Fonts {
         } else {
             Face::Body
         };
-        unsafe { SendMessageW(wnd, WM_SETFONT, Some(WPARAM(self.0[face as usize].0 as usize)), None) };
+        unsafe { SendMessageW(wnd, WM_SETFONT, Some(WPARAM(self.get(face).0 as usize)), None) };
     }
 }
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        for f in self.0 {
-            if !f.is_invalid() {
-                let _ = unsafe { DeleteObject(f.into()) };
-            }
-        }
-    }
-}
-fn scale(v: i32, dpi: u32) -> i32 {
+pub fn scale(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -563,11 +546,20 @@ fn shift(mut r: RECT, y: i32) -> RECT {
 fn inset(r: RECT, by: i32) -> RECT {
     rect(r.left + by, r.top + by, width(r) - 2 * by, height(r) - 2 * by)
 }
+pub fn round(dc: HDC, r: RECT, d: i32, color: COLORREF) {
+    unsafe {
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, color);
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+        SelectObject(dc, brush);
+        SelectObject(dc, pen);
+    }
+}
 fn fill(dc: HDC, r: RECT, color: COLORREF) {
     unsafe {
-        let brush = CreateSolidBrush(color);
-        FillRect(dc, &r, brush);
-        let _ = DeleteObject(brush.into());
+        SetDCBrushColor(dc, color);
+        FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
     }
 }
 fn text(dc: HDC, font: HFONT, s: &str, mut r: RECT, color: COLORREF, measure: bool) -> RECT {
@@ -581,12 +573,8 @@ fn text(dc: HDC, font: HFONT, s: &str, mut r: RECT, color: COLORREF, measure: bo
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, color);
         let flags = DT_WORDBREAK | DT_NOPREFIX;
-        DrawTextW(
-            dc,
-            &mut value,
-            &mut r,
-            if measure { flags | DT_CALCRECT } else { flags },
-        );
+        let format = if measure { flags | DT_CALCRECT } else { flags };
+        DrawTextW(dc, &mut value, &mut r, format);
         SelectObject(dc, prev);
     }
     r
@@ -600,7 +588,8 @@ enum Control {
     Status,
 }
 enum Item {
-    Shape(RECT, COLORREF),
+    Panel(RECT, COLORREF),
+    Mark(RECT, COLORREF),
     Text(RECT, Face, COLORREF, String),
 }
 struct Child {
@@ -657,7 +646,7 @@ struct Scene {
     h: i32,
     dpi: u32,
 }
-const EDIT_HEIGHT: i32 = 40;
+const EDIT_HEIGHT: i32 = 44;
 #[derive(Clone, Copy)]
 struct View<'a> {
     cfg: &'a Value,
@@ -704,7 +693,7 @@ impl Flow<'_> {
         self.y += self.s(n);
     }
     fn measure(&self, face: Face, s: &str, w: i32) -> RECT {
-        let font = self.fonts.0[face as usize];
+        let font = self.fonts.get(face);
         text(self.dc, font, s, rect(0, 0, w, 0), self.p.ink, true)
     }
     fn label(&mut self, face: Face, color: COLORREF, s: &str) {
@@ -713,27 +702,21 @@ impl Flow<'_> {
         self.scene.items.push(Item::Text(r, face, color, s.into()));
         self.y += h;
     }
-    fn line(&mut self) {
-        let r = rect(self.x, self.y, self.w, self.s(1));
-        self.scene.items.push(Item::Shape(r, self.p.rule));
-        self.gap(1);
-    }
     fn cards(&mut self, cards: &[Card]) {
         for Card(index, category, title, body) in cards {
             let (x, y, w) = (self.x, self.y, self.w);
             let slot = self.scene.items.len();
-            self.scene.items.push(Item::Shape(RECT::default(), self.p.panel));
-            self.line();
+            self.scene.items.push(Item::Panel(RECT::default(), self.p.panel));
             let pad = self.s(18);
             (self.x, self.w) = (x + pad, w - pad * 2);
-            self.gap(13);
+            self.gap(16);
             let category = tr(self.en, *category);
-            self.label(Face::Index, self.p.red, &format!("{index:02}   /   {category}"));
+            self.label(Face::Index, self.p.red, &format!("{index:02}    {category}"));
             self.label(Face::Section, self.p.ink, tr(self.en, *title));
             self.gap(9);
             body(self);
             self.gap(16);
-            self.scene.items[slot] = Item::Shape(rect(x, y, w, self.y - y), self.p.panel);
+            self.scene.items[slot] = Item::Panel(rect(x, y, w, self.y - y), self.p.panel);
             (self.x, self.w) = (x, w);
             self.gap(16);
         }
@@ -811,9 +794,11 @@ impl Flow<'_> {
                     } else {
                         at(self.view.cfg, field.path()).as_str().unwrap_or("")
                     };
+                    let field_box = rect(self.x, self.y + lh, self.w, eh);
+                    self.scene.items.push(Item::Panel(field_box, self.p.field));
                     self.scene.children.extend([
                         Child::new(Control::Label(field), rect(self.x, self.y, self.w, lh), label),
-                        Child::new(Control::Edit(field), rect(self.x, self.y + lh, self.w, eh), value),
+                        Child::new(Control::Edit(field), inset(field_box, self.s(10)), value),
                     ]);
                     self.y += lh + eh + self.s(8);
                 }
@@ -1036,7 +1021,6 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
     let margin = scale(if w < scale(620, dpi) { 16 } else { 32 }, dpi);
     let content = (w - margin * 2).min(scale(1120, dpi));
     let scene = Scene {
-        items: vec![Item::Shape(rect(0, 0, w, scale(4, dpi)), ACCENT)],
         w,
         dpi,
         ..Scene::default()
@@ -1052,13 +1036,22 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
         y: 0,
         en,
     };
-    f.rows(&[
-        Gap(22),
-        Index(("WINDIVE   /   ГОЛОСОВАЯ СТАНЦИЯ", "WINDIVE   /   VOICE WORKSTATION")),
+    let s = |v| scale(v, dpi);
+    let x = f.x;
+    f.scene.items.extend([
+        Item::Mark(rect(x, s(24), s(44), s(44)), p.ink),
+        Item::Text(rect(x + s(7), s(30), s(30), s(32)), Face::Section, p.bg, "W".into()),
+        Item::Mark(rect(x + s(31), s(49), s(7), s(7)), ACCENT),
+        Item::Text(
+            rect(x + s(57), s(18), s(210), s(56)),
+            Face::Hero,
+            p.ink,
+            "windive".into(),
+        ),
     ]);
-    let (title, description, left, right) = if view.state.page == Page::Home {
+    f.gap(80);
+    let (description, left, right) = if view.state.page == Page::Home {
         (
-            "WinDive",
             (
                 "Голос, текст и управление Windows — в одном месте.",
                 "Voice, text, and Windows control in one place.",
@@ -1068,7 +1061,6 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
         )
     } else {
         (
-            tr(en, caption(Pick(Nav, 1)).0),
             (
                 "Провайдеры, звук и настройки рабочего места.",
                 "Providers, audio, and workspace preferences.",
@@ -1077,15 +1069,12 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
             PRO_RIGHT,
         )
     };
-    f.label(Face::Hero, p.ink, title);
     f.rows(&[Body(description), Gap(12), choices(Nav, same("")), Gap(4)]);
-    f.line();
     f.gap(16);
     f.columns(left, right);
     if view.state.page == Page::Pro {
         f.cards(MAINTENANCE);
     }
-    f.line();
     f.rows(&[
         Gap(10),
         Body((
@@ -1099,36 +1088,29 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
     f.scene
 }
 
-fn button_paint(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, r: RECT, cap: &str, flags: (bool, bool, bool, bool)) {
-    let (chosen, hot, down, focused) = flags;
+fn button_paint(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, r: RECT, child: &Child, flags: (bool, bool, bool)) {
+    let (hover, down, focused) = flags;
+    let active = child.selected || child.primary;
+    let nav = matches!(child.kind, Control::Button(Pick(Nav, _)));
+    fill(dc, r, if nav { p.bg } else { p.panel });
     let edge = scale(1, dpi);
-    fill(dc, r, if chosen || hot { ACCENT } else { p.rule });
-    fill(
-        dc,
-        inset(r, edge),
-        if hot {
-            if down { rgb(212, 13, 25) } else { ACCENT }
-        } else if down {
-            p.bg
-        } else {
-            p.field
-        },
-    );
-    if chosen && !hot {
-        fill(dc, rect(r.left, r.top, scale(4, dpi), height(r)), ACCENT);
-    }
+    let h = height(r);
+    let color = if active {
+        if down { rgb(206, 12, 24) } else { ACCENT }
+    } else if down || hover {
+        p.rule
+    } else {
+        p.field
+    };
+    round(dc, r, h, if active { color } else { p.rule });
+    round(dc, inset(r, edge), h - 2 * edge, color);
     let mut label = inset(r, scale(14, dpi));
-    let h = height(text(dc, fonts.0[Face::Button as usize], cap, label, p.ink, true));
-    label.top = r.top + (height(r) - h) / 2;
-    label.bottom = label.top + h + edge;
-    text(
-        dc,
-        fonts.0[Face::Button as usize],
-        cap,
-        label,
-        if hot { gray(0) } else { p.ink },
-        false,
-    );
+    let font = fonts.get(Face::Button);
+    let cap = &child.caption;
+    let th = height(text(dc, font, cap, label, p.ink, true));
+    label.top = r.top + (h - th) / 2;
+    label.bottom = label.top + th + edge;
+    text(dc, font, cap, label, if active { gray(255) } else { p.ink }, false);
     if focused {
         let _ = unsafe { DrawFocusRect(dc, &inset(r, scale(4, dpi))) };
     }
@@ -1137,40 +1119,26 @@ fn paint(dc: HDC, fonts: &Fonts, p: &Palette, scene: &Scene, scroll: i32, viewpo
     fill(dc, rect(0, 0, scene.w, viewport), p.bg);
     for item in &scene.items {
         match item {
-            Item::Shape(r, color) => fill(dc, shift(*r, -scroll), *color),
+            Item::Mark(r, c) => round(dc, shift(*r, -scroll), height(*r).min(scale(24, scene.dpi)), *c),
+            Item::Panel(r, color) => {
+                let r = shift(*r, -scroll);
+                let d = scale(24, scene.dpi);
+                round(dc, r, d, p.rule);
+                round(dc, inset(r, scale(1, scene.dpi)), d, *color);
+            }
             Item::Text(r, face, color, s) => {
-                text(dc, fonts.0[*face as usize], s, shift(*r, -scroll), *color, false);
+                text(dc, fonts.get(*face), s, shift(*r, -scroll), *color, false);
             }
         }
     }
     if gallery {
-        let body = fonts.0[Face::Body as usize];
+        let body = fonts.get(Face::Body);
         for child in &scene.children {
-            let Child {
-                kind,
-                caption,
-                r,
-                selected,
-                primary,
-                ..
-            } = child;
-            match kind {
-                Control::Button(_) => button_paint(
-                    dc,
-                    fonts,
-                    p,
-                    scene.dpi,
-                    *r,
-                    caption,
-                    (*selected, *primary, false, false),
-                ),
-                Control::Label(_) => {
-                    text(dc, body, caption, *r, p.ink, false);
-                }
-                Control::Edit(_) => {
-                    fill(dc, *r, p.rule);
-                    fill(dc, inset(*r, scale(1, scene.dpi)), p.field);
-                    text(dc, body, caption, inset(*r, scale(8, scene.dpi)), p.ink, false);
+            let r = child.r;
+            match child.kind {
+                Control::Button(_) => button_paint(dc, fonts, p, scene.dpi, r, child, (false, false, false)),
+                Control::Label(_) | Control::Edit(_) => {
+                    text(dc, body, &child.caption, r, p.ink, false);
                 }
                 Control::Status => (),
             }
@@ -1541,7 +1509,7 @@ impl Window {
         let s = |n| scale(n, self.dpi);
         let status = tr(en, self.status);
         let status_w = width(client) - 2 * s(14);
-        let font = self.fonts.0[Face::Body as usize];
+        let font = self.fonts.get(Face::Body);
         let r = text(dc, font, status, rect(0, 0, status_w, 0), self.p.dim, true);
         let status_h = s(51).max(height(r) + s(8));
         unsafe { ReleaseDC(Some(hw), dc) };
@@ -1608,21 +1576,8 @@ impl Window {
             return None;
         }
         let state = |flag: ODS_FLAGS| draw.itemState.0 & flag.0 != 0;
-        let flags = (
-            child.selected,
-            child.primary || state(ODS_HOTLIGHT),
-            state(ODS_SELECTED),
-            state(ODS_FOCUS),
-        );
-        button_paint(
-            draw.hDC,
-            &self.fonts,
-            &self.p,
-            self.dpi,
-            draw.rcItem,
-            &child.caption,
-            flags,
-        );
+        let flags = (state(ODS_HOTLIGHT), state(ODS_SELECTED), state(ODS_FOCUS));
+        button_paint(draw.hDC, &self.fonts, &self.p, self.dpi, draw.rcItem, child, flags);
         Some(())
     }
     fn scroll_bar(&mut self, hw: HWND, command: SCROLLBAR_COMMAND) {
@@ -1765,7 +1720,7 @@ fn make_control(parent: HWND, kind: Control, text: &str) -> windows::core::Resul
             (
                 w!("EDIT"),
                 WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | pass) as u32),
-                WS_EX_CLIENTEDGE,
+                WINDOW_EX_STYLE(0),
             )
         }
     };
@@ -2253,14 +2208,12 @@ mod tests {
                         let labels = labels.chain(scene.children.into_iter().filter_map(|c| match c.kind {
                             Control::Button(_) => Some((inset(c.r, scale(14, dpi)), Face::Button, c.caption)),
                             Control::Label(_) => Some((c.r, Face::Body, c.caption)),
-                            Control::Edit(_) if !c.caption.is_empty() => {
-                                Some((inset(c.r, scale(8, dpi)), Face::Body, c.caption))
-                            }
+                            Control::Edit(_) if !c.caption.is_empty() => Some((c.r, Face::Body, c.caption)),
                             _ => None,
                         }));
                         for (r, face, s) in labels {
                             assert!(r.left >= 0 && r.top >= 0 && r.right <= scene.w && r.bottom <= scene.h);
-                            let need = text(dc, fonts.0[face as usize], &s, r, p.ink, true);
+                            let need = text(dc, fonts.get(face), &s, r, p.ink, true);
                             let available_h = height(r)
                                 + if matches!(face, Face::Button) {
                                     2 * scale(14, dpi)

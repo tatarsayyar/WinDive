@@ -2083,6 +2083,9 @@ impl Engine {
         self.asr.feed(&self.rt, pcm)?;
         self.eou.as_mut().map_or(Ok(false), |eou| eou.feed(&self.rt, pcm))
     }
+    pub fn partial(&self) -> &str {
+        &self.asr.text
+    }
     pub fn finish(&mut self) -> R<String> {
         if let Some(eou) = &mut self.eou {
             eou.reset();
@@ -2297,9 +2300,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires WINDIVE_SPEECH_PACK pointing to an installed GigaAM pack and sibling GigaEdge"]
     fn installed_pack_roundtrip() -> R {
-        let pack = PathBuf::from(std::env::var_os("WINDIVE_SPEECH_PACK").ok_or("Set WINDIVE_SPEECH_PACK")?);
+        let pack = match std::env::var_os("WINDIVE_SPEECH_PACK") {
+            Some(path) => PathBuf::from(path),
+            None => match crate::pack() {
+                Ok(p) if p.with_file_name(TTS).is_dir() => p,
+                _ => return Ok(()),
+            },
+        };
         let mut voice = Voice::new(&pack)?;
         let mut chunks = 0;
         voice.speak("Проверка голоса.", 1, &mut |_| {

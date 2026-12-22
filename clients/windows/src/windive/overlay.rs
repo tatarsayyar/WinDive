@@ -1,5 +1,8 @@
 //! Compact, non-activating voice overlay and the shared physical-pixel PNG surface.
-use crate::{R, Trigger, memory};
+use crate::{
+    R, Trigger, memory,
+    ui::{self, ACCENT, round, scale},
+};
 use std::ptr::{self, NonNull};
 use std::{cell::RefCell, io, mem, os::windows::ffi::OsStrExt, path::Path};
 use windows::Win32::{
@@ -146,10 +149,9 @@ pub fn pixels(width: i32, height: i32, paint: impl FnOnce(HDC)) -> R<Vec<u32>> {
 
 const CARD_WIDTH: i32 = 392;
 const WORD_WRAP: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0);
-const PANEL: COLORREF = COLORREF(0x0019191b);
-fn scale(v: i32, dpi: u32) -> i32 {
-    ((i64::from(v) * i64::from(dpi) + 48) / 96).clamp(1, i64::from(i32::MAX)) as i32
-}
+const PANEL: COLORREF = COLORREF(0x00161313);
+const BUBBLE: i32 = 40;
+const PILL: i32 = 40;
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
@@ -166,62 +168,50 @@ fn origin(r: RECT) -> POINT {
 }
 
 // Remove diagnostic segments and standalone metric/model tokens, not matching prose.
-fn quiet_text(input: &str) -> String {
+fn clean_text(input: &str, quiet: bool) -> String {
     let segments = input.split(['\n', '\r', '|', '•', '·']).map(str::trim).filter(|s| {
         let lower = s.to_lowercase();
-        let Some(i) = lower.find([':', '=', ' ']) else {
+        let Some((label, _)) = lower.split_once([':', '=', ' ']) else {
             return true;
         };
-        let (label, rest) = lower.split_at(i);
-        match rest.as_bytes()[0] {
-            b' ' => !["step", "шаг"].contains(&label),
-            b'=' => !["model", "модель", "tokens"].contains(&label),
-            _ => ![
-                "model",
-                "модель",
-                "step",
-                "шаг",
-                "tokens",
-                "токены",
-                "elapsed",
-                "latency",
-                "time",
-                "время",
-            ]
-            .contains(&label),
-        }
+        (!quiet || !matches!(label, "step" | "шаг"))
+            && (lower.as_bytes()[label.len()] == b' '
+                || !matches!(
+                    label,
+                    "model" | "модель" | "tokens" | "токены" | "elapsed" | "latency" | "time" | "время"
+                ))
     });
     segments
         .flat_map(str::split_whitespace)
         .filter(|word| {
             let w = word.trim_matches(|c: char| ",;()[]".contains(c)).to_lowercase();
-            let number = w.trim_end_matches(char::is_alphabetic);
-            let suffix = &w[number.len()..];
-            let metric = !number.is_empty()
-                && number.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
-                && ["", "s", "sec", "secs", "ms", "с", "сек", "мс"].contains(&suffix);
+            let n = w.trim_end_matches(char::is_alphabetic);
+            let metric = n.starts_with(|c: char| c.is_ascii_digit())
+                && n.chars().all(|c| c.is_ascii_digit() || ".,".contains(c))
+                && matches!(&w[n.len()..], "s" | "sec" | "secs" | "ms" | "с" | "сек" | "мс");
+            let clock = w.split_once(':').is_some_and(|(m, s)| {
+                s.len() == 2 && !m.is_empty() && m.bytes().chain(s.bytes()).all(|c| c.is_ascii_digit())
+            });
             let model = ["gpt-", "gemini-", "deepseek-", "claude-"]
-                .into_iter()
-                .any(|p| w.starts_with(p));
-            !metric && !model
+                .iter()
+                .any(|p| w.rsplit('/').next().unwrap().starts_with(p));
+            !metric && !clock && !model
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 fn normalized(input: &str, quiet: bool) -> String {
-    let s: String = input
+    let (header, body) = input.split_once('\n').unwrap_or(("", input));
+    let s: String = body
         .chars()
         .take(8192)
-        .map(|c| match c {
-            '\n' | '\r' => c,
-            c if c.is_control() => ' ',
-            c => c,
-        })
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
         .collect();
-    if quiet {
-        quiet_text(&s)
+    let body = clean_text(&s, quiet);
+    if header.is_empty() {
+        body
     } else {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
+        format!("{header}\n{body}")
     }
 }
 
@@ -230,28 +220,16 @@ struct Layout {
     width: i32,
     height: i32,
     bubble: RECT,
-    card: Option<RECT>,
+    card: RECT,
     text: RECT,
 }
 fn font(dpi: u32) -> Owned<HFONT> {
-    unsafe {
-        let name = w!("Segoe UI");
-        let name = name.as_wide();
-        let mut lf = LOGFONTW {
-            lfHeight: -scale(16, dpi),
-            lfWeight: FW_NORMAL.0 as i32,
-            lfCharSet: DEFAULT_CHARSET,
-            lfQuality: CLEARTYPE_QUALITY,
-            ..Default::default()
-        };
-        lf.lfFaceName[..name.len()].copy_from_slice(name);
-        Owned::new(CreateFontIndirectW(&lf))
-    }
+    ui::font(dpi, 16, 600)
 }
 fn draw_text(dc: HDC, text: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) {
     let mut units: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        DrawTextW(dc, &mut units, r, WORD_WRAP | format);
+        DrawTextW(dc, &mut units, r, WORD_WRAP | DT_CENTER | format);
     }
 }
 fn measure(dc: HDC, text: &str, width: i32) -> i32 {
@@ -261,63 +239,52 @@ fn measure(dc: HDC, text: &str, width: i32) -> i32 {
 }
 fn scene(dc: HDC, dpi: u32, text: &str, draw: bool) -> Layout {
     let sc = |n| scale(n, dpi);
-    let (width, size) = (sc(CARD_WIDTH), sc(58));
+    let (width, size) = (sc(CARD_WIDTH), sc(BUBBLE));
     let bubble = rect((width - size) / 2, 0, (width + size) / 2, size);
-    let mut l = Layout {
+    let (header, body) = text.split_once('\n').unwrap_or(("", text));
+    let font = font(dpi);
+    let _selected = Selection::new(dc, (*font).into());
+    let pad = sc(20);
+    let available = width - 2 * pad;
+    let line = measure(dc, "Ag", available).max(sc(16));
+    let top = size + sc(8);
+    let y = top + sc(10) + if header.is_empty() { 0 } else { line };
+    let content = measure(dc, body, available).min(line * 5);
+    let height = y + content + sc(10);
+    let margin = if body.is_empty() { sc(56) } else { 0 };
+    let card = rect(margin, top, width - margin, height);
+    let l = Layout {
         width,
-        height: size,
+        height,
         bubble,
-        card: None,
-        text: RECT::default(),
+        card,
+        text: rect(pad, y, width - pad, y + content),
     };
-    let font = (!text.is_empty()).then(|| font(dpi));
-    let _selected = font.as_ref().and_then(|f| Selection::new(dc, (**f).into()));
-    if !text.is_empty() {
-        let available = sc(CARD_WIDTH - 40);
-        let line = measure(dc, "Ag", available).max(sc(16));
-        let content = measure(dc, text, available).clamp(line, line.saturating_mul(5));
-        let top = size + sc(10);
-        l.height = top + content + sc(32);
-        l.card = Some(rect(0, top, width, l.height));
-        l.text = rect(sc(20), top + sc(16), width - sc(20), top + sc(16) + content);
-    }
     if draw {
-        render(dc, dpi, text, l);
+        wave(dc, bubble, dpi, 0);
+        round(dc, card, sc(PILL), PANEL);
+        unsafe {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00ffffff));
+        }
+        let mut title = rect(pad, top + sc(10), width - pad, y);
+        draw_text(dc, header, &mut title, DT_END_ELLIPSIS);
+        unsafe {
+            SetTextColor(dc, COLORREF(0x00ded8d8));
+        }
+        draw_text(dc, body, &mut { l.text }, DT_EDITCONTROL | DT_END_ELLIPSIS);
     }
     l
 }
-fn render(dc: HDC, dpi: u32, text: &str, l: Layout) {
-    let sc = |n| scale(n, dpi);
-    let Some(_pen) = Selection::new(dc, unsafe { GetStockObject(NULL_PEN) }) else {
-        return;
-    };
-    let b = l.bubble;
-    unsafe {
-        let rounded = |r: RECT, d| {
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
-        };
-        let panel = Owned::new(CreateSolidBrush(PANEL));
-        if let Some(_panel) = Selection::new(dc, (*panel).into()) {
-            let _ = Ellipse(dc, b.left, b.top, b.right, b.bottom);
-            if let Some(card) = l.card {
-                rounded(card, sc(24));
-            }
-        }
-        let voice = Owned::new(CreateSolidBrush(COLORREF(0x002216fa)));
-        if let Some(_voice) = Selection::new(dc, (*voice).into()) {
-            let (cx, cy) = ((b.left + b.right) / 2, b.bottom / 2);
-            for (i, h) in [10, 18, 24, 15, 9].into_iter().enumerate() {
-                let x = cx + sc(i as i32 * 5 + 1) - sc(12);
-                rounded(rect(x, cy - sc(h) / 2, x + sc(3), cy + (sc(h) + 1) / 2), sc(3));
-            }
-        }
-        if l.card.is_some() {
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00f6f6f6));
-            let mut text_rect = l.text;
-            // Suppress a partial sixth line and mark truncation with an ellipsis.
-            draw_text(dc, text, &mut text_rect, DT_EDITCONTROL | DT_END_ELLIPSIS);
-        }
+fn wave(dc: HDC, b: RECT, dpi: u32, phase: usize) {
+    let sc = |v| scale(v, dpi);
+    round(dc, b, b.bottom, PANEL);
+    let bars = [7, 13, 20, 14, 8, 12, 17, 11];
+    for i in 0..5 {
+        let x = b.left + sc(9 + i * 5);
+        let h = sc(bars[(phase + i as usize) % bars.len()]);
+        let y = (b.bottom - h) / 2;
+        round(dc, rect(x, y, x + sc(3), y + h), sc(3), ACCENT);
     }
 }
 
@@ -333,7 +300,13 @@ pub fn gallery(dir: &Path) -> R {
                 FillRect(dc, &rect(0, 0, w, h), *bg);
             }
             let _ = SetViewportOrgEx(dc, (w - scale(CARD_WIDTH, dpi)) / 2, scale(24, dpi), None);
-            scene(dc, dpi, "Готова помочь. Скажите, что нужно сделать.", true);
+            let demo = match percent {
+                100 => "Управление   ·   Слушаю…\nОткрой следующую вкладку",
+                125 => "Диктовка   ·   Слушаю…\nДавайте встретимся в пятницу после обеда.",
+                150 => "Быстрый Live   ·   Думаю…\nЧто у меня сегодня в календаре?",
+                _ => "Быстрый Live   ·   Говорю…\nБлижайшая встреча — обсуждение дизайна. До неё ещё полчаса.",
+            };
+            scene(dc, dpi, demo, true);
         })?;
     }
     Ok(())
@@ -366,6 +339,7 @@ struct State {
     window: HWND,
     text: String,
     drag: Option<Drag>,
+    phase: usize,
     dpi: u32,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
@@ -404,16 +378,14 @@ fn window_layout(w: HWND, dpi: u32, text: &str) -> Option<Layout> {
 fn region(w: HWND, l: Layout, dpi: u32) -> bool {
     let rounded =
         |r: RECT, d| unsafe { Owned::new(CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d)) };
-    let r = rounded(l.bubble, scale(58, dpi));
+    let r = rounded(l.bubble, scale(BUBBLE, dpi));
     if r.is_invalid() {
         return false;
     }
     unsafe {
-        if let Some(card) = l.card {
-            let c = rounded(card, scale(24, dpi));
-            if c.is_invalid() || CombineRgn(Some(*r), Some(*r), Some(*c), RGN_OR) == RGN_ERROR {
-                return false;
-            }
+        let c = rounded(l.card, scale(PILL, dpi));
+        if c.is_invalid() || CombineRgn(Some(*r), Some(*r), Some(*c), RGN_OR) == RGN_ERROR {
+            return false;
         }
         if SetWindowRgn(w, Some(*r), true) == 0 {
             return false;
@@ -469,6 +441,18 @@ fn make_window() -> windows::core::Result<HWND> {
     }
 }
 
+pub fn pulse() {
+    STATE.with_borrow_mut(|s| unsafe {
+        if !s.window.is_invalid() && IsWindowVisible(s.window).as_bool() {
+            s.phase = s.phase.wrapping_add(1);
+            let dc = GetDC(Some(s.window));
+            let x = scale(CARD_WIDTH - BUBBLE, s.dpi) / 2;
+            let size = scale(BUBBLE, s.dpi);
+            wave(dc, rect(x, 0, x + size, size), s.dpi, s.phase / 2);
+            ReleaseDC(Some(s.window), dc);
+        }
+    });
+}
 /// Called on the UI thread. Empty input hides the overlay; clicks request Stop.
 pub fn show(text: &str, quiet: bool) {
     let current = STATE.with_borrow(|s| s.window);
@@ -585,12 +569,19 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn quiet_text(s: &str) -> String {
+        clean_text(s, true)
+    }
     #[test]
     fn quiet_removes_diagnostics_but_keeps_answer() {
         assert_eq!(quiet_text("Готово • 12.4s | model: gpt-4 | шаг 3"), "Готово");
         assert_eq!(quiet_text("Hello • gpt-4 • 42ms"), "Hello");
         assert_eq!(quiet_text("model: deepseek-v4"), "");
         assert_eq!(quiet_text("The model works well"), "The model works well");
+    }
+    #[test]
+    fn clean_answer_keeps_numbers() {
+        assert_eq!(quiet_text("Ответ: 42 • 00:18 | google/gemini-4-live 67мс"), "Ответ: 42");
     }
     #[test]
     fn monitor_clamping_handles_negative_origins() {
@@ -648,7 +639,7 @@ mod tests {
             let _selected = Selection::new(dc.0, (*f).into());
             let line = measure(dc.0, "Ag", scale(CARD_WIDTH - 40, dpi)).max(scale(16, dpi));
             assert!(long.text.bottom - long.text.top <= line * 5);
-            assert!(long.bubble.bottom < long.card.unwrap().top);
+            assert!(long.bubble.bottom < long.card.top);
         }
     }
 }
