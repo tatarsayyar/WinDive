@@ -561,12 +561,11 @@ fn end_dictation(s: &str) -> bool {
         "стоп диктовка" | "стоп диктовку" | "stop dictation"
     )
 }
+fn require(valid: bool, message: &'static str) -> R {
+    valid.then_some(()).ok_or_else(|| message.into())
+}
 fn check() -> R {
-    if CANCEL.load(SeqCst) {
-        Err("Stopped".into())
-    } else {
-        Ok(())
-    }
+    require(!CANCEL.load(SeqCst), "Stopped")
 }
 #[derive(Default)]
 struct Studio {
@@ -585,9 +584,7 @@ impl Studio {
             ok = player.play(pcm).is_ok();
             ok
         })?;
-        if !ok {
-            return Err("Playback failed".into());
-        }
+        require(ok, "Playback failed")?;
         check()
     }
     fn work(&mut self, job: Job) -> R {
@@ -659,10 +656,8 @@ impl Studio {
         };
         check()?;
         listen("");
-        let mut shown = 0;
+        let (mut shown, mut last, mut n) = (0, 0, 0);
         let mut pcm = Vec::new();
-        let mut last = 0;
-        let mut n = 0;
         audio::capture(mic, |buf| {
             n += buf.len();
             if native {
@@ -740,11 +735,10 @@ impl Studio {
             let result = (|| -> R {
                 if native {
                     let mut p = audio::Player::new()?;
-                    let mut started = false;
+                    let mut start = Some(speak);
                     brain::native(&c, &pcm, |b| {
-                        if !started {
-                            speak("");
-                            started = true;
+                        if let Some(announce) = start.take() {
+                            announce("");
                         }
                         p.play(b)
                     })?;
@@ -755,18 +749,15 @@ impl Studio {
                 let mut player = None;
                 let answer = brain::reply(&c, text, &memory::context(), |s| {
                     check()?;
-                    if spoken {
-                        speak(s);
-                    } else {
+                    if !spoken {
                         report("Ответ", "Reply", s);
+                        return Ok(());
                     }
-                    if spoken {
-                        if player.is_none() {
-                            player = Some(audio::Player::new()?)
-                        }
-                        self.speak(s, player.as_mut().unwrap())?
+                    speak(s);
+                    if player.is_none() {
+                        player = Some(audio::Player::new()?)
                     }
-                    Ok(())
+                    self.speak(s, player.as_mut().unwrap())
                 })?;
                 if let Some(mut p) = player {
                     p.drain()?

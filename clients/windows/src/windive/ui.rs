@@ -466,9 +466,6 @@ struct Palette {
     red: COLORREF,
 }
 impl Palette {
-    fn backgrounds(&self) -> [COLORREF; 3] {
-        [self.panel, self.field, self.bg]
-    }
     fn new(light: bool) -> Self {
         let [bg, field, ink, dim] = if light { [246, 249, 18, 89] } else { [11, 28, 248, 177] }.map(gray);
         let red = if light { rgb(192, 12, 26) } else { rgb(255, 103, 115) };
@@ -823,21 +820,11 @@ const fn choices(group: Group, title: Text) -> Row {
 struct Card(u8, Text, Text, fn(&mut Flow<'_>));
 const HOME_LEFT: &[Card] = &[
     Card(1, ("РЕЖИМ", "MODE"), ("Выберите режим", "Choose a mode"), mode_card),
-    Card(
-        2,
-        ("ГОЛОС", "VOICE"),
-        ("Голос GigaEdge", "GigaEdge voice"),
-        |f| f.rows(&VOICE_ROWS),
-    ),
+    Card(2, ("ГОЛОС", "VOICE"), same("GigaEdge"), |f| f.rows(&VOICE_ROWS)),
 ];
 const HOME_RIGHT: &[Card] = &[
     Card(3, ("МОДЕЛИ", "MODELS"), ("Локальная речь", "Local speech"), models_card),
-    Card(
-        4,
-        ("ПОДКЛЮЧЕНИЕ", "CONNECTION"),
-        ("Настройка ключа", "API key setup"),
-        key_card,
-    ),
+    Card(4, ("ДОСТУП", "ACCESS"), ("Настройка ключа", "API key setup"), key_card),
 ];
 const PRO_LEFT: &[Card] = &[
     Card(
@@ -895,33 +882,29 @@ fn mode_card(f: &mut Flow<'_>) {
     f.rows(&[choices(Mode, same(""))]);
     let description = match mode(f.view.cfg) {
         1 => ("Разговор с голосовым ответом.", "Conversation with spoken replies."),
-        2 => (
-            "Преобразует речь в текст в активном поле.",
-            "Turns speech into text in the focused field.",
-        ),
-        _ => (
-            "Голосовые команды для Windows, без ключа.",
-            "Voice commands for Windows, no key required.",
-        ),
+        2 => ("Ввод текста в активное поле.", "Dictate into the focused field."),
+        _ => ("Команды Windows без ключа.", "Windows commands, no key required."),
     };
     f.rows(&[Body(description), Gap(7)]);
     f.label(Face::Index, f.p.ink, "Ctrl + Win  /  Ctrl + Alt + D");
 }
 fn models_card(f: &mut Flow<'_>) {
     let (title, description) = if f.view.state.installed {
+        let found = ("●  ПАКЕТ НАЙДЕН", "●  PACK FOUND");
         (
-            ("●  ПАКЕТ НАЙДЕН", "●  PACK FOUND"),
+            found,
             (
                 "GigaAM v4 и GigaEdge в папке моделей.",
                 "GigaAM v4 and GigaEdge in the models folder.",
             ),
         )
     } else {
+        let missing = ("○  НУЖНЫ МОДЕЛИ", "○  MODELS NEEDED");
         (
-            ("○  НУЖНЫ МОДЕЛИ", "○  MODELS NEEDED"),
+            missing,
             (
-                "Загрузите пакет Giga, чтобы распознавать речь без сети.",
-                "Download the Giga pack for offline recognition.",
+                "Скачайте пакет для работы офлайн.",
+                "Download the pack for offline speech.",
             ),
         )
     };
@@ -950,19 +933,13 @@ fn key_card(f: &mut Flow<'_>) {
         Step::Key => {
             f.label(Face::Button, f.p.ink, tr(f.en, caption(Pick(Provider, v.draft)).0));
             let body = if v.draft_saved {
-                (
-                    "Пустое поле сохраняет прежний ключ.",
-                    "Leave the field blank to keep the saved key.",
-                )
+                ("Пустое поле сохранит старый ключ.", "Leave blank to keep your key.")
             } else if v.draft == 6 {
-                (
-                    "Для локального сервера ключ необязателен.",
-                    "The local server does not require a key.",
-                )
+                ("Локальный ключ необязателен.", "Local key optional.")
             } else {
                 (
-                    "Вставьте ключ вручную. Он скрыт и сохраняется средствами Windows.",
-                    "Paste your key. It is masked and stored using Windows protection.",
+                    "Вставьте ключ. Его защитит Windows.",
+                    "Paste your key. Windows protects it.",
                 )
             };
             f.rows(&[Body(body), Gap(7), Input(Key, ("Ключ API", "API key"))]);
@@ -1038,39 +1015,22 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
     };
     let s = |v| scale(v, dpi);
     let x = f.x;
+    let brand = rect(x + s(57), s(18), s(164), s(56));
     f.scene.items.extend([
         Item::Mark(rect(x, s(24), s(44), s(44)), p.ink),
         Item::Text(rect(x + s(7), s(30), s(30), s(32)), Face::Section, p.bg, "W".into()),
         Item::Mark(rect(x + s(31), s(49), s(7), s(7)), ACCENT),
-        Item::Text(
-            rect(x + s(57), s(18), s(210), s(56)),
-            Face::Hero,
-            p.ink,
-            "windive".into(),
-        ),
+        Item::Text(brand, Face::Hero, p.ink, "windive".into()),
     ]);
     f.gap(80);
     let (description, left, right) = if view.state.page == Page::Home {
-        (
-            (
-                "Голос, текст и управление Windows — в одном месте.",
-                "Voice, text, and Windows control in one place.",
-            ),
-            HOME_LEFT,
-            HOME_RIGHT,
-        )
+        let home = ("Голос, текст и управление Windows.", "Voice, text and Windows control.");
+        (home, HOME_LEFT, HOME_RIGHT)
     } else {
-        (
-            (
-                "Провайдеры, звук и настройки рабочего места.",
-                "Providers, audio, and workspace preferences.",
-            ),
-            PRO_LEFT,
-            PRO_RIGHT,
-        )
+        let pro = ("Провайдеры, звук и рабочее место.", "Providers, audio and workspace.");
+        (pro, PRO_LEFT, PRO_RIGHT)
     };
-    f.rows(&[Body(description), Gap(12), choices(Nav, same("")), Gap(4)]);
-    f.gap(16);
+    f.rows(&[Body(description), Gap(12), choices(Nav, same("")), Gap(20)]);
     f.columns(left, right);
     if view.state.page == Page::Pro {
         f.cards(MAINTENANCE);
@@ -1214,7 +1174,6 @@ struct Window {
     status: Text,
     fonts: Fonts,
     p: Palette,
-    brushes: [HBRUSH; 3],
     scene: Scene,
     body: HWND,
     dpi: u32,
@@ -1226,13 +1185,6 @@ struct Window {
     taskbar: u32,
     icon: HICON,
 }
-impl Drop for Window {
-    fn drop(&mut self) {
-        for brush in self.brushes {
-            let _ = unsafe { DeleteObject(brush.into()) };
-        }
-    }
-}
 impl Window {
     fn new(cfg: R<Value>, dpi: u32, icon: HICON, taskbar: u32) -> Self {
         let status = if cfg.is_ok() {
@@ -1242,12 +1194,10 @@ impl Window {
         };
         let cfg = cfg.unwrap_or_else(|_| json!({}));
         let p = Palette::new(cfg["light"].as_bool().unwrap_or(true));
-        let brushes = p.backgrounds().map(|col| unsafe { CreateSolidBrush(col) });
         Self {
             cfg,
             status,
             p,
-            brushes,
             fonts: Fonts::new(dpi),
             view: ViewState {
                 voice: memory::voice(),
@@ -1480,15 +1430,7 @@ impl Window {
         {
             return;
         }
-        let light = self.cfg["light"].as_bool().unwrap_or(true);
-        let p = Palette::new(light);
-        if p.bg != self.p.bg {
-            self.p = p;
-            for brush in self.brushes {
-                let _ = unsafe { DeleteObject(brush.into()) };
-            }
-            self.brushes = self.p.backgrounds().map(|c| unsafe { CreateSolidBrush(c) });
-        }
+        self.p = Palette::new(self.cfg["light"].as_bool().unwrap_or(true));
         let dc = unsafe { GetDC(Some(hw)) };
         if dc.is_invalid() {
             return;
@@ -1708,24 +1650,17 @@ fn make_control(parent: HWND, kind: Control, text: &str) -> windows::core::Resul
         Control::Edit(f) => 210 + f as usize,
         Control::Status => 220,
     };
-    let (class, style, ex) = match kind {
-        Control::Button(_) => (
-            w!("BUTTON"),
-            WS_TABSTOP | WINDOW_STYLE((BS_OWNERDRAW | BS_NOTIFY) as u32),
-            WINDOW_EX_STYLE(0),
+    let tab = |style: i32| WS_TABSTOP | WINDOW_STYLE(style as u32);
+    let (class, style) = match kind {
+        Control::Button(_) => (w!("BUTTON"), tab(BS_OWNERDRAW | BS_NOTIFY)),
+        Control::Label(_) | Control::Status => (w!("STATIC"), WINDOW_STYLE(0)),
+        Control::Edit(f) => (
+            w!("EDIT"),
+            tab(ES_AUTOHSCROLL | if f.secret() { ES_PASSWORD } else { 0 }),
         ),
-        Control::Label(_) | Control::Status => (w!("STATIC"), WINDOW_STYLE(0), WINDOW_EX_STYLE(0)),
-        Control::Edit(f) => {
-            let pass = if f.secret() { ES_PASSWORD } else { 0 };
-            (
-                w!("EDIT"),
-                WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | pass) as u32),
-                WINDOW_EX_STYLE(0),
-            )
-        }
     };
     unsafe {
-        let wnd = child_window(parent, class, PCWSTR(wide(text).as_ptr()), style, ex, id, None)?;
+        let wnd = child_window(parent, class, PCWSTR(wide(text).as_ptr()), style, id, None)?;
         if let Control::Edit(field) = kind {
             SendMessageW(wnd, EM_SETLIMITTEXT, Some(WPARAM(field.limit())), None);
         }
@@ -1933,15 +1868,16 @@ unsafe extern "system" fn window_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                 return ui(|s| {
-                    let i = match s.kind(child) {
-                        Some(Control::Edit(_)) => 1,
-                        Some(Control::Status) => 2,
-                        _ => 0,
+                    let (bg, ink) = match s.kind(child) {
+                        Some(Control::Edit(_)) => (s.p.field, s.p.ink),
+                        Some(Control::Status) => (s.p.bg, s.p.dim),
+                        _ => (s.p.panel, s.p.ink),
                     };
                     let dc = HDC(wp.0 as _);
-                    SetTextColor(dc, if i == 2 { s.p.dim } else { s.p.ink });
-                    SetBkColor(dc, s.p.backgrounds()[i]);
-                    LRESULT(s.brushes[i].0 as isize)
+                    SetTextColor(dc, ink);
+                    SetBkColor(dc, bg);
+                    SetDCBrushColor(dc, bg);
+                    LRESULT(GetStockObject(DC_BRUSH).0 as isize)
                 })
                 .unwrap_or_else(fallback);
             }
@@ -2011,27 +1947,13 @@ fn child_window(
     class: PCWSTR,
     title: PCWSTR,
     style: WINDOW_STYLE,
-    ex: WINDOW_EX_STYLE,
     id: usize,
     instance: Option<HINSTANCE>,
 ) -> windows::core::Result<HWND> {
     let menu = (id != 0).then(|| HMENU(std::ptr::without_provenance_mut(id)));
-    unsafe {
-        CreateWindowExW(
-            ex,
-            class,
-            title,
-            WS_CHILD | style,
-            0,
-            0,
-            0,
-            0,
-            Some(parent),
-            menu,
-            instance,
-            None,
-        )
-    }
+    let ex = WINDOW_EX_STYLE(0);
+    let style = WS_CHILD | style;
+    unsafe { CreateWindowExW(ex, class, title, style, 0, 0, 0, 0, Some(parent), menu, instance, None) }
 }
 fn system_param<T>(action: SYSTEM_PARAMETERS_INFO_ACTION, value: &mut T) {
     let p = (value as *mut T).cast();
@@ -2079,20 +2001,8 @@ fn run_window(instance: HINSTANCE, icon: HICON) -> R {
         let (w, h) = (w.min(width(work)), h.min(height(work)));
         let pos = CW_USEDEFAULT;
         let ex = WINDOW_EX_STYLE(0);
-        let hw = CreateWindowExW(
-            ex,
-            CLASS,
-            TITLE,
-            STYLE,
-            pos,
-            pos,
-            w,
-            h,
-            None,
-            None,
-            Some(instance),
-            None,
-        )?;
+        let module = Some(instance);
+        let hw = CreateWindowExW(ex, CLASS, TITLE, STYLE, pos, pos, w, h, None, None, module, None)?;
         let result = pump(hw, icon, instance);
         if IsWindow(Some(hw)).as_bool() {
             let _ = DestroyWindow(hw);
@@ -2109,8 +2019,8 @@ fn run_window(instance: HINSTANCE, icon: HICON) -> R {
 fn pump(hw: HWND, icon: HICON, instance: HINSTANCE) -> R {
     unsafe {
         SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE).or_else(|_| SetWindowDisplayAffinity(hw, WDA_MONITOR))?;
-        let style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN;
-        let body = child_window(hw, VIEWPORT_CLASS, w!(""), style, WINDOW_EX_STYLE(0), 0, Some(instance))?;
+        let style = WS_VISIBLE | WS_CLIPCHILDREN;
+        let body = child_window(hw, VIEWPORT_CLASS, w!(""), style, 0, Some(instance))?;
         let mut state = Window::new(
             config::load(),
             GetDpiForWindow(hw).max(96),

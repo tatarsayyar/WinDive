@@ -11,7 +11,7 @@ use windows::Win32::{
     Foundation::{CloseHandle, HWND, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{
@@ -55,27 +55,22 @@ enum Action {
     Bottom,
 }
 fn parse(command: &str) -> Option<Action> {
-    Some(
-        match command
-            .trim()
-            .to_lowercase()
-            .trim_end_matches(['.', '!', '?', ' ', '。'])
-        {
-            "next_tab" | "next tab" | "следующая вкладка" | "следующую вкладку" => {
-                Action::Next
-            }
-            "previous_tab" | "previous tab" | "предыдущая вкладка" | "предыдущую вкладку" => {
-                Action::Previous
-            }
-            "back" | "go back" | "назад" => Action::Back,
-            "forward" | "go forward" | "вперёд" | "вперед" => Action::Forward,
-            "scroll_down" | "scroll down" | "прокрути вниз" | "вниз" => Action::Down,
-            "scroll_up" | "scroll up" | "прокрути вверх" | "вверх" => Action::Up,
-            "page_top" | "top of page" | "в начало страницы" => Action::Top,
-            "page_bottom" | "bottom of page" | "в конец страницы" => Action::Bottom,
-            _ => return None,
-        },
-    )
+    let command = command.trim().to_lowercase();
+    Some(match command.trim_end_matches(['.', '!', '?', ' ', '。']) {
+        "next_tab" | "next tab" | "следующая вкладка" | "следующую вкладку" => {
+            Action::Next
+        }
+        "previous_tab" | "previous tab" | "предыдущая вкладка" | "предыдущую вкладку" => {
+            Action::Previous
+        }
+        "back" | "go back" | "назад" => Action::Back,
+        "forward" | "go forward" | "вперёд" | "вперед" => Action::Forward,
+        "scroll_down" | "scroll down" | "прокрути вниз" | "вниз" => Action::Down,
+        "scroll_up" | "scroll up" | "прокрути вверх" | "вверх" => Action::Up,
+        "page_top" | "top of page" | "в начало страницы" => Action::Top,
+        "page_bottom" | "bottom of page" | "в конец страницы" => Action::Bottom,
+        _ => return None,
+    })
 }
 fn sensitive(s: &str) -> bool {
     let s = s.to_lowercase();
@@ -95,7 +90,6 @@ fn sensitive(s: &str) -> bool {
         "card number",
         "cardholder",
         "card holder",
-        "cardholdername",
         "cc-number",
         "cc-exp",
         "cc-csc",
@@ -220,22 +214,6 @@ fn fingerprint(hwnd: HWND) -> R<u64> {
     }
 }
 
-struct Com;
-impl Com {
-    fn new() -> R<Self> {
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        }
-        Ok(Self)
-    }
-}
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 struct Focus {
     automation: IUIAutomation,
     element: IUIAutomationElement,
@@ -443,7 +421,7 @@ fn verify_change(guard: &mut Guard, before: u64, after: u64, now: Instant) -> R 
     Ok(())
 }
 fn act(action: Action) -> R {
-    let _com = Com::new()?;
+    let _com = crate::speech::audio::Com::new(false)?;
     let focus = Focus::inspect(false)?;
     let before = fingerprint(focus.hwnd)?;
     {
@@ -501,7 +479,7 @@ fn dictate(text: &str) -> R {
     if !valid_text(text) {
         return Err("invalid dictation length or control characters".into());
     }
-    let _com = Com::new()?;
+    let _com = crate::speech::audio::Com::new(false)?;
     let focus = Focus::inspect(true)?;
     for ch in text.chars() {
         focus.check(true)?;
@@ -520,7 +498,7 @@ fn dictate(text: &str) -> R {
 pub fn observe() -> R<String> {
     fn snapshot() -> R<String> {
         use windows::Win32::UI::Accessibility::*;
-        let _com = Com::new()?;
+        let _com = crate::speech::audio::Com::new(false)?;
         let focus = Focus::inspect(false)?;
         let control = unsafe { focus.element.CurrentControlType()? };
         let kind = [

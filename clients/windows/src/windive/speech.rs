@@ -29,11 +29,11 @@ pub mod audio {
     const IDLE: Duration = Duration::from_millis(20);
 
     // COM initialization and all associated interfaces stay on this thread.
-    struct Com(bool, PhantomData<Rc<()>>);
+    pub(crate) struct Com(bool, PhantomData<Rc<()>>);
     impl Com {
-        fn new() -> R<Self> {
+        pub(crate) fn new(borrow: bool) -> R<Self> {
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let owned = hr != RPC_E_CHANGED_MODE;
+            let owned = !borrow || hr != RPC_E_CHANGED_MODE;
             if owned {
                 hr.ok()?; // S_FALSE also needs CoUninitialize; a borrowed apartment does not.
             }
@@ -78,7 +78,7 @@ pub mod audio {
     impl<T: windows::core::Interface> Stream<T> {
         fn new(flow: EDataFlow, id: &str, rate: u32) -> R<Self> {
             check_cancel("Stopped")?;
-            let com = Com::new()?;
+            let com = Com::new(true)?;
             let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
             let device = endpoint(&devices, flow, id)?;
             let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
@@ -196,7 +196,6 @@ pub mod audio {
         }
 
         pub fn play(&mut self, mut samples: &[i16]) -> R {
-            self.check_cancel()?;
             while !samples.is_empty() {
                 self.check_cancel()?;
                 let padding = unsafe { self.0.client.GetCurrentPadding()? };
@@ -901,13 +900,8 @@ pub mod installer {
         for (name, pin) in files.as_object().ok_or("Missing signed runtime files")? {
             if let Some(member) = name.strip_prefix("runtime/") {
                 check_cancel("Cancelled")?;
-                put(
-                    held,
-                    base,
-                    name,
-                    &wheel_member(&system, &wheel, member, size(pin)?)?,
-                    pin,
-                )?;
+                let bytes = wheel_member(&system, &wheel, member, size(pin)?)?;
+                put(held, base, name, &bytes, pin)?;
             }
         }
         Ok(())
@@ -915,37 +909,26 @@ pub mod installer {
 
     fn asr(held: &mut Pins, stage: &Path, registry: &Json) -> R {
         let base = stage.join("asr");
-        let (source, files, dictation) = (
-            &registry["source"],
-            &registry["files"],
-            &registry["profiles"]["dictation"],
-        );
+        let files = &registry["files"];
+        let dictation = &registry["profiles"]["dictation"];
         // Authenticate and bounds-check both layout plans before fetching either checkpoint.
         let (ctc, rnnt) = (unpack(&CTC)?, unpack(&RNNT)?);
-        let ctc = CTC.plan(&ctc, source, files)?;
+        let ctc = CTC.plan(&ctc, &registry["source"], files)?;
         let rnnt = RNNT.plan(&rnnt, &dictation["source"], &dictation["files"])?;
         materialize(held, &base, ctc)?;
         materialize(held, &base, rnnt)?;
         runtime(held, stage, &base, files)?;
         let license = "GigaAM-LICENSE";
-        put(
-            held,
-            &base,
-            license,
-            include_bytes!("giga/GigaAM-LICENSE"),
-            &files[license],
-        )?;
+        let bytes = include_bytes!("giga/GigaAM-LICENSE");
+        put(held, &base, license, bytes, &files[license])?;
         write_file(held, &base, "manifest.json", |out| {
             Ok(out.write_all(include_bytes!("giga/models.json"))?)
         })
     }
     fn verify_asr(base: &Path, registry: &Json) -> R {
         require_files(base, &registry["files"], Some(HEAD))?;
-        require_files(
-            &base.join("dictation"),
-            &registry["profiles"]["dictation"]["files"],
-            None,
-        )
+        let files = &registry["profiles"]["dictation"]["files"];
+        require_files(&base.join("dictation"), files, None)
     }
     fn edge_sections(base: &Path) -> [(&'static str, PathBuf); 2] {
         [("tts", base.into()), ("eou", base.join("eou"))]
@@ -1260,9 +1243,7 @@ fn no_reparse(share: u32, flags: u32) -> OpenOptions {
 fn manifest() -> R<Json> {
     config::registries().map(|(models, _)| models)
 }
-fn require(valid: bool, message: &'static str) -> R {
-    valid.then_some(()).ok_or_else(|| message.into())
-}
+use crate::require;
 fn check_cancel(message: &'static str) -> R {
     require(!CANCEL.load(Relaxed), message)
 }
@@ -2156,15 +2137,8 @@ impl Voice {
             .join("\n");
         let root = wide_path(&edge.join("model"));
         let rt = Ort::new(&pack, &m["files"], held)?;
-        let sdk = unsafe {
-            wd_edge_voice_new(
-                root.as_ptr(),
-                allow.as_ptr(),
-                allow.len(),
-                rt.api.0.cast(),
-                rt.environment.raw(),
-            )
-        };
+        let (api, env) = (rt.api.0.cast(), rt.environment.raw());
+        let sdk = unsafe { wd_edge_voice_new(root.as_ptr(), allow.as_ptr(), allow.len(), api, env) };
         let sdk = NonNull::new(sdk).ok_or("GigaEdge voice initialization failed")?;
         Ok(Self {
             sdk: Guard(sdk, |p| unsafe { wd_edge_voice_free(p.as_ptr()) }),
@@ -2178,10 +2152,7 @@ impl Voice {
         )?;
         let mut context = Emission { emit, failed: false };
         while !text.trim().is_empty() && !CANCEL.load(Relaxed) {
-            let mut end = text.len().min(3800);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let mut end = crate::brain::byte_boundary(text, 3800);
             if end < text.len()
                 && let Some(at) = text[..end].rfind(char::is_whitespace).filter(|&i| i > 0)
             {
@@ -2192,16 +2163,9 @@ impl Voice {
             if part.is_empty() {
                 continue;
             }
-            let code = unsafe {
-                wd_edge_voice_speak(
-                    self.sdk.0.as_ptr(),
-                    part.as_ptr(),
-                    part.len(),
-                    speaker,
-                    emit_pcm,
-                    (&mut context as *mut Emission<'_>).cast(),
-                )
-            };
+            let ctx = (&mut context as *mut Emission<'_>).cast();
+            let engine = self.sdk.0.as_ptr();
+            let code = unsafe { wd_edge_voice_speak(engine, part.as_ptr(), part.len(), speaker, emit_pcm, ctx) };
             require(!context.failed, "GigaEdge PCM callback failed")?;
             match code {
                 0 => (),

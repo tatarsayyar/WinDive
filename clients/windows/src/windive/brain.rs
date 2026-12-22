@@ -32,9 +32,7 @@ const LIVE_PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeServi
 const CHUNK: usize = 8192;
 const MAX_EVENT: usize = 256 * 1024;
 
-fn require(ok: bool, message: &'static str) -> R {
-    if ok { Ok(()) } else { Err(message.into()) }
-}
+use crate::require;
 fn check_cancel(flag: &AtomicBool) -> R {
     require(!flag.load(Relaxed), "Cancelled")
 }
@@ -662,7 +660,7 @@ fn boundary(text: &str) -> Option<usize> {
         (after.starts_with(char::is_whitespace) || (c != '.' && after.is_empty())).then_some(text.len() - after.len())
     })
 }
-fn byte_boundary(s: &str, limit: usize) -> usize {
+pub(crate) fn byte_boundary(s: &str, limit: usize) -> usize {
     let mut i = limit.min(s.len());
     while !s.is_char_boundary(i) {
         i -= 1;
@@ -805,12 +803,8 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
     };
     let headers = auth(string(cfg, "key"), google)?;
     let body = Request::Json(chat_body(cfg, model, text, context, google), true);
-    let io = client.open(
-        &Url::parse(&target)?,
-        &headers,
-        body,
-        Instant::now() + Duration::from_secs(90),
-    )?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let io = client.open(&Url::parse(&target)?, &headers, body, deadline)?;
     io.expect(200)?;
     let (mut answer, mut spoken) = (String::new(), 0);
     let content = io.header(WINHTTP_QUERY_CONTENT_TYPE);
