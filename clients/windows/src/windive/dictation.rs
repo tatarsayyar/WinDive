@@ -1,62 +1,37 @@
-//! Insertion lease for dictation. Bind words to the same uninterrupted
-//! stretch of microphone ownership as the original edit field.
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+//! A dictation recipient survives only uninterrupted idle microphone samples.
+use std::{sync::Mutex, time::{Duration, Instant}};
 
 const FRESH: Duration = Duration::from_millis(350);
+static INPUT: Mutex<Inventory> = Mutex::new(Inventory(None));
 
+// No sample = unmonitored. A fresh sample with no start time = busy.
 #[derive(Default)]
-struct Inventory {
-    sampled: Option<Instant>,
-    idle: Option<Instant>,
-}
+struct Inventory(Option<(Instant, Option<Instant>)>);
 
 impl Inventory {
-    fn fresh(&self, now: Instant) -> bool {
-        self.sampled.is_some_and(|at| now.saturating_duration_since(at) < FRESH)
+    fn lease(&self, now: Instant) -> Result<Option<Instant>, ()> {
+        match self.0 {
+            Some((at, start)) if now.saturating_duration_since(at) < FRESH => start.map(Some).ok_or(()),
+            _ => Ok(None),
+        }
     }
 
     fn observe(&mut self, idle: bool, now: Instant) {
-        if !idle {
-            self.idle = None;
-        } else if self.idle.is_none() || !self.fresh(now) {
-            self.idle = Some(now);
-        }
-        self.sampled = Some(now);
-    }
-
-    fn lease(&self, now: Instant) -> Result<Option<Instant>, ()> {
-        // Text-only commands do not start an audio monitor. A currently
-        // monitored input must be known idle before inserting anything.
-        if !self.fresh(now) {
-            return Ok(None);
-        }
-        self.idle.map(Some).ok_or(())
+        let start = idle.then(|| self.lease(now).ok().flatten().unwrap_or(now));
+        self.0 = Some((now, start));
     }
 }
 
-static INVENTORY: Mutex<Inventory> = Mutex::new(Inventory { sampled: None, idle: None });
-
 pub(crate) fn reset() {
-    if let Ok(mut state) = INVENTORY.lock() {
-        *state = Inventory::default();
-    }
+    if let Ok(mut input) = INPUT.lock() { input.0 = None; }
 }
 
 pub(crate) fn observe(idle: bool) {
-    if let Ok(mut state) = INVENTORY.lock() {
-        state.observe(idle, Instant::now());
-    }
+    if let Ok(mut input) = INPUT.lock() { input.observe(idle, Instant::now()); }
 }
 
 pub(crate) fn idle_since() -> Option<Instant> {
-    insert_lease().ok().flatten()
-}
-
-pub(crate) fn insert_lease() -> Result<Option<Instant>, ()> {
-    INVENTORY.lock().map_err(|_| ())?.lease(Instant::now())
+    INPUT.lock().ok()?.lease(Instant::now()).ok().flatten()
 }
 
 #[test]
@@ -76,4 +51,18 @@ fn recording_and_stale_inventory_invalidate_the_field() {
     assert_eq!(state.lease(stale), Ok(None));
     state.observe(true, stale);
     assert_eq!(state.lease(stale), Ok(Some(stale)));
+}
+
+#[test]
+fn busy_and_idle_samples_have_the_same_expiry_boundary() {
+    let at = Instant::now();
+    for idle in [false, true] {
+        let mut input = Inventory::default();
+        input.observe(idle, at);
+        assert_eq!(input.lease(at + FRESH - Duration::from_nanos(1)),
+            if idle { Ok(Some(at)) } else { Err(()) });
+        assert_eq!(input.lease(at + FRESH), Ok(None));
+        input.observe(true, at + FRESH);
+        assert_eq!(input.lease(at + FRESH), Ok(Some(at + FRESH)));
+    }
 }
