@@ -59,13 +59,8 @@ impl<'a> Url<'a> {
             authority.split_at(end + 1)
         } else {
             let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-            if host.is_empty()
-                || !host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            {
-                return Err(bad.into());
-            }
+            let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+            require(!host.is_empty() && host.bytes().all(allowed), bad)?;
             (host, port)
         };
         let default = match scheme {
@@ -116,11 +111,9 @@ impl<'a> Url<'a> {
 struct Handle(*mut c_void);
 impl Handle {
     fn new(raw: *mut c_void) -> R<Self> {
-        if raw.is_null() {
-            Err(windows::core::Error::from_thread().into())
-        } else {
-            Ok(Self(raw))
-        }
+        (!raw.is_null())
+            .then(|| Self(raw))
+            .ok_or_else(|| windows::core::Error::from_thread().into())
     }
     fn set(&self, option: u32, value: u32) -> R {
         Ok(unsafe { WinHttpSetOption(Some(self.0), option, Some(&value.to_ne_bytes())) }?)
@@ -330,18 +323,13 @@ impl<'a> Io<'a> {
         let mut frame = Vec::new();
         while !self.read(false, |bytes, kind| {
             require(kind != WS_CLOSE, "Native Live closed before completing the turn")?;
-            require(
-                frame.len() + bytes.len() <= MAX_EVENT,
-                "Native Live frame exceeds size limit",
-            )?;
+            require(frame.len() + bytes.len() <= MAX_EVENT, "Native Live frame too large")?;
             frame.extend_from_slice(bytes);
             Ok(matches!(kind, WS_TEXT | WS_BINARY))
         })? {}
         let msg = parse(&frame)?;
-        require(
-            msg["type"] != "error" && msg.get("error").is_none(),
-            "Native Live provider rejected the turn",
-        )?;
+        let failed = msg["type"] == "error" || msg.get("error").is_some();
+        require(!failed, "Native Live provider rejected the turn")?;
         Ok(msg)
     }
 }
@@ -380,10 +368,8 @@ impl<'a> Client<'a> {
         check_cancel(cancel)?;
         require((url.scheme == "http") == local, "Network transport mismatch")?;
         if matches!(request, Request::Upgrade) {
-            require(
-                url.scheme == "wss" || (cfg!(test) && local && auth.is_empty()),
-                "Secure WebSocket required",
-            )?;
+            let test = cfg!(test) && local && auth.is_empty();
+            require(url.scheme == "wss" || test, "Secure WebSocket required")?;
         }
         let (host, target) = (wide(url.host), wide(&url.target));
         let c = Handle::new(unsafe { WinHttpConnect(session.0, PCWSTR(host.as_ptr()), url.port, 0) })?;
@@ -434,7 +420,6 @@ impl<'a> Client<'a> {
 fn parse(bytes: &[u8]) -> R<V> {
     serde_json::from_slice(bytes).map_err(|_| "Invalid provider JSON".into())
 }
-
 pub fn get(url: &str, limit: usize) -> R<Vec<u8>> {
     let (client, end) = (Client::new(false)?, Instant::now() + Duration::from_secs(1200));
     let mut target = url.to_owned();
@@ -445,9 +430,7 @@ pub fn get(url: &str, limit: usize) -> R<Vec<u8>> {
         match res.status()? {
             200 => return res.all(limit),
             301 | 302 | 303 | 307 | 308 if remaining > 0 => {
-                let location = res
-                    .header(WINHTTP_QUERY_LOCATION)
-                    .ok_or("Missing download redirect location")?;
+                let location = res.header(WINHTTP_QUERY_LOCATION).ok_or("Missing redirect")?;
                 target = url.redirect(&location)?;
             }
             code => return Err(format!("Download HTTP status {code}").into()),
@@ -455,7 +438,6 @@ pub fn get(url: &str, limit: usize) -> R<Vec<u8>> {
     }
     unreachable!()
 }
-
 fn string<'a>(v: &'a V, field: &str) -> &'a str {
     v[field].as_str().unwrap_or("").trim()
 }
@@ -469,10 +451,7 @@ fn go_options(url: &Url, body: &mut V) -> R<&'static str> {
     if !url.secure_host("opencode.ai") {
         return Ok("");
     }
-    let model = string(body, "model").to_ascii_lowercase();
-    if model.contains("flash") || model.contains("luna") {
-        body["reasoning_effort"] = json!("none");
-    }
+    body["reasoning_effort"] = json!("none");
     static SESSION: LazyLock<Option<String>> = LazyLock::new(|| {
         windows::core::GUID::new()
             .ok()
@@ -481,10 +460,8 @@ fn go_options(url: &Url, body: &mut V) -> R<&'static str> {
     SESSION.as_deref().ok_or_else(|| "Cannot create session".into())
 }
 fn auth(key: &str, google: bool) -> R<String> {
-    require(
-        key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
-        "Invalid API key format",
-    )?;
+    let valid = key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic());
+    require(valid, "Invalid API key format")?;
     let prefix = if google {
         "x-goog-api-key:"
     } else {
@@ -610,7 +587,6 @@ impl Sse {
         Ok(false)
     }
 }
-
 fn stream(res: &Io<'_>, mut event: impl FnMut(&[u8]) -> R<bool>) -> R {
     let (mut sse, mut received) = (Sse::default(), 0);
     while res.read(true, |bytes, _| {
@@ -625,11 +601,11 @@ fn stream(res: &Io<'_>, mut event: impl FnMut(&[u8]) -> R<bool>) -> R {
     })? {}
     Ok(())
 }
-
-fn boundary(text: &str) -> Option<usize> {
-    text.char_indices().find_map(|(i, c)| {
+fn boundary(text: &str, first: bool) -> Option<usize> {
+    text.char_indices().enumerate().find_map(|(n, (i, c))| {
         match c {
             '\n' => return Some(i + 1),
+            ',' | ';' | ':' | '—' if first && n >= 36 => (),
             '.' | '?' | '!' | '…' => (),
             _ => return None,
         }
@@ -648,25 +624,19 @@ fn boundary(text: &str) -> Option<usize> {
     })
 }
 pub(crate) fn byte_boundary(s: &str, limit: usize) -> usize {
-    let mut i = limit.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    let end = limit.min(s.len());
+    (0..=end).rfind(|&i| s.is_char_boundary(i)).unwrap()
 }
-
 fn sentences(answer: &str, spoken: &mut usize, final_chunk: bool, emit: &mut impl FnMut(&str) -> R) -> R {
     while *spoken < answer.len() {
         let rest = &answer[*spoken..];
-        let cut = if rest.len() > 3500 {
-            let max = byte_boundary(rest, 3500);
-            boundary(&rest[..max])
-                .unwrap_or_else(|| rest[..max].rfind(char::is_whitespace).filter(|i| *i > 0).unwrap_or(max))
-        } else {
-            let Some(end) = boundary(rest).or(final_chunk.then_some(rest.len())) else {
-                break;
-            };
-            end
+        let max = byte_boundary(rest, 3500);
+        let part = &rest[..max];
+        let cut = match boundary(part, *spoken == 0) {
+            Some(end) => end,
+            None if max < rest.len() => part.rfind(char::is_whitespace).filter(|&i| i > 0).unwrap_or(max),
+            None if final_chunk => max,
+            None => break,
         };
         check_cancel(&CANCEL)?;
         let sentence = rest[..cut].trim();
@@ -677,7 +647,7 @@ fn sentences(answer: &str, spoken: &mut usize, final_chunk: bool, emit: &mut imp
     }
     Ok(())
 }
-fn chat_body(cfg: &V, model: &str, text: &str, context: &V, google: bool) -> V {
+fn chat_body(cfg: &V, model: &str, text: &str, context: &V) -> V {
     let mut system = "You are WinDive, a voice assistant. Answer concisely, in the user's language. Do not claim to have acted on the desktop.".to_owned();
     system.push_str(match cfg["lang"].as_str() {
         Some("ru") => " Answer in Russian.",
@@ -689,70 +659,35 @@ fn chat_body(cfg: &V, model: &str, text: &str, context: &V, google: bool) -> V {
         system.push('\n');
         system.extend(law.chars().take(256));
     }
-    let mut messages = Vec::new();
-    let mut add = |role, content: &str| {
-        messages.push(if google {
-            json!({"role":role,"parts":[{"text":content}]})
-        } else {
-            json!({"role":role,"content":content})
-        });
-    };
-    if !google {
-        add("system", &system);
-    }
+    let message = |role: &str, content: &str| json!({"role":role,"content":content});
+    let mut messages = vec![message("system", &system)];
     for turn in items("turns").rev().take(8).rev() {
-        let user = turn["user"].as_str().or(turn[0].as_str());
-        let answer = turn["answer"].as_str().or(turn[1].as_str());
-        if let (Some(user), Some(answer)) = (user, answer) {
-            add("user", &user[..byte_boundary(user, 4000)]);
-            let role = if google { "model" } else { "assistant" };
-            add(role, &answer[..byte_boundary(answer, 4000)]);
+        let field = |name: &str, i: usize| turn[name].as_str().or(turn[i].as_str());
+        if let (Some(user), Some(answer)) = (field("user", 0), field("answer", 1)) {
+            for (role, s) in [("user", user), ("assistant", answer)] {
+                messages.push(message(role, &s[..byte_boundary(s, 4000)]));
+            }
         }
     }
-    add("user", text);
-    if google {
-        json!({"systemInstruction":{"parts":[{"text":system}]},"contents":messages,"generationConfig":{"maxOutputTokens":2048}})
-    } else {
-        json!({"model":model,"messages":messages,"stream":true})
-    }
+    messages.push(message("user", text));
+    json!({"model":model,"messages":messages,"stream":true})
 }
-fn append_text(msg: &V, google: bool, answer: &mut String) -> R {
+fn append_text(msg: &V, answer: &mut String) -> R {
     require(msg.get("error").is_none(), "Chat provider rejected the request")?;
-    let mut add = |text: &str| -> R {
+    let choice = &msg["choices"][0];
+    let content = |name: &str| choice[name]["content"].as_str();
+    if let Some(text) = content("delta").or_else(|| content("message")) {
         require(answer.len() + text.len() <= MAX_EVENT, "Chat answer exceeds size limit")?;
         answer.push_str(text);
-        Ok(())
-    };
-    if google {
-        let parts = values(&msg["candidates"][0]["content"]["parts"]);
-        for text in parts
-            .iter()
-            .filter(|p| p["thought"] != true)
-            .filter_map(|p| p["text"].as_str())
-        {
-            add(text)?;
-        }
-    } else {
-        let choice = &msg["choices"][0];
-        let text = choice["delta"]["content"]
-            .as_str()
-            .or(choice["message"]["content"].as_str());
-        if let Some(text) = text {
-            add(text)?;
-        }
     }
     Ok(())
 }
 fn model_segment(model: &str) -> R<&str> {
     let model = model.strip_prefix("models/").unwrap_or(model);
     let valid = model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    require(
-        valid && !model.is_empty() && model.len() <= 200,
-        "Invalid provider model ID",
-    )?;
+    require(valid && (1..=200).contains(&model.len()), "Invalid provider model ID")?;
     Ok(model)
 }
-
 pub fn requested_url(text: &str, url: &str) -> bool {
     text.split_whitespace().any(|w| w == url) && Url::parse(url).is_ok_and(|u| u.scheme == "https" && u.port == 443)
 }
@@ -774,15 +709,10 @@ fn agent_request(text: &str) -> bool {
 const PLAN: &str = r#"Control the current desktop only for the user's explicit task. Pick ONE next action given the current UI and verified previous steps. Output one JSON object only. Examples: {"action":"focus","id":0} focuses an edit by numeric id; {"action":"click","id":1} invokes a requested search button; {"action":"type","arg":"exact substring of task"} types into a focused edit; {"action":"scroll","arg":"down"} (or up); {"action":"hotkey","arg":"next_tab"} (or previous_tab, back, forward, page_top, page_bottom); {"action":"open_url","arg":"https://..."} only a literal URL. Never submit unless explicitly requested. Do not repeat verified steps. If finished, ambiguous or impossible return {"action":"done"}."#;
 
 pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) -> R<String> {
-    let endpoint = string(cfg, "endpoint").trim_end_matches('/');
-    let base = Url::parse(endpoint)?;
-    require(
-        !base.target.contains('?') && base.scheme != "wss",
-        "Invalid chat endpoint",
-    )?;
+    let (_, endpoint, model) = config::PRESETS[0];
     require(text.len() <= 64 * 1024, "Chat input exceeds size limit")?;
-    let client = Client::new(base.scheme == "http")?;
-    let agent = base.secure_host("opencode.ai") && agent_request(text);
+    let client = Client::new(false)?;
+    let agent = agent_request(text);
     let ru =
         cfg["lang"] == "ru" || (cfg["lang"] != "en" && text.chars().any(|c| ('\u{0400}'..='\u{052f}').contains(&c)));
     let mut finish = |s: String| {
@@ -790,30 +720,15 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
         emit(&s)?;
         Ok(s)
     };
-    if !agent
-        && base.scheme == "https"
-        && let Ok(Some((view, id))) = decision(&client, cfg, text)
-    {
+    if !agent && let Ok(Some((view, id))) = decision(&client, cfg, text) {
         view.navigate(&id)?;
         return finish(config::tr(!ru, "Готово.", "Done.").into());
     }
     check_cancel(&CANCEL)?;
-    require(
-        !base.host.trim_end_matches('.').eq_ignore_ascii_case(ROUTER),
-        "RouterAI is reserved for Decision 2",
-    )?;
-    let model = string(cfg, "model");
-    require(!model.is_empty(), "Configure a chat model first")?;
-    let google = base.secure_host(GOOGLE) && !base.target.starts_with("/v1beta/openai");
-    let target = if google {
-        let m = model_segment(model)?;
-        format!("https://{GOOGLE}/v1beta/models/{m}:streamGenerateContent?alt=sse")
-    } else if endpoint.ends_with("/chat/completions") {
-        endpoint.to_owned()
-    } else {
-        format!("{endpoint}/chat/completions")
-    };
-    let headers = auth(string(cfg, "key"), google)?;
+    let base = string(cfg, "endpoint").trim_end_matches('/');
+    require(base == endpoint, "Select OpenCode Go for chat")?;
+    let target = format!("{endpoint}/chat/completions");
+    let headers = auth(string(cfg, "key"), false)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let url = Url::parse(&target)?;
     if agent {
@@ -830,19 +745,19 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
             config::tr(!ru, "Проверено действий", "Verified steps")
         ));
     }
-    let body = Request::Json(chat_body(cfg, model, text, context, google), true);
+    let body = Request::Json(chat_body(cfg, model, text, context), true);
     let io = client.open(&url, &headers, body, deadline)?;
     io.expect(200)?;
     let (mut answer, mut spoken) = (String::new(), 0);
     let content = io.header(WINHTTP_QUERY_CONTENT_TYPE);
     if content.is_some_and(|h| h.to_ascii_lowercase().starts_with("application/json")) {
-        append_text(&parse(&io.all(MAX_EVENT)?)?, google, &mut answer)?;
+        append_text(&parse(&io.all(MAX_EVENT)?)?, &mut answer)?;
     } else {
         stream(&io, |data| {
             if data == b"[DONE]" {
                 return Ok(true);
             }
-            append_text(&parse(data)?, google, &mut answer)?;
+            append_text(&parse(data)?, &mut answer)?;
             sentences(&answer, &mut spoken, false, &mut emit)?;
             Ok(false)
         })?;
@@ -852,7 +767,6 @@ pub fn reply(cfg: &V, text: &str, context: &V, mut emit: impl FnMut(&str) -> R) 
     sentences(&answer, &mut spoken, true, &mut emit)?;
     Ok(answer.trim().to_owned())
 }
-
 fn live_route(cfg: &V) -> R<(bool, &str, &str)> {
     let route = &cfg["routes"]["live"];
     let protocol = string(route, "protocol");
@@ -868,10 +782,7 @@ fn live_route(cfg: &V) -> R<(bool, &str, &str)> {
     ];
     let (host, expected, default) = defaults[usize::from(google)];
     let route = if protocol == expected { route } else { &V::Null };
-    require(
-        route_matches(route, host, true),
-        "Native Live route does not match its provider",
-    )?;
+    require(route_matches(route, host, true), "Native Live route mismatch")?;
     let key = nonempty(string(route, "api_key")).unwrap_or_else(|| provider_key(cfg, host));
     let model = model_segment(nonempty(string(route, "model_id")).unwrap_or(default))?;
     Ok((google, key, model))
@@ -898,13 +809,9 @@ fn emit_audio(data: &str, emit: &mut impl FnMut(&[i16]) -> R) -> R {
     let pcm: Vec<_> = words.iter().copied().map(i16::from_le_bytes).collect();
     if pcm.is_empty() { Ok(()) } else { emit(&pcm) }
 }
-
 pub fn native(cfg: &V, pcm: &[i16], mut emit: impl FnMut(&[i16]) -> R) -> R {
     check_cancel(&CANCEL)?;
-    require(
-        (1..=16000 * 120).contains(&pcm.len()),
-        "Invalid native Live input length",
-    )?;
+    require((1..=16000 * 120).contains(&pcm.len()), "Invalid Live input length")?;
     let (google, key, model) = live_route(cfg)?;
     let host = if google { GOOGLE } else { OPENAI };
     let mut saved = V::Null;
@@ -931,7 +838,6 @@ pub fn native(cfg: &V, pcm: &[i16], mut emit: impl FnMut(&[i16]) -> R) -> R {
     live_turn(&handshake.upgrade()?, google, model, pcm, &mut emit)?;
     check_cancel(&CANCEL)
 }
-
 fn live_turn(ws: &Io<'_>, google: bool, model: &str, pcm: &[i16], emit: &mut impl FnMut(&[i16]) -> R) -> R {
     let setup = if google {
         json!({"setup":{"model":format!("models/{model}"),"generationConfig":{"responseModalities":["AUDIO"]},
@@ -942,12 +848,9 @@ fn live_turn(ws: &Io<'_>, google: bool, model: &str, pcm: &[i16], emit: &mut imp
             "output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}}}})
     };
     ws.send(setup)?;
-    ws.until(|msg| {
-        Ok(if google {
-            msg.get("setupComplete").is_some()
-        } else {
-            msg["type"] == "session.updated"
-        })
+    ws.until(|msg| match google {
+        true => Ok(msg.get("setupComplete").is_some()),
+        false => Ok(msg["type"] == "session.updated"),
     })?;
     let mut input;
     let (pcm, size) = if google {
@@ -1020,7 +923,6 @@ mod tests {
         cfg["routes"]["router"] = json!({"protocol":"off"});
         assert!(decision_route(&cfg).is_none());
     }
-
     #[test]
     fn go_session_is_stable_and_scoped() -> R {
         let go = Url::parse(config::PRESETS[0].1)?;
@@ -1069,7 +971,6 @@ mod tests {
             assert_eq!(decision_choice(&msg, &actions), expected);
         }
     }
-
     #[test]
     fn fragmented_sse_and_sentence_latency() -> R {
         let input = "\u{feff}:keepalive\r\ndata: {\"choices\":[{\"delta\":\r\ndata: {\"content\":\"Привет! Число 3.14. Дальше\"}}]}\r\n\r\ndata: [DONE]\n\n";
@@ -1085,7 +986,7 @@ mod tests {
                 if data == b"[DONE]" {
                     return Ok(true);
                 }
-                append_text(&parse(data)?, false, &mut answer)?;
+                append_text(&parse(data)?, &mut answer)?;
                 sentences(&answer, &mut spoken, false, &mut emit)?;
                 Ok(false)
             })?;
@@ -1099,7 +1000,23 @@ mod tests {
         assert_eq!(out[2], "Дальше");
         Ok(())
     }
-
+    #[test]
+    fn only_first_clause_starts_early() -> R {
+        for mark in [',', ';', ':', '—'] {
+            let prefix = format!("{}, я", "я".repeat(33));
+            let first = format!("{prefix}{mark}");
+            let mut spoken = 0;
+            let mut out = Vec::new();
+            for s in [&prefix, &first, &format!("{first} {first} хвост")] {
+                sentences(s, &mut spoken, false, &mut |v| {
+                    out.push(v.to_owned());
+                    Ok(())
+                })?;
+            }
+            assert_eq!(out, [first]);
+        }
+        Ok(())
+    }
     #[test]
     fn pcm_wire_and_resampler() -> R {
         let pcm = [0, 300, 600, -600];
@@ -1130,7 +1047,6 @@ mod tests {
         client(Url::parse(&endpoint)?)?;
         worker.join().unwrap()
     }
-
     fn released(id: usize) {
         let end = Instant::now() + WAIT;
         while PENDING.lock().unwrap().entries.contains_key(&id) {
@@ -1138,7 +1054,6 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
-
     #[test]
     fn winhttp_stream_latency_and_cancel() -> R {
         let (stop, keep_open) = mpsc::channel();
@@ -1182,7 +1097,6 @@ mod tests {
             },
         )
     }
-
     #[test]
     fn winhttp_websocket_callbacks() -> R {
         loopback(

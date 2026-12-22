@@ -3,7 +3,7 @@
 use crate::{R, Trigger};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, Ordering::Relaxed},
 };
 use std::thread::{self, JoinHandle};
 use windows::Win32::{
@@ -55,19 +55,10 @@ fn dictate(s: u32) -> bool {
 // Returns at most two ordered signals, represented as bit flags.
 fn transition(old: u32, bit: u32, down: bool, active: bool) -> (u32, u32) {
     let new = if down { old | bit } else { old & !bit };
-    let mut out = 0;
-    if !control(old) && control(new) {
-        out |= 1;
-    }
-    if control(old) && !control(new) {
-        out |= 2;
-    }
-    if !dictate(old) && dictate(new) {
-        out |= 4;
-    }
-    if active && bit == ESC && down && old & ESC == 0 {
-        out |= 8;
-    }
+    let out = u32::from(!control(old) && control(new))
+        | (u32::from(control(old) && !control(new)) << 1)
+        | (u32::from(!dictate(old) && dictate(new)) << 2)
+        | (u32::from(active && bit == ESC && down && old & ESC == 0) << 3);
     (new, out)
 }
 
@@ -79,163 +70,105 @@ unsafe extern "system" fn callback(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     {
         let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         // Ignore all injected events, including our own Unicode/navigation input.
-        if k.flags.0 & LLKHF_INJECTED.0 == 0 {
-            let bit = key_bit(k.vkCode);
-            if bit != 0 {
-                let old = KEYS.load(Ordering::Relaxed);
-                let (new, signals) = transition(
-                    old,
-                    bit,
-                    matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
-                    crate::ACTIVE.load(Ordering::Relaxed),
-                );
-                KEYS.store(new, Ordering::Relaxed);
-                if signals != 0 {
-                    let _ = unsafe {
-                        PostThreadMessageW(
-                            DISPATCH.load(Ordering::Relaxed),
-                            NOTICE,
-                            WPARAM(signals as usize),
-                            LPARAM(0),
-                        )
-                    };
-                }
+        let bit = key_bit(k.vkCode);
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 && bit != 0 {
+            let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let (new, signals) = transition(KEYS.load(Relaxed), bit, down, crate::ACTIVE.load(Relaxed));
+            KEYS.store(new, Relaxed);
+            if signals != 0 {
+                let id = DISPATCH.load(Relaxed);
+                let _ = unsafe { PostThreadMessageW(id, NOTICE, WPARAM(signals as usize), LPARAM(0)) };
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-struct Shared {
-    users: usize,
-    hook_id: u32,
-    dispatcher_id: u32,
-    hook: JoinHandle<()>,
-    dispatcher: JoinHandle<()>,
-}
-pub struct Hook {
-    _private: (),
-}
-
-// Create the queue before publishing the thread ID, so posts cannot race startup.
-fn message_queue() -> MSG {
-    let mut msg = MSG::default();
-    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
-    msg
-}
-fn quit(id: u32) {
-    let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-}
-fn dispatch_loop(start: std::sync::mpsc::SyncSender<u32>) {
-    let mut msg = message_queue();
-    let _ = start.send(unsafe { GetCurrentThreadId() });
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.message == NOTICE {
-            let mask = msg.wParam.0;
-            if mask & 1 != 0 {
-                crate::trigger(Trigger::Press);
+struct Pump(u32, Option<JoinHandle<()>>);
+impl Pump {
+    fn start(name: &str, hook: bool) -> R<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            // Create the queue before publishing its thread ID.
+            let mut msg = MSG::default();
+            let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+            let installed = if hook {
+                let module = unsafe { GetModuleHandleW(None) }.ok().map(|h| HINSTANCE(h.0));
+                let Ok(h) = (unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }) else {
+                    return;
+                };
+                Some(h)
+            } else {
+                None
+            };
+            let _ = tx.send(unsafe { GetCurrentThreadId() });
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                if !hook && msg.message == NOTICE {
+                    let events = [Trigger::Press, Trigger::Release, Trigger::Dictate, Trigger::Stop];
+                    for (i, event) in events.into_iter().enumerate() {
+                        if msg.wParam.0 & (1 << i) != 0 {
+                            crate::trigger(event)
+                        }
+                    }
+                }
             }
-            if mask & 2 != 0 {
-                crate::trigger(Trigger::Release);
+            if let Some(h) = installed {
+                let _ = unsafe { UnhookWindowsHookEx(h) };
             }
-            if mask & 4 != 0 {
-                crate::trigger(Trigger::Dictate);
-            }
-            if mask & 8 != 0 {
-                crate::trigger(Trigger::Stop);
+        })?;
+        match rx.recv() {
+            Ok(id) => Ok(Self(id, Some(handle))),
+            Err(_) => {
+                let _ = handle.join();
+                Err("keyboard hook installation failed".into())
             }
         }
     }
 }
-fn hook_loop(start: std::sync::mpsc::SyncSender<Result<u32, String>>) {
-    let mut msg = message_queue();
-    let module = unsafe { GetModuleHandleW(windows::core::PCWSTR::null()) }
-        .ok()
-        .map(|h| HINSTANCE(h.0));
-    let Ok(h) = (unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }) else {
-        let _ = start.send(Err("keyboard hook installation failed".into()));
-        return;
-    };
-    let _ = start.send(Ok(unsafe { GetCurrentThreadId() }));
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {}
-    let _ = unsafe { UnhookWindowsHookEx(h) };
+impl Drop for Pump {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let _ = self.1.take().unwrap().join();
+    }
 }
-
+struct Shared {
+    users: usize,
+    // Drop order matters: stop posting before shutting down dispatch.
+    _hook: Pump,
+    _dispatcher: Pump,
+}
+pub struct Hook(());
 pub fn install() -> R<Hook> {
     let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shared) = guard.as_mut() {
         shared.users += 1;
-        return Ok(Hook { _private: () });
+    } else {
+        KEYS.store(0, Relaxed);
+        let dispatcher = Pump::start("windive-hotkey-dispatch", false)?;
+        DISPATCH.store(dispatcher.0, Relaxed);
+        let hook = Pump::start("windive-hotkey", true).inspect_err(|_| DISPATCH.store(0, Relaxed))?;
+        *guard = Some(Shared {
+            users: 1,
+            _hook: hook,
+            _dispatcher: dispatcher,
+        });
     }
-    KEYS.store(0, Ordering::Relaxed);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let dispatcher = thread::Builder::new()
-        .name("windive-hotkey-dispatch".into())
-        .spawn(move || dispatch_loop(tx))?;
-    let dispatcher_id = match rx.recv() {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = dispatcher.join();
-            return Err(e.into());
-        }
-    };
-    DISPATCH.store(dispatcher_id, Ordering::Relaxed);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let hook = match thread::Builder::new()
-        .name("windive-hotkey".into())
-        .spawn(move || hook_loop(tx))
-    {
-        Ok(h) => h,
-        Err(e) => {
-            quit(dispatcher_id);
-            let _ = dispatcher.join();
-            DISPATCH.store(0, Ordering::Relaxed);
-            return Err(e.into());
-        }
-    };
-    let hook_id = match rx.recv() {
-        Ok(Ok(id)) => id,
-        result => {
-            let _ = hook.join();
-            quit(dispatcher_id);
-            let _ = dispatcher.join();
-            DISPATCH.store(0, Ordering::Relaxed);
-            return Err(match result {
-                Ok(Err(e)) => e,
-                _ => "keyboard hook thread exited".into(),
-            }
-            .into());
-        }
-    };
-    *guard = Some(Shared {
-        users: 1,
-        hook_id,
-        dispatcher_id,
-        hook,
-        dispatcher,
-    });
-    Ok(Hook { _private: () })
+    Ok(Hook(()))
 }
 impl Drop for Hook {
     fn drop(&mut self) {
-        // Hold the lifecycle lock until both threads exit: an install during
-        // Stopping waits and then starts exactly one new hook.
+        // Hold the lifecycle lock until both threads exit.
         let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = guard.as_mut() else { return };
-        s.users -= 1;
-        if s.users != 0 {
-            return;
+        if let Some(s) = guard.as_mut() {
+            s.users -= 1;
+            if s.users == 0 {
+                *guard = None;
+                DISPATCH.store(0, Relaxed);
+                KEYS.store(0, Relaxed);
+            }
         }
-        let s = guard.take().unwrap();
-        quit(s.hook_id);
-        let _ = s.hook.join();
-        DISPATCH.store(0, Ordering::Relaxed);
-        quit(s.dispatcher_id);
-        let _ = s.dispatcher.join();
-        KEYS.store(0, Ordering::Relaxed);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

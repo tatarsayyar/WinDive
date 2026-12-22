@@ -5,7 +5,7 @@ mod desktop;
 #[cfg(not(feature = "microsoft-store"))]
 mod distribution {
     //! Per-user distribution. Profiles and models are never removed by this module.
-    use crate::{R, VERSION, brain, config};
+    use crate::{R, VERSION, brain, config, config::verify_update as verified, require};
     use serde_json::{Value, json};
     use std::{
         fs, io,
@@ -42,9 +42,7 @@ mod distribution {
             CoTaskMemFree(Some(p.0.cast()));
             PathBuf::from(s)
         };
-        if !path.is_absolute() {
-            return Err("Invalid user data directory".into());
-        }
+        require(path.is_absolute(), "Invalid user data directory")?;
         Ok(path)
     }
 
@@ -72,14 +70,12 @@ mod distribution {
         }
     }
     fn program(create: bool) -> R<Option<PathBuf>> {
-        let base = local()?;
-        let root = base.join("WinDive");
-        if !directory(&root, create)? {
-            return Ok(None);
-        }
-        let dir = root.join("Program");
-        if !directory(&dir, create)? {
-            return Ok(None);
+        let mut dir = local()?;
+        for name in ["WinDive", "Program"] {
+            dir.push(name);
+            if !directory(&dir, create)? {
+                return Ok(None);
+            }
         }
         Ok(Some(dir))
     }
@@ -92,9 +88,7 @@ mod distribution {
     }
     fn input(path: &str, limit: usize) -> R<Vec<u8>> {
         let path = Path::new(path);
-        if !fs::metadata(path)?.is_file() {
-            return Err("Not a regular input file".into());
-        }
+        require(fs::metadata(path)?.is_file(), "Not a regular input file")?;
         config::read_limited(path, limit)?.ok_or_else(|| "Input missing".into())
     }
 
@@ -126,12 +120,12 @@ mod distribution {
             }
         }
     }
-
     fn ver(s: &str) -> R<[u32; 3]> {
         config::version(s).ok_or_else(|| "Invalid version".into())
     }
     // The floor is advanced before replacement. Equal-version retries must have identical bytes.
-    fn floor(dir: &Path) -> R<Option<([u32; 3], String)>> {
+    type Floor = Option<([u32; 3], String)>;
+    fn floor(dir: &Path) -> R<Floor> {
         let Some(bytes) = read(&dir.join("update-floor.json"), 1024)? else {
             return Ok(None);
         };
@@ -143,7 +137,7 @@ mod distribution {
             .ok_or("Invalid version floor")?;
         Ok(Some((n, h.to_owned())))
     }
-    fn allowed(candidate: [u32; 3], hash: &str, previous: Option<([u32; 3], String)>) -> bool {
+    fn allowed(candidate: [u32; 3], hash: &str, previous: Floor) -> bool {
         previous.is_none_or(|(v, h)| candidate > v || (candidate == v && hash == h))
     }
     fn owned(dir: &Path) -> R<Option<Vec<u8>>> {
@@ -155,24 +149,20 @@ mod distribution {
             _ => Err("Installed program is not recognized; refusing to modify it".into()),
         }
     }
+    fn installation(dir: &Path) -> R<(Option<Vec<u8>>, Floor)> {
+        let (binary, previous) = (owned(dir)?, floor(dir)?);
+        require(binary.is_none() || previous.is_some(), "Missing version floor")?;
+        Ok((binary, previous))
+    }
     fn install_bytes(dir: &Path, version: &str, bytes: &[u8], update: bool) -> R {
-        let candidate = ver(version)?;
-        let current = ver(VERSION)?;
-        if (update && candidate <= current) || (!update && candidate != current) {
-            return Err("Update is not newer than the running version".into());
-        }
+        let (candidate, current) = (ver(version)?, ver(VERSION)?);
+        let valid = candidate == current && !update || candidate > current && update;
+        require(valid, "Unexpected program version")?;
         let hash = config::sha(bytes)?;
-        let previous = floor(dir)?;
-        let existing = owned(dir)?;
-        if existing.is_some() && previous.is_none() {
-            return Err("Installed program has no version floor".into());
-        }
-        if !allowed(candidate, &hash, previous) {
-            return Err("Update rollback rejected".into());
-        }
-        if !update && existing.as_deref().is_some_and(|b| b != bytes) {
-            return Err("Existing installation requires a signed update".into());
-        }
+        let (existing, previous) = installation(dir)?;
+        require(allowed(candidate, &hash, previous), "Update rollback rejected")?;
+        let unchanged = existing.as_deref().is_none_or(|b| b == bytes);
+        require(update || unchanged, "Existing installation requires a signed update")?;
         // Preflight the owned paths, including the file that atomic() will replace.
         for name in ["update-floor.json", "installed.sha256", "WinDive.exe"] {
             let _ = metadata(&dir.join(name))?;
@@ -187,24 +177,14 @@ mod distribution {
         let target = dir.join("WinDive.exe");
         // A running image can usually be renamed, even when it cannot be overwritten.
         // Never overwrite an unrelated backup, and restore the original on failure.
-        let backup = dir.join(format!(
-            ".windive-old-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        if metadata(&backup)?.is_some() {
-            return Err("Backup already exists".into());
-        }
+        let id = windows::core::GUID::new()?;
+        let backup = dir.join(format!(".windive-old-{id:?}"));
+        require(metadata(&backup)?.is_none(), "Backup already exists")?;
         if existing.is_some() {
             fs::rename(&target, &backup)?;
         }
-        let result = (|| -> R {
-            config::atomic(&target, bytes)?;
-            config::atomic(&dir.join("installed.sha256"), hash.as_bytes())?;
-            Ok(())
-        })();
+        let result =
+            config::atomic(&target, bytes).and_then(|_| config::atomic(&dir.join("installed.sha256"), hash.as_bytes()));
         if result.is_err() {
             let _ = fs::remove_file(&target);
             if existing.is_some() {
@@ -226,9 +206,6 @@ mod distribution {
         }
         Ok(())
     }
-    fn verified(feed: &[u8], exe: &[u8]) -> R<String> {
-        config::verify_update(feed, exe)
-    }
     fn download() -> R<(String, Vec<u8>)> {
         let feed = brain::get(FEED_URL, FEED_LIMIT)?;
         let exe = brain::get(EXE_URL, EXE_LIMIT)?;
@@ -240,7 +217,6 @@ mod distribution {
         let dir = program(true)?.ok_or("Cannot create program directory")?;
         install_bytes(&dir, version, exe, true)
     }
-
     pub fn update() -> R {
         let (version, exe) = download()?;
         // A verified current release is a successful check, not an error.
@@ -274,14 +250,7 @@ mod distribution {
                 }
                 let hash = config::sha(&exe)?;
                 let eligible = match program(false)? {
-                    Some(dir) => {
-                        let installed = owned(&dir)?;
-                        let previous = floor(&dir)?;
-                        if installed.is_some() && previous.is_none() {
-                            return Err("Installed program has no version floor".into());
-                        }
-                        allowed(ver(&version)?, &hash, previous)
-                    }
+                    Some(dir) => allowed(ver(&version)?, &hash, installation(&dir)?.1),
                     None => true,
                 };
                 if ver(&version)? > ver(VERSION)? && eligible {
@@ -292,14 +261,11 @@ mod distribution {
             CHECKING.store(false, Ordering::Release);
         });
     }
-
     pub fn run(args: &[String]) -> R {
         match args.first().map(String::as_str) {
             Some("--install" | "--install-user" | "--copy-program") if args.len() == 1 => {
                 let exe = std::env::current_exe()?;
-                if !fs::metadata(&exe)?.is_file() {
-                    return Err("Invalid program".into());
-                }
+                require(fs::metadata(&exe)?.is_file(), "Invalid program")?;
                 let bytes = config::read_limited(&exe, EXE_LIMIT)?.ok_or("Program missing")?;
                 let _lock = Lock::new()?;
                 let dir = program(true)?.ok_or("Cannot create program directory")?;
@@ -360,22 +326,8 @@ mod distribution {
         }
         #[test]
         fn isolated_install_upgrade_and_uninstall() {
-            let temp = std::env::temp_dir().join(format!(
-                "windive-distribution-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            struct Cleanup(PathBuf);
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    let _ = fs::remove_dir_all(&self.0);
-                }
-            }
-            fs::create_dir(&temp).unwrap();
-            let _cleanup = Cleanup(temp.clone());
+            let fixture = crate::speech::installer::temp("distribution-test").unwrap();
+            let temp = &fixture.0;
             let dir = temp.join("Program");
             fs::create_dir(&dir).unwrap();
             fs::write(temp.join("active-v2.dpapi"), b"profile sentinel").unwrap();
@@ -419,6 +371,7 @@ use std::{
     sync::{
         Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -543,8 +496,7 @@ fn tick() {
     };
     match until {
         None => {
-            let msg = std::mem::take(text);
-            let q = *quiet;
+            let (msg, q) = (std::mem::take(text), *quiet);
             *until = Some(Instant::now() + Duration::from_secs(5));
             drop(item);
             overlay::show(&msg, q)
@@ -575,26 +527,126 @@ fn require(valid: bool, message: &'static str) -> R {
 fn check() -> R {
     require(!CANCEL.load(SeqCst), "Stopped")
 }
+// Native sessions stay on the thread that loaded them. Loading never holds up mic capture.
+type Request<T> = Box<dyn FnOnce(&mut T) + Send>;
+struct Model<T> {
+    tx: mpsc::SyncSender<Option<Request<T>>>,
+    owner: Option<thread::JoinHandle<()>>,
+}
+impl<T: 'static> Model<T> {
+    fn start(load: impl FnOnce() -> R<T> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Option<Request<T>>>(1);
+        let owner = thread::spawn(move || {
+            if let Ok(mut model) = load() {
+                while let Ok(Some(run)) = rx.recv() {
+                    run(&mut model)
+                }
+            }
+        });
+        Self { tx, owner: Some(owner) }
+    }
+    fn run<U: Send + 'static>(&self, f: impl FnOnce(&mut T) -> R<U> + Send + 'static) -> R<mpsc::Receiver<R<U>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: Request<T> = Box::new(move |model| drop(tx.send(f(model))));
+        self.tx.send(Some(job)).map_err(|_| "Model unavailable")?;
+        Ok(rx)
+    }
+}
+impl<T> Drop for Model<T> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(None);
+        let _ = self.owner.take().unwrap().join();
+    }
+}
 #[derive(Default)]
 struct Studio {
-    engine: Option<(bool, Engine)>,
-    voice: Option<Voice>,
+    engine: Option<(bool, Model<Engine>)>,
+    voice: Option<Model<Voice>>,
     path: PathBuf,
 }
-impl Studio {
-    fn speak(&mut self, s: &str, player: &mut audio::Player, playback: &OnceLock<Instant>) -> R {
+fn consume<T>(rx: mpsc::Receiver<T>, mut write: impl FnMut(T) -> R) -> R {
+    loop {
         check()?;
-        if self.voice.is_none() {
-            self.voice = Some(Voice::new(&self.path)?)
+        match rx.recv_timeout(Duration::from_millis(8)) {
+            Ok(item) => write(item)?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return check(),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
-        let mut ok = true;
-        self.voice.as_mut().unwrap().speak(s, memory::voice(), &mut |pcm| {
-            playback.get_or_init(Instant::now);
-            ok = player.play(pcm).is_ok();
-            ok
-        })?;
-        require(ok, "Playback failed")?;
-        check()
+    }
+}
+impl Studio {
+    fn select(&mut self, c: &serde_json::Value) -> R {
+        let path = c["speech"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.join("network").is_dir())
+            .map_or_else(pack, Ok)?;
+        if self.path != path {
+            *self = Self {
+                path,
+                ..Self::default()
+            }
+        }
+
+        Ok(())
+    }
+    fn voice(&mut self) -> &Model<Voice> {
+        self.voice.take_if(|model| model.owner.as_ref().unwrap().is_finished());
+        self.voice.get_or_insert_with(|| {
+            let path = self.path.clone();
+            Model::start(move || Voice::new(&path))
+        })
+    }
+    fn engine(&mut self, dictate: bool) -> &Model<Engine> {
+        self.engine
+            .take_if(|(d, m)| *d != dictate || m.owner.as_ref().unwrap().is_finished());
+        let path = self.path.clone();
+        let load = move || Engine::new(&path, dictate);
+        &self.engine.get_or_insert_with(|| (dictate, Model::start(load))).1
+    }
+    fn warm(&mut self) -> R {
+        let c = config::load()?;
+        self.select(&c)?;
+        self.voice();
+        self.engine(c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
+        Ok(())
+    }
+    fn pipeline<T: Send>(
+        &mut self,
+        playback: &OnceLock<Instant>,
+        read: impl FnOnce(mpsc::SyncSender<String>) -> R<T> + Send,
+    ) -> R<T> {
+        thread::scope(|scope| {
+            let (send, phrases) = mpsc::sync_channel::<String>(32);
+            let (audio, chunks) = mpsc::sync_channel::<Vec<i16>>(8);
+            let speaker = memory::voice();
+            let synthesis = self.voice().run(move |voice| {
+                consume(phrases, |s| {
+                    let mut open = true;
+                    voice.speak(&s, speaker, &mut |pcm| {
+                        open = audio.send(pcm.to_vec()).is_ok();
+                        open
+                    })?;
+                    require(open, "Player stopped")
+                })
+            })?;
+            let response = scope.spawn(move || read(send));
+            // Drop/reset the player before joining an interrupted native callback.
+            let rendered = audio::Player::new().and_then(move |mut player| {
+                consume(chunks, |pcm| {
+                    playback.get_or_init(Instant::now);
+                    player.play(&pcm)
+                })?;
+                player.drain()
+            });
+            let synthesized = synthesis.recv()?;
+            rendered?;
+            synthesized?;
+            response.join().map_err(|_| "Reply thread failed")?
+        })
+    }
+    fn speak(&mut self, text: &str) -> R {
+        self.pipeline(&OnceLock::new(), |send| Ok(send.send(text.into())?))
     }
     fn work(&mut self, job: Job) -> R {
         let c = config::load()?;
@@ -622,58 +674,37 @@ impl Studio {
             }
             _ => (),
         }
-        let path = c["speech"]
-            .as_str()
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.join("network").is_dir())
-            .map_or_else(pack, Ok)?;
-        if self.path != path {
-            *self = Self {
-                path,
-                ..Self::default()
-            }
-        }
-        let playback = OnceLock::new();
+        self.select(&c)?;
+        let playback = OnceLock::<Instant>::new();
         if job == Job::Task("preview") {
-            let mut p = audio::Player::new()?;
-            let sample = config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?");
-            self.speak(sample, &mut p, &playback)?;
-            return p.drain();
+            return self.speak(config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?"));
         }
         let Job::Listen(forced) = job else {
             return Err("Unavailable task".into());
         };
         let dictate = forced || (c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
         let live = !dictate && c["mode"] == "live";
+        let native = live && c["routes"]["native"] == true;
         let mode = match (dictate, live) {
             (true, _) => config::tr(en, "Диктовка", "Dictation"),
+            (_, true) if native => "Native Live",
             (_, true) => config::tr(en, "Быстрый Live", "Fast Live"),
             _ => config::tr(en, "Управление", "Control"),
         };
-        let report = |ru: &str, eng: &str, body: &str| {
+        let report = move |ru: &str, eng: &str, body: &str| {
             status(&format!("{mode}   ·   {}\n{body}", config::tr(en, ru, eng)), quiet)
         };
-        let listen = |s: &str| report("Слушаю…", "Listening…", s);
+        let listen = move |s: &str| report("Слушаю…", "Listening…", s);
         let speak = |s: &str| report("Говорю…", "Speaking…", s);
         let say = |ru: &str, eng: &str| report(ru, eng, "");
-        let native = live && c["routes"]["native"] == true;
         let mic = c["audio"]["mic"].as_str().unwrap_or("");
         check()?;
         listen("");
-        let (mut shown, mut last, mut n) = (0, 0, 0);
-        let mut pcm = Vec::new();
-        let mut engine = thread::scope(|scope| -> R<Engine> {
-            // Start WASAPI before opening the models. Keep the engine on its owner thread.
-            let (tx, rx) = std::sync::mpsc::sync_channel(2048);
-            let stream = scope.spawn(move || {
-                audio::capture(mic, |buf| {
-                    Ok(tx.send(buf.to_vec()).is_err() || QUEUE.lock().unwrap().finish)
-                })
-            });
-            let mut engine = match self.engine.take() {
-                Some((d, e)) if d == dictate => e,
-                _ => Engine::new(&self.path, dictate)?,
-            };
+        let hold = c["activation"] != "toggle";
+        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(2048);
+        let result = self.engine(dictate).run(move |engine| {
+            let (mut shown, mut last, mut n) = (0, 0, 0);
+            let mut pcm = Vec::new();
             for packet in rx {
                 check()?;
                 let buf = &packet[..];
@@ -690,19 +721,23 @@ impl Studio {
                     listen(engine.partial());
                 }
                 let q = QUEUE.lock().unwrap();
-                let held = q.held.is_some() && c["activation"] != "toggle";
+                let held = q.held.is_some() && hold;
                 if n >= 16_000 * 90
                     || (!held && (ended || (last > 0 && n - last > 19_200) || (last == 0 && n > 160_000)))
                 {
                     break;
                 }
             }
-            stream.join().map_err(|_| "capture thread failed")??;
-            Ok(engine)
+
+            check()?;
+            Ok((engine.finish()?, pcm))
         })?;
-        check()?;
-        let text = engine.finish()?;
-        self.engine = Some((dictate, engine));
+        let capture = audio::capture(mic, |buf| {
+            Ok(tx.send(buf.to_vec()).is_err() || QUEUE.lock().unwrap().finish)
+        });
+        drop(tx);
+        let (text, pcm) = result.recv()?.inspect_err(|_| self.engine = None)?;
+        capture?;
         {
             let mut q = QUEUE.lock().unwrap();
             if q.pending.is_none() {
@@ -727,10 +762,8 @@ impl Studio {
             memory::remember(rule)?;
             say("Запомнил", "Saved");
             if spoken {
-                let mut p = audio::Player::new()?;
                 let prefix = config::tr(command.is_ascii(), "Запомнил", "Saved");
-                self.speak(&format!("{prefix}: {rule}"), &mut p, &playback)?;
-                p.drain()?;
+                self.speak(&format!("{prefix}: {rule}"))?;
             }
             return Ok(());
         }
@@ -754,11 +787,8 @@ impl Studio {
                             return Ok(true);
                         }
                         let ready = playback.get().is_some_and(|t| t.elapsed().as_millis() >= 350);
-                        loud_samples = if ready && loud(b, 4200) {
-                            loud_samples + b.len()
-                        } else {
-                            0
-                        };
+                        let interrupt = ready && loud(b, 4200);
+                        loud_samples = if interrupt { loud_samples + b.len() } else { 0 };
                         if loud_samples >= 4800 {
                             trigger(Trigger::Press);
                             trigger(Trigger::Release);
@@ -782,22 +812,21 @@ impl Studio {
                     say("Готово", "Done");
                     return Ok(());
                 }
-                let mut player = None;
-                let answer = brain::reply(&c, text, &memory::context(), |s| {
-                    check()?;
-                    if !spoken {
+                let context = memory::context();
+                let answer = if spoken {
+                    self.pipeline(&playback, |send| {
+                        brain::reply(&c, text, &context, |s| {
+                            check()?;
+                            speak(s);
+                            Ok(send.send(s.to_owned())?)
+                        })
+                    })?
+                } else {
+                    brain::reply(&c, text, &context, |s| {
                         report("Ответ", "Reply", s);
-                        return Ok(());
-                    }
-                    speak(s);
-                    if player.is_none() {
-                        player = Some(audio::Player::new()?)
-                    }
-                    self.speak(s, player.as_mut().unwrap(), &playback)
-                })?;
-                if let Some(mut p) = player {
-                    p.drain()?
-                }
+                        Ok(())
+                    })?
+                };
                 check()?;
                 memory::push(text, &answer);
                 report("Ответ", "Reply", &answer);
@@ -813,6 +842,7 @@ fn loud(buf: &[i16], threshold: i64) -> bool {
 }
 fn worker() {
     let mut studio = Studio::default();
+    let _ = studio.warm();
     let mut q = QUEUE.lock().unwrap();
     loop {
         while !q.quit && q.pending.is_none() {
@@ -828,6 +858,9 @@ fn worker() {
         ACTIVE.store(true, SeqCst);
         drop(q);
         let result = studio.work(job);
+        if job == Job::Task("download") && result.is_ok() {
+            let _ = studio.warm();
+        }
         q = QUEUE.lock().unwrap();
         q.running = None;
         ACTIVE.store(false, SeqCst);
@@ -910,9 +943,7 @@ fn run(args: &[String]) -> R {
                 e.feed(buf)?;
             }
             let text = e.finish()?;
-            if text.is_empty() {
-                return Err("No speech".into());
-            }
+            require(!text.is_empty(), "No speech")?;
             println!("Speech detected: {} characters", text.chars().count())
         }
         #[cfg(not(feature = "microsoft-store"))]
@@ -932,6 +963,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backpressure_releases_model_on_consumer_exit() -> R {
+        let model = Model::start(|| Ok(std::rc::Rc::new(42)));
+        let (tx, rx) = mpsc::sync_channel(0);
+        let done = model.run(move |value| {
+            tx.send(**value)?;
+            Ok(tx.send(**value).is_err())
+        })?;
+        assert_eq!(rx.recv()?, 42);
+        drop(rx);
+        assert!(done.recv_timeout(Duration::from_secs(2))??);
+        assert_eq!(model.run(|value| Ok(**value))?.recv()??, 42);
+        Ok(())
+    }
     #[test]
     fn filter_asr_fragments() {
         for s in ["e", "s!", "oy", "eah", "а.", "у", "...", " e a h "] {

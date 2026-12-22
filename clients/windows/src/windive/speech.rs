@@ -1,7 +1,7 @@
 //! Offline GigaAM and GigaEdge inference. Only pinned local assets reach native code.
 pub mod audio {
     //! Shared-mode WASAPI and bounded RIFF/WAVE I/O for speech.
-    use super::{BufReader, File, Path, R, Read, Seek, check_cancel, le16, le32, ptr, require};
+    use super::{BufReader, File, Path, R, Read, Seek, check, le16, le32, ptr, require};
     use std::{
         io::{BufWriter, SeekFrom, Write},
         marker::PhantomData,
@@ -47,7 +47,6 @@ pub mod audio {
             }
         }
     }
-
     fn endpoint(devices: &IMMDeviceEnumerator, flow: EDataFlow, id: &str) -> R<IMMDevice> {
         unsafe {
             if id.is_empty() || id == "default" {
@@ -77,7 +76,7 @@ pub mod audio {
     }
     impl<T: windows::core::Interface> Stream<T> {
         fn new(flow: EDataFlow, id: &str, rate: u32) -> R<Self> {
-            check_cancel("Stopped")?;
+            check()?;
             let com = Com::new(true)?;
             let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
             let device = endpoint(&devices, flow, id)?;
@@ -95,7 +94,8 @@ pub mod audio {
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                 | AUDCLNT_STREAMFLAGS_NOPERSIST;
-            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 300_000, 0, &format, None)? };
+            let duration = if flow == eRender { 3_000_000 } else { 500_000 };
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duration, 0, &format, None)? };
             let (service, capacity) = unsafe { (client.GetService()?, client.GetBufferSize()?) };
             Ok(Self {
                 service,
@@ -105,31 +105,25 @@ pub mod audio {
                 _com: com,
             })
         }
-
         fn start(&mut self) -> R {
             if !self.started {
-                check_cancel("Stopped")?;
+                check()?;
                 unsafe { self.client.Start()? };
                 self.started = true;
             }
             Ok(())
         }
     }
-    impl<T> Stream<T> {
-        fn stop(&mut self) -> R {
-            if self.started {
-                unsafe { self.client.Stop()? };
-                self.started = false;
-            }
-            Ok(())
-        }
-    }
     impl<T> Drop for Stream<T> {
         fn drop(&mut self) {
-            let _ = self.stop();
+            if self.started {
+                let _ = unsafe { self.client.Stop() };
+                if crate::CANCEL.load(super::Relaxed) {
+                    let _ = unsafe { self.client.Reset() };
+                }
+            }
         }
     }
-
     /// Capture mono PCM16 at 16 kHz. `mic` is an active endpoint ID, or empty for the default.
     /// Silent packets and idle periods both deliver zero-filled chunks.
     pub fn capture(mic: &str, mut consume: impl FnMut(&[i16]) -> R<bool>) -> R {
@@ -141,7 +135,7 @@ pub mod audio {
         // Allow for device packet jitter before filling a gap with synthetic silence.
         let mut heartbeat = Instant::now() + 2 * IDLE;
         loop {
-            check_cancel("Stopped")?;
+            check()?;
             let (mut data, mut frames, mut flags) = (ptr::null_mut(), 0, 0);
             unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)? };
             if frames == 0 {
@@ -171,7 +165,7 @@ pub mod audio {
             }
             unsafe { capture.ReleaseBuffer(frames)? };
             for chunk in packet.chunks(CHUNK) {
-                check_cancel("Stopped")?;
+                check()?;
                 if consume(chunk)? {
                     return Ok(());
                 }
@@ -188,16 +182,9 @@ pub mod audio {
             require(stream.capacity != 0, "Empty audio render buffer")?;
             Ok(Self(stream))
         }
-        fn check_cancel(&mut self) -> R {
-            check_cancel("Stopped").inspect_err(|_| {
-                let _ = self.0.stop();
-                let _ = unsafe { self.0.client.Reset() };
-            })
-        }
-
         pub fn play(&mut self, mut samples: &[i16]) -> R {
             while !samples.is_empty() {
-                self.check_cancel()?;
+                check()?;
                 let padding = unsafe { self.0.client.GetCurrentPadding()? };
                 let count = samples.len().min(self.0.capacity.saturating_sub(padding) as usize);
                 if count == 0 {
@@ -217,12 +204,11 @@ pub mod audio {
                 self.0.start()?; // prime before starting
                 samples = &samples[count..];
             }
-            self.check_cancel()
+            check()
         }
-
         pub fn drain(&mut self) -> R {
             loop {
-                self.check_cancel()?;
+                check()?;
                 if !self.0.started || unsafe { self.0.client.GetCurrentPadding()? } == 0 {
                     return Ok(());
                 }
@@ -277,7 +263,6 @@ pub mod audio {
                 float: tag == 3,
             })
         }
-
         fn mono(&self, frame: &[u8]) -> i64 {
             let sum: i64 = frame
                 .chunks_exact(self.width)
@@ -302,7 +287,6 @@ pub mod audio {
         let len = file.metadata()?.len();
         decode_wav(BufReader::new(file), len)
     }
-
     fn read_array<const N: usize>(mut input: impl Read) -> R<[u8; N]> {
         let mut bytes = [0; N];
         input.read_exact(&mut bytes)?;
@@ -311,10 +295,9 @@ pub mod audio {
     fn decode_wav(mut input: impl Read + Seek, len: u64) -> R<Vec<i16>> {
         let header = read_array::<12>(&mut input)?;
         let end = 8 + u64::from(le32(&header[4..]));
-        require(
-            &header[..4] == b"RIFF" && &header[8..] == b"WAVE" && (12..=len.min(MAX_WAV_BYTES)).contains(&end),
-            "Invalid or oversized WAV container",
-        )?;
+        let riff = &header[..4] == b"RIFF" && &header[8..] == b"WAVE";
+        let valid = riff && (12..=len.min(MAX_WAV_BYTES)).contains(&end);
+        require(valid, "Invalid or oversized WAV container")?;
         let (mut format, mut data, mut pos) = (None, None, 12);
         for _ in 0..4096 {
             if pos == end {
@@ -344,10 +327,8 @@ pub mod audio {
         let (start, size) = data.ok_or("Missing WAV data")?;
         let stride = format.stride as u64;
         let frames = size / stride;
-        require(
-            size % stride == 0 && frames <= u64::from(format.rate * MAX_SECONDS),
-            "Invalid or oversized WAV data",
-        )?;
+        let valid = size % stride == 0 && frames <= u64::from(format.rate * MAX_SECONDS);
+        require(valid, "Invalid or oversized WAV data")?;
         input.seek(SeekFrom::Start(start))?;
         let mut result = Vec::with_capacity((frames * u64::from(MIC_RATE)).div_ceil(u64::from(format.rate)) as usize);
         let mut frame = [0; MAX_CHANNELS * 4];
@@ -410,7 +391,6 @@ pub mod audio {
         fn decode(bytes: &[u8]) -> R<Vec<i16>> {
             decode_wav(Cursor::new(bytes), bytes.len() as u64)
         }
-
         #[test]
         fn writes_canonical_wav_and_resamples_24k() -> R {
             let samples = [0, 3000, 6000, -6000, -3000, 0, 42];
@@ -429,7 +409,6 @@ pub mod audio {
             assert!(wav_size(usize::MAX).is_err());
             Ok(())
         }
-
         fn fixture(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
             let align = channels * (bits / 8);
             let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
@@ -446,7 +425,6 @@ pub mod audio {
             wav[4..8].copy_from_slice(&size.to_le_bytes());
             wav
         }
-
         #[test]
         fn mixes_stereo_and_handles_odd_chunks() -> R {
             let data: Vec<_> = [6000i16, 0, 0, -6000, 6000, 6000]
@@ -460,7 +438,6 @@ pub mod audio {
             );
             Ok(())
         }
-
         #[test]
         fn handles_float_extensible_and_limits() -> R {
             let floats: Vec<_> = [-1.0f32, 0.5, f32::NAN, 2.0]
@@ -543,11 +520,7 @@ pub mod installer {
             self.dir == "network"
         }
         fn files(&self) -> impl Iterator<Item = String> + '_ {
-            let model = if self.network() {
-                "v4_ctc_160ms"
-            } else {
-                "v4_rnnt_160ms"
-            };
+            let model = model_name(!self.network());
             self.graphs
                 .iter()
                 .map(move |name| format!("{model}_{name}.onnx"))
@@ -557,28 +530,23 @@ pub mod installer {
             require(source["path"] == self.checkpoint, "Unexpected GigaAM checkpoint path")?;
             let mut table = Table(layout);
             let input = size(source)?;
-            let mut plan: Vec<_> = self
-                .files()
-                .map(|file| {
-                    let name = format!("{}/{file}", self.dir);
-                    let pin = &pins[if self.network() { &name } else { &file }];
-                    Ok(Recipe(name, pin, transfers(&mut table, input, size(pin)?)?))
-                })
-                .collect::<R<_>>()?;
+            let mut plan = Vec::new();
+            for file in self.files() {
+                let name = format!("{}/{file}", self.dir);
+                let pin = &pins[if self.network() { &name } else { &file }];
+                plan.push(Recipe(name, pin, transfers(&mut table, input, size(pin)?)?));
+            }
             require(table.0.is_empty(), "Trailing speech layout data")?;
             if self.network() {
                 let pin = &pins[HEAD];
                 let ranges = source["e2e_ranges"].as_array().ok_or("Missing CTC head ranges")?;
                 let mut left = size(pin)?;
-                let rows = ranges
-                    .iter()
-                    .map(|pair| {
-                        let (at, bytes) = (number(&pair[0])?, number(&pair[1])?);
-                        let transfer = Transfer::copy(at, bytes, input)?;
-                        left = left.checked_sub(bytes).ok_or("Invalid CTC head size")?;
-                        Ok((&[][..], transfer))
-                    })
-                    .collect::<R<_>>()?;
+                let mut rows = Vec::new();
+                for pair in ranges {
+                    let (at, bytes) = (number(&pair[0])?, number(&pair[1])?);
+                    left = left.checked_sub(bytes).ok_or("Invalid CTC head size")?;
+                    rows.push((&[][..], Transfer::copy(at, bytes, input)?));
+                }
                 require(left == 0, "Invalid CTC head size")?;
                 plan.push(Recipe(HEAD.into(), pin, (rows, &[])));
             }
@@ -589,22 +557,19 @@ pub mod installer {
             })
         }
     }
-
     fn number(v: &Json) -> R<usize> {
         Ok(usize::try_from(v.as_u64().ok_or("Missing speech size or offset")?)?)
     }
     fn size(pin: &Json) -> R<usize> {
         number(&pin["size"])
     }
+    const ASSET_ERROR: &str = "Speech asset size or SHA-256 mismatch";
     fn get(url: &str, pin: &Json) -> R<Vec<u8>> {
-        check_cancel("Cancelled")?;
+        check()?;
         let (n, sha) = (size(pin)?, pin["sha256"].as_str().ok_or("Missing asset hash")?);
         let bytes = brain::get(url, n)?;
-        require(
-            bytes.len() == n && config::sha(&bytes)? == sha,
-            "Speech asset size or SHA-256 mismatch",
-        )?;
-        check_cancel("Cancelled")?;
+        require(bytes.len() == n && config::sha(&bytes)? == sha, ASSET_ERROR)?;
+        check()?;
         Ok(bytes)
     }
 
@@ -623,17 +588,10 @@ pub mod installer {
         fn CloseDecompressor(handle: P) -> i32;
     }
     fn win_ok(code: i32) -> io::Result<()> {
-        if code == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        (code != 0).then_some(()).ok_or_else(io::Error::last_os_error)
     }
     fn unpack(p: &Profile) -> R<Vec<u8>> {
-        require(
-            config::sha(p.layout)? == p.layout_sha,
-            "Speech asset size or SHA-256 mismatch",
-        )?;
+        require(config::sha(p.layout)? == p.layout_sha, ASSET_ERROR)?;
         let mut raw = ptr::null_mut();
         win_ok(unsafe { CreateDecompressor(4, ptr::null(), &mut raw) })?;
         let handle = Guard(raw, |&h| {
@@ -670,6 +628,7 @@ pub mod installer {
         }
     }
 
+    #[derive(Default)]
     struct Transfer {
         input: Range<usize>,
         bytes: usize,
@@ -679,16 +638,12 @@ pub mod installer {
     }
     impl Transfer {
         fn copy(at: usize, bytes: usize, limit: usize) -> R<Self> {
-            let end = at
-                .checked_add(bytes)
-                .filter(|&n| n <= limit)
-                .ok_or("Invalid CTC head range")?;
+            let end = at.checked_add(bytes).ok_or("Invalid CTC head range")?;
+            require(end <= limit, "Invalid CTC head range")?;
             Ok(Self {
                 input: at..end,
                 bytes,
-                width: 0,
-                scale: 0.0,
-                op: 0,
+                ..Self::default()
             })
         }
         fn read(t: &mut Table<'_>, input_size: usize) -> R<Self> {
@@ -712,11 +667,8 @@ pub mod installer {
                 .and_then(|n| at.checked_add(n))
                 .filter(|&n| n <= input_size)
                 .ok_or("Speech transfer exceeds checkpoint")?;
-            let bytes = if op == 0 {
-                count
-            } else {
-                count.checked_mul(4).ok_or("Oversized speech tensor")?
-            };
+            let unit = if op == 0 { 1 } else { 4 };
+            let bytes = count.checked_mul(unit).ok_or("Oversized speech tensor")?;
             Ok(Self {
                 input: at..end,
                 bytes,
@@ -725,7 +677,6 @@ pub mod installer {
                 op,
             })
         }
-
         fn write(&self, source: &[u8], scratch: &mut Vec<u8>, out: &mut impl Write) -> R {
             let input = source.get(self.input.clone()).ok_or("Truncated checkpoint")?;
             if self.op == 0 {
@@ -733,13 +684,7 @@ pub mod installer {
             }
             scratch.clear();
             match self.op {
-                1 => scratch.extend(
-                    input
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .flat_map(|x| (half(x) * self.scale).to_le_bytes()),
-                ),
+                1 => scratch.extend(halves(input).flat_map(|x| (x * self.scale).to_le_bytes())),
                 2 | 5 => {
                     let stride = if self.op == 2 { 2 } else { 4 };
                     let rows = self.bytes / 4 / self.width;
@@ -759,13 +704,11 @@ pub mod installer {
                         }
                     }
                 }
-                3 => scratch.extend(input.chunks(10).flat_map(|row| {
-                    row[..self.width * 2]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .flat_map(|x| half(x).to_le_bytes())
-                })),
+                3 => scratch.extend(
+                    input
+                        .chunks(10)
+                        .flat_map(|row| halves(&row[..self.width * 2]).flat_map(f32::to_le_bytes)),
+                ),
                 4 => {
                     let x = half(input);
                     scratch.extend_from_slice(&(x * x).to_le_bytes());
@@ -775,7 +718,9 @@ pub mod installer {
             Ok(out.write_all(scratch)?)
         }
     }
-
+    fn halves(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+        bytes.as_chunks::<2>().0.iter().map(|x| half(x))
+    }
     fn half(bytes: &[u8]) -> f32 {
         let h = u32::from(le16(bytes));
         let sign = (h & 0x8000) << 16;
@@ -812,7 +757,6 @@ pub mod installer {
         require(tail.len() == left, "Speech layout differs from signed output size")?;
         Ok((rows, tail))
     }
-
     fn write_file(held: &mut Pins, base: &Path, name: &str, write: impl FnOnce(&mut BufWriter<File>) -> R) -> R {
         require(relative(name), "Invalid installer path")?;
         let path = base.join(name);
@@ -830,7 +774,7 @@ pub mod installer {
     fn require_files(base: &Path, pins: &Json, optional: Option<&str>) -> R {
         let mut held = Pins::default();
         for (name, pin) in pins.as_object().ok_or("Missing signed speech files")? {
-            check_cancel("Cancelled")?;
+            check()?;
             if optional == Some(name)
                 && fs::symlink_metadata(base.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             {
@@ -840,14 +784,13 @@ pub mod installer {
         }
         Ok(())
     }
-
     fn materialize(held: &mut Pins, base: &Path, plan: Plan<'_>) -> R {
         let checkpoint = get(&plan.url, plan.source)?;
         let mut scratch = Vec::new();
         for Recipe(name, pin, (rows, tail)) in plan.files {
             write_file(held, base, &name, |out| {
                 for (literal, transfer) in rows {
-                    check_cancel("Cancelled")?;
+                    check()?;
                     out.write_all(literal)?;
                     transfer.write(&checkpoint, &mut scratch, out)?;
                 }
@@ -857,7 +800,6 @@ pub mod installer {
         }
         Ok(())
     }
-
     fn system_dir() -> R<PathBuf> {
         let mut sys = [0; 32768];
         let n = unsafe { GetSystemDirectoryW(Some(&mut sys)) } as usize;
@@ -885,10 +827,7 @@ pub mod installer {
         }
         let status = tar.wait()?;
         read?;
-        require(
-            status.success() && bytes.len() == n,
-            "Invalid ONNX Runtime wheel member",
-        )?;
+        require(status.success() && bytes.len() == n, "Invalid ONNX wheel member")?;
         Ok(bytes)
     }
     fn runtime(held: &mut Pins, stage: &Path, base: &Path, files: &Json) -> R {
@@ -899,14 +838,13 @@ pub mod installer {
         let system = system_dir()?;
         for (name, pin) in files.as_object().ok_or("Missing signed runtime files")? {
             if let Some(member) = name.strip_prefix("runtime/") {
-                check_cancel("Cancelled")?;
+                check()?;
                 let bytes = wheel_member(&system, &wheel, member, size(pin)?)?;
                 put(held, base, name, &bytes, pin)?;
             }
         }
         Ok(())
     }
-
     fn asr(held: &mut Pins, stage: &Path, registry: &Json) -> R {
         let base = stage.join("asr");
         let files = &registry["files"];
@@ -960,7 +898,6 @@ pub mod installer {
         }
         Ok(())
     }
-
     fn stage(path: PathBuf) -> R<Guard<PathBuf>> {
         fs::create_dir(&path)?;
         Ok(Guard(path, |dir| {
@@ -1007,13 +944,12 @@ pub mod installer {
         }
         Ok(())
     }
-
     fn unique_id() -> R<String> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         Ok(format!("{nanos}-{}", std::process::id()))
     }
     pub fn download() -> R {
-        check_cancel("Cancelled")?;
+        check()?;
         let registry = manifest()?;
         let models = std::path::absolute(root().join("Models"))?;
         let mut anchor = Pins::default();
@@ -1029,7 +965,7 @@ pub mod installer {
         let edge_registry = &registry["gigaedge"];
         let needs_asr = !crate::pack().is_ok_and(|p| verify_asr(&p, &registry).is_ok());
         let needs_edge = verify_edge(&models.join(TTS), edge_registry).is_err();
-        check_cancel("Cancelled")?;
+        check()?;
         if !needs_asr && !needs_edge {
             return Ok(());
         }
@@ -1044,16 +980,14 @@ pub mod installer {
         if needs_edge {
             edge(&mut payload, &stage.0.join(TTS), edge_registry)?;
         }
-        check_cancel("Cancelled")?;
-        let revision = registry["revision"]
-            .as_u64()
-            .ok_or("Missing speech registry revision")?;
+        check()?;
+        let revision = registry["revision"].as_u64().ok_or("Missing revision")?;
         let name = format!("gigaam-v4-r{revision}-{id}");
         publish(&stage.0, &models, needs_asr.then_some(&name), needs_edge, &id, payload)
     }
 
     #[cfg(test)]
-    pub(super) fn temp(tag: &str) -> R<Guard<PathBuf>> {
+    pub(crate) fn temp(tag: &str) -> R<Guard<PathBuf>> {
         stage(std::env::temp_dir().join(format!("windive-{tag}-{}", unique_id()?)))
     }
 
@@ -1090,7 +1024,6 @@ pub mod installer {
             assert!(unpack(&bad).is_err());
             Ok(())
         }
-
         fn run(words: [u32; 5], source: &[u8]) -> R<Vec<u8>> {
             let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let mut out = Vec::new();
@@ -1131,7 +1064,6 @@ pub mod installer {
             assert!(transfers(&mut Table(&[0; 8]), 0, 1).is_err());
             Ok(())
         }
-
         #[test]
         fn wheel_reads_named_deflated_member_only() -> R {
             let stage = temp("wheel test")?;
@@ -1156,7 +1088,6 @@ pub mod installer {
             assert!(wheel_member(&sys, &wheel, "onnxruntime/MISSING", 0).is_err());
             Ok(())
         }
-
         #[test]
         fn signed_file_check_rejects_tampering_but_allows_absent_optional_head() -> R {
             let stage = temp("pins")?;
@@ -1169,7 +1100,6 @@ pub mod installer {
             assert!(require_files(&stage.0, &files, Some("optional")).is_err());
             Ok(())
         }
-
         #[test]
         fn publish_does_not_clobber_and_restores_old_edge_on_failure() -> R {
             let models = temp("models")?;
@@ -1205,7 +1135,7 @@ pub mod installer {
     }
 }
 
-use crate::{CANCEL, R, config};
+use crate::{CANCEL, R, check, config, require};
 use serde_json::Value as Json;
 use std::{
     collections::HashSet,
@@ -1239,37 +1169,31 @@ fn no_reparse(share: u32, flags: u32) -> OpenOptions {
     opts.share_mode(share).custom_flags(flags | 0x0020_0000); // OPEN_REPARSE_POINT
     opts
 }
-
+fn model_name(dictation: bool) -> &'static str {
+    if dictation { "v4_rnnt_160ms" } else { "v4_ctc_160ms" }
+}
 fn manifest() -> R<Json> {
     config::registries().map(|(models, _)| models)
 }
-use crate::require;
-fn check_cancel(message: &'static str) -> R {
-    require(!CANCEL.load(Relaxed), message)
-}
-
 fn plain(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & 0x400 == 0 // FILE_ATTRIBUTE_REPARSE_POINT
 }
-
 fn le16(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
 }
 fn le32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
-
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
-
 fn relative(name: &str) -> bool {
     name.split('/').all(|s| {
         !s.is_empty() && !s.ends_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     })
 }
 
-struct Guard<T>(T, fn(&T));
+pub(crate) struct Guard<T>(pub(crate) T, fn(&T));
 impl<T> Drop for Guard<T> {
     fn drop(&mut self) {
         (self.1)(&self.0);
@@ -1319,6 +1243,7 @@ impl Pins {
         });
         let mut reader = BufReader::with_capacity(1024 * 1024, file);
         while let buf @ [_, ..] = reader.fill_buf()? {
+            check()?;
             unsafe { BCryptHashData(hash.0, buf, 0).ok()? };
             let count = buf.len();
             reader.consume(count);
@@ -1567,10 +1492,8 @@ impl Owned {
         let api = self.api;
         let info = api.tensor_info(self.raw())?;
         let rank = api.rank(info.raw())?;
-        require(
-            rank <= 8 && api.element_type(info.raw())? == T::TYPE,
-            "Unexpected speech tensor format",
-        )?;
+        let valid = rank <= 8 && api.element_type(info.raw())? == T::TYPE;
+        require(valid, "Unexpected speech tensor format")?;
         let mut shape = vec![0; rank];
         self.api.dimensions(info.raw(), shape.as_mut_ptr(), rank)?;
         let n = elements(&shape)?;
@@ -1602,7 +1525,6 @@ fn fill_pcm(buffer: &mut Vec<f32>, input: &mut &[i16], limit: usize) -> bool {
     *input = tail;
     buffer.len() == limit
 }
-
 fn npy(bytes: &[u8], shape: &str, n: usize) -> R<Vec<f32>> {
     require(
         bytes.len() >= 10 && bytes.starts_with(b"\x93NUMPY\x01\x00"),
@@ -1710,7 +1632,6 @@ impl Mel {
         out.map(|v| v.clamp(if self.power { 1e-9 } else { f32::EPSILON }, 1e9).ln())
     }
 }
-
 fn shapes(spec: &Json) -> R<Vec<Vec<i64>>> {
     spec.as_array()
         .ok_or("Missing speech graph state shapes")?
@@ -1767,10 +1688,8 @@ impl Transducer {
             return Err("Unexpected encoder output layout".into());
         };
         let stride = usize::try_from(stride)?;
-        require(
-            channels == ENCODER as i64 && rows <= stride,
-            "Unexpected encoder output dimensions",
-        )?;
+        let valid = channels == ENCODER as i64 && rows <= stride;
+        require(valid, "Unexpected encoder output dimensions")?;
         let blank = vocab.len();
         if self.pred.is_empty() {
             self.predict(rt, blank)?;
@@ -1832,7 +1751,7 @@ impl Asr {
         };
         let meta: Json = serde_json::from_slice(&read(held, "streaming.json")?)?;
         let vocab: Vec<String> = serde_json::from_slice(&read(held, "raw.json")?)?;
-        let model = if dictation { "v4_rnnt_160ms" } else { "v4_ctc_160ms" };
+        let model = model_name(dictation);
         require(
             meta["model_name"] == model
                 && meta["batched"] == false
@@ -1840,10 +1759,7 @@ impl Asr {
                 && vocab.len() == if dictation { 1024 } else { 60 },
             "Unexpected GigaAM model profile",
         )?;
-        require(
-            meta["future_context_ms"].as_u64() == Some((STEPS * 10) as u64),
-            "Invalid GigaAM context",
-        )?;
+        require(meta["future_context_ms"] == STEPS * 10, "Invalid GigaAM context")?;
         let window = npy(&read(held, "window.npy")?, "'shape': (320,)", FRAME)?;
         let weights = npy(&read(held, "mel.npy")?, "'shape': (161, 64)", (FRAME / 2 + 1) * MELS)?;
         let front_shapes = shapes(&meta["frontend"]["states"])?;
@@ -2146,10 +2062,8 @@ impl Voice {
         })
     }
     pub fn speak(&mut self, mut text: &str, speaker: i32, emit: &mut dyn FnMut(&[i16]) -> bool) -> R {
-        require(
-            (0..=1).contains(&speaker) && !text.contains('\0'),
-            "Invalid GigaEdge voice input",
-        )?;
+        let valid = matches!(speaker, 0 | 1) && !text.contains('\0');
+        require(valid, "Invalid GigaEdge voice input")?;
         let mut context = Emission { emit, failed: false };
         while !text.trim().is_empty() && !CANCEL.load(Relaxed) {
             let mut end = crate::brain::byte_boundary(text, 3800);
@@ -2204,7 +2118,6 @@ mod tests {
         gate.tick(false, end, &mut fresh);
         assert!(!fresh);
     }
-
     #[test]
     fn ctc_collapses_across_chunks_and_blank_separates_repeats() {
         let mut prev = 2;
@@ -2218,7 +2131,6 @@ mod tests {
         assert_eq!(text, [0, 0, 1]);
         assert_eq!(best(&[0.2, 0.2, f32::NAN]).unwrap(), 0);
     }
-
     #[test]
     fn log_mel_matches_direct_dft() {
         let input: Vec<_> = (0..FRAME).map(|i| (0.332 * i as f32).sin()).collect();
@@ -2241,7 +2153,6 @@ mod tests {
             assert!(silence[0] < -15.0);
         }
     }
-
     #[test]
     fn pins_reject_tampering_and_hold_open_verified_files() -> R {
         let dir = installer::temp("speech")?;
@@ -2262,7 +2173,6 @@ mod tests {
         std::fs::write(file, b"xyz")?;
         Ok(())
     }
-
     #[test]
     fn installed_pack_roundtrip() -> R {
         let pack = match std::env::var_os("WINDIVE_SPEECH_PACK") {
