@@ -66,21 +66,17 @@ fn allowed(s: &str) -> bool {
         )
 }
 fn safe_text(s: &str) -> bool {
-    let l = s.to_lowercase();
-    !mentions(
-        &l,
-        "api_key|apikey|password|пароль|bearer |authorization:|sk-proj-|ghp_|github_pat_|aizasy|token=|private key|cvv|seed phrase",
-    ) && !s
-        .split(|c: char| !c.is_ascii_digit() && c != ' ' && c != '-')
-        .any(|w| w.bytes().filter(u8::is_ascii_digit).count() >= 13)
-        && !s
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .any(|w| {
-                w.len() > 30
-                    && w.contains(|c: char| c.is_ascii_digit())
-                    && w.contains(|c: char| c.is_ascii_uppercase())
-                    && w.contains(|c: char| c.is_ascii_lowercase())
-            })
+    const SENSITIVE: &str = "api_key|apikey|password|пароль|bearer |authorization:|sk-proj-|ghp_|github_pat_|aizasy|token=|private key|cvv|seed phrase";
+    let card = |c: char| !c.is_ascii_digit() && !matches!(c, ' ' | '-');
+    let token = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-');
+    let mixed = |w: &str| {
+        w.len() > 30
+            && w.bytes().any(|b| b.is_ascii_digit())
+            && w.bytes().any(|b| b.is_ascii_uppercase())
+            && w.bytes().any(|b| b.is_ascii_lowercase())
+    };
+    let number = |w: &str| w.bytes().filter(u8::is_ascii_digit).count() >= 13;
+    !mentions(&s.to_lowercase(), SENSITIVE) && !s.split(card).any(number) && !s.split(token).any(mixed)
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -224,9 +220,8 @@ mod config {
         let signature = Signature::from_slice(&b64(&e, "ed25519")?).map_err(|_| "invalid signature")?;
         let data = b64(&e, "payload")?;
         let verifier = VerifyingKey::from_bytes(&key).map_err(|_| "invalid signer")?;
-        verifier
-            .verify_strict(&data, &signature)
-            .map_err(|_| "invalid signature")?;
+        let verified = verifier.verify_strict(&data, &signature);
+        verified.map_err(|_| "invalid signature")?;
         let v: V = serde_json::from_slice(&data).map_err(|_| "invalid registry payload")?;
         (v["schema"] == schema && v["revision"].as_u64() == Some(revision)).ensure("unsupported registry revision")?;
         if let Some(t) = v.get("not_after") {
@@ -733,11 +728,8 @@ mod speech {
             Ok((shape, unsafe { slice::from_raw_parts(data, n) }))
         }
         fn scalar<T: Elem>(&self) -> R<T> {
-            let [value]: [T; 1] = self
-                .read::<T>()?
-                .1
-                .try_into()
-                .map_err(|_| "Expected scalar speech output")?;
+            let data = self.read::<T>()?.1;
+            let [value]: [T; 1] = data.try_into().map_err(|_| "Expected scalar speech output")?;
             Ok(value)
         }
     }
@@ -765,10 +757,8 @@ mod speech {
         valid.ensure("Unexpected NumPy feature table format")?;
         let chunks = bytes[start..].as_chunks::<4>().0;
         let values: Vec<_> = chunks.iter().copied().map(f32::from_le_bytes).collect();
-        values
-            .iter()
-            .all(|v| v.is_finite())
-            .ensure("Non-finite feature table")?;
+        let valid = values.iter().all(|v| v.is_finite());
+        valid.ensure("Non-finite feature table")?;
         Ok(values)
     }
     type Complex = (f32, f32);
@@ -1339,9 +1329,10 @@ mod browser {
                 if (hit(e, x, y) && hit(e, x2, y2)) items.push({id:nodes.push(n), role:'text', name:value, x, y, x2, y2});
             }
         }
+        const headline = d.querySelector('h1');
         return Object.assign({data:JSON.stringify({
             url:location.href, title:d.title.slice(0, 250), text:lines.join('\n'), article:prose.join(' '), items,
-            story:!!d.querySelector('h1') && !!d.querySelector('meta[property="og:type"][content="article" i],[itemtype$="/NewsArticle"],[itemtype$="/Article"],main > article:only-of-type,body > article:only-of-type,meta[property="article:published_time"]'),
+            story:headline && shown(headline) && d.querySelector('meta[property="og:type"][content="article" i],[itemtype$="/NewsArticle"],[itemtype$="/Article"],main > article:only-of-type,body > article:only-of-type,meta[property="article:published_time"],main:has(h1):has(p):not(:has(article ~ article))') ? clean(headline.innerText).slice(0,320) : '',
             y:Math.round(scrollY), h, w, sensitive, ready:!!d.body && d.readyState !== 'loading' && !!(lines.length || items.length),
             paused:items.filter(e=>e.role==="video").length===1&&items.some(e=>e.role==="video"&&e.paused&&!e.ended),
             active:!d.hidden && d.hasFocus(), selection:clean(getSelection()?.toString()).slice(0, 320),
@@ -1393,10 +1384,8 @@ mod browser {
 
     impl Instance {
         fn launch() -> R<Self> {
-            let browsers = [
-                r"Google\Chrome\Application\chrome.exe",
-                r"Microsoft\Edge\Application\msedge.exe",
-            ];
+            let chrome = r"Google\Chrome\Application\chrome.exe";
+            let browsers = [chrome, r"Microsoft\Edge\Application\msedge.exe"];
             let exe = ["ProgramFiles", "ProgramFiles(x86)"]
                 .into_iter()
                 .filter_map(std::env::var_os)
@@ -1697,7 +1686,7 @@ mod browser {
                 map.retain(|k, _| allowed.contains(&k.as_str()));
             }
             let output = json!({
-                "url":view["url"],"title":title,"text":text,"article":article,"story":view["story"],"items":items,
+                "url":view["url"],"title":title,"text":text,"article":article,"story":lines(s(&view["story"])),"items":items,
                 "selection":lines(s(&view["selection"])),
                 "y":view["y"],"h":view["h"],"tabs":tabs,"tab":self.at+1,"selected":!s(&view["selection"]).is_empty(),"paused":view["paused"]
             });
@@ -1749,8 +1738,7 @@ mod browser {
             (field["focused"] == true && field["empty"] == true).ensure("Search focus changed")?;
             self.call("Input.insertText", json!({"text":value}))?;
             wait(100)?;
-            let field = self.recheck(old)?;
-            (field["query"] == value).ensure("Search input not confirmed")?;
+            (self.recheck(old)?["query"] == value).ensure("Search input not confirmed")?;
             Ok(json!({"role":"search","length":value.chars().count(),"submitted":false}))
         }
         fn media(&mut self, old: &V, mut item: V, pause: bool, seconds: i64) -> R<V> {
@@ -1831,11 +1819,11 @@ mod browser {
                 let remaining = page * h - direction * (previous - start);
                 (remaining > 0).ensure("Позиция страницы изменилась")?;
                 let args = json!({
-                    "x":w/2,"y":h/2,"yDistance":-direction*(remaining+6),
+                    "x":w/2,"y":h/2,"yDistance":-direction*(remaining+(h/32).clamp(6,32)),
                     "speed":(h*6).clamp(1800,12000),"gestureSourceType":"mouse","preventFling":true
                 });
                 self.call("Input.synthesizeScrollGesture", args)?;
-                wait(32)?;
+                wait(if page == pages.abs() && page > 1 { 200 } else { 32 })?;
                 view = self.live()?;
                 let current = view["y"].as_i64().ok_or("Missing scroll position")?;
                 let moved = (current - start) * direction;
@@ -1993,7 +1981,7 @@ open/tab/window: public HTTPS URL in value. switch/tile: observed tab id, tile v
 layout: id=0, value=2–6 space-separated HTTPS URLs, one per requested tab. First group on the LEFT, last URL alone on the RIGHT. amount=1. Reverse ONLY for a separate LEFT window (amount=-1).
 Observed ids only: link→click, empty search→type ONCE for draft only, text→select, video→play/pause. For public search results use a read-only HTTPS results URL if the user requested running a search. Never send a draft. Resolve user corrections before acting. Preserve the user’s own query words. Pause amount is requested position in seconds or zero.
 find literal phrase in value. scroll signed whole pages in amount. Unused fields: integer 0, string empty.
-For your FIRST action use a native array instead of a string for proof: [splitCount, visibleText, pages, article, paused, selected, sources]. Defaults [0,"",0,false,false,false,0]. Freeze ALL user requirements, not steps. splitCount = total tabs if split windows requested. visibleText = exact phrase to leave visible, pages = signed whole viewports for explicit scroll, article = need an article, paused = need video paused, selected = need text selection, sources = minimum different pages to compare. Later actions use empty string. Use one scroll of full amount. Never repeat a confirmed effect.
+For your FIRST action use a native array instead of a string for proof: [splitCount, visibleText, pages, topic, paused, selected, sources]. Defaults [0,"",0,"",false,false,0]. Freeze ALL user requirements, not steps. splitCount = total tabs if split windows requested. visibleText = exact phrase to leave visible, pages = nonzero signed integer of requested whole viewports, convert number words to digits; include minimum counts even when followed by another action. Use 0 only if no scrolling count is specified. topic = "" for no article, "*" ONLY for an unspecified article, otherwise a distinctive lowercase stem from the requested subject; separate alternative stems with |. Only open links about this subject, not incidental mentions. Use lowercase stems literally present in the USER request. Keep only the final subject, not intermediate topics. Do not assign a topic for non-article tasks. paused = need video paused, selected = need text selection, sources = minimum different pages to compare. Later actions use empty string. Use one scroll of full amount. Never repeat a confirmed effect.
 For public research a blank view is a starting state. Open a relevant approved HTTPS page and follow observed links. No search control is required for direct navigation. Stop if no safe authorized route remains or the request requires unsupported controls, submission, sensitive data or ambiguous authority. Never invent evidence or action URLs. Never transact, delete, submit or interact with ads. Only hint on request. Finish via answer with content in value, proof=exact visible quote (6-30 characters) or "layout" for arrangement. Use save for explicit file with exact filename in value and distinct verbatim article excerpts separated by | in proof."#;
 
     pub(super) fn plan(task: &str, view: &V, history: &[V]) -> R<V> {
@@ -2034,9 +2022,19 @@ For public research a blank view is a starting state. Open a relevant approved H
         let step = serde_json::from_str(&raw).map_err(|_| "Invalid plan JSON")?;
         let step = validate(step, view)?;
         let op = text(&step["op"]);
-        if !matches!(op, "answer" | "save" | "hint" | "stop") && !history.iter().any(|h| h["observed"].is_object()) {
-            let goal = goal(&step["proof"])?;
-            (!pause || goal.4).ensure("Missing effect: pause required")?;
+        if !matches!(op, "answer" | "save" | "hint" | "stop") {
+            let first = history.iter().find(|h| h["observed"].is_object());
+            let g = goal(first.map_or(&step["proof"], |h| &h["goal"]))?;
+            (!pause || g.4).ensure("Missing effect: pause required")?;
+            if !matches!(g.3.as_str(), "" | "*") {
+                let root = |s: &str| s.char_indices().skip(5).last().map_or(s.len(), |(i, _)| i);
+                let valid = g.3.split('|').all(|s| relevant(&s[..root(s)], task));
+                valid.ensure("Missing effect: user topic")?;
+                if op == "click" {
+                    let item = target(view, step["id"].as_u64().unwrap_or_default()).ok_or("Unseen target")?;
+                    relevant(&g.3, text(&item["name"])).ensure("Missing effect: link subject")?;
+                }
+            }
         }
         (!save || op != "answer").ensure("Missing effect: file")?;
         (!pause || op != "answer" || view["paused"] == true).ensure("Missing effect: pause")?;
@@ -2045,7 +2043,11 @@ For public research a blank view is a starting state. Open a relevant approved H
         Ok(step)
     }
 
-    type Goal = (usize, String, i64, bool, bool, bool, usize);
+    type Goal = (usize, String, i64, String, bool, bool, usize);
+    fn relevant(subject: &str, title: &str) -> bool {
+        let word = |w: &str| subject.split('|').any(|s| s.chars().count() >= 3 && w.starts_with(s));
+        title.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(word)
+    }
     fn goal(v: &V) -> R<Goal> {
         let raw = v.as_str().map_or_else(|| v.to_string(), String::from);
         let g: Goal = serde_json::from_str(&raw).map_err(|_| "Missing effect: goal array")?;
@@ -2070,7 +2072,9 @@ For public research a blank view is a starting state. Open a relevant approved H
         (urls.collect::<std::collections::HashSet<_>>().len() >= count).ensure("Нужны разные источники")?;
         let page = |h: &V| h["observed"]["requestedPages"] == pages && h["observed"]["fullPages"] == pages.abs();
         (pages == 0 || results.clone().any(page)).ensure("Не подтверждён объём прокрутки")?;
-        (!story || view["story"] == true && !text(&view["article"]).is_empty()).ensure("Нет статьи")?;
+        let headline = text(&view["story"]);
+        let article = !headline.is_empty() && !text(&view["article"]).is_empty();
+        (story.is_empty() || article && (story == "*" || relevant(&story, headline))).ensure("Тема не подтверждена")?;
         (!paused || view["paused"] == true).ensure("Нет паузы")?;
         let exact = results.rev().find_map(|h| h["observed"].get("selection"));
         let span = exact.is_some_and(|s| s == &view["selection"] && !text(s).is_empty());
@@ -2095,10 +2099,8 @@ For public research a blank view is a starting state. Open a relevant approved H
         let amount = step["amount"].as_i64().ok_or("Invalid amount")?;
         let value = step["value"].as_str().ok_or("Invalid value")?;
         let proof = text(&step["proof"]).trim();
-        (step
-            .as_object()
-            .is_some_and(|o| o.len() == 5 && o.contains_key("proof")))
-        .ensure("Unexpected plan fields")?;
+        let fields = step.as_object().ok_or("Invalid plan JSON")?;
+        (fields.len() == 5 && fields.contains_key("proof")).ensure("Unexpected plan fields")?;
         (safe_text(&step.to_string())).ensure("Unsafe evidence")?;
         let text = !value.trim().is_empty();
         let role = target(view, id).and_then(|item| item["role"].as_str());
@@ -2138,7 +2140,8 @@ For public research a blank view is a starting state. Open a relevant approved H
         assert!(validate(answer, &view).is_ok());
         let fake = json!({"op":"done","id":0,"amount":0,"value":"","proof":""});
         assert!(validate(fake, &view).is_err());
-        let plan = json!([0, "", 0, false, false, true, 0]);
+        assert!(!relevant("поле", "Заполнение формы") && relevant("поле|озер", "Озеро Байкал"));
+        let plan = json!([0, "", 0, "", false, true, 0]);
         let past = json!({"goal":plan.to_string(),"observed":{"selection":"Байкал"}});
         assert!(verified(&json!({"selected":true,"selection":"Волга"}), &[past], "").is_err());
     }
@@ -2203,13 +2206,10 @@ mod flow {
                 let [op, value, proof] = ["op", "value", "proof"].map(|k| text(&step[k]));
                 (!hint || matches!(op, "hint" | "answer" | "stop")).ensure("Только подсказки")?;
                 let explicit = mentions(&lower, "прокрут|пролист|scroll");
-                let y = (op != "scroll" || explicit).then_some(&view["y"]);
+                let y = (op != "type" && (op != "scroll" || explicit)).then_some(&view["y"]);
                 let state = (op != "open").then(|| (&view["url"], &view["tab"], y));
-                let key = if op == "type" {
-                    json!([view["tab"], view["url"], op])
-                } else {
-                    json!([state, op, step["id"], step["amount"], value])
-                };
+                let details = (op != "type").then(|| (&step["id"], &step["amount"], value));
+                let key = json!([state, op, details]);
                 (!seen.contains(&key)).ensure("Действие уже выполнялось")?;
                 if std::env::var_os("WIN_DIVE_METRICS").is_some() {
                     let tabs = view["tabs"].as_array().map_or(0, Vec::len);
@@ -2265,7 +2265,7 @@ mod flow {
                     (loaded && (!title.is_empty() || !text.is_empty())).ensure("Не подтверждена загрузка")?;
                 }
                 if op == "scroll" {
-                    let stable = ["url", "tab"].iter().all(|k| next[*k] == view[*k]);
+                    let stable = ["url", "tab", "h"].iter().all(|k| next[*k] == view[*k]);
                     (stable && receipt["y"] == next["y"]).ensure("Позиция изменилась")?;
                 }
                 if local.is_some() || step["reflex"] == true {
