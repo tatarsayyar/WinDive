@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf, thread};
-use windows::Win32::Foundation::POINT;
-use windows::Win32::UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::GetCursorPos};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
 type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static STOP: AtomicBool = AtomicBool::new(false);
 const SITES: &str = "wikipedia.org en.wikipedia.org ru.wikipedia.org sports.ru youtube.com cbr.ru vtb.ru alfabank.ru sberbank.ru aviasales.ru banki.ru rbc.ru google.com yandex.ru w3schools.com";
@@ -1503,8 +1503,9 @@ mod browser {
         fn send(&mut self, msg: V) -> R {
             check()?;
             (Instant::now() < self.end).ensure("Browser operation timed out")?;
-            let packet = Message::Text(msg.to_string().into());
-            self.socket.send(packet).map_err(|_| "Chrome connection lost".into())
+            self.socket
+                .send(msg.to_string().into())
+                .map_err(|_| "Chrome connection lost".into())
         }
         fn call(&mut self, method: &str, params: V) -> R<V> {
             check()?;
@@ -1611,11 +1612,14 @@ mod browser {
                 }
             }
         }
+        fn world(&mut self) -> R<V> {
+            let args = json!({"frameId":self.tabs[self.at].target,"worldName":"WinDiveReadOnly"});
+            self.call("Page.createIsolatedWorld", args)
+        }
         fn scan(&mut self, group: &str) -> R<V> {
             let frame = self.frame()?;
             self.call("Runtime.releaseObjectGroup", json!({"objectGroup":group}))?;
-            let args = json!({"frameId":frame["id"],"worldName":"WinDiveReadOnly"});
-            let world = self.call("Page.createIsolatedWorld", args)?;
+            let world = self.world()?;
             let args = json!({
                 "expression":EXTRACT,"contextId":world["executionContextId"],"objectGroup":group,
                 "silent":true,"returnByValue":false,"timeout":1100,"disableBreaks":true
@@ -1716,14 +1720,10 @@ mod browser {
         fn pointer(&mut self, item: &V, drag: bool) -> R {
             let (x, y) = (&item["x"], &item["y"]);
             let (end_x, end_y) = if drag { (&item["x2"], &item["y2"]) } else { (x, y) };
-            for (kind, x, y, buttons) in [
-                ("mousePressed", x, y, 1),
-                ("mouseMoved", end_x, end_y, 1),
-                ("mouseReleased", end_x, end_y, 0),
-            ] {
-                if kind == "mouseMoved" && !drag {
-                    continue;
-                }
+            let movement = drag.then_some(("mouseMoved", end_x, end_y, 1));
+            let start = [("mousePressed", x, y, 1)];
+            let end = [("mouseReleased", end_x, end_y, 0)];
+            for (kind, x, y, buttons) in start.into_iter().chain(movement).chain(end) {
                 let args = json!({"type":kind,"x":x,"y":y,"button":"left","buttons":buttons,"clickCount":1});
                 self.call("Input.dispatchMouseEvent", args)?;
             }
@@ -1788,13 +1788,10 @@ mod browser {
             if visible(view) {
                 return Ok(json!({"found":query,"y":view["y"],"moved":false}));
             }
-            let args = json!({"frameId":self.tabs[self.at].target,"worldName":"WinDiveReadOnly"});
-            let world = self.call("Page.createIsolatedWorld", args)?;
-            let args = json!({
-            "executionContextId":world["executionContextId"], "arguments":[{"value":query}],
-            "functionDeclaration":"function(q){return window.find(q,false,false,true,false,false,false)}",
-            "returnByValue":true,"silent":true
-            });
+            let world = self.world()?;
+            let find = "function(q){return window.find(q,false,false,true,false,false,false)}";
+            let args = json!({"executionContextId":world["executionContextId"], "arguments":[{"value":query}],
+                "functionDeclaration":find, "returnByValue":true,"silent":true});
             let found = self.call("Runtime.callFunctionOn", args)?;
             (found["result"]["value"] == true).ensure("Фраза не найдена")?;
             for _ in 0..5 {
@@ -1830,9 +1827,8 @@ mod browser {
                 (moved >= page * h - 3 && (current - previous) * direction > 0).ensure("Достигнут край страницы")?;
                 previous = current;
             }
-            Ok(
-                json!({"from":start,"y":previous,"delta":previous-start,"fullPages":pages.abs(),"requestedPages":pages,"h":view["h"]}),
-            )
+            let delta = previous - start;
+            Ok(json!({"from":start,"y":previous,"delta":delta,"fullPages":pages.abs(),"requestedPages":pages,"h":h}))
         }
         fn window(&mut self, index: usize) -> R<V> {
             let tab = self.tabs.get(index).ok_or("Unknown window target")?;
@@ -1849,8 +1845,8 @@ mod browser {
             }
             let [left, top, width, height] = rect;
             let bounds = json!({"left":left,"top":top,"width":width,"height":height});
-            self.call("Browser.setWindowBounds", json!({"windowId":id,"bounds":bounds}))?;
-            Ok(())
+            self.call("Browser.setWindowBounds", json!({"windowId":id,"bounds":bounds}))
+                .map(drop)
         }
         fn switch(&mut self, index: usize) -> R<V> {
             let tabs = self.tab_list()?;
@@ -1964,8 +1960,7 @@ mod browser {
             check()?;
             self.base.is_object().ensure("Observe before each browser action")?;
             let slow = matches!(s(&step["op"]), "pause" | "tile" | "layout");
-            let seconds = if slow { 38 } else { 15 };
-            self.end = Instant::now() + Duration::from_secs(seconds);
+            self.end = Instant::now() + Duration::from_secs(if slow { 38 } else { 15 });
             let result = self.dispatch(step);
             self.base = V::Null;
             result
@@ -2164,11 +2159,16 @@ mod flow {
         let hint = mentions(&lower, "подсказк|без клика|куда нажать|hint only|without clicking");
         let (verb, arg) = lower.split_once(' ').unwrap_or_default();
         let verb = verb.trim_end_matches([',', ':']);
-        let min = matches!(verb, "сверни" | "minimize");
-        let focus = matches!(verb, "активируй" | "focus");
-        if !hint && (min || focus || matches!(verb, "восстанови" | "restore")) {
+        if !hint {
             let label = |prefix| arg.strip_prefix(prefix);
-            return native(min, focus, label("окно ").or_else(|| label("window ")).unwrap_or(arg));
+            let name = label("окно ").or_else(|| label("window ")).unwrap_or(arg);
+            match verb {
+                "сверни" | "minimize" => return native(SW_SHOWMINNOACTIVE, name),
+                "активируй" | "focus" => return native(SW_SHOW, name),
+                "разверни" | "maximize" => return native(SW_MAXIMIZE, name),
+                "восстанови" | "restore" => return native(SW_RESTORE, name),
+                _ => (),
+            }
         }
         let copy = lower.split_whitespace().any(|w| matches!(w, "скопируй" | "copy"));
         if !hint && copy && lower.contains("pdf") {
@@ -2191,10 +2191,8 @@ mod flow {
             _ => browser::public(url).then(|| json!({"op":"open","value":url})),
         };
 
-        let mut view = match session.browser.as_mut() {
-            Some(b) => observe(b.resume()?)?,
-            None => json!({"url":null,"items":[]}),
-        };
+        let empty = || Ok(json!({"url":null,"items":[]}));
+        let mut view = session.browser.as_mut().map_or_else(empty, |b| observe(b.resume()?))?;
         let (mut history, mut seen) = (Vec::<V>::new(), std::collections::HashSet::new());
         let mut repair = true;
         for _ in 0..10 {
@@ -2438,8 +2436,8 @@ fn draft(task: &str, name: &str, summary: Option<&str>) -> R<String> {
     Ok("Копия в папке черновиков".into())
 }
 
-fn native(min: bool, focus: bool, name: &str) -> R<String> {
-    use windows::Win32::{Foundation::*, Graphics::Dwm::*, System::Threading::*, UI::WindowsAndMessaging::*};
+fn native(state: SHOW_WINDOW_CMD, name: &str) -> R<String> {
+    use windows::Win32::{Foundation::*, Graphics::Dwm::*, System::Threading::*};
     use windows::core::{BOOL, PWSTR};
     unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
         unsafe { (&mut *(data.0 as *mut Vec<HWND>)).push(h) };
@@ -2475,23 +2473,28 @@ fn native(min: bool, focus: bool, name: &str) -> R<String> {
             let mut list = Vec::<HWND>::new();
             EnumWindows(Some(collect), LPARAM((&raw mut list) as isize))?;
             let mut matches = list.into_iter().filter_map(identify);
-            let id = matches.next().ok_or("Окно не найдено")?;
-            matches.next().is_none().ensure("Уточните окно")?;
-            Ok(id)
+            let only = matches.next().ok_or("Окно не найдено")?;
+            matches.next().is_none().then_some(only).ok_or("Уточните окно".into())
         };
         let target @ (h, ..) = resolve()?;
-        (identify(h) == Some(target)).ensure("Цель изменилась")?;
+        (resolve()? == target).ensure("Цель изменилась")?;
         check()?;
-        let placed = || IsIconic(h).as_bool() == min && (min || focus || !IsZoomed(h).as_bool());
-        if !placed() {
-            let _ = ShowWindowAsync(h, if min { SW_SHOWMINNOACTIVE } else { SW_RESTORE });
+        let placed = || match (state, IsIconic(h).as_bool()) {
+            (SW_SHOW, false) => GetForegroundWindow() == h,
+            (SW_MAXIMIZE, false) => IsZoomed(h).as_bool(),
+            (SW_RESTORE, false) => !IsZoomed(h).as_bool(),
+            (op, minimized) => op == SW_SHOWMINNOACTIVE && minimized,
+        };
+        let focus = state == SW_SHOW;
+        if !placed() && (!focus || IsIconic(h).as_bool()) {
+            let _ = ShowWindowAsync(h, if focus { SW_RESTORE } else { state });
         }
         if focus {
             let _ = SetForegroundWindow(h);
         }
         for _ in 0..25 {
             wait(25)?;
-            if placed() && (!focus || GetForegroundWindow() == h) && resolve()? == target {
+            if placed() && resolve()? == target {
                 return Ok("Готово".into());
             }
         }
@@ -2518,9 +2521,8 @@ impl Session {
             let _finish = Guard(&done, |d| d.store(true, SeqCst));
             flow::run(self, task.trim())
         });
-        if check().is_err()
-            || matches!(&result,Err(e) if mentions(&e.to_string(),"Unsafe document|Chrome disconnected|connection lost|connection failed|Tab closed|Target.activateTarget rejected|dispatchMouseEvent"))
-        {
+        const LOST: &str = "Unsafe document|Chrome disconnected|connection lost|connection failed|Tab closed|Target.activateTarget rejected|dispatchMouseEvent";
+        if check().is_err() || result.as_ref().is_err_and(|e| mentions(&e.to_string(), LOST)) {
             self.browser.take();
         }
         check()?;
@@ -2528,7 +2530,7 @@ impl Session {
     }
 }
 fn dictate(voice: bool) -> R {
-    use windows::Win32::UI::{Accessibility::*, Controls::*, WindowsAndMessaging::*};
+    use windows::Win32::UI::{Accessibility::*, Controls::*};
     use windows::Win32::{Foundation::*, System::Com::*};
     let _com = speech::audio::apartment(false)?;
     unsafe {
@@ -2657,8 +2659,8 @@ fn run() -> R {
             let once = args[0] == "--task";
             for line in io::stdin().lines() {
                 STOP.store(false, SeqCst);
-                let start = Instant::now();
                 let line = line?;
+                let start = Instant::now();
                 let result = match args[0] == "--talk" || !once && line.starts_with("? ") {
                     true => chat(line.trim_start_matches("? "), &mut prior, &mut session, false),
                     false => session.task(&line),
@@ -2666,9 +2668,7 @@ fn run() -> R {
                 if once {
                     return Ok(writeln!(io::stdout(), "{}", result?)?);
                 }
-                let row = result
-                    .map(|s| json!({"answer":s}))
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                let row = result.map_or_else(|e| json!({"error":e.to_string()}), |s| json!({"answer":s}));
                 println!("{}", json!({"ms":start.elapsed().as_millis(),"result":row}));
                 io::stdout().flush()?;
                 if STOP.load(SeqCst) {
@@ -2711,7 +2711,7 @@ fn boundaries() {
 }
 
 fn ui() -> R {
-    use windows::Win32::UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+    use windows::Win32::UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*};
     use windows::Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
