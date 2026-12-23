@@ -507,27 +507,27 @@ impl Palette {
     fn new(light: bool) -> Self {
         if light {
             Self {
-                bg: rgb(250, 250, 252),
-                panel: rgb(243, 244, 247),
+                bg: rgb(248, 249, 251),
+                panel: rgb(240, 242, 246),
                 field: gray(255),
-                pill: rgb(242, 243, 246),
+                pill: rgb(245, 246, 249),
                 tint: rgb(255, 238, 240),
-                ink: rgb(18, 18, 22),
-                dim: rgb(104, 106, 114),
-                rule: rgb(214, 216, 222),
+                ink: rgb(22, 24, 30),
+                dim: rgb(92, 97, 108),
+                rule: rgb(211, 215, 223),
                 badge_bg: rgb(18, 18, 22),
                 badge_fg: gray(255),
             }
         } else {
             Self {
-                bg: rgb(6, 6, 8),
-                panel: rgb(15, 15, 18),
-                field: rgb(20, 20, 24),
-                pill: rgb(22, 22, 26),
-                tint: rgb(42, 12, 16),
+                bg: rgb(14, 15, 19),
+                panel: rgb(22, 23, 29),
+                field: rgb(27, 28, 34),
+                pill: rgb(30, 31, 38),
+                tint: rgb(52, 18, 23),
                 ink: rgb(245, 245, 248),
-                dim: rgb(148, 150, 158),
-                rule: rgb(44, 44, 52),
+                dim: rgb(165, 168, 179),
+                rule: rgb(58, 60, 70),
                 badge_bg: gray(255),
                 badge_fg: rgb(14, 14, 18),
             }
@@ -657,6 +657,7 @@ struct Child {
     caption: String,
     selected: bool,
     tone: Tone,
+    backdrop: Option<COLORREF>,
 }
 impl Child {
     fn new(kind: Control, r: RECT, caption: impl Into<String>) -> Self {
@@ -667,6 +668,7 @@ impl Child {
             caption: caption.into(),
             selected: false,
             tone: Tone::Neutral,
+            backdrop: None,
         }
     }
     fn name(&self, en: bool) -> String {
@@ -795,12 +797,6 @@ impl Flow<'_> {
                 self.p.ink,
                 "windive".into(),
             ),
-            Item::Text(
-                rect(bx + h + self.s(110), y + self.s(12), self.s(42), self.s(18)),
-                Face::Small,
-                self.p.dim,
-                VERSION.into(),
-            ),
         ]);
 
         // Right-aligned compact header pills: [Модели] [?] [◐] [Настройки / Назад]
@@ -822,19 +818,33 @@ impl Flow<'_> {
         let nav_w = (width(self.measure(Face::Button, nav_lbl, self.w)) + pad).max(self.s(74));
         let icon_w = self.s(32);
         let mut right = self.x + self.w;
+        let controls_w = nav_w + 2 * icon_w + 2 * gap;
+        let nav_y = if self.w < self.s(160) + controls_w {
+            y + h + gap
+        } else {
+            y
+        };
 
-        let nav_r = rect(right - nav_w, y, nav_w, h);
+        let nav_r = rect(right - nav_w, nav_y, nav_w, h);
         self.button(nav_act, nav_r, nav_lbl, false, Tone::Neutral);
         right = nav_r.left - gap;
 
-        let theme_r = rect(right - icon_w, y, icon_w, h);
+        let theme_r = rect(right - icon_w, nav_y, icon_w, h);
         self.button(ToggleTheme, theme_r, "◐", false, Tone::Neutral);
         right = theme_r.left - gap;
 
-        let help_r = rect(right - icon_w, y, icon_w, h);
+        let help_r = rect(right - icon_w, nav_y, icon_w, h);
         self.button(Guide, help_r, "?", false, Tone::Neutral);
+        if self.w >= self.s(188) && (nav_y != y || help_r.left >= bx + self.s(194)) {
+            self.scene.items.push(Item::Text(
+                rect(bx + h + self.s(110), y + self.s(12), self.s(42), self.s(18)),
+                Face::Small,
+                self.p.dim,
+                VERSION.into(),
+            ));
+        }
 
-        self.y += h + self.s(10);
+        self.y = nav_y + h + self.s(10);
         self.rule();
     }
     fn buttons(&mut self, actions: impl Iterator<Item = Act>, accent: Option<Act>, outlined: bool) {
@@ -852,12 +862,16 @@ impl Flow<'_> {
             })
             .collect();
         let (gap, pad) = (self.s(6), 2 * self.s(10));
-        let max = (((self.w + gap) / self.s(108)).max(1) as usize).min(buttons.len());
+        let max = (((self.w + gap) / self.s(108)).max(1) as usize)
+            .min(buttons.len())
+            .min(3);
         let cell = |count| (self.w + gap) / count as i32 - gap;
+        let one_line = height(self.measure(Face::Button, "A", self.w));
         let fits = |w| {
-            buttons
-                .iter()
-                .all(|&(_, s, _, _)| width(self.measure(Face::Button, s, w - pad)) <= w - pad)
+            buttons.iter().all(|&(_, s, _, _)| {
+                let m = self.measure(Face::Button, s, w - pad);
+                width(m) <= w - pad && height(m) <= one_line
+            })
         };
         let count = (2..=max).rev().find(|&n| fits(cell(n))).unwrap_or(1);
         let w = cell(count);
@@ -914,16 +928,20 @@ impl Flow<'_> {
         self.y += row_h + self.s(10);
     }
     fn home(&mut self) {
-        // Title row: "Голосовое управление компьютером"
         self.label(
-            Face::Section,
+            Face::Hero,
             self.p.ink,
+            tr(self.en, ("Говорите с компьютером", "Talk to your computer")),
+        );
+        self.label(
+            Face::Small,
+            self.p.dim,
             tr(
                 self.en,
-                ("Голосовое управление компьютером", "Voice control for Windows"),
+                ("Выберите, как хотите говорить.", "Choose how you want to speak."),
             ),
         );
-        self.gap(8);
+        self.gap(16);
 
         // Local models compact status rows (v3.2.2 style).
         let installed = self.view.state.installed;
@@ -977,18 +995,18 @@ impl Flow<'_> {
         let cur = mode(self.view.cfg);
         let gap = self.s(8);
         let half = (self.w - gap) / 2;
-        let hero_h = self.s(42);
+        let hero_h = self.s(42).max(
+            height(self.measure(Face::Button, tr(self.en, caption(Pick(Mode, 0)).0), half - self.s(16))).max(height(
+                self.measure(Face::Button, tr(self.en, caption(Pick(Mode, 2)).0), half - self.s(16)),
+            )) + self.s(16),
+        );
         let hy = self.y;
         self.button(
             Pick(Mode, 0),
             rect(self.x, hy, half, hero_h),
             tr(self.en, ("Управлять голосом", "Voice control")),
             cur == 0,
-            if cur == 0 || cur != 2 {
-                Tone::Accent
-            } else {
-                Tone::Neutral
-            },
+            if cur == 0 { Tone::Accent } else { Tone::Neutral },
         );
         self.button(
             Pick(Mode, 2),
@@ -1001,7 +1019,11 @@ impl Flow<'_> {
 
         let ai_sub = if key_saved(&self.view.cfg["key"]) {
             let name = provider(self.view.cfg).map_or("API", |i| config::PRESETS[i].0);
-            format!("{name} · Ctrl + Win")
+            let hotkey = self.view.cfg["hotkey"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Ctrl+Win");
+            format!("{name} · {hotkey}")
         } else {
             tr(
                 self.en,
@@ -1009,13 +1031,7 @@ impl Flow<'_> {
             )
             .into()
         };
-        let dict_sub = tr(
-            self.en,
-            (
-                "Диктовка без интернета · Ctrl + Alt + D",
-                "Offline dictation · Ctrl + Alt + D",
-            ),
-        );
+        let dict_sub = tr(self.en, ("Диктовка без интернета", "Offline dictation"));
         let sub_h =
             height(self.measure(Face::Small, &ai_sub, half)).max(height(self.measure(Face::Small, dict_sub, half)))
                 + self.s(4);
@@ -1165,6 +1181,8 @@ impl Flow<'_> {
         (self.x, self.w) = (ox, ow);
     }
     fn settings(&mut self) {
+        self.label(Face::Hero, self.p.ink, tr(self.en, ("Настройки", "Settings")));
+        self.gap(8);
         let saved = key_saved(&self.view.cfg["key"]);
         let key_header = if saved {
             (
@@ -1177,8 +1195,13 @@ impl Flow<'_> {
                 "API keys are stored on this computer",
             )
         };
+        self.label(
+            Face::Section,
+            self.p.ink,
+            tr(self.en, ("Провайдер и ключи", "Provider & keys")),
+        );
         self.label(Face::Small, self.p.dim, tr(self.en, key_header));
-        self.gap(6);
+        self.gap(8);
 
         // Provider pills (outlined red active state matching v3.2.2).
         let providers = (0..Provider.captions().len())
@@ -1204,11 +1227,13 @@ impl Flow<'_> {
             )
         };
         self.input(Key, key_lbl);
+        self.buttons([Apply(Key)].into_iter(), Some(Apply(Key)), false);
+        self.gap(4);
         self.input(
             Model,
             ("Модель для управления компьютером", "Model for chat & computer control"),
         );
-        self.buttons([Apply(Model), Apply(Key)].into_iter(), Some(Apply(Key)), false);
+        self.buttons([Apply(Model)].into_iter(), None, false);
 
         // Dedicated RouterAI Decision 2 key slot when OpenCode Go is selected.
         if go_router(self.view.cfg) {
@@ -1234,8 +1259,8 @@ impl Flow<'_> {
 
         // Live conversation engine (v3.2.2 right selector row).
         self.label(
-            Face::Small,
-            self.p.dim,
+            Face::Section,
+            self.p.ink,
             tr(self.en, ("Режим живого разговора", "Live conversation engine")),
         );
         self.gap(4);
@@ -1247,12 +1272,10 @@ impl Flow<'_> {
                 ("Ключ API для Live", "Live API key")
             };
             self.input(LiveModel, ("Модель Live", "Live model ID"));
+            self.buttons([Apply(LiveModel)].into_iter(), None, false);
+            self.gap(4);
             self.input(LiveKey, live_lbl);
-            self.buttons(
-                [Apply(LiveModel), Apply(LiveKey)].into_iter(),
-                Some(Apply(LiveKey)),
-                false,
-            );
+            self.buttons([Apply(LiveKey)].into_iter(), Some(Apply(LiveKey)), false);
         }
 
         self.gap(6);
@@ -1260,51 +1283,44 @@ impl Flow<'_> {
 
         // Voice + Quiet row (exact v3.2.2 Image 3 layout).
         self.label(
-            Face::Small,
-            self.p.dim,
-            tr(self.en, ("Голос GigaEdge и тихий режим", "GigaEdge voice & quiet mode")),
+            Face::Section,
+            self.p.ink,
+            tr(self.en, ("Голос и тихий режим", "Voice & quiet mode")),
         );
         self.gap(4);
         self.buttons(
-            [
-                Pick(Voice, 0),
-                Pick(Voice, 1),
-                Task("preview"),
-                Pick(Quiet, 0),
-                Pick(Quiet, 1),
-            ]
-            .into_iter(),
+            [Pick(Voice, 0), Pick(Voice, 1), Task("preview")].into_iter(),
             None,
             true,
         );
+        self.label(Face::Small, self.p.dim, tr(self.en, ("Тихий режим", "Quiet mode")));
+        self.buttons([Pick(Quiet, 0), Pick(Quiet, 1)].into_iter(), None, true);
 
-        self.gap(4);
+        self.gap(8);
+        self.rule();
         self.label(
-            Face::Small,
-            self.p.dim,
+            Face::Section,
+            self.p.ink,
             tr(self.en, ("Язык интерфейса и речи", "Interface & speech language")),
         );
         self.gap(4);
+        self.label(Face::Small, self.p.dim, tr(self.en, ("Интерфейс", "Interface")));
         self.buttons((0..Interface.captions().len()).map(|i| Pick(Interface, i)), None, true);
+        self.label(Face::Small, self.p.dim, tr(self.en, ("Речь", "Speech")));
         self.buttons((0..Speech.captions().len()).map(|i| Pick(Speech, i)), None, true);
 
-        self.gap(4);
+        self.gap(8);
+        self.rule();
         self.label(
-            Face::Small,
-            self.p.dim,
+            Face::Section,
+            self.p.ink,
             tr(self.en, ("Звук, клавиши и тема", "Audio, hotkeys & theme")),
         );
         self.gap(4);
-        self.buttons(
-            [Pick(Theme, 0), Pick(Theme, 1), Pick(Spoken, 0), Pick(Spoken, 1)].into_iter(),
-            None,
-            true,
-        );
-        self.buttons(
-            [Pick(Hints, 0), Pick(Hints, 1), Pick(Shortcut, 0), Pick(Shortcut, 1)].into_iter(),
-            None,
-            true,
-        );
+        self.buttons([Pick(Theme, 0), Pick(Theme, 1)].into_iter(), None, true);
+        self.buttons([Pick(Spoken, 0), Pick(Spoken, 1)].into_iter(), None, true);
+        self.buttons([Pick(Hints, 0), Pick(Hints, 1)].into_iter(), None, true);
+        self.buttons([Pick(Shortcut, 0), Pick(Shortcut, 1)].into_iter(), None, true);
         self.buttons([Pick(Activation, 0), Pick(Activation, 1)].into_iter(), None, true);
 
         self.gap(6);
@@ -1354,13 +1370,28 @@ fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>
         Page::Home => f.home(),
         Page::Pro => f.settings(),
     }
+    // Owner-drawn children must clear to their containing card, not always the page.
+    let items = &f.scene.items;
+    for child in &mut f.scene.children {
+        child.backdrop = items.iter().rev().find_map(|item| match item {
+            Item::Panel(r, color, _)
+                if child.r.left >= r.left
+                    && child.r.top >= r.top
+                    && child.r.right <= r.right
+                    && child.r.bottom <= r.bottom =>
+            {
+                Some(*color)
+            }
+            _ => None,
+        });
+    }
     f.scene.h = f.y;
     f.scene
 }
 
 fn button_paint(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, r: RECT, child: &Child, flags: (bool, bool, bool)) {
     let (hover, down, focused) = flags;
-    fill(dc, r, p.bg);
+    fill(dc, r, child.backdrop.unwrap_or(p.bg));
     let edge = scale(1, dpi).max(1);
     let rad = scale(14, dpi).min(height(r));
     let (border, bg, fg) = match child.tone {
@@ -2365,6 +2396,40 @@ fn pump(hw: HWND, icon: HICON, instance: HINSTANCE) -> R {
 mod tests {
     use super::*;
     #[test]
+    fn home_does_not_advertise_a_fixed_dictation_shortcut() {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        assert!(!dc.is_invalid());
+        let fonts = Fonts::new(96);
+        let p = Palette::new(false);
+        for hotkey in ["Ctrl+Win", "Ctrl+Alt+D"] {
+            let cfg = json!({"ui_lang":"ru", "hotkey":hotkey});
+            let scene = compose(
+                dc,
+                &fonts,
+                &p,
+                96,
+                560,
+                View {
+                    cfg: &cfg,
+                    state: ViewState::default(),
+                },
+            );
+            assert!(
+                scene
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Text(_, _, _, s) if s == "Диктовка без интернета"))
+            );
+            assert!(
+                !scene
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Text(_, _, _, s) if s.contains("Диктовка без интернета ·")))
+            );
+        }
+        let _ = unsafe { DeleteDC(dc) };
+    }
+    #[test]
     fn offline_phrases_match_controls() {
         for (a, (ru, en)) in phrases() {
             for s in [en, ru] {
@@ -2457,6 +2522,42 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+        let _ = unsafe { DeleteDC(dc) };
+    }
+    #[test]
+    fn home_mode_selection_and_card_backdrop_follow_state() {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        assert!(!dc.is_invalid());
+        let p = Palette::new(false);
+        let fonts = Fonts::new(96);
+        for (value, selected) in [("control", 0), ("live", 1), ("dictation", 2)] {
+            let cfg = json!({"ui_lang":"en", "mode":value});
+            let scene = compose(
+                dc,
+                &fonts,
+                &p,
+                96,
+                560,
+                View {
+                    cfg: &cfg,
+                    state: ViewState::default(),
+                },
+            );
+            for i in 0..3 {
+                let child = scene
+                    .children
+                    .iter()
+                    .find(|c| c.kind == Control::Button(Pick(Mode, i)))
+                    .unwrap();
+                assert_eq!(child.selected, i == selected);
+                if i == 0 {
+                    assert_eq!(matches!(child.tone, Tone::Accent), selected == 0);
+                }
+                if i == 1 {
+                    assert!(child.backdrop == Some(p.panel));
                 }
             }
         }

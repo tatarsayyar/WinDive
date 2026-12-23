@@ -285,21 +285,28 @@ fn validate_routes(v: &V, ep: &str) -> R {
     Ok(())
 }
 fn fill_router_key(base: &Path, ep: &str, routes: &mut V) {
-    // A missing or invalid legacy chat profile must not prevent Go from loading.
-    if ep.trim_end_matches('/') == PRESETS[0].1
-        && routes["router"]["protocol"] == ROUTER_BEARER
-        && routes["router"]["api_key"] == ""
-        && let Ok(Some(mut saved)) = provider_at(base, PRESETS[ROUTERAI].1)
-        && saved["key"]
+    let router = &mut routes["router"];
+    if ep.trim_end_matches('/') == GO
+        && router["protocol"] == ROUTER_BEARER
+        && router["base_url"]
             .as_str()
-            .is_some_and(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .is_some_and(|url| !url.is_empty() && valid_service_url(url, "https://", "routerai.ru"))
+        && router["api_key"] == ""
+        && let Ok(Some(saved)) = provider_at(base, PRESETS[ROUTERAI].1)
+        && saved.get("protocol").is_none_or(|p| p.as_str() == Some(ROUTER_BEARER))
+        && let Some(key) = saved["key"].as_str()
+        && !key.is_empty()
+        && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+        && let Ok(fingerprint) = sha(key.as_bytes())
     {
-        routes["router"]["api_key"] = saved["key"].take();
+        router["api_key"] = json!(key);
+        router["_borrowed_key"] = json!(fingerprint);
     }
 }
 fn routes_at(base: &Path, ep: &str) -> R<V> {
     let mut routes = protected_read(&route_path_at(base, ep)?)?.unwrap_or_else(|| default_routes(ep));
     validate_routes(&routes, ep)?;
+    routes["router"].as_object_mut().unwrap().remove("_borrowed_key");
     fill_router_key(base, ep, &mut routes);
     Ok(routes)
 }
@@ -308,18 +315,18 @@ fn defaults() -> V {
     json!({"endpoint":PRESETS[0].1,"key":"","model":PRESETS[0].2,"speech":"","codex":false,"opencode":false,"opencode_model":"","light":true,"lang":"auto","ui_lang":"auto","mode":"control","quiet":false})
 }
 fn with_defaults(mut v: V) -> R<V> {
+    endpoint(&v)?;
     let obj = v.as_object_mut().ok_or_else(|| err("invalid active config"))?;
     for (k, val) in defaults().as_object().unwrap() {
-        obj.entry(k.clone()).or_insert_with(|| val.clone());
+        let current = obj.entry(k.clone()).or_insert_with(|| val.clone());
+        if matches!(k.as_str(), "lang" | "ui_lang" | "mode") && current.as_str() == Some("") {
+            *current = val.clone();
+        }
     }
-    endpoint(&v)?;
     Ok(v)
 }
-fn load_at(base: &Path) -> R<V> {
-    let active = protected_read(&base.join("active-v2.dpapi"))?;
-    let mode_missing = active.as_ref().is_none_or(|v| v.get("mode").is_none());
-    let mut v = with_defaults(active.unwrap_or_else(defaults))?;
-    v["routes"] = routes_at(base, endpoint(&v)?)?;
+// Shared audio defaults and legacy mode fallback; no provider or route reads.
+fn audio_at(base: &Path, mode: Option<&V>) -> R<V> {
     let mut audio = json!({"spoken":true,"mic":"","hints":true,"fast_live":false});
     if let Some(saved) = json_read(&base.join("audio-v1.json"), 65536)? {
         let V::Object(saved) = saved else {
@@ -327,11 +334,22 @@ fn load_at(base: &Path) -> R<V> {
         };
         audio.as_object_mut().unwrap().extend(saved);
     }
-    v["audio"] = audio;
-    // The older audio flag is a fallback, never an override of an explicit mode.
-    if mode_missing && v["audio"]["fast_live"] == true {
-        v["mode"] = json!("live");
-    }
+    let mode = match mode {
+        None if audio["fast_live"] == true => json!("live"),
+        None => json!("control"),
+        Some(v) if v == "" => json!("control"),
+        Some(v) => v.clone(),
+    };
+    Ok(json!({"audio":audio,"mode":mode}))
+}
+fn load_at(base: &Path) -> R<V> {
+    let active = protected_read(&base.join("active-v2.dpapi"))?;
+    let mode = active.as_ref().and_then(|v| v.get("mode")).cloned();
+    let mut v = with_defaults(active.unwrap_or_else(defaults))?;
+    v["routes"] = routes_at(base, endpoint(&v)?)?;
+    let mut local = audio_at(base, mode.as_ref())?;
+    v["audio"] = local["audio"].take();
+    v["mode"] = local["mode"].take();
     v["updates"] = json!(!base.join("updates.off").exists());
     for (key, file, choices) in MARKERS {
         let bytes = read_limited(&base.join(file), 32)?;
@@ -345,6 +363,21 @@ const MARKERS: [(&str, &str, [&str; 2]); 2] = [
     ("live_provider", "live-provider", ["google", "openai"]),
     ("hotkey", "dictation-hotkey", ["Ctrl+Win", "Ctrl+Alt+D"]),
 ];
+pub fn local_audio() -> R<V> {
+    let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
+    let base = root();
+    // The active record is optional here: only its mode is relevant.
+    let active = protected_read(&base.join("active-v2.dpapi")).ok().flatten();
+    let mode = active
+        .as_ref()
+        .and_then(|v| v.get("mode"))
+        .filter(|v| matches!(v.as_str(), Some("control" | "live" | "dictation" | "")));
+    audio_at(&base, mode)
+}
+pub fn load_read_only() -> R<V> {
+    let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
+    load_at(&root())
+}
 pub fn load() -> R<V> {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
     let v = load_at(&root())?;
@@ -353,6 +386,9 @@ pub fn load() -> R<V> {
 }
 pub fn save(v: &V) -> R {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
+    save_at(&root(), v)
+}
+fn save_at(base: &Path, v: &V) -> R {
     let ep = endpoint(v)?;
     validate_routes(&v["routes"], ep)?;
     let audio = &v["audio"];
@@ -374,9 +410,9 @@ pub fn save(v: &V) -> R {
     let clean_audio =
         json!({"spoken":audio["spoken"],"mic":audio["mic"],"hints":audio["hints"],"fast_live":audio["fast_live"]});
     // Persist the active record last, so partial failures cannot associate an old key with a new endpoint.
-    let base = root();
-    protected_write(&profile_path(&base, "providers-v2", ep)?, &active)?;
-    protected_write(&route_path_at(&base, ep)?, &v["routes"])?;
+    let routes = routes_for_save(&v["routes"])?;
+    protected_write(&profile_path(base, "providers-v2", ep)?, &active)?;
+    protected_write(&route_path_at(base, ep)?, &routes)?;
     atomic(&base.join("audio-v1.json"), &serde_json::to_vec(&clean_audio)?)?;
     for (key, file, _) in MARKERS {
         atomic(&base.join(file), v[key].as_str().unwrap().as_bytes())?;
@@ -392,6 +428,18 @@ pub fn save(v: &V) -> R {
         atomic(&marker, b"")?;
     }
     protected_write(&base.join("active-v2.dpapi"), &active)
+}
+// Compare with the borrowed value at load time, even if the source has since rotated.
+fn routes_for_save(value: &V) -> R<V> {
+    let mut routes = value.clone();
+    let router = routes["router"].as_object_mut().ok_or_else(|| err("invalid router"))?;
+    if let Some(mark) = router.remove("_borrowed_key")
+        && let Some(key) = router.get("api_key").and_then(V::as_str)
+        && mark == sha(key.as_bytes())?
+    {
+        router.insert("api_key".into(), json!(""));
+    }
+    Ok(routes)
 }
 pub fn select(v: &mut V, index: usize) -> R {
     let _g = CONFIG_LOCK.lock().map_err(|_| err("config lock poisoned"))?;
@@ -480,7 +528,15 @@ pub fn registries() -> R<(V, V)> {
 }
 #[cfg(any(test, not(feature = "microsoft-store")))]
 pub fn verify_update(feed: &[u8], exe: &[u8]) -> R<String> {
-    require(feed.len() <= 8192 && exe.len() <= 48 * 1024 * 1024, "update too large")?;
+    require(exe.len() <= 48 * 1024 * 1024, "update too large")?;
+    let (ver, hash) = verify_update_metadata(feed)?;
+    require(sha(exe)?.eq_ignore_ascii_case(&hash), "update hash mismatch")?;
+    Ok(ver)
+}
+
+#[cfg(any(test, not(feature = "microsoft-store")))]
+fn verify_update_metadata(feed: &[u8]) -> R<(String, String)> {
+    require(feed.len() <= 8192, "update too large")?;
     let v: V = serde_json::from_slice(feed).map_err(|_| err("invalid update feed"))?;
     let product = "WinDive-Rust-Windows-x64";
     require(v["product"] == product, "invalid update product")?;
@@ -490,8 +546,7 @@ pub fn verify_update(feed: &[u8], exe: &[u8]) -> R<String> {
     let hex = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
     require(hex, "invalid update hash")?;
     win::rsa(format!("{product}\n{ver}\n{hash}").as_bytes(), &b64(&v, "signature")?)?;
-    require(sha(exe)?.eq_ignore_ascii_case(hash), "update hash mismatch")?;
-    Ok(ver.to_owned())
+    Ok((ver.to_owned(), hash.to_owned()))
 }
 
 #[cfg(test)]
@@ -508,16 +563,59 @@ mod tests {
         assert_eq!(PRESETS.len(), 7);
     }
     #[test]
+    fn empty_ui_fields_use_defaults_without_replacing_credentials() -> R {
+        let ep = PRESETS[1].1;
+        let c = with_defaults(json!({"endpoint":ep,"key":"","lang":"","ui_lang":"","mode":""}))?;
+        assert_eq!(c["lang"], "auto");
+        assert_eq!(c["ui_lang"], "auto");
+        assert_eq!(c["mode"], "control");
+        assert_eq!(c["endpoint"], ep);
+        assert_eq!(c["key"], "");
+        assert!(with_defaults(json!({"endpoint":"","ui_lang":""})).is_err());
+        Ok(())
+    }
+    #[test]
     fn go_borrows_only_the_decision_key() -> R {
         let dir = temp();
         let ep = PRESETS[ROUTERAI].1;
         let provider = profile_path(&dir, "providers-v2", ep)?;
-        protected_write(&provider, &json!({"endpoint":ep,"key":"decision"}))?;
-        protected_write(&dir.join("active-v2.dpapi"), &json!({"key":"go"}))?;
+        let mut profile = load_at(&dir)?;
+        select_at(&dir, &mut profile, ROUTERAI)?;
+        profile["key"] = json!("decision");
+        save_at(&dir, &profile)?;
+        let saved = provider_at(&dir, ep)?.unwrap();
+        assert!(saved.get("protocol").is_none());
+        let active = dir.join("active-v2.dpapi");
+        protected_write(&active, &json!({"key":"go"}))?;
+        assert!(load_at(&dir).is_err());
+        protected_write(&active, &json!({"endpoint":GO,"key":"go"}))?;
+        assert_eq!(load_at(&dir)?["routes"]["router"]["api_key"], "decision");
+        for protocol in [json!("google-decisions"), V::Null] {
+            let mut conflict = saved.clone();
+            conflict["protocol"] = protocol;
+            protected_write(&provider, &conflict)?;
+            assert_eq!(load_at(&dir)?["routes"]["router"]["api_key"], "");
+        }
+        let mut mismatch = saved;
+        mismatch["endpoint"] = json!(GO);
+        protected_write(&provider, &mismatch)?;
+        assert!(provider_at(&dir, ep).is_err());
+        assert_eq!(load_at(&dir)?["routes"]["router"]["api_key"], "");
+        protected_write(
+            &provider,
+            &json!({"endpoint":ep,"protocol":ROUTER_BEARER,"key":"decision"}),
+        )?;
         let mut c = load_at(&dir)?;
         assert_eq!(c["key"], "go");
         assert_eq!(c["routes"]["router"]["api_key"], "decision");
+        let clean = routes_for_save(&c["routes"])?;
+        assert_eq!(clean["router"]["api_key"], "");
+        assert!(clean["router"].get("_borrowed_key").is_none());
+        let mut explicit = default_routes(GO);
+        explicit["router"]["api_key"] = json!("decision");
+        assert_eq!(routes_for_save(&explicit)?, explicit);
         c["routes"]["router"]["api_key"] = json!("override");
+        assert_eq!(routes_for_save(&c["routes"])?["router"]["api_key"], "override");
         select_at(&dir, &mut c, 0)?;
         assert_eq!(c["routes"]["router"]["api_key"], "override");
         select_at(&dir, &mut c, 1)?;
@@ -547,17 +645,22 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let active = dir.join("active-v2.dpapi");
         let audio = dir.join("audio-v1.json");
-        fs::write(&audio, br#"{"fast_live":true}"#).unwrap();
+        fs::write(&audio, br#"{"fast_live":true,"mic":"test-device"}"#).unwrap();
         assert_eq!(load_at(&dir).unwrap()["mode"], "live");
-        protected_write(&active, &json!({"key":"test"})).unwrap();
+        fs::write(&active, b"broken").unwrap();
+        assert!(load_at(&dir).is_err());
+        let local = audio_at(&dir, None).unwrap();
+        assert_eq!(local["audio"]["mic"], "test-device");
+        assert_eq!(local["mode"], "live");
+        protected_write(&active, &json!({"endpoint":GO,"key":"test"})).unwrap();
         assert_eq!(load_at(&dir).unwrap()["mode"], "live");
         for mode in ["control", "live", "dictation"] {
-            protected_write(&active, &json!({"mode":mode})).unwrap();
+            protected_write(&active, &json!({"endpoint":GO,"mode":mode})).unwrap();
             assert_eq!(load_at(&dir).unwrap()["mode"], mode);
         }
-        protected_write(&active, &json!({"mode":null})).unwrap();
+        protected_write(&active, &json!({"endpoint":GO,"mode":null})).unwrap();
         assert!(load_at(&dir).unwrap()["mode"].is_null());
-        protected_write(&active, &json!({})).unwrap();
+        protected_write(&active, &json!({"endpoint":GO})).unwrap();
         fs::write(&audio, br#"{"fast_live":false}"#).unwrap();
         assert_eq!(load_at(&dir).unwrap()["mode"], "control");
         fs::write(&audio, b"{}").unwrap();
@@ -593,13 +696,31 @@ mod tests {
     }
     #[test]
     fn signed_update_fixture_and_tampering() {
-        let feed = include_bytes!("../../packaging/out/WinDive-3.2.1/WinDive-Rust.json");
-        let exe = include_bytes!("../../packaging/out/WinDive-3.2.1/WinDive.exe");
-        assert_eq!(verify_update(feed, exe).unwrap(), "3.2.1");
-        assert!(verify_update(feed, &exe[..exe.len() - 1]).is_err());
-        let mut changed: V = serde_json::from_slice(feed).unwrap();
+        let feed = include_str!("../../packaging/test-feed.json").as_bytes();
+        assert_eq!(verify_update_metadata(feed).unwrap().0, "3.2.1");
+        assert_eq!(
+            verify_update(feed, b"wrong binary").unwrap_err().to_string(),
+            "update hash mismatch"
+        );
+        let original: V = serde_json::from_slice(feed).unwrap();
+        let mut changed = original.clone();
         changed["version"] = json!("9.9.9");
-        assert!(verify_update(&serde_json::to_vec(&changed).unwrap(), exe).is_err());
+        assert_eq!(
+            verify_update_metadata(&serde_json::to_vec(&changed).unwrap())
+                .unwrap_err()
+                .to_string(),
+            "invalid signature"
+        );
+        let mut signature = b64(&original, "signature").unwrap();
+        signature[0] ^= 1;
+        changed = original;
+        changed["signature"] = json!(BASE64.encode(&signature));
+        assert_eq!(
+            verify_update_metadata(&serde_json::to_vec(&changed).unwrap())
+                .unwrap_err()
+                .to_string(),
+            "invalid signature"
+        );
     }
     #[test]
     fn real_signed_assets_and_hash() {

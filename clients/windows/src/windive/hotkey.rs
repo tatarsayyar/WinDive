@@ -116,6 +116,39 @@ impl Drop for Pump {
         let _ = self.1.take().unwrap().join();
     }
 }
+pub(crate) fn escape_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 }
+}
+
+// Register only for a CLI invocation, without installing a low-level hook.
+// A GUI-subsystem process without a console still has the Esc polling path.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+unsafe extern "system" fn cancel_console(event: u32) -> i32 {
+    if matches!(event, 0 | 1) {
+        // CTRL_C_EVENT / CTRL_BREAK_EVENT
+        crate::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        return 1;
+    }
+    0
+}
+pub(crate) struct ConsoleCancel(bool);
+impl ConsoleCancel {
+    pub(crate) fn install() -> Self {
+        Self(unsafe { SetConsoleCtrlHandler(Some(cancel_console), 1) } != 0)
+    }
+}
+impl Drop for ConsoleCancel {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { SetConsoleCtrlHandler(Some(cancel_console), 0) };
+        }
+    }
+}
+
 pub struct Hook(());
 pub fn install() -> R<Hook> {
     let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());

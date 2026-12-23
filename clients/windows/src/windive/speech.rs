@@ -1938,11 +1938,11 @@ struct End {
     armed: bool,
 }
 impl End {
-    fn tick(&mut self, active: bool, scores: Option<(f32, f32)>, fresh: &mut bool) {
-        if active || scores.is_some_and(|(_, vad)| vad >= 0.5) {
+    fn tick(&mut self, end: f32, vad: f32, fresh: &mut bool) {
+        if vad >= 0.5 {
             self.armed = true;
-            *fresh = false; // cancel even an EOU from earlier in this same feed
-        } else if self.armed && scores.is_some_and(|(end, vad)| end >= 0.65 && vad <= 0.25) {
+            *fresh = false; // cancel even an EOU from an earlier model tick in this feed
+        } else if self.armed && end >= 0.65 && vad <= 0.25 {
             self.armed = false;
             *fresh = true;
         }
@@ -1957,7 +1957,6 @@ struct Eou {
     state: Vec<Owned>,
     end: End,
     rng: u32,
-    active: bool,
 }
 impl Eou {
     fn new(rt: &Ort, held: &mut Pins, dir: &Path, pins: &Json) -> R<Option<Self>> {
@@ -1972,7 +1971,6 @@ impl Eou {
             state: Vec::new(),
             end: End::default(),
             rng: 1,
-            active: false,
         }))
     }
     fn reset(&mut self) {
@@ -1981,18 +1979,12 @@ impl Eou {
         self.state.clear();
         self.end = End::default();
         self.rng = 1;
-        self.active = false;
     }
     fn feed(&mut self, rt: &Ort, mut pcm: &[i16]) -> R<bool> {
-        const QUIET_RMS: f32 = 0.006;
-        fn active(samples: &[f32]) -> bool {
-            samples.iter().map(|x| x * x).sum::<f32>() > samples.len() as f32 * QUIET_RMS * QUIET_RMS
-        }
+        // Only the model's VAD can arm or cancel EOU. Loud background audio
+        // is not necessarily speech, even in an unfinished feature batch.
         let mut fresh = false;
         while !pcm.is_empty() && fill_pcm(&mut self.pcm, &mut pcm, FRAME) {
-            let speech = active(&self.pcm[HOP..]);
-            self.active |= speech;
-            self.end.tick(speech, None, &mut fresh);
             let mut prev = None;
             let emphasized = std::array::from_fn::<_, FRAME, _>(|i| {
                 self.rng ^= self.rng << 13;
@@ -2011,15 +2003,10 @@ impl Eou {
                 self.state = vec![zeros(rt, &[2, 1, 128])?, zeros(rt, &[2, 1, 128])?];
             }
             let out = self.graph.step([&features], &mut self.state)?;
-            let scores = Some((out[0].scalar()?, out[1].scalar()?));
-            self.end.tick(self.active, scores, &mut fresh);
+            let (end, vad) = (out[0].scalar::<f32>()?, out[1].scalar::<f32>()?);
+            require(end.is_finite() && vad.is_finite(), "Non-finite GigaEdge EOU/VAD output")?;
+            self.end.tick(end, vad, &mut fresh);
             self.frames.clear();
-            self.active = false;
-        }
-        // A partial hop can already contain resumed speech; never surface a
-        // positive status across that boundary or on a later call with no tick.
-        if fresh && self.pcm.get(HOP..).is_some_and(active) {
-            self.end.tick(true, None, &mut fresh);
         }
         Ok(fresh)
     }
@@ -2172,28 +2159,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_end_never_survives_resumed_speech() {
+    fn endpoint_requires_model_speech_and_is_not_replayed() {
         let mut gate = End::default();
         let mut fresh = false;
-        let end = Some((0.8, 0.15));
-        gate.tick(false, end, &mut fresh);
+        gate.tick(0.8, 0.15, &mut fresh);
         assert!(!fresh, "silence alone cannot end an utterance");
-        gate.tick(true, None, &mut fresh);
-        gate.tick(false, end, &mut fresh);
+        gate.tick(0.0, 0.5, &mut fresh); // one speech tick is enough
+        gate.tick(0.8, 0.26, &mut fresh);
+        assert!(!fresh, "VAD must fall below the endpoint threshold");
+        gate.tick(0.65, 0.25, &mut fresh);
         assert!(fresh);
-        gate.tick(true, end, &mut fresh); // even within the same oversized input chunk
+        gate.tick(0.8, 0.5, &mut fresh); // speech resumes in the same feed
         assert!(!fresh);
-        for _ in 0..27 {
-            gate.tick(false, None, &mut fresh);
-            assert!(!fresh);
-        }
-        gate.tick(false, Some((0.8, 0.26)), &mut fresh);
-        assert!(!fresh);
-        gate.tick(false, Some((0.65, 0.25)), &mut fresh);
+        gate.tick(0.8, 0.15, &mut fresh);
         assert!(fresh);
-        fresh = false; // next feed
-        gate.tick(false, end, &mut fresh);
-        assert!(!fresh);
+        let mut next_feed = false;
+        gate.tick(0.8, 0.15, &mut next_feed);
+        assert!(!next_feed);
     }
     #[test]
     fn ctc_collapses_across_chunks_and_blank_separates_repeats() {

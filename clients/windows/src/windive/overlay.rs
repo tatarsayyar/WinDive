@@ -278,7 +278,7 @@ impl Drop for Canvas {
     }
 }
 
-const CAPSULE_W: i32 = 276;
+const CAPSULE_W: i32 = 384;
 const CAPSULE_H: i32 = 52;
 const TOAST_MAX_W: i32 = 384;
 const SHADOW_PAD: i32 = 12;
@@ -302,52 +302,18 @@ fn contains(r: RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
-// Remove diagnostic segments and standalone metric/model tokens, not matching prose.
-fn clean_text(input: &str, quiet: bool) -> String {
-    let segments = input.split(['\n', '\r', '|', '•', '·']).map(str::trim).filter(|s| {
-        let lower = s.to_lowercase();
-        let Some((label, _)) = lower.split_once([':', '=', ' ']) else {
-            return true;
-        };
-        (!quiet || !matches!(label, "step" | "шаг"))
-            && (lower.as_bytes()[label.len()] == b' '
-                || !matches!(
-                    label,
-                    "model" | "модель" | "tokens" | "токены" | "elapsed" | "latency" | "time" | "время"
-                ))
-    });
-    segments
-        .flat_map(str::split_whitespace)
-        .filter(|word| {
-            let w = word.trim_matches(|c: char| ",;()[]".contains(c)).to_lowercase();
-            let n = w.trim_end_matches(char::is_alphabetic);
-            let metric = n.starts_with(|c: char| c.is_ascii_digit())
-                && n.chars().all(|c| c.is_ascii_digit() || ".,".contains(c))
-                && matches!(&w[n.len()..], "s" | "sec" | "secs" | "ms" | "с" | "сек" | "мс");
-            let clock = w.split_once(':').is_some_and(|(m, s)| {
-                s.len() == 2 && !m.is_empty() && m.bytes().chain(s.bytes()).all(|c| c.is_ascii_digit())
-            });
-            let model = ["gpt-", "gemini-", "deepseek-", "claude-"]
-                .iter()
-                .any(|p| w.rsplit('/').next().unwrap().starts_with(p));
-            !metric && !clock && !model
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn normalized(input: &str, quiet: bool) -> String {
-    let (header, body) = input.split_once('\n').unwrap_or(("", input));
-    let s: String = body
+// The answer may itself contain model names, timestamps or durations.
+fn normalized(input: &str, _quiet: bool) -> String {
+    input
         .chars()
-        .take(8192)
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-        .collect();
-    let body = clean_text(&s, quiet);
-    if header.is_empty() {
-        body
-    } else {
-        format!("{header}\n{body}")
-    }
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -361,6 +327,7 @@ struct Layout {
     title_rect: RECT,
     text_rect: RECT,
     mini_icon: RECT,
+    text_overflow: i32,
 }
 fn font(dpi: u32) -> Owned<HFONT> {
     ui::font(dpi, 15, 500)
@@ -371,7 +338,12 @@ fn draw_text(dc: HDC, text: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) {
     }
     let mut units: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        DrawTextW(dc, &mut units, r, WORD_WRAP | format);
+        let base = if format.0 & DT_SINGLELINE.0 != 0 {
+            DT_NOPREFIX
+        } else {
+            WORD_WRAP
+        };
+        DrawTextW(dc, &mut units, r, base | format);
     }
 }
 fn measure(dc: HDC, text: &str, width: i32, single: bool) -> RECT {
@@ -383,10 +355,6 @@ fn measure(dc: HDC, text: &str, width: i32, single: bool) -> RECT {
     };
     draw_text(dc, text, &mut r, fmt);
     r
-}
-
-fn short_header(header: &str) -> &str {
-    header.split('·').next().unwrap_or(header).trim()
 }
 
 fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
@@ -407,16 +375,17 @@ fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
     let toast_pad_y = sc(12);
     let toast_max = sc(TOAST_MAX_W);
 
-    let (toast_w, toast_h, text_h) = if has_toast {
+    let (toast_w, toast_h, text_h, text_overflow) = if has_toast {
         let max_text_w = toast_max - toast_pad_x * 2 - icon_w - sc(10);
         let one = measure(dc, body, max_text_w, true);
         let text_w = (one.right - one.left).min(max_text_w).max(sc(60));
         let wrapped = measure(dc, body, text_w, false);
-        let th = (wrapped.bottom - wrapped.top).min(line * 5).max(line);
+        let full_h = (wrapped.bottom - wrapped.top).max(line);
+        let th = full_h.min(line * 8);
         let tw = (text_w + toast_pad_x * 2 + icon_w + sc(10)).min(toast_max);
-        (tw, th + toast_pad_y * 2, th)
+        (tw, th + toast_pad_y * 2, th, full_h - th)
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0)
     };
 
     let content_w = (if has_capsule { cap_w } else { 0 }).max(toast_w).max(sc(120));
@@ -426,7 +395,7 @@ fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
     let (capsule, stop_btn, close_btn, title_rect) = if has_capsule {
         let cx = (width - cap_w) / 2;
         let cap = rect(cx, y, cx + cap_w, y + cap_h);
-        let btn = sc(30);
+        let btn = sc(32);
         let by = cap.top + (cap_h - btn) / 2;
         let close = rect(cap.right - sc(12) - btn, by, cap.right - sc(12), by + btn);
         let stop = rect(close.left - sc(8) - btn, by, close.left - sc(8), by + btn);
@@ -478,48 +447,64 @@ fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
         title_rect,
         text_rect,
         mini_icon,
+        text_overflow,
     }
 }
 
-fn draw_orb(c: &Canvas, cx: f32, cy: f32, r: f32, phase: usize) {
-    // Soft outer crimson glow + organic layered rings (v3.2.2 signature look).
-    c.fill_circle(cx, cy, r * 1.16, argb(46, 250, 22, 34));
-    c.fill_circle(cx, cy, r * 1.02, argb(76, 250, 22, 34));
-    c.fill_circle(cx, cy, r * 0.88, argb(255, 16, 14, 16));
-    let drift = ((phase % 12) as f32 - 6.0).abs() * 0.08;
+fn voice_level(rms: u32) -> f32 {
+    (rms.saturating_sub(150).min(5850) as f32 / 5850.0).sqrt()
+}
+
+fn draw_orb(c: &Canvas, cx: f32, cy: f32, r: f32, phase: usize, level: f32) {
+    // Translucent, slowly shifting strands give the mark depth without a hard neon ring.
+    c.fill_circle(cx, cy, r * 1.17, argb(24, 250, 15, 32));
+    c.fill_circle(cx, cy, r * 1.05, argb(70, 135, 0, 18));
+    let t = phase as f32 * 0.045;
+    for strand in 0..6 {
+        let offset = strand as f32 * 0.83;
+        let points: Vec<gp::PointF> = (0..=96)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 96.0;
+                let radius = r
+                    * (0.84 + 0.10 * (3.0 * angle + offset + t).sin() + 0.045 * (5.0 * angle - offset - t * 0.7).sin());
+                gp::PointF {
+                    X: cx + radius * angle.cos(),
+                    Y: cy + radius * angle.sin() * 0.96,
+                }
+            })
+            .collect();
+        for (width, color) in [
+            (0.16_f32, argb(28, 255, 18, 34)),
+            (0.055_f32, argb(130, 255, 28, 43)),
+            (0.022_f32, argb(160, 255, 89, 88)),
+        ] {
+            let mut pen = ptr::null_mut();
+            unsafe {
+                if gp::GdipCreatePen1(color, (r * width).max(0.7), gp::UnitPixel, &mut pen) == gp::Ok && !pen.is_null()
+                {
+                    gp::GdipDrawLines(c.0, pen, points.as_ptr(), points.len() as i32);
+                    gp::GdipDeletePen(pen);
+                }
+            }
+        }
+    }
+    c.fill_circle(cx, cy, r * 0.57, argb(245, 21, 12, 16));
     c.stroke_ellipse(
-        cx - r * 0.96,
-        cy - r * 0.90,
-        r * 1.92,
-        r * 1.80,
-        (r * 0.14).max(1.5),
-        argb(190, 250, 22, 34),
-    );
-    c.stroke_ellipse(
-        cx - r * (0.90 + drift * 0.1),
-        cy - r * 0.96,
-        r * 1.80,
-        r * 1.92,
-        (r * 0.10).max(1.2),
-        argb(235, 255, 76, 86),
-    );
-    c.stroke_ellipse(
-        cx - r * 0.82,
-        cy - r * 0.82,
-        r * 1.64,
-        r * 1.64,
-        (r * 0.08).max(1.0),
-        argb(220, 250, 22, 34),
+        cx - r * 0.57,
+        cy - r * 0.57,
+        r * 1.14,
+        r * 1.14,
+        (r * 0.035).max(1.0),
+        argb(180, 167, 24, 36),
     );
 
-    // Crisp 7-bar animated white equalizer inside the orb.
+    // At rest the seven bars have the same short height.
     let heights = [0.24_f32, 0.44, 0.68, 0.88, 0.62, 0.42, 0.26];
     let bar_w = (r * 0.105).max(1.4);
     let step = r * 0.185;
     let start_x = cx - step * 3.0;
-    for i in 0..7 {
-        let pulse = heights[(i + phase) % heights.len()];
-        let h = r * (0.34 + 0.50 * pulse);
+    for (i, height) in heights.into_iter().enumerate() {
+        let h = r * (0.10 + 0.74 * level * height);
         let x = start_x + i as f32 * step;
         c.line(x, cy - h * 0.5, x, cy + h * 0.5, bar_w, argb(245, 255, 255, 255));
     }
@@ -540,7 +525,7 @@ fn draw_mini_eq(c: &Canvas, r: RECT, phase: usize) {
     }
 }
 
-fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout) {
+fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout, scroll: i32, level: f32) {
     let sc = |n| scale(n, dpi);
     let (header, body) = text.split_once('\n').unwrap_or(("", text));
     let border = sc(1).max(1) as f32;
@@ -561,6 +546,7 @@ fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout) {
                 (cap.top + cap.bottom) as f32 * 0.5,
                 orb_r,
                 phase,
+                level,
             );
 
             // Stop button (crimson circle with rounded red square).
@@ -620,19 +606,43 @@ fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout) {
     if l.capsule.is_some() {
         draw_text(
             dc,
-            short_header(header),
+            header,
             &mut { l.title_rect },
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     }
     if l.toast.is_some() {
         unsafe { SetTextColor(dc, COLORREF(0x00ebebef)) };
-        draw_text(
-            dc,
-            body,
-            &mut { l.text_rect },
-            DT_LEFT | DT_EDITCONTROL | DT_END_ELLIPSIS,
-        );
+        // Clip rather than ellipsize so the wheel can reveal the whole answer.
+        let saved = unsafe { SaveDC(dc) };
+        unsafe {
+            IntersectClipRect(
+                dc,
+                l.text_rect.left,
+                l.text_rect.top,
+                l.text_rect.right,
+                l.text_rect.bottom,
+            );
+        }
+        let mut text_rect = l.text_rect;
+        text_rect.top -= scroll.clamp(0, l.text_overflow);
+        text_rect.bottom = text_rect.top + (l.text_rect.bottom - l.text_rect.top) + l.text_overflow;
+        draw_text(dc, body, &mut text_rect, DT_LEFT | DT_EDITCONTROL);
+        if saved != 0 {
+            let _ = unsafe { RestoreDC(dc, saved) };
+        }
+        if l.text_overflow > 0 {
+            let mut hint = rect(
+                l.mini_icon.left,
+                l.text_rect.bottom - sc(18),
+                l.mini_icon.right,
+                l.text_rect.bottom,
+            );
+            unsafe {
+                SetTextColor(dc, COLORREF(0x009999a5));
+            }
+            draw_text(dc, "↕", &mut hint, DT_RIGHT | DT_SINGLELINE);
+        }
     }
 }
 
@@ -660,7 +670,7 @@ pub fn gallery(dir: &Path) -> R {
             };
             let l = layout_scene(dc, dpi, demo);
             let _ = SetViewportOrgEx(dc, (w - l.width) / 2, (h - l.height) / 2, None);
-            paint_scene(dc, dpi, demo, 2, l);
+            paint_scene(dc, dpi, demo, 2, l, 0, if percent <= 125 { 0.8 } else { 0.0 });
         })?;
     }
     Ok(())
@@ -694,6 +704,8 @@ struct State {
     text: String,
     drag: Option<Drag>,
     phase: usize,
+    rendered_rms: u32,
+    scroll: i32,
     dpi: u32,
     layout: Option<Layout>,
     gdi: Option<GdiSession>,
@@ -731,11 +743,22 @@ fn window_layout(w: HWND, dpi: u32, text: &str) -> Option<Layout> {
         l
     })
 }
-fn render_layered(w: HWND, at: Option<POINT>, l: Layout, dpi: u32, text: &str, phase: usize) -> bool {
+fn render_layered(
+    w: HWND,
+    at: Option<POINT>,
+    l: Layout,
+    dpi: u32,
+    text: &str,
+    (phase, rms): (usize, u32),
+    scroll: i32,
+) -> bool {
     let Ok(mut surf) = Surface::new(l.width, l.height, 0x00) else {
         return false;
     };
-    if surf.paint(|dc| paint_scene(dc, dpi, text, phase, l)).is_err() {
+    if surf
+        .paint(|dc| paint_scene(dc, dpi, text, phase, l, scroll, voice_level(rms)))
+        .is_err()
+    {
         return false;
     }
     // Restore opaque alpha on GDI ClearType text regions inside opaque dark pills.
@@ -744,6 +767,14 @@ fn render_layered(w: HWND, at: Option<POINT>, l: Layout, dpi: u32, text: &str, p
     }
     if l.toast.is_some() {
         surf.mark_opaque(l.text_rect);
+        if l.text_overflow > 0 {
+            surf.mark_opaque(rect(
+                l.mini_icon.left,
+                l.text_rect.bottom - scale(18, dpi),
+                l.mini_icon.right,
+                l.text_rect.bottom,
+            ));
+        }
     }
     let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
     if dc.0.is_invalid() {
@@ -812,15 +843,20 @@ fn make_window() -> windows::core::Result<HWND> {
     }
 }
 
-pub fn pulse() {
+pub fn pulse(active: bool) {
     STATE.with_borrow_mut(|s| unsafe {
         if !s.window.is_invalid()
             && IsWindowVisible(s.window).as_bool()
             && let Some(l) = s.layout
         {
-            s.phase = s.phase.wrapping_add(1);
-            if s.phase.is_multiple_of(2) {
-                render_layered(s.window, None, l, s.dpi.max(96), &s.text, s.phase / 2);
+            let rms = crate::mic_rms();
+            if active {
+                s.phase = s.phase.wrapping_add(1);
+            }
+            if (rms != s.rendered_rms || (active && s.phase.is_multiple_of(2)))
+                && render_layered(s.window, None, l, s.dpi.max(96), &s.text, (s.phase / 2, rms), s.scroll)
+            {
+                s.rendered_rms = rms;
             }
         }
     });
@@ -830,6 +866,12 @@ pub fn pulse() {
 pub fn show(text: &str, quiet: bool) {
     let current = STATE.with_borrow(|s| s.window);
     if text.trim().is_empty() {
+        STATE.with_borrow_mut(|s| {
+            s.text.clear();
+            s.layout = None;
+            s.scroll = 0;
+            s.rendered_rms = 0;
+        });
         if !current.is_invalid() {
             let _ = unsafe { ShowWindow(current, SW_HIDE) };
         }
@@ -842,19 +884,27 @@ pub fn show(text: &str, quiet: bool) {
     let text = normalized(text, quiet);
     let dpi = unsafe { GetDpiForWindow(w) }.clamp(96, 768);
     let layout = window_layout(w, dpi, &text);
-    let (dragging, phase) = STATE.with_borrow_mut(|s| {
+    let (dragging, phase, scroll) = STATE.with_borrow_mut(|s| {
         if s.gdi.is_none() {
             s.gdi = GdiSession::new().ok();
         }
         s.window = w;
+        if s.text != text {
+            s.scroll = 0;
+        }
         s.text = text.clone();
         s.dpi = dpi;
         s.layout = layout;
-        (s.drag.is_some(), s.phase / 2)
+        (s.drag.is_some(), s.phase / 2, s.scroll)
     });
     let ready = layout.is_some_and(|l| {
         let at = (!dragging).then(|| position(w, fresh, l, dpi));
-        render_layered(w, at, l, dpi, &text, phase)
+        let rms = crate::mic_rms();
+        let ready = render_layered(w, at, l, dpi, &text, (phase, rms), scroll);
+        if ready {
+            STATE.with_borrow_mut(|s| s.rendered_rms = rms);
+        }
+        ready
     });
     let _ = unsafe { ShowWindow(w, if ready { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
 }
@@ -903,13 +953,22 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
                 let _ = ReleaseCapture();
                 if !d.moved {
-                    // Any click on Stop, Close, or the pill cancels cleanly.
+                    // A button activates only when both press and release are inside it.
+                    let start = point(d.cursor.x - d.origin.x, d.cursor.y - d.origin.y);
                     let local = cursor_pos()
                         .zip(window_rect(w))
                         .map(|(c, r)| point(c.x - r.left, c.y - r.top));
-                    let close =
-                        STATE.with_borrow(|s| s.layout.zip(local).is_some_and(|(l, p)| contains(l.close_btn, p)));
-                    crate::trigger(Trigger::Stop);
+                    let (stop, close) = STATE.with_borrow(|s| {
+                        s.layout.zip(local).map_or((false, false), |(l, p)| {
+                            (
+                                contains(l.stop_btn, start) && contains(l.stop_btn, p),
+                                contains(l.close_btn, start) && contains(l.close_btn, p),
+                            )
+                        })
+                    });
+                    if stop || close {
+                        crate::trigger(Trigger::Stop);
+                    }
                     if close {
                         let _ = ShowWindow(w, SW_HIDE);
                     }
@@ -917,19 +976,34 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = memory::set_position(r.left, r.top);
                 }
             }
+            WM_MOUSEWHEEL => {
+                STATE.with_borrow_mut(|s| {
+                    if let Some(l) = s.layout {
+                        let delta = (wp.0 >> 16) as i16 as i32;
+                        s.scroll = (s.scroll - delta * scale(54, s.dpi.max(96)) / 120).clamp(0, l.text_overflow);
+                        let rms = crate::mic_rms();
+                        if render_layered(w, None, l, s.dpi.max(96), &s.text, (s.phase / 2, rms), s.scroll) {
+                            s.rendered_rms = rms;
+                        }
+                    }
+                });
+            }
             WM_CAPTURECHANGED => STATE.with_borrow_mut(|s| s.drag = None),
             WM_DPICHANGED => {
                 let dpi = ((wp.0 & 0xffff) as u32).clamp(96, 768);
-                let (text, dragging, phase) = STATE.with_borrow_mut(|s| {
+                let (text, dragging, phase, scroll) = STATE.with_borrow_mut(|s| {
                     s.dpi = dpi;
-                    (s.text.clone(), s.drag.is_some(), s.phase / 2)
+                    (s.text.clone(), s.drag.is_some(), s.phase / 2, s.scroll)
                 });
                 if lp.0 != 0
                     && let Some(l) = window_layout(w, dpi, &text)
                 {
                     STATE.with_borrow_mut(|s| s.layout = Some(l));
                     let at = (!dragging).then(|| origin(*(lp.0 as *const RECT)));
-                    render_layered(w, at, l, dpi, &text, phase);
+                    let rms = crate::mic_rms();
+                    if render_layered(w, at, l, dpi, &text, (phase, rms), scroll) {
+                        STATE.with_borrow_mut(|s| s.rendered_rms = rms);
+                    }
                 }
             }
             WM_NCDESTROY => {
@@ -945,19 +1019,32 @@ unsafe extern "system" fn window_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn quiet_text(s: &str) -> String {
-        clean_text(s, true)
+    #[test]
+    fn waveform_is_flat_at_silence_and_bounded_at_full_scale() {
+        assert_eq!(voice_level(0), 0.0);
+        assert_eq!(voice_level(150), 0.0);
+        assert!(voice_level(450) > 0.0);
+        assert!(voice_level(3000) > voice_level(450));
+        assert_eq!(voice_level(32768), 1.0);
     }
     #[test]
-    fn quiet_removes_diagnostics_but_keeps_answer() {
-        assert_eq!(quiet_text("Готово • 12.4s | model: gpt-4 | шаг 3"), "Готово");
-        assert_eq!(quiet_text("Hello • gpt-4 • 42ms"), "Hello");
-        assert_eq!(quiet_text("model: deepseek-v4"), "");
-        assert_eq!(quiet_text("The model works well"), "The model works well");
+    fn capsule_keeps_room_for_mode_and_status() {
+        let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
+        assert!(!dc.0.is_invalid());
+        for dpi in [96, 120, 144, 192] {
+            let header = "Живой разговор · Думаю…";
+            let l = layout_scene(dc.0, dpi, &format!("{header}\nОтвет"));
+            let f = font(dpi);
+            let _selected = Selection::new(dc.0, (*f).into());
+            let measured = measure(dc.0, header, scale(CAPSULE_W, dpi), true);
+            assert!(measured.right - measured.left <= l.title_rect.right - l.title_rect.left);
+            assert!(l.title_rect.right <= l.stop_btn.left && l.stop_btn.right < l.close_btn.left);
+        }
     }
     #[test]
-    fn clean_answer_keeps_numbers() {
-        assert_eq!(quiet_text("Ответ: 42 • 00:18 | google/gemini-4-live 67мс"), "Ответ: 42");
+    fn answer_preserves_model_names_times_and_line_breaks() {
+        let answer = "Live\nВстреча в 10:30; модель gpt-4.\nВремя: 42ms";
+        assert_eq!(normalized(answer, true), answer);
     }
     #[test]
     fn monitor_clamping_handles_negative_origins() {
@@ -1011,16 +1098,16 @@ mod tests {
         surface(420, 180, |dc| {
             let initial = layout_scene(dc, 96, &listening);
             assert!(initial.capsule.is_some() && initial.toast.is_none());
-            paint_scene(dc, 96, &listening, 0, initial);
+            paint_scene(dc, 96, &listening, 0, initial, 0, 0.5);
 
             let partial = layout_scene(dc, 96, &headerless);
             assert!(partial.capsule.is_none() && partial.toast.is_some());
-            paint_scene(dc, 96, &headerless, 1, partial);
+            paint_scene(dc, 96, &headerless, 1, partial, 0, 0.0);
         })
         .unwrap();
     }
     #[test]
-    fn wrapped_text_is_bounded_to_five_lines() {
+    fn wrapped_text_can_scroll_beyond_visible_lines() {
         let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
         assert!(!dc.0.is_invalid());
         for dpi in [96, 120, 144, 192] {
@@ -1032,7 +1119,9 @@ mod tests {
             let line = measure(dc.0, "Ag", scale(TOAST_MAX_W, dpi), false)
                 .bottom
                 .max(scale(18, dpi));
-            assert!(long.text_rect.bottom - long.text_rect.top <= line * 5);
+            assert!(long.text_rect.bottom - long.text_rect.top <= line * 8);
+            assert!(long.text_overflow > 0);
+            assert_eq!(short.text_overflow, 0);
             assert!(long.capsule.unwrap().bottom < long.toast.unwrap().top);
         }
     }

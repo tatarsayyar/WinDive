@@ -370,7 +370,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -384,6 +384,10 @@ pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+static MIC_RMS: AtomicU32 = AtomicU32::new(0);
+fn mic_rms() -> u32 {
+    if CANCEL.load(SeqCst) { 0 } else { MIC_RMS.load(SeqCst) }
+}
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -430,6 +434,7 @@ enum Job {
 struct Queue {
     running: Option<Job>,
     pending: Option<Job>,
+    target: Option<Focus>,
     stopping: bool,
     finish: bool,
     held: Option<Instant>,
@@ -439,9 +444,21 @@ static QUEUE: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(Mutex
 static WAKE: Condvar = Condvar::new();
 impl Queue {
     fn enqueue(&mut self, job: Job) {
+        self.target = if matches!(job, Job::Listen(_)) {
+            Focus::capture()
+        } else {
+            None
+        };
         self.pending = Some(job);
         self.finish = false;
         self.stopping = self.running.is_some()
+    }
+    fn can_continue_live(&self) -> bool {
+        self.running == Some(Job::Listen(false))
+            && self.pending.is_none()
+            && !self.stopping
+            && !self.finish
+            && !self.quit
     }
     fn signal(&mut self, event: Trigger, now: Instant) {
         match event {
@@ -487,9 +504,7 @@ fn status(text: &str, quiet: bool) {
     *STATUS.lock().unwrap() = Some((text.to_string(), quiet, None))
 }
 fn tick() {
-    if ACTIVE.load(SeqCst) {
-        overlay::pulse();
-    }
+    overlay::pulse(ACTIVE.load(SeqCst));
     let mut item = STATUS.lock().unwrap();
     let Some((text, quiet, until)) = item.as_mut() else {
         return;
@@ -497,7 +512,8 @@ fn tick() {
     match until {
         None => {
             let (msg, q) = (std::mem::take(text), *quiet);
-            *until = Some(Instant::now() + Duration::from_secs(5));
+            let seconds = (5 + msg.chars().count() as u64 / 16).min(45);
+            *until = Some(Instant::now() + Duration::from_secs(seconds));
             drop(item);
             overlay::show(&msg, q)
         }
@@ -521,11 +537,175 @@ fn end_dictation(s: &str) -> bool {
         (Some("стоп"), Some("диктовка" | "диктовку"), None) | (Some("stop"), Some("dictation"), None)
     )
 }
+fn end_live(s: &str) -> bool {
+    let folded = s.to_lowercase();
+    let mut words = folded.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
+    matches!(
+        (words.next(), words.next(), words.next()),
+        (Some("стоп" | "stop" | "пауза" | "pause"), None, None)
+            | (Some("стоп" | "stop" | "пауза" | "pause"), Some("live" | "лайв"), None)
+    )
+}
 fn require(valid: bool, message: &'static str) -> R {
     valid.then_some(()).ok_or_else(|| message.into())
 }
+static CLI_CONTROL: AtomicBool = AtomicBool::new(false);
 fn check() -> R {
+    if CLI_CONTROL.load(SeqCst) && hotkey::escape_down() {
+        CANCEL.store(true, SeqCst);
+    }
     require(!CANCEL.load(SeqCst), "Stopped")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Focus {
+    window: usize,
+    control: usize,
+    thread: u32,
+    process: u32,
+}
+impl Focus {
+    fn capture() -> Option<Self> {
+        unsafe {
+            let window = GetForegroundWindow();
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(window, Some(&mut process));
+            if thread == 0 {
+                return None;
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(thread, &mut info).ok()?;
+            if info.hwndFocus.0.is_null() || GetForegroundWindow() != window {
+                return None;
+            }
+            Some(Self {
+                window: window.0 as usize,
+                control: info.hwndFocus.0 as usize,
+                thread,
+                process,
+            })
+        }
+    }
+}
+
+// Only these static messages cross the UI/CLI boundary. Never display upstream errors.
+const SETTINGS: &str = "Не удалось загрузить профиль · Open settings and check the active profile";
+const MODELS: &str = "Речь недоступна · Install or repair speech models in settings";
+const MIC: &str = "Нет записи · Check microphone selection and Windows permissions";
+const FOCUS: &str = "Фокус изменился · Refocus the destination and retry dictation";
+const INPUT: &str = "Текст не введён · Check the destination and its permissions before retrying";
+const BLOCKED: &str = "Команда отклонена · Remove unsafe actions and retry";
+const DESKTOP: &str = "Сбой управления · Inspect the desktop before retrying";
+const REPLY: &str = "Нет ответа · Check the selected provider and connection";
+const AUDIO: &str = "Нет звука · Check playback device and voice models";
+const STDIN: &str = "Provide nonempty UTF-8 text (up to 1 MiB) on stdin, then close stdin";
+const STDIN_TIMEOUT: &str = "Stdin timed out after 30 seconds; send the instruction and close stdin before retrying";
+const USAGE: &str = "Use --task [--go], --dictate, --listen [dictation], or --status";
+fn safe_error(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if CANCEL.load(SeqCst) {
+        return "Остановлено · Stopped";
+    }
+    fixed_error(
+        error,
+        "Операция не завершена · Check the requested operation before retrying",
+    )
+}
+fn fixed_error(error: &dyn std::error::Error, fallback: &'static str) -> &'static str {
+    let message = error.to_string();
+    [
+        SETTINGS,
+        MODELS,
+        MIC,
+        FOCUS,
+        INPUT,
+        BLOCKED,
+        DESKTOP,
+        REPLY,
+        AUDIO,
+        STDIN,
+        STDIN_TIMEOUT,
+        USAGE,
+        "Go rejected the API key (401). Check or replace the OpenCode Go key in the Go profile.",
+        "Go rate or quota limit (429). Wait before retrying and check your Go usage limits.",
+        "Select a supported chat preset",
+        "Missing chat API key",
+        "Invalid API key format",
+        "Network timed out",
+        "Chat input exceeds size limit",
+        "Desktop plan budget exhausted",
+        "desktop action budget exhausted",
+        "Desktop observation exceeds plan budget",
+        "Desktop plan did not complete",
+        "Desktop goal not verified",
+        "No desktop actions were verified",
+        "Not all requested openings were verified",
+        "Blocked: invalid or unauthorized desktop action",
+        "Blocked: no safe verified next step",
+        "verification challenge: complete it manually",
+        "sensitive window or verification challenge",
+        "focus changed",
+        "mouse takeover",
+        "release modifier keys first",
+        "no eligible foreground window",
+        "select a browser window first",
+        "foreground window is not an eligible browser",
+        "document scroll boundary",
+        "no verified desktop change",
+        "page changed during planning",
+        "invalid dictation length or control characters",
+        "unverified edit",
+        "unverified or already focused edit",
+        "unsafe or changed control",
+        "unsafe click",
+        "control no longer visible",
+        "read-only field",
+        "No action was taken. Try a more specific navigation command.",
+        "Действие не выполнено. Уточните команду навигации.",
+    ]
+    .into_iter()
+    .find(|known| *known == message)
+    .unwrap_or(fallback)
+}
+
+fn preflight(text: &str) -> R {
+    check()?;
+    brain::preflight(text).map_err(|_| BLOCKED.into())
+}
+fn dispatch_control(text: &str, literal: bool, target: Option<Focus>) -> R<bool> {
+    check()?;
+    if literal {
+        require(target.is_some() && target == Focus::capture(), FOCUS)?;
+        require(
+            desktop::execute(text, true).map_err(|error| fixed_error(error.as_ref(), INPUT))?,
+            INPUT,
+        )?;
+        Ok(true)
+    } else {
+        preflight(text)?;
+        check()?;
+        if let Some(value) = desktop::focused_literal(text) {
+            desktop::insert_focused_literal(text, value, || {
+                require(target.is_some() && target == Focus::capture(), FOCUS)
+            })
+            .map_err(|error| fixed_error(error.as_ref(), INPUT))?;
+            return Ok(true);
+        }
+        desktop::execute(text, false).map_err(|error| fixed_error(error.as_ref(), DESKTOP).into())
+    }
+}
+fn reply(c: &serde_json::Value, text: &str, mut emit: impl FnMut(&str) -> R) -> R<String> {
+    check()?;
+    let context = memory::context();
+    let answer = brain::reply(c, text, &context, |s| {
+        check()?;
+        emit(s)
+    })
+    .map_err(|error| fixed_error(error.as_ref(), REPLY))?;
+    check()?;
+    Ok(answer)
 }
 // Native sessions stay on the thread that loaded them. Loading never holds up mic capture.
 type Request<T> = Box<dyn FnOnce(&mut T) + Send>;
@@ -614,13 +794,6 @@ impl Studio {
         let load = move || Engine::new(&path, dictate);
         &self.engine.get_or_insert_with(|| (dictate, Model::start(load))).1
     }
-    fn warm(&mut self) -> R {
-        let c = config::load()?;
-        self.select(&c)?;
-        self.engine(c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
-        self.voice();
-        Ok(())
-    }
     fn pipeline<T: Send>(
         &mut self,
         playback: &OnceLock<Instant>,
@@ -658,8 +831,16 @@ impl Studio {
     fn speak(&mut self, text: &str) -> R {
         self.pipeline(&OnceLock::new(), |send| Ok(send.send(text.into())?))
     }
-    fn work(&mut self, job: Job) -> R {
-        let c = config::load()?;
+    fn work(&mut self, job: Job, target: Option<Focus>, cli: bool) -> R {
+        let c = if cli { config::load_read_only() } else { config::load() }
+            .or_else(|error| {
+                if job == Job::Listen(true) {
+                    config::local_audio()
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|_| SETTINGS)?;
         let en = ui::english(&c);
         let quiet = c["quiet"] == true;
         let say = |ru: &str, eng: &str| status(config::tr(en, ru, eng), quiet);
@@ -684,17 +865,59 @@ impl Studio {
             }
             _ => (),
         }
-        self.select(&c)?;
-        let playback = OnceLock::<Instant>::new();
+        self.select(&c).map_err(|_| MODELS)?;
         if job == Job::Task("preview") {
-            return self.speak(config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?"));
+            return self
+                .speak(config::tr(en, "Привет! Я готова помочь.", "Hello! How can I help you?"))
+                .map_err(|_| AUDIO.into());
         }
         let Job::Listen(forced) = job else {
             return Err("Unavailable task".into());
         };
         let dictate = forced || (c["mode"] == "dictation" && c["hotkey"] != "Ctrl+Alt+D");
         let live = !dictate && c["mode"] == "live";
-        let native = live && c["routes"]["native"] == true;
+        let native = !cli && live && c["routes"]["native"] == true;
+        if dictate {
+            require(target.is_some() && target == Focus::capture(), FOCUS)?;
+        }
+        let continuous = !cli && live && c["activation"] == "toggle";
+        let mut seed = Vec::new();
+        loop {
+            let takeover = Mutex::new(Vec::new());
+            let result = self.turn(&c, target, cli, dictate, live, native, continuous, seed, &takeover);
+            seed = takeover.into_inner().unwrap();
+            if !continuous {
+                return result.map(|_| ());
+            }
+            let mut q = QUEUE.lock().unwrap();
+            if !q.can_continue_live() {
+                return result.map(|_| ());
+            }
+            if !seed.is_empty() {
+                // Only this guard's cancellation is consumed here, never a stop or a queued job.
+                CANCEL.store(false, SeqCst);
+            } else if CANCEL.load(SeqCst) || !result? {
+                return Ok(());
+            }
+            q.held = None;
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn turn(
+        &mut self,
+        c: &serde_json::Value,
+        target: Option<Focus>,
+        cli: bool,
+        dictate: bool,
+        live: bool,
+        native: bool,
+        continuous: bool,
+        seed: Vec<i16>,
+        takeover: &Mutex<Vec<i16>>,
+    ) -> R<bool> {
+        let en = ui::english(c);
+        let quiet = c["quiet"] == true;
+        let playback = OnceLock::<Instant>::new();
         let mode = match (dictate, live) {
             (true, _) => config::tr(en, "Диктовка", "Dictation"),
             (_, true) if native => "Native Live",
@@ -702,7 +925,9 @@ impl Studio {
             _ => config::tr(en, "Управление", "Control"),
         };
         let report = move |ru: &str, eng: &str, body: &str| {
-            status(&format!("{mode}   ·   {}\n{body}", config::tr(en, ru, eng)), quiet)
+            if !cli {
+                status(&format!("{mode}   ·   {}\n{body}", config::tr(en, ru, eng)), quiet);
+            }
         };
         let listen = move |s: &str| report("Слушаю…", "Listening…", s);
         let speak = |s: &str| report("Говорю…", "Speaking…", s);
@@ -710,145 +935,189 @@ impl Studio {
         let mic = c["audio"]["mic"].as_str().unwrap_or("");
         check()?;
         listen("");
-        let hold = c["activation"] != "toggle";
+        let hold = !cli && c["activation"] != "toggle";
         let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(2048);
-        let result = self.engine(dictate).run(move |engine| {
-            let (mut shown, mut last, mut n) = (0, 0, 0);
-            let mut pcm = Vec::new();
-            for packet in rx {
-                if CANCEL.load(SeqCst) {
-                    break;
+        let result = self
+            .engine(dictate)
+            .run(move |engine| {
+                let (mut shown, mut last, mut n) = (0, 0, 0);
+                let mut pcm = Vec::new();
+                for packet in Some(seed).filter(|s| !s.is_empty()).into_iter().chain(rx) {
+                    if check().is_err() {
+                        break;
+                    }
+                    let buf = &packet[..];
+                    n += buf.len();
+                    if native {
+                        pcm.extend_from_slice(buf)
+                    }
+                    if loud(buf, 450) {
+                        last = n
+                    }
+                    let ended = engine.feed(buf)?;
+                    if engine.partial().len() != shown {
+                        shown = engine.partial().len();
+                        listen(engine.partial());
+                    }
+                    let q = QUEUE.lock().unwrap();
+                    let held = q.held.is_some() && hold;
+                    if n >= 16_000 * 90
+                        || (!held && (ended || (last > 0 && n - last > 19_200) || (last == 0 && n > 160_000)))
+                    {
+                        break;
+                    }
                 }
-                let buf = &packet[..];
-                n += buf.len();
-                if native {
-                    pcm.extend_from_slice(buf)
-                }
-                if loud(buf, 450) {
-                    last = n
-                }
-                let ended = engine.feed(buf)?;
-                if engine.partial().len() != shown {
-                    shown = engine.partial().len();
-                    listen(engine.partial());
-                }
-                let q = QUEUE.lock().unwrap();
-                let held = q.held.is_some() && hold;
-                if n >= 16_000 * 90
-                    || (!held && (ended || (last > 0 && n - last > 19_200) || (last == 0 && n > 160_000)))
-                {
-                    break;
-                }
-            }
 
-            if CANCEL.load(SeqCst) {
-                engine.reset();
-                return Ok(None);
-            }
-            Ok(Some((engine.finish()?, pcm)))
-        })?;
+                if CANCEL.load(SeqCst) {
+                    engine.reset();
+                    return Ok(None);
+                }
+                let text = engine.finish()?;
+                Ok(Some((if continuous && last == 0 { String::new() } else { text }, pcm)))
+            })
+            .map_err(|_| MODELS)?;
         let capture = audio::capture(mic, |buf| {
+            if check().is_err() || (continuous && QUEUE.lock().unwrap().finish) {
+                return Ok(true);
+            }
+            if !cli {
+                MIC_RMS.store(chunk_rms(buf) as u32, SeqCst);
+            }
             Ok(tx.send(buf.to_vec()).is_err() || QUEUE.lock().unwrap().finish)
         });
         drop(tx);
-        let (text, pcm) = recognized(&mut self.engine, result)?;
-        capture?;
-        {
+        MIC_RMS.store(0, SeqCst);
+        let recognition = recognized(&mut self.engine, result);
+        check()?;
+        capture.map_err(|_| MIC)?;
+        let (text, pcm) = recognition.map_err(|_| MODELS)?;
+        if !cli {
             let mut q = QUEUE.lock().unwrap();
-            if q.pending.is_none() {
+            if q.pending.is_none() && !continuous {
                 q.finish = true;
-                q.held = None
+                q.held = None;
             }
         }
         check()?;
         let text = text.trim();
-        let spoken = c["audio"]["spoken"] != false;
-        if text.is_empty() || end_dictation(text) || (!dictate && !meaningful(text)) {
-            status("", quiet);
-            return Ok(());
+        let spoken = !cli && c["audio"]["spoken"] != false;
+        if text.is_empty()
+            || (dictate && end_dictation(text))
+            || (live && end_live(text))
+            || (!dictate && !meaningful(text))
+        {
+            if cli {
+                eprintln!("WinDive: no instruction dispatched");
+            } else {
+                status("", quiet);
+            }
+            return Ok(false);
         }
-        if !dictate
+        if !cli
+            && !dictate
             && let Some((command, rule)) = text.split_once(char::is_whitespace)
             && matches!(
                 command.trim_end_matches([':', ',']).to_lowercase().as_str(),
                 "запомни" | "remember"
             )
         {
+            preflight(text)?;
             memory::remember(rule)?;
             say("Запомнил", "Saved");
             if spoken {
                 let prefix = config::tr(command.is_ascii(), "Запомнил", "Saved");
                 self.speak(&format!("{prefix}: {rule}"))?;
             }
-            return Ok(());
+            return Ok(true);
         }
-        if desktop::execute(text, dictate)? {
+        if dispatch_control(text, dictate, target)? {
+            if cli {
+                eprintln!("WinDive: {}", if dictate { "dictation" } else { "desktop" });
+            }
             say("Готово", "Done");
-            return Ok(());
+            return Ok(true);
         }
-        if !live && !brain::local_chat(&c) && c["key"].as_str().is_none_or(str::is_empty) {
+        if !cli && !live && !brain::local_chat(c) && c["key"].as_str().is_none_or(str::is_empty) {
             say("Команда не распознана", "Unknown command");
-            return Ok(());
+            return Ok(false);
         }
         report("Думаю…", "Thinking…", text);
 
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
-            if live && spoken && audio::barge_in_safe(mic) {
+            if continuous && audio::barge_in_safe(mic) {
                 scope.spawn(|| {
                     let mut guard = BargeIn::default();
+                    let mut onset = Vec::new();
                     let _ = audio::capture(mic, |b| {
-                        if done.load(SeqCst) || CANCEL.load(SeqCst) {
+                        if done.load(SeqCst) || CANCEL.load(SeqCst) || !QUEUE.lock().unwrap().can_continue_live() {
                             return Ok(true);
                         }
                         let elapsed = playback.get().map(|t| t.elapsed().as_millis());
-                        match guard.update(chunk_rms(b), b.len(), elapsed) {
-                            Some(true) => {
-                                trigger(Trigger::Press);
-                                trigger(Trigger::Release);
-                                Ok(true)
-                            }
-                            Some(false) => Ok(true),
-                            None => Ok(false),
+                        let decision = guard.update(chunk_rms(b), b.len(), elapsed);
+                        if guard.loud_samples == 0 {
+                            onset.clear();
+                        } else {
+                            let room = 16_000_usize.saturating_sub(onset.len());
+                            onset.extend_from_slice(&b[..b.len().min(room)]);
                         }
+                        if decision == Some(true) {
+                            let q = QUEUE.lock().unwrap();
+                            if q.can_continue_live() && !done.load(SeqCst) && !CANCEL.load(SeqCst) {
+                                *takeover.lock().unwrap() = std::mem::take(&mut onset);
+                                CANCEL.store(true, SeqCst);
+                            }
+                        }
+                        Ok(decision.is_some())
                     });
                 });
             }
-            let result = (|| -> R {
+            let result = (|| -> R<bool> {
                 if native {
                     let mut p = audio::Player::new()?;
-                    brain::native(&c, &pcm, |b| {
+                    brain::native(c, &pcm, |b| {
+                        if b.is_empty() {
+                            return Ok(());
+                        }
+                        check()?;
                         playback.get_or_init(|| {
                             speak("");
                             Instant::now()
                         });
                         p.play(b)
-                    })?;
-                    p.drain()?;
-                    say("Готово", "Done");
-                    return Ok(());
+                    })
+                    .map_err(|error| fixed_error(error.as_ref(), REPLY))?;
+                    check()?;
+                    p.drain().map_err(|_| AUDIO)?;
+                    if playback.get().is_some() {
+                        say("Голосовой ответ получен", "Voice reply received");
+                        return Ok(true);
+                    }
+                    return Err(REPLY.into());
                 }
-                let context = memory::context();
                 let answer = if spoken {
                     self.pipeline(&playback, |send| {
-                        brain::reply(&c, text, &context, |s| {
-                            check()?;
+                        reply(c, text, |s| {
                             speak(s);
                             Ok(send.send(s.to_owned())?)
                         })
                     })?
                 } else {
-                    brain::reply(&c, text, &context, |s| {
+                    reply(c, text, |s| {
                         report("Ответ", "Reply", s);
                         Ok(())
                     })?
                 };
                 check()?;
-                if !brain::screen_request(text) {
+                if cli {
+                    eprintln!("WinDive: reply");
+                }
+                let answered = meaningful(&answer);
+                if answered && !cli && !brain::screen_request(text) {
                     memory::push(text, &answer);
                 }
                 report("Ответ", "Reply", &answer);
-                Ok(())
+                Ok(answered)
             })();
             done.store(true, SeqCst);
             result
@@ -877,8 +1146,8 @@ impl BargeIn {
         if self.disabled {
             return Some(false);
         }
-        let elapsed = elapsed_ms?;
-        if elapsed < 350 {
+        if elapsed_ms.is_some_and(|elapsed| elapsed < 350) {
+            self.loud_samples = 0;
             self.echo_rms = self.echo_rms.max(rms);
             return None;
         }
@@ -897,32 +1166,40 @@ impl BargeIn {
 }
 fn worker() {
     let mut studio = Studio::default();
-    let _ = studio.warm();
+    let idle = Duration::from_secs(90);
+    let mut idle_since = Instant::now();
     let mut q = QUEUE.lock().unwrap();
     loop {
         while !q.quit && q.pending.is_none() {
-            q = WAKE.wait(q).unwrap()
+            if studio.engine.is_none() && studio.voice.is_none() {
+                q = WAKE.wait(q).unwrap();
+            } else if let Some(remaining) = idle.checked_sub(idle_since.elapsed()) {
+                q = WAKE.wait_timeout(q, remaining).unwrap().0;
+            } else {
+                drop(q);
+                studio = Studio::default();
+                q = QUEUE.lock().unwrap();
+            }
         }
         if q.quit {
             return;
         }
         let job = q.pending.take().unwrap();
+        let target = q.target.take();
         q.running = Some(job);
         q.stopping = false;
         CANCEL.store(false, SeqCst);
         ACTIVE.store(true, SeqCst);
         drop(q);
-        let result = studio.work(job);
-        if job == Job::Task("download") && result.is_ok() {
-            let _ = studio.warm();
-        }
+        let result = studio.work(job, target, false);
+        idle_since = Instant::now();
         q = QUEUE.lock().unwrap();
         q.running = None;
         ACTIVE.store(false, SeqCst);
         if CANCEL.load(SeqCst) {
             status("", true)
-        } else if result.is_err() {
-            status("Проверьте настройки · Check settings", true)
+        } else if let Err(error) = result {
+            status(safe_error(error.as_ref()), true)
         }
     }
 }
@@ -962,10 +1239,136 @@ fn diagnostics() -> R {
         "Commands",
     )
 }
+fn read_instruction(input: impl std::io::Read, literal: bool) -> R<String> {
+    use std::io::Read;
+    const LIMIT: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| STDIN)?;
+    require(bytes.len() <= LIMIT, STDIN)?;
+    if !literal && bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    let text = String::from_utf8(bytes).map_err(|_| STDIN)?;
+    require(!text.trim().is_empty() && !text.contains('\0'), STDIN)?;
+    Ok(text)
+}
+
+fn wait_for_instruction(
+    rx: mpsc::Receiver<R<String>>,
+    deadline: Instant,
+    mut check_cancel: impl FnMut() -> R,
+) -> R<String> {
+    let check_wait = |check_cancel: &mut dyn FnMut() -> R| {
+        check_cancel()?;
+        let now = Instant::now();
+        require(now < deadline, STDIN_TIMEOUT)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(deadline - now)
+    };
+    loop {
+        let remaining = check_wait(&mut check_cancel)?;
+        match rx.recv_timeout(remaining.min(Duration::from_millis(15))) {
+            Ok(result) => {
+                check_wait(&mut check_cancel)?;
+                return result;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(STDIN.into()),
+        }
+    }
+}
+
+fn read_cli_instruction(literal: bool) -> R<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (tx, rx) = mpsc::channel();
+    // CLI only: never join a reader blocked in stdin. On cancellation or timeout,
+    // main reports the error and exits the process, releasing the pending read.
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(read_instruction(std::io::stdin().lock(), literal));
+        })
+        .map_err(|_| STDIN)?;
+    wait_for_instruction(rx, deadline, check)
+}
+fn saved_go() -> R<serde_json::Value> {
+    let mut go = serde_json::json!({});
+    config::select(&mut go, 0).map_err(|_| SETTINGS)?;
+    Ok(go)
+}
+
+fn go_status(active: &serde_json::Value, saved: &serde_json::Value) -> serde_json::Value {
+    let present = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let active_go = active["endpoint"].as_str().map(|s| s.trim_end_matches('/')) == Some(config::PRESETS[0].1);
+    serde_json::json!({
+        "go_endpoint_present": active_go,
+        "go_key_present": active_go && present(&active["key"]),
+        "saved_go_key_present": present(&saved["key"]),
+        "decision_ready": brain::decision_ready(saved),
+    })
+}
+
+fn cli_control(args: &[String]) -> R {
+    use std::io::Write;
+    if args == ["--status"] {
+        let active = config::load_read_only().map_err(|_| SETTINGS)?;
+        writeln!(std::io::stderr().lock(), "{}", go_status(&active, &saved_go()?))?;
+        return Ok(());
+    }
+    let command = args[0].as_str();
+    let listen = command == "--listen";
+    let go = args == ["--task", "--go"];
+    require(
+        args.len() == 1 || go || (listen && args.len() == 2 && args[1] == "dictation"),
+        USAGE,
+    )?;
+    let target = Focus::capture();
+    CLI_CONTROL.store(true, SeqCst);
+    let _cancel = hotkey::ConsoleCancel::install();
+    // The desktop worker observes CANCEL during actions even when the caller is blocked.
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let poll = scope.spawn(|| {
+            while !done.load(SeqCst) && check().is_ok() {
+                thread::park_timeout(Duration::from_millis(15));
+            }
+        });
+        let result = (|| -> R {
+            check()?;
+            if listen {
+                return Studio::default().work(Job::Listen(args.len() == 2), target, true);
+            }
+            let literal = command == "--dictate";
+            let text = read_cli_instruction(literal)?;
+            if dispatch_control(&text, literal, target)? {
+                eprintln!("WinDive: {}", if literal { "dictation" } else { "desktop" });
+            } else {
+                let c = if go {
+                    saved_go()?
+                } else {
+                    config::load().map_err(|_| SETTINGS)?
+                };
+                let answer = reply(&c, &text, |_| Ok(()))?;
+                writeln!(std::io::stdout().lock(), "{answer}")?;
+                eprintln!("WinDive: reply");
+            }
+            Ok(())
+        })();
+        done.store(true, SeqCst);
+        poll.thread().unpark();
+        result
+    })
+}
+
 fn run(args: &[String]) -> R {
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or("Missing argument");
     match args.first().map(String::as_str) {
         None => return gui(),
+        Some("--task" | "--dictate" | "--listen" | "--status") => return cli_control(args),
         Some("--version") => println!("WinDive {VERSION}"),
         Some("--self-test") => {
             diagnostics()?;
@@ -999,7 +1402,11 @@ fn run(args: &[String]) -> R {
             }
             let text = e.finish()?;
             require(!text.is_empty(), "No speech")?;
-            println!("Speech detected: {} characters", text.chars().count())
+            if args.last().is_some_and(|v| v == "--show-text") {
+                println!("{text}")
+            } else {
+                println!("Speech detected: {} characters", text.chars().count())
+            }
         }
         #[cfg(not(feature = "microsoft-store"))]
         _ => distribution::run(args)?,
@@ -1010,14 +1417,81 @@ fn run(args: &[String]) -> R {
 }
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
-    if run(&args).is_err() {
-        eprintln!("WinDive: operation failed");
+    if let Err(error) = run(&args) {
+        eprintln!("WinDive: {}", safe_error(error.as_ref()));
         std::process::exit(1)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_distinguishes_active_and_saved_go_keys() {
+        let active = serde_json::json!({"endpoint": config::PRESETS[1].1, "key": "other"});
+        let saved = serde_json::json!({"endpoint": config::PRESETS[0].1, "key": "saved"});
+        let status = go_status(&active, &saved);
+        assert_eq!(status["go_endpoint_present"], false);
+        assert_eq!(status["go_key_present"], false);
+        assert_eq!(status["saved_go_key_present"], true);
+        assert!(status.as_object().unwrap().values().all(|v| v.is_boolean()));
+        assert_eq!(go_status(&saved, &saved)["go_key_present"], true);
+    }
+    #[test]
+    fn stdin_preserves_literal_unicode_and_line_endings() -> R {
+        use std::io::Read;
+        let literal = "  Привет 🦀\r\nвторая строка\n";
+        assert_eq!(read_instruction(literal.as_bytes(), true)?, literal);
+        for invalid in [b" \r\n".as_slice(), b"\xff", b"a\0b"] {
+            assert!(read_instruction(invalid, true).is_err());
+        }
+        assert!(read_instruction(std::io::repeat(b'x').take(1024 * 1024 + 1), false).is_err());
+        Ok(())
+    }
+    #[test]
+    fn stdin_task_strips_only_one_transport_line_ending() -> R {
+        for (input, expected) in [
+            ("Открой Википедию\r\n", "Открой Википедию"),
+            ("  Найди Байкал  \n", "  Найди Байкал  "),
+            ("a\r\nb\n\n", "a\r\nb\n"),
+            ("a\r", "a\r"),
+        ] {
+            assert_eq!(read_instruction(input.as_bytes(), false)?, expected);
+        }
+        Ok(())
+    }
+    #[test]
+    fn stdin_wait_can_cancel_while_sender_is_open() {
+        let (tx, rx) = mpsc::channel();
+        let result = wait_for_instruction(rx, Instant::now() + Duration::from_secs(30), || Err("Stopped".into()));
+        assert_eq!(result.unwrap_err().to_string(), "Stopped");
+        drop(tx);
+    }
+    #[test]
+    fn stdin_wait_rejects_an_expired_deadline_while_sender_is_open() {
+        let (tx, rx) = mpsc::channel();
+        let result = wait_for_instruction(rx, Instant::now(), || Ok(()));
+        assert_eq!(result.unwrap_err().to_string(), STDIN_TIMEOUT);
+        drop(tx);
+    }
+    #[test]
+    fn provider_diagnostics_are_not_displayed() {
+        let error: Box<dyn std::error::Error + Send + Sync> = "provider returned private payload".into();
+        assert_eq!(fixed_error(error.as_ref(), REPLY), REPLY);
+        for known in [
+            "focus changed",
+            "unverified or already focused edit",
+            "unsafe or changed control",
+            "unsafe click",
+            "control no longer visible",
+            "Go rejected the API key (401). Check or replace the OpenCode Go key in the Go profile.",
+        ] {
+            let error: Box<dyn std::error::Error + Send + Sync> = known.into();
+            let desktop_error: Box<dyn std::error::Error + Send + Sync> = fixed_error(error.as_ref(), DESKTOP).into();
+            assert_eq!(fixed_error(desktop_error.as_ref(), REPLY), known);
+        }
+        let error: Box<dyn std::error::Error + Send + Sync> = "focus changed: private title".into();
+        assert_eq!(fixed_error(error.as_ref(), DESKTOP), DESKTOP);
+    }
     #[test]
     fn cancellation_keeps_warm_owner_but_failure_evicts_it() -> R {
         let mut slot = Some(Model::start(|| Ok(42)));
@@ -1074,6 +1548,36 @@ mod tests {
         assert_eq!(q.pending, None);
     }
     #[test]
+    fn live_rearm_never_overrides_manual_finish_stop_or_pending_focus() {
+        let now = Instant::now();
+        let mut q = listening();
+        assert!(q.can_continue_live());
+        q.signal(Trigger::Press, now);
+        assert!(!q.can_continue_live());
+        let mut q = listening();
+        q.signal(Trigger::Stop, now);
+        assert!(!q.can_continue_live());
+        let mut q = listening();
+        let focus = Focus {
+            window: 1,
+            control: 2,
+            thread: 3,
+            process: 4,
+        };
+        q.pending = Some(Job::Listen(true));
+        q.target = Some(focus);
+        assert!(!q.can_continue_live());
+        assert_eq!(q.pending, Some(Job::Listen(true)));
+        assert!(q.target == Some(focus));
+    }
+    #[test]
+    fn live_stop_requires_the_whole_utterance() {
+        assert!(end_live("Стоп, лайв!"));
+        assert!(end_live("Pause."));
+        assert!(!end_live("Стоп! Открой Википедию"));
+        assert!(!end_live("Напиши стоп"));
+    }
+    #[test]
     fn stop_dictation_accepts_asr_punctuation_only_for_the_whole_utterance() {
         for text in "Стоп-диктовка.|Стоп, диктовка.|Стоп — диктовку!|стоп диктовка|Stop dictation.".split('|')
         {
@@ -1106,6 +1610,10 @@ mod tests {
         assert_eq!(speaker.update(6000, 320, Some(120)), None);
         assert_eq!(speaker.update(8000, 320, Some(400)), Some(false));
         assert_eq!(speaker.update(12000, 4800, Some(600)), Some(false));
+
+        let mut waiting = BargeIn::default();
+        assert_eq!(waiting.update(5000, 2400, None), None);
+        assert_eq!(waiting.update(5000, 2400, None), Some(true));
 
         let mut headset = BargeIn::default();
         assert_eq!(headset.update(180, 320, Some(120)), None);
