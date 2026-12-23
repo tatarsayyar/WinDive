@@ -2,14 +2,45 @@ name: WinDive Rust portable
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, 'v5/**']
     paths: ['clients/**', 'docs/screens/gallery.txt', '.github/workflows/portable.yml']
   pull_request:
     paths: ['clients/**', 'docs/screens/gallery.txt', '.github/workflows/portable.yml']
 permissions:
   contents: read
 jobs:
+  companion:
+    if: startsWith(github.ref, 'refs/heads/v5/')
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: clients
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p windive
+      - run: cargo build --release --locked -p windive
+      - name: Verify and identify the laptop build
+        run: |
+          $exe = Get-Item target/release/WinDive.exe
+          & $exe.FullName --self-test
+          if ($LASTEXITCODE -ne 0 -or $exe.Length -gt 15MB) { throw 'Invalid binary' }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          "$hash  WinDive.exe" | Set-Content target/release/SHA256SUMS.txt -Encoding ascii
+          "WinDive $($exe.VersionInfo.ProductVersion) · $env:GITHUB_SHA · SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: WinDive-x64-${{ github.sha }}
+          path: |
+            clients/target/release/WinDive.exe
+            clients/target/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
   portable:
+    if: "!startsWith(github.ref, 'refs/heads/v5/')"
     strategy:
       fail-fast: false
       matrix:
