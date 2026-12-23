@@ -1034,6 +1034,28 @@ For an explicit web search, focus a search edit, type the final query after appl
     ) -> R<String> {
         require(text.len() <= 64 * 1024, "Chat input exceeds size limit")?;
         let (agent, read) = (agent_request(text), screen_request(text));
+        let lowered = text.to_lowercase();
+        let head = unprefixed(lowered.trim())
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['!', ',', '.']);
+        require(
+            !matches!(
+                lowered.split(['!', ',', '.', ';']).next().unwrap_or("").trim(),
+                "стоп" | "отмена" | "stop" | "cancel"
+            ),
+            "Остановлено · Stopped",
+        )?;
+        let research = matches!(head, "найди" | "проверь" | "сравни" | "find" | "compare" | "check")
+            && crate::contains_any(
+                &lowered,
+                "сегодня|актуальн|сейчас|на сайтах|today|current|latest|on the web",
+            );
+        require(
+            !research || agent || read,
+            "Откройте источник для проверки · Open the source to verify",
+        )?;
         if agent || decision_candidate(text) {
             preflight(text)?;
         }
@@ -1078,8 +1100,9 @@ For an explicit web search, focus a search edit, type the final query after appl
             calls += 1;
             let state = state.to_string();
             require(state.len() <= 32 * 1024, "Desktop observation exceeds plan budget")?;
-            let body = json!({"model":if go { "deepseek-v4.1-flash-fast" } else { model },"stream":false,"max_tokens":384,"temperature":0,
+            let mut body = json!({"model":if go { "deepseek-v4.1-flash-fast" } else { model },"stream":false,"max_tokens":384,"temperature":0,
               "messages":[{"role":"system","content":PLAN},{"role":"user","content":state}]});
+            if go {body["response_format"]=json!({"type":"json_object"});}
             let mut metrics = Metrics::new("plan");
             let end = plan_end.min(metrics.start + Duration::from_secs(5));
             let io = client.open(&url, &headers, Request::Json(body, false), end)?;
@@ -2781,13 +2804,11 @@ mod desktop {
             }
             pinned((self.hwnd, self.pid))
         }
-        fn current(&self, typing: bool) -> R<Element> {
+        fn current(&self) -> R<Element> {
             self.active()?;
             let current = unsafe { self.automation.GetFocusedElement()? };
             let same = unsafe { self.automation.CompareElements(&current, &self.element)? }.as_bool();
             let focused = unsafe { current.CurrentHasKeyboardFocus()? }.as_bool();
-            // Browser documents can briefly clear this flag after navigation.
-            let focused = focused || !typing && unsafe { current.CurrentControlType()? } == UIA_DocumentControlTypeId;
             require(same && focused && usable(&current)?, "unsafe or changed focus")?;
             Ok(current)
         }
@@ -2804,10 +2825,9 @@ mod desktop {
                 }
                 return release_modifiers();
             }
-            let current = self.current(true)?;
-            let name = unsafe { current.CurrentName()? }.to_string();
-            let label = unsafe { current.CurrentLabeledBy().and_then(|e| e.CurrentName()) };
-            let labels = [name, label.unwrap_or_default().to_string()];
+            let current = self.current()?;
+            let (name, label) = edit_names(&current)?;
+            let labels = [name, label];
             let edit = unsafe { current.CurrentControlType()? } == UIA_EditControlTypeId;
             require(
                 edit && !labels.iter().any(|s| sensitive(s) || challenge(s) || shell_input(s)),
@@ -2825,7 +2845,7 @@ mod desktop {
         }
         fn revalidate(&self, typing: bool) -> R {
             if typing {
-                self.current(true)?;
+                self.current()?;
             }
             release_modifiers()?;
             self.active()
@@ -3108,7 +3128,7 @@ mod desktop {
             Ok(Some(e))
         }
         fn search_focused(&self) -> R<bool> {
-            let current = self.current(true)?;
+            let current = self.current()?;
             let (name, label) = edit_names(&current)?;
             Ok(search_edit(&name) || search_edit(&label))
         }
@@ -3153,11 +3173,21 @@ mod desktop {
             title: &str,
             address: &Option<String>,
             search_from: Option<&Element>,
+            expected: Option<&str>,
         ) -> R<Focus> {
+            let deadline = Instant::now() + Duration::from_secs(if expected.is_some() { 6 } else { 3 });
+            let expected = expected.map(escaped);
+            let document = expected.is_some()
+                || unsafe { page.CurrentControlType() }.map_or(true, |t| t == UIA_DocumentControlTypeId);
             let mut previous: Option<(String, Element, Option<String>, Option<Element>)> = None;
-            let mut ready = None;
-            let confirmed = poll_change(35, || {
+            let timeout = "action dispatched once; no stable destination or search editor verified";
+            loop {
                 self.active()?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                require(!left.is_zero(), timeout)?;
+                thread::sleep(left.min(Duration::from_millis(40)));
+                self.active()?;
+                require(Instant::now() < deadline, timeout)?;
                 let caption = self.title()?;
                 let title_changed = !current_page(title, &caption)?;
                 let sample = (|| -> R<_> {
@@ -3166,9 +3196,15 @@ mod desktop {
                     fresh.cursor = self.cursor;
                     fresh.check(false)?;
                     let now = fresh.page()?;
-                    // During a browser transition page() can temporarily fall back to the root.
-                    if unsafe { page.CurrentControlType() }.is_ok_and(|t| t == UIA_DocumentControlTypeId)
-                        && unsafe { now.CurrentControlType()? } != UIA_DocumentControlTypeId
+                    if document && unsafe { now.CurrentControlType()? } != UIA_DocumentControlTypeId {
+                        return Ok(None);
+                    }
+                    let url = document_address(&now);
+                    // An intermediate document must never start the stability count.
+                    if let Some(want) = &expected
+                        && url
+                            .as_deref()
+                            .is_none_or(|actual| escaped(actual).trim_end_matches('/') != want.trim_end_matches('/'))
                     {
                         return Ok(None);
                     }
@@ -3177,21 +3213,32 @@ mod desktop {
                         let Some(edit) = fresh.focused_search_in(&now)? else {
                             return Ok(None);
                         };
-                        if fresh.same_element(before, &edit).unwrap_or(false) {
+                        if fresh.same_element(before, &edit)? {
                             return Ok(None);
                         }
                         Some(edit)
                     } else {
                         None
                     };
-                    Ok(Some((document_address(&now), now, edit, fresh)))
+                    Ok(Some((fresh, now, url, edit)))
                 })();
                 self.active()?;
                 let latest = self.title()?;
                 current_page(&caption, &latest)?;
-                let Some((url, now, edit, fresh)) = sample.ok().flatten().filter(|_| caption == latest) else {
+                let sample = match sample {
+                    Ok(sample) => sample,
+                    // Retry stale UIA elements and disconnected providers, not policy failures.
+                    Err(e)
+                        if e.downcast_ref::<windows::core::Error>()
+                            .is_some_and(|e| matches!(e.code().0 as u32, 0x8004_0201 | 0x8001_0108)) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                let Some((fresh, now, url, edit)) = sample.filter(|_| caption == latest) else {
                     previous = None;
-                    return Ok(false);
+                    continue;
                 };
                 let stable = previous.as_ref().is_some_and(|(old_title, doc, old_url, old_edit)| {
                     old_title == &caption
@@ -3203,17 +3250,13 @@ mod desktop {
                             _ => false,
                         }
                 });
+                fresh.active()?;
+                require(Instant::now() < deadline, timeout)?;
                 if stable {
-                    ready = Some(fresh);
+                    return Ok(fresh);
                 }
                 previous = Some((caption, now, url, edit));
-                Ok(stable)
-            })?;
-            require(
-                confirmed,
-                "action dispatched once; no stable destination or search editor verified",
-            )?;
-            ready.ok_or_else(|| "post-action observation unavailable".into())
+            }
         }
         // Read names only after checking the element's ancestry.
         fn elements(&self, root: &Element, ids: &[UIA_CONTROLTYPE_ID]) -> R<Vec<Element>> {
@@ -3525,7 +3568,7 @@ mod desktop {
                         )
                     })
                     .is_err()
-                    || bar.current(true).is_err()
+                    || bar.current().is_err()
                 {
                     return Ok(false);
                 }
@@ -3540,12 +3583,14 @@ mod desktop {
             require(unsafe { value.CurrentValue()? } == url, "address mismatch")?;
             bar.revalidate(true)?;
             chord(0, 13)?;
-            let fresh = self.after_navigation(&page, title, &before, None)?;
+            let fresh = self.after_navigation(&page, title, &before, None, Some(url))?;
             let actual = document_address(&fresh.page()?).ok_or("address unavailable")?;
             require(
                 escaped(&actual).trim_end_matches('/') == escaped(url).trim_end_matches('/'),
                 "address mismatch",
-            )
+            )?;
+            fresh.active()?;
+            Ok(())
         }
     }
     fn escaped(s: &str) -> String {
@@ -4155,7 +4200,7 @@ mod desktop {
                                 f.check(false)?;
                                 unsafe { p.DoDefaultAction()? };
                             }
-                            let fresh = f.after_navigation(&page, &title, &address, search_from.as_ref())?;
+                            let fresh = f.after_navigation(&page, &title, &address, search_from.as_ref(), None)?;
                             let opened = fresh.page_changed(&page, &title, &address)?;
                             record["focus_only"] = json!(!opened);
                             record["opened"] = json!(opened);
@@ -4211,7 +4256,7 @@ mod desktop {
                     )?;
                     f.revalidate(true)?;
                     chord(0, 13)?;
-                    observed = Some(f.after_navigation(&page, &title, &address, None)?);
+                    observed = Some(f.after_navigation(&page, &title, &address, None, None)?);
                 }
                 "scroll" if requested_scroll(&request, arg) => f.scroll(&page, arg == "down")?,
                 "hotkey" => {
@@ -6076,10 +6121,7 @@ mod overlay {
     }
 
     const CAPSULE_W: i32 = 384;
-    const CAPSULE_H: i32 = 52;
-    const TOAST_MAX_W: i32 = 384;
-    const SHADOW_PAD: i32 = 12;
-    const WORD_WRAP: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0);
+    const TOAST_MAX_W: i32 = CAPSULE_W;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {
@@ -6095,25 +6137,17 @@ mod overlay {
     fn origin(r: RECT) -> POINT {
         point(r.left, r.top)
     }
+    fn center(r: RECT) -> (f32, f32) {
+        ((r.left + r.right) as f32 * 0.5, (r.top + r.bottom) as f32 * 0.5)
+    }
     fn contains(r: RECT, p: POINT) -> bool {
-        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+        (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
     }
-
-    // The answer may itself contain model names, timestamps or durations.
     fn normalized(input: &str, _quiet: bool) -> String {
-        input
-            .chars()
-            .map(|c| {
-                if c.is_control() && c != '\n' && c != '\r' {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect()
+        input.replace(|c: char| c.is_control() && !matches!(c, '\n' | '\r'), " ")
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct Layout {
         width: i32,
         height: i32,
@@ -6129,319 +6163,205 @@ mod overlay {
     fn font(dpi: u32) -> Owned<HFONT> {
         ui::font(dpi, 15, 500)
     }
-    fn draw_text(dc: HDC, text: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) {
-        if text.is_empty() {
-            return;
+    fn draw_text(dc: HDC, text: &str, mut r: RECT, mut flags: DRAW_TEXT_FORMAT) -> RECT {
+        if !text.is_empty() {
+            if !flags.contains(DT_SINGLELINE) {
+                flags |= DT_WORDBREAK;
+            }
+            let mut units: Vec<_> = text.encode_utf16().collect();
+            unsafe { DrawTextW(dc, &mut units, &mut r, flags | DT_NOPREFIX) };
         }
-        let mut units: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let base = if format.0 & DT_SINGLELINE.0 != 0 {
-                DT_NOPREFIX
-            } else {
-                WORD_WRAP
-            };
-            DrawTextW(dc, &mut units, r, base | format);
-        }
+        r
     }
     fn measure(dc: HDC, text: &str, width: i32, single: bool) -> RECT {
-        let mut r = rect(0, 0, width, 0);
-        let fmt = if single {
+        let flags = if single {
             DT_CALCRECT | DT_SINGLELINE
         } else {
             DT_CALCRECT
         };
-        draw_text(dc, text, &mut r, fmt);
-        r
+        draw_text(dc, text, rect(0, 0, width, 0), flags)
     }
-
     fn layout_scene(dc: HDC, dpi: u32, text: &str) -> Layout {
         let sc = |n| scale(n, dpi);
-        let pad = sc(SHADOW_PAD);
         let (header, body) = text.split_once('\n').unwrap_or(("", text));
         let f = font(dpi);
         let _selected = Selection::new(dc, (*f).into());
-        let line = (measure(dc, "Ag", sc(TOAST_MAX_W), false).bottom).max(sc(18));
-
-        let has_capsule = !header.is_empty();
-        let has_toast = !body.is_empty();
-
-        let cap_w = sc(CAPSULE_W);
-        let cap_h = sc(CAPSULE_H);
-        let icon_w = sc(20);
-        let toast_pad_x = sc(16);
-        let toast_pad_y = sc(12);
-        let toast_max = sc(TOAST_MAX_W);
-
-        let (toast_w, toast_h, text_h, text_overflow) = if has_toast {
-            let max_text_w = toast_max - toast_pad_x * 2 - icon_w - sc(10);
-            let one = measure(dc, body, max_text_w, true);
-            let text_w = (one.right - one.left).min(max_text_w).max(sc(60));
-            let wrapped = measure(dc, body, text_w, false);
-            let full_h = (wrapped.bottom - wrapped.top).max(line);
-            let th = full_h.min(line * 8);
-            let tw = (text_w + toast_pad_x * 2 + icon_w + sc(10)).min(toast_max);
-            (tw, th + toast_pad_y * 2, th, full_h - th)
-        } else {
-            (0, 0, 0, 0)
-        };
-
-        let content_w = (if has_capsule { cap_w } else { 0 }).max(toast_w).max(sc(120));
-        let width = content_w + pad * 2;
+        let [pad, inset, icon, gap, max] = [12, 16, 20, 10, TOAST_MAX_W].map(sc);
+        let line = measure(dc, "Ag", max, false).bottom.max(sc(18));
+        let mut l = Layout::default();
         let mut y = pad;
-
-        let (capsule, stop_btn, close_btn, title_rect) = if has_capsule {
-            let cx = (width - cap_w) / 2;
-            let cap = rect(cx, y, cx + cap_w, y + cap_h);
-            let btn = sc(32);
-            let by = cap.top + (cap_h - btn) / 2;
-            let close = rect(cap.right - sc(12) - btn, by, cap.right - sc(12), by + btn);
-            let stop = rect(close.left - sc(8) - btn, by, close.left - sc(8), by + btn);
-            let orb_right = cap.left + sc(56);
-            let title = rect(
-                orb_right,
-                cap.top + (cap_h - line) / 2,
-                stop.left - sc(6),
-                cap.top + (cap_h + line) / 2,
+        if !header.is_empty() {
+            let [w, h, btn] = [CAPSULE_W, 52, 32].map(sc);
+            let cap = rect(pad, y, pad + w, y + h);
+            let top = y + (h - btn) / 2;
+            let button = |right| rect(right - btn, top, right, top + btn);
+            l.close_btn = button(cap.right - pad);
+            l.stop_btn = button(l.close_btn.left - sc(8));
+            l.title_rect = rect(
+                pad + sc(56),
+                y + (h - line) / 2,
+                l.stop_btn.left - sc(6),
+                y + (h + line) / 2,
             );
-            y += cap_h;
-            (Some(cap), stop, close, title)
-        } else {
-            (None, RECT::default(), RECT::default(), RECT::default())
-        };
-
-        if has_capsule && has_toast {
-            y += sc(10);
+            l.capsule = Some(cap);
+            l.width = w + 2 * pad;
+            y += h;
         }
-
-        let (toast, text_rect, mini_icon) = if has_toast {
-            let tx = (width - toast_w) / 2;
-            let card = rect(tx, y, tx + toast_w, y + toast_h);
-            let icon = rect(
-                card.left + toast_pad_x,
-                card.top + toast_pad_y,
-                card.left + toast_pad_x + icon_w,
-                card.top + toast_pad_y + line,
-            );
-            let tr = rect(
-                icon.right + sc(10),
-                card.top + toast_pad_y,
-                card.right - toast_pad_x,
-                card.top + toast_pad_y + text_h,
-            );
-            y += toast_h;
-            (Some(card), tr, icon)
-        } else {
-            (None, RECT::default(), RECT::default())
-        };
-
-        Layout {
-            width,
-            height: y + pad,
-            capsule,
-            stop_btn,
-            close_btn,
-            toast,
-            title_rect,
-            text_rect,
-            mini_icon,
-            text_overflow,
+        if !body.is_empty() {
+            if l.capsule.is_some() {
+                y += gap;
+            }
+            let margin = 2 * inset + icon + gap;
+            let limit = max - margin;
+            let w = measure(dc, body, limit, true).right.min(limit).max(sc(60));
+            let full = measure(dc, body, w, false).bottom.max(line);
+            let h = full.min(8 * line);
+            let card = (w + margin).min(max);
+            l.width = l.width.max(card.max(sc(120)) + 2 * pad);
+            let x = (l.width - card) / 2;
+            let top = y + pad;
+            y = top + h + pad;
+            l.toast = Some(rect(x, top - pad, x + card, y));
+            l.mini_icon = rect(x + inset, top, x + inset + icon, top + line);
+            l.text_rect = rect(l.mini_icon.right + gap, top, x + card - inset, top + h);
+            l.text_overflow = full - h;
         }
+        l.width = l.width.max(sc(120) + 2 * pad);
+        l.height = y + pad;
+        l
     }
 
     fn voice_level(rms: u32) -> f32 {
         (rms.saturating_sub(150).min(5850) as f32 / 5850.0).sqrt()
     }
-
-    fn draw_orb(c: &Canvas, cx: f32, cy: f32, r: f32, phase: usize, level: f32) {
-        // Translucent, slowly shifting strands give the mark depth without a hard neon ring.
-        c.fill_circle(cx, cy, r * 1.17, argb(24, 250, 15, 32));
-        c.fill_circle(cx, cy, r * 1.05, argb(70, 135, 0, 18));
-        let t = phase as f32 * 0.045;
-        for strand in 0..6 {
-            let offset = strand as f32 * 0.83;
-            let points: Vec<gp::PointF> = (0..=96)
-                .map(|i| {
-                    let angle = i as f32 * std::f32::consts::TAU / 96.0;
-                    let radius = r
-                        * (0.84
-                            + 0.10 * (3.0 * angle + offset + t).sin()
-                            + 0.045 * (5.0 * angle - offset - t * 0.7).sin());
+    impl Canvas {
+        fn bars<const N: usize>(&self, (cx, cy): (f32, f32), step: f32, width: f32, color: u32, heights: [f32; N]) {
+            for (i, h) in heights.into_iter().enumerate() {
+                let x = cx + (i as f32 - (N / 2) as f32) * step;
+                self.line(x, cy - h * 0.5, x, cy + h * 0.5, width, color);
+            }
+        }
+        fn disc(&self, (x, y): (f32, f32), r: f32, edge: f32, fill: u32, rim: u32) {
+            self.fill_circle(x, y, r, fill);
+            self.stroke_ellipse(x - r, y - r, 2.0 * r, 2.0 * r, edge, rim);
+        }
+        fn orb(&self, pos: (f32, f32), r: f32, phase: usize, level: f32) {
+            let (x, y) = pos;
+            self.fill_circle(x, y, r * 1.17, argb(24, 250, 15, 32));
+            self.fill_circle(x, y, r * 1.05, argb(70, 135, 0, 18));
+            let t = phase as f32 * 0.045;
+            let strands: [[gp::PointF; 97]; 6] = std::array::from_fn(|strand| {
+                let offset = strand as f32 * 0.83;
+                std::array::from_fn(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 96.0;
+                    let wave = 0.10 * (3.0 * a + offset + t).sin() + 0.045 * (5.0 * a - offset - t * 0.7).sin();
+                    let radius = r * (0.84 + wave);
                     gp::PointF {
-                        X: cx + radius * angle.cos(),
-                        Y: cy + radius * angle.sin() * 0.96,
+                        X: x + radius * a.cos(),
+                        Y: y + radius * a.sin() * 0.96,
                     }
                 })
-                .collect();
-            for (width, color) in [
-                (0.16_f32, argb(28, 255, 18, 34)),
-                (0.055_f32, argb(130, 255, 28, 43)),
-                (0.022_f32, argb(160, 255, 89, 88)),
-            ] {
+            });
+            let layers = [(0.16, 0x1cff1222), (0.055, 0x82ff1c2b), (0.022, 0xa0ff5958)];
+            let pens = layers.map(|(width, color)| unsafe {
                 let mut pen = ptr::null_mut();
-                unsafe {
-                    if gp::GdipCreatePen1(color, (r * width).max(0.7), gp::UnitPixel, &mut pen) == gp::Ok
-                        && !pen.is_null()
-                    {
-                        gp::GdipDrawLines(c.0, pen, points.as_ptr(), points.len() as i32);
-                        gp::GdipDeletePen(pen);
+                let status = gp::GdipCreatePen1(color, (r * width).max(0.7), gp::UnitPixel, &mut pen);
+                (status == gp::Ok && !pen.is_null()).then_some(pen)
+            });
+            unsafe {
+                for points in &strands {
+                    for &pen in pens.iter().flatten() {
+                        gp::GdipDrawLines(self.0, pen, points.as_ptr(), points.len() as i32);
                     }
                 }
+                for pen in pens.into_iter().flatten() {
+                    gp::GdipDeletePen(pen);
+                }
             }
+            self.disc(pos, r * 0.57, (r * 0.035).max(1.0), 0xf5150c10, 0xb4a71824);
+            let heights = [0.24, 0.44, 0.68, 0.88, 0.62, 0.42, 0.26].map(|h| r * (0.10 + 0.74 * level * h));
+            self.bars(pos, r * 0.185, (r * 0.105).max(1.4), 0xf5ffffff, heights);
         }
-        c.fill_circle(cx, cy, r * 0.57, argb(245, 21, 12, 16));
-        c.stroke_ellipse(
-            cx - r * 0.57,
-            cy - r * 0.57,
-            r * 1.14,
-            r * 1.14,
-            (r * 0.035).max(1.0),
-            argb(180, 167, 24, 36),
-        );
-
-        // At rest the seven bars have the same short height.
-        let heights = [0.24_f32, 0.44, 0.68, 0.88, 0.62, 0.42, 0.26];
-        let bar_w = (r * 0.105).max(1.4);
-        let step = r * 0.185;
-        let start_x = cx - step * 3.0;
-        for (i, height) in heights.into_iter().enumerate() {
-            let h = r * (0.10 + 0.74 * level * height);
-            let x = start_x + i as f32 * step;
-            c.line(x, cy - h * 0.5, x, cy + h * 0.5, bar_w, argb(245, 255, 255, 255));
-        }
-    }
-
-    fn draw_mini_eq(c: &Canvas, r: RECT, phase: usize) {
-        let cx = (r.left + r.right) as f32 * 0.5;
-        let cy = (r.top + r.bottom) as f32 * 0.5;
-        let h_max = ((r.bottom - r.top) as f32 * 0.62).max(8.0);
-        let step = ((r.right - r.left) as f32 / 6.0).max(2.2);
-        let w = (step * 0.52).max(1.3);
-        let pattern = [0.35_f32, 0.72, 1.0, 0.65, 0.38];
-        let start_x = cx - step * 2.0;
-        for i in 0..5 {
-            let h = h_max * pattern[(i + phase) % pattern.len()];
-            let x = start_x + i as f32 * step;
-            c.line(x, cy - h * 0.5, x, cy + h * 0.5, w, argb(240, 250, 22, 34));
-        }
-    }
-
-    fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout, scroll: i32, level: f32) {
-        let sc = |n| scale(n, dpi);
-        let (header, body) = text.split_once('\n').unwrap_or(("", text));
-        let border = sc(1).max(1) as f32;
-
-        if let Some(c) = Canvas::new(dc) {
+        fn scene(&self, l: Layout, dpi: u32, phase: usize, level: f32) {
+            let sc = |n| scale(n, dpi);
+            let edge = sc(1).max(1) as f32;
+            let panels = [
+                (l.capsule, 0x48000000, 0xf8121216, 0xdc383842),
+                (l.toast, 0x40000000, 0xf8141418, 0xd73a3a44),
+            ];
+            for (panel, shadow, fill, rim) in panels {
+                let Some(r) = panel else { continue };
+                let half = (r.bottom - r.top) as f32 * 0.5;
+                let radius = if l.capsule == panel {
+                    half
+                } else {
+                    half.min(sc(18) as f32)
+                };
+                let shade = rect(r.left, r.top + sc(4), r.right, r.bottom + sc(4));
+                self.fill_round(shade, radius, shadow);
+                self.fill_round(r, radius, fill);
+                self.stroke_round(r, radius, edge, rim);
+            }
             if let Some(cap) = l.capsule {
-                let rad = (cap.bottom - cap.top) as f32 * 0.5;
-                // Soft drop shadow + dark glossy capsule + crisp 1px rim.
-                let sh = rect(cap.left, cap.top + sc(4), cap.right, cap.bottom + sc(4));
-                c.fill_round(sh, rad, argb(72, 0, 0, 0));
-                c.fill_round(cap, rad, argb(248, 18, 18, 22));
-                c.stroke_round(cap, rad, border, argb(220, 56, 56, 66));
-
-                let orb_r = (cap.bottom - cap.top) as f32 * 0.42;
-                draw_orb(
-                    &c,
-                    cap.left as f32 + sc(26) as f32,
-                    (cap.top + cap.bottom) as f32 * 0.5,
-                    orb_r,
-                    phase,
-                    level,
-                );
-
-                // Stop button (crimson circle with rounded red square).
-                let sr = (l.stop_btn.right - l.stop_btn.left) as f32 * 0.5;
-                let scx = (l.stop_btn.left + l.stop_btn.right) as f32 * 0.5;
-                let scy = (l.stop_btn.top + l.stop_btn.bottom) as f32 * 0.5;
-                c.fill_circle(scx, scy, sr, argb(235, 64, 16, 22));
-                c.stroke_ellipse(
-                    l.stop_btn.left as f32,
-                    l.stop_btn.top as f32,
-                    (l.stop_btn.right - l.stop_btn.left) as f32,
-                    (l.stop_btn.bottom - l.stop_btn.top) as f32,
-                    border,
-                    argb(235, 250, 22, 34),
-                );
-                let sq = sc(5);
-                c.fill_round(
-                    rect(scx as i32 - sq, scy as i32 - sq, scx as i32 + sq, scy as i32 + sq),
-                    sc(2) as f32,
-                    argb(255, 250, 22, 34),
-                );
-
-                // Close button (dark circle with crisp X).
-                let cr = (l.close_btn.right - l.close_btn.left) as f32 * 0.5;
-                let ccx = (l.close_btn.left + l.close_btn.right) as f32 * 0.5;
-                let ccy = (l.close_btn.top + l.close_btn.bottom) as f32 * 0.5;
-                c.fill_circle(ccx, ccy, cr, argb(235, 30, 30, 36));
-                c.stroke_ellipse(
-                    l.close_btn.left as f32,
-                    l.close_btn.top as f32,
-                    (l.close_btn.right - l.close_btn.left) as f32,
-                    (l.close_btn.bottom - l.close_btn.top) as f32,
-                    border,
-                    argb(220, 68, 68, 78),
-                );
-                let d = cr * 0.36;
-                let xw = (border * 1.4).max(1.4);
-                c.line(ccx - d, ccy - d, ccx + d, ccy + d, xw, argb(240, 235, 235, 240));
-                c.line(ccx + d, ccy - d, ccx - d, ccy + d, xw, argb(240, 235, 235, 240));
+                let orb = ((cap.left + sc(26)) as f32, center(cap).1);
+                self.orb(orb, (cap.bottom - cap.top) as f32 * 0.42, phase, level);
+                for (btn, fill, rim) in [
+                    (l.stop_btn, 0xeb401016, 0xebfa1622),
+                    (l.close_btn, 0xeb1e1e24, 0xdc44444e),
+                ] {
+                    let r = (btn.right - btn.left) as f32 * 0.5;
+                    self.disc(center(btn), r, edge, fill, rim);
+                }
+                let (x, y) = center(l.stop_btn);
+                let (x, y, d) = (x as i32, y as i32, sc(5));
+                self.fill_round(rect(x - d, y - d, x + d, y + d), sc(2) as f32, 0xfffa1622);
+                let (x, y) = center(l.close_btn);
+                let d = (l.close_btn.right - l.close_btn.left) as f32 * 0.18;
+                for dx in [d, -d] {
+                    self.line(x - dx, y - d, x + dx, y + d, (edge * 1.4).max(1.4), 0xf0ebebf0);
+                }
             }
-            if let Some(card) = l.toast {
-                let rad = (sc(18) as f32).min((card.bottom - card.top) as f32 * 0.5);
-                let sh = rect(card.left, card.top + sc(4), card.right, card.bottom + sc(4));
-                c.fill_round(sh, rad, argb(64, 0, 0, 0));
-                c.fill_round(card, rad, argb(248, 20, 20, 24));
-                c.stroke_round(card, rad, border, argb(215, 58, 58, 68));
-                draw_mini_eq(&c, l.mini_icon, phase);
+            if l.toast.is_some() {
+                let r = l.mini_icon;
+                let h = ((r.bottom - r.top) as f32 * 0.62).max(8.0);
+                let step = ((r.right - r.left) as f32 / 6.0).max(2.2);
+                let mut bars = [0.35, 0.72, 1.0, 0.65, 0.38];
+                bars.rotate_left(phase % 5);
+                self.bars(center(r), step, (step * 0.52).max(1.3), 0xf0fa1622, bars.map(|v| h * v));
             }
         }
-
+    }
+    fn paint_scene(dc: HDC, dpi: u32, text: &str, phase: usize, l: Layout, scroll: i32, level: f32) {
+        if let Some(canvas) = Canvas::new(dc) {
+            canvas.scene(l, dpi, phase, level);
+        }
+        let (header, body) = text.split_once('\n').unwrap_or(("", text));
         let f = font(dpi);
         let _selected = Selection::new(dc, (*f).into());
-        unsafe {
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00f4f4f8));
-        }
+        let label = |s: &str, r, color, flags| {
+            unsafe { SetTextColor(dc, COLORREF(color)) };
+            draw_text(dc, s, r, flags);
+        };
+        unsafe { SetBkMode(dc, TRANSPARENT) };
         if l.capsule.is_some() {
-            draw_text(
-                dc,
-                header,
-                &mut { l.title_rect },
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
+            let title = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            label(header, l.title_rect, 0x00f4f4f8, title);
         }
         if l.toast.is_some() {
-            unsafe { SetTextColor(dc, COLORREF(0x00ebebef)) };
-            // Clip rather than ellipsize so the wheel can reveal the whole answer.
+            let r = l.text_rect;
+            let offset = scroll.clamp(0, l.text_overflow);
+            let area = rect(r.left, r.top - offset, r.right, r.bottom + l.text_overflow - offset);
             let saved = unsafe { SaveDC(dc) };
-            unsafe {
-                IntersectClipRect(
-                    dc,
-                    l.text_rect.left,
-                    l.text_rect.top,
-                    l.text_rect.right,
-                    l.text_rect.bottom,
-                );
-            }
-            let mut text_rect = l.text_rect;
-            text_rect.top -= scroll.clamp(0, l.text_overflow);
-            text_rect.bottom = text_rect.top + (l.text_rect.bottom - l.text_rect.top) + l.text_overflow;
-            draw_text(dc, body, &mut text_rect, DT_LEFT | DT_EDITCONTROL);
             if saved != 0 {
+                unsafe { IntersectClipRect(dc, r.left, r.top, r.right, r.bottom) };
+                label(body, area, 0x00ebebef, DT_LEFT | DT_EDITCONTROL);
                 let _ = unsafe { RestoreDC(dc, saved) };
+            } else {
+                label(body, r, 0x00ebebef, DT_LEFT | DT_EDITCONTROL);
             }
             if l.text_overflow > 0 {
-                let mut hint = rect(
-                    l.mini_icon.left,
-                    l.text_rect.bottom - sc(18),
-                    l.mini_icon.right,
-                    l.text_rect.bottom,
-                );
-                unsafe {
-                    SetTextColor(dc, COLORREF(0x009999a5));
-                }
-                draw_text(dc, "↕", &mut hint, DT_RIGHT | DT_SINGLELINE);
+                let hint = rect(l.mini_icon.left, r.bottom - scale(18, dpi), l.mini_icon.right, r.bottom);
+                label("↕", hint, 0x009999a5, DT_RIGHT | DT_SINGLELINE);
             }
         }
     }
@@ -10032,429 +9952,292 @@ mod ui {
         fn measure(&self, face: Face, s: &str, w: i32) -> RECT {
             text(self.dc, self.fonts.get(face), s, rect(0, 0, w, 0), self.p.ink, true)
         }
-        fn label(&mut self, face: Face, color: COLORREF, s: &str) {
+        fn label(&mut self, face: Face, s: &str) {
+            let color = if matches!(face, Face::Small) {
+                self.p.dim
+            } else {
+                self.p.ink
+            };
             let h = height(self.measure(face, s, self.w)) + self.s(2);
-            let r = rect(self.x, self.y, self.w, h);
-            self.scene.items.push(Item::Text(r, face, color, s.into()));
+            self.scene
+                .items
+                .push(Item::Text(rect(self.x, self.y, self.w, h), face, color, s.into()));
             self.y += h;
         }
-        fn rule(&mut self) {
+        fn rule(&mut self, gap: i32) {
+            self.gap(gap);
             self.scene
                 .items
                 .push(Item::Rule(rect(self.x, self.y, self.w, self.s(1).max(1))));
-            self.y += self.s(10);
+            self.gap(10);
         }
-        fn button(&mut self, a: Act, r: RECT, label: &str, selected: bool, tone: Tone) {
+        fn heading(&mut self, gap: i32, title: Text) {
+            self.rule(gap);
+            self.label(Face::Section, tr(self.en, title));
+            self.gap(4);
+        }
+        fn card(&mut self, padding: i32, draw: impl FnOnce(&mut Self)) {
+            let (x, y, w) = (self.x, self.y, self.w);
+            let slot = self.scene.items.len();
+            let pad = self.s(padding);
+            (self.x, self.w, self.y) = (x + pad, w - 2 * pad, y + pad);
+            draw(self);
+            self.y += pad;
+            (self.x, self.w) = (x, w);
+            let panel = Item::Panel(rect(x, y, w, self.y - y), self.p.panel, self.s(12));
+            self.scene.items.insert(slot, panel);
+        }
+        fn button(&mut self, a: Act, r: RECT, label: &str, accent: bool) {
             let mut child = Child::new(Control::Button(a), r, label);
-            (child.selected, child.tone) = (selected, tone);
+            child.selected = matches!(a, Pick(g, i) if self.view.selected(g) == Some(i));
+            child.tone = match (accent, child.selected) {
+                (true, _) => Tone::Accent,
+                (_, true) => Tone::Outlined,
+                _ => Tone::Neutral,
+            };
             self.scene.children.push(child);
         }
         fn header(&mut self) {
-            let h = self.s(36);
-            let y = self.y;
-            let bx = self.x;
-            // White/dark rounded square badge with W and #FA1622 dot (exact v3.2.2 mark).
+            let (x, y, dpi) = (self.x, self.y, self.scene.dpi);
+            let s = |n| scale(n, dpi);
+            let at = |dx, dy, w, h| rect(x + s(dx), y + s(dy), s(w), s(h));
+            let p = self.p;
             self.scene.items.extend([
-                Item::Mark(rect(bx, y, h, h), self.p.badge_bg, self.s(14)),
-                Item::Text(
-                    rect(bx + self.s(7), y + self.s(6), self.s(22), self.s(24)),
-                    Face::Section,
-                    self.p.badge_fg,
-                    "W".into(),
-                ),
-                Item::Mark(
-                    rect(bx + self.s(24), y + self.s(21), self.s(6), self.s(6)),
-                    ACCENT,
-                    self.s(6),
-                ),
-                Item::Text(
-                    rect(bx + h + self.s(10), y + self.s(1), self.s(102), self.s(34)),
-                    Face::Hero,
-                    self.p.ink,
-                    "windive".into(),
-                ),
+                Item::Mark(at(0, 0, 36, 36), p.badge_bg, s(14)),
+                Item::Text(at(7, 6, 22, 24), Face::Section, p.badge_fg, "W".into()),
+                Item::Mark(at(24, 21, 6, 6), ACCENT, s(6)),
+                Item::Text(at(46, 1, 102, 34), Face::Hero, p.ink, "windive".into()),
             ]);
-
-            // Right-aligned compact header pills: [Модели] [?] [◐] [Настройки / Назад]
-            let gap = self.s(6);
-            let nav_act = if self.view.state.page == Page::Home {
-                Pick(Nav, 1)
-            } else {
-                Pick(Nav, 0)
-            };
-            let nav_lbl = tr(
-                self.en,
-                if self.view.state.page == Page::Home {
-                    ("Настройки", "Settings")
-                } else {
-                    ("Назад", "Back")
-                },
-            );
-            let pad = self.s(18);
-            let nav_w = (width(self.measure(Face::Button, nav_lbl, self.w)) + pad).max(self.s(74));
-            let icon_w = self.s(32);
-            let mut right = self.x + self.w;
-            let controls_w = nav_w + 2 * icon_w + 2 * gap;
-            let nav_y = if self.w < self.s(160) + controls_w {
-                y + h + gap
-            } else {
-                y
-            };
-
-            let nav_r = rect(right - nav_w, nav_y, nav_w, h);
-            self.button(nav_act, nav_r, nav_lbl, false, Tone::Neutral);
-            right = nav_r.left - gap;
-
-            let theme_r = rect(right - icon_w, nav_y, icon_w, h);
-            self.button(ToggleTheme, theme_r, "◐", false, Tone::Neutral);
-            right = theme_r.left - gap;
-
-            let help_r = rect(right - icon_w, nav_y, icon_w, h);
-            self.button(Guide, help_r, "?", false, Tone::Neutral);
-            if self.w >= self.s(188) && (nav_y != y || help_r.left >= bx + self.s(194)) {
-                self.scene.items.push(Item::Text(
-                    rect(bx + h + self.s(110), y + self.s(12), self.s(42), self.s(18)),
-                    Face::Small,
-                    self.p.dim,
-                    VERSION.into(),
-                ));
+            let home = self.view.state.page == Page::Home;
+            let nav = Pick(Nav, usize::from(home));
+            let label = tr(self.en, if home { caption(nav).0 } else { ("Назад", "Back") });
+            let nw = (width(self.measure(Face::Button, label, self.w)) + s(18)).max(s(74));
+            let remaining = self.w - nw - 2 * (s(32) + s(6));
+            if self.w >= s(188) && (remaining < s(160) || remaining >= s(194)) {
+                self.scene
+                    .items
+                    .push(Item::Text(at(146, 12, 42, 18), Face::Small, p.dim, VERSION.into()));
             }
-
-            self.y = nav_y + h + self.s(10);
-            self.rule();
+            if remaining < s(160) {
+                self.y += s(36) + s(6);
+            }
+            let mut right = x + self.w;
+            for (action, name, w) in [(nav, label, nw), (ToggleTheme, "◐", s(32)), (Guide, "?", s(32))] {
+                right -= w;
+                self.button(action, rect(right, self.y, w, s(36)), name, false);
+                right -= s(6);
+            }
+            self.gap(36);
+            self.rule(10);
         }
-        fn buttons(&mut self, actions: impl Iterator<Item = Act>, accent: Option<Act>, outlined: bool) {
+        fn buttons(&mut self, actions: impl IntoIterator<Item = Act>, accent: Option<Act>) {
+            let home = self.view.state.page == Page::Home;
             let buttons: Vec<_> = actions
+                .into_iter()
                 .map(|a| {
-                    let selected = matches!(a, Pick(g, i) if self.view.selected(g) == Some(i));
-                    let tone = if accent == Some(a) {
-                        Tone::Accent
-                    } else if selected {
-                        if outlined { Tone::Outlined } else { Tone::Accent }
-                    } else {
-                        Tone::Neutral
+                    let label = match a {
+                        Pick(Mode, 1) if home => ("Живой разговор", "Live conversation"),
+                        _ => caption(a).0,
                     };
-                    (a, tr(self.en, caption(a).0), selected, tone)
+                    (a, tr(self.en, label))
                 })
                 .collect();
-            let (gap, pad) = (self.s(6), 2 * self.s(10));
-            let max = (((self.w + gap) / self.s(108)).max(1) as usize)
-                .min(buttons.len())
-                .min(3);
-            let cell = |count| (self.w + gap) / count as i32 - gap;
-            let one_line = height(self.measure(Face::Button, "A", self.w));
-            let fits = |w| {
-                buttons.iter().all(|&(_, s, _, _)| {
-                    let m = self.measure(Face::Button, s, w - pad);
-                    width(m) <= w - pad && height(m) <= one_line
-                })
+            let hero = matches!(buttons.first(), Some((Pick(Mode, 0), _)));
+            let live = matches!(buttons.first(), Some((Pick(Mode, 1), _)));
+            let gap = self.s(if hero || live { 8 } else { 6 });
+            let pad = 2 * self.s(if hero || live { 8 } else { 10 });
+            let cell = |n: usize| (self.w + gap) / n as i32 - gap;
+            let line = height(self.measure(Face::Button, "A", self.w));
+            let fits = |&n: &usize| {
+                let w = cell(n);
+                (live || w + gap >= self.s(108))
+                    && buttons.iter().all(|&(_, label)| {
+                        let m = self.measure(Face::Button, label, w - pad);
+                        width(m) <= w - pad && height(m) <= line
+                    })
             };
-            let count = (2..=max).rev().find(|&n| fits(cell(n))).unwrap_or(1);
+            let count = if hero {
+                2
+            } else {
+                (2..=buttons.len().min(3)).rev().find(fits).unwrap_or(1)
+            };
             let w = cell(count);
+            let minimum = self.s(if hero {
+                42
+            } else if live {
+                36
+            } else {
+                34
+            });
             for row in buttons.chunks(count) {
-                let measure = |&(_, s, _, _)| height(self.measure(Face::Button, s, w - pad)) + self.s(14);
-                let h = row.iter().map(measure).fold(self.s(34), i32::max);
-                for (i, &(a, s, selected, tone)) in row.iter().enumerate() {
-                    let r = rect(self.x + i as i32 * (w + gap), self.y, w, h);
-                    self.button(a, r, s, selected, tone);
+                let h = row
+                    .iter()
+                    .map(|&(_, label)| {
+                        height(self.measure(Face::Button, label, w - pad)) + self.s(if hero { 16 } else { 14 })
+                    })
+                    .fold(minimum, i32::max);
+                for (i, &(a, label)) in row.iter().enumerate() {
+                    let x = self.x + i as i32 * (w + gap);
+                    let width = if (hero || live) && i + 1 == count {
+                        self.x + self.w - x
+                    } else {
+                        w
+                    };
+                    self.button(a, rect(x, self.y, width, h), label, accent == Some(a));
                 }
-                self.y += h + gap;
+                self.y += h + self.s(6);
             }
+            if live && buttons.len() > 1 {
+                self.y += self.s(8) - self.s(6);
+            }
+        }
+        fn choices(&mut self, group: Group) {
+            let extra = match group {
+                Provider => Some(Claude),
+                Voice => Some(Task("preview")),
+                _ => None,
+            };
+            let choices = (0..group.captions().len()).map(|i| Pick(group, i));
+            self.buttons(choices.chain(extra), None);
         }
         fn input(&mut self, field: Field, title: Text) {
             let label = tr(self.en, title);
             let lh = height(self.measure(Face::Small, label, self.w)) + self.s(3);
-            let eh = self.s(EDIT_HEIGHT);
+            let r = rect(self.x, self.y + lh, self.w, self.s(EDIT_HEIGHT));
             let value = if field.secret() {
                 ""
             } else {
                 at(self.view.cfg, field.path()).as_str().unwrap_or("")
             };
-            let box_r = rect(self.x, self.y + lh, self.w, eh);
-            self.scene.items.push(Item::Panel(box_r, self.p.field, self.s(10)));
+            self.scene.items.push(Item::Panel(r, self.p.field, self.s(10)));
             self.scene.children.extend([
                 Child::new(Control::Label(field), rect(self.x, self.y, self.w, lh), label),
-                Child::new(Control::Edit(field), inset(box_r, self.s(8)), value),
+                Child::new(Control::Edit(field), inset(r, self.s(8)), value),
             ]);
-            self.y += lh + eh + self.s(8);
-        }
-        fn status_row(&mut self, title: &str, subtitle: &str, cta: Act, cta_lbl: &str, tone: Tone) {
-            let cta_w = self.s(148).min(self.w / 2);
-            let left_w = self.w - cta_w - self.s(10);
-            let title_h = height(self.measure(Face::Body, title, left_w)) + self.s(2);
-            let sub_h = height(self.measure(Face::Small, subtitle, left_w)) + self.s(2);
-            let row_h = (title_h + sub_h).max(self.s(38));
-            let y0 = self.y;
-            self.scene.items.extend([
-                Item::Text(rect(self.x, y0, left_w, title_h), Face::Body, self.p.ink, title.into()),
-                Item::Text(
-                    rect(self.x, y0 + title_h, left_w, sub_h),
-                    Face::Small,
-                    self.p.dim,
-                    subtitle.into(),
-                ),
-            ]);
-            self.button(
-                cta,
-                rect(self.x + self.w - cta_w, y0, cta_w, row_h),
-                cta_lbl,
-                false,
-                tone,
-            );
-            self.y += row_h + self.s(10);
+            self.y = r.bottom + self.s(8);
+            if self.view.state.page == Page::Pro {
+                self.buttons([Apply(field)], matches!(field, Key | LiveKey).then_some(Apply(field)));
+            }
         }
         fn home(&mut self) {
-            self.label(
-                Face::Hero,
-                self.p.ink,
-                tr(self.en, ("Говорите с компьютером", "Talk to your computer")),
-            );
+            let (v, cfg, en) = (self.view.state, self.view.cfg, self.en);
+            let t = |ru, eng| config::tr(en, ru, eng);
+            self.label(Face::Hero, t("Говорите с компьютером", "Talk to your computer"));
             self.label(
                 Face::Small,
-                self.p.dim,
-                tr(
-                    self.en,
-                    ("Выберите, как хотите говорить.", "Choose how you want to speak."),
-                ),
+                t("Выберите, как хотите говорить.", "Choose how you want to speak."),
             );
             self.gap(16);
-
-            // Local models compact status rows (v3.2.2 style).
-            let installed = self.view.state.installed;
-            let dl_lbl = tr(
-                self.en,
-                if installed {
-                    ("Установлено ✓", "Installed ✓")
-                } else {
-                    ("Скачать · 687 МБ", "Download · 687 MB")
-                },
+            let download = if v.installed {
+                t("Установлено ✓", "Installed ✓")
+            } else {
+                t("Скачать · 687 МБ", "Download · 687 MB")
+            };
+            let voice = if v.voice == 1 {
+                t("Мужской · тест", "Male · preview")
+            } else {
+                t("Женский · тест", "Female · preview")
+            };
+            let recognition = t(
+                "GigaAM v4 (Сбер) · команды и диктовка",
+                "GigaAM v4 · commands & dictation",
             );
-            self.status_row(
-                tr(self.en, ("Распознавание речи", "Speech recognition")),
-                tr(
-                    self.en,
-                    (
-                        "GigaAM v4 (Сбер) · команды и диктовка",
-                        "GigaAM v4 · commands & dictation",
-                    ),
+            let speech = t(
+                "GigaEdge TTS (Сбер) · озвучка действий",
+                "GigaEdge TTS · on-device voice",
+            );
+            for (title, detail, task, label, accent) in [
+                (
+                    t("Распознавание речи", "Speech recognition"),
+                    recognition,
+                    "download",
+                    download,
+                    !v.installed,
                 ),
-                Task("download"),
-                dl_lbl,
-                if installed { Tone::Neutral } else { Tone::Accent },
-            );
-
-            let voice_lbl = tr(
-                self.en,
-                if self.view.state.voice == 1 {
-                    ("Мужской · тест", "Male · preview")
-                } else {
-                    ("Женский · тест", "Female · preview")
-                },
-            );
-            self.status_row(
-                tr(self.en, ("Голосовые ответы", "Spoken replies")),
-                tr(
-                    self.en,
-                    (
-                        "GigaEdge TTS (Сбер) · озвучка действий",
-                        "GigaEdge TTS · on-device voice",
-                    ),
-                ),
-                Task("preview"),
-                voice_lbl,
-                Tone::Neutral,
-            );
-            self.gap(2);
-            self.rule();
-
-            // Two hero mode buttons side by side (v3.2.2 primary red + neutral pill).
-            let cur = mode(self.view.cfg);
-            let gap = self.s(8);
-            let half = (self.w - gap) / 2;
-            let hero_h = self.s(42).max(
-                height(self.measure(Face::Button, tr(self.en, caption(Pick(Mode, 0)).0), half - self.s(16))).max(
-                    height(self.measure(Face::Button, tr(self.en, caption(Pick(Mode, 2)).0), half - self.s(16))),
-                ) + self.s(16),
-            );
-            let hy = self.y;
-            self.button(
-                Pick(Mode, 0),
-                rect(self.x, hy, half, hero_h),
-                tr(self.en, ("Управлять голосом", "Voice control")),
-                cur == 0,
-                if cur == 0 { Tone::Accent } else { Tone::Neutral },
-            );
-            self.button(
-                Pick(Mode, 2),
-                rect(self.x + half + gap, hy, self.w - half - gap, hero_h),
-                tr(self.en, ("Диктовать текст", "Dictate text")),
-                cur == 2,
-                if cur == 2 { Tone::Accent } else { Tone::Neutral },
-            );
-            self.y += hero_h + self.s(6);
-
-            let ai_sub = if key_saved(&self.view.cfg["key"]) {
-                let name = provider(self.view.cfg).map_or("API", |i| config::PRESETS[i].0);
-                let hotkey = self.view.cfg["hotkey"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Ctrl+Win");
+                (t("Голосовые ответы", "Spoken replies"), speech, "preview", voice, false),
+            ] {
+                let (top, full) = (self.y, self.w);
+                let w = self.s(148).min(full / 2);
+                self.w -= w + self.s(10);
+                self.label(Face::Body, title);
+                self.label(Face::Small, detail);
+                self.w = full;
+                let need = height(self.measure(Face::Button, label, w - 2 * self.s(8))) + self.s(14);
+                let h = (self.y - top).max(self.s(38)).max(need);
+                self.button(Task(task), rect(self.x + full - w, top, w, h), label, accent);
+                self.y = top + h + self.s(10);
+            }
+            self.rule(2);
+            self.buttons([Pick(Mode, 0), Pick(Mode, 2)], Some(Pick(Mode, mode(cfg))));
+            let ai = if key_saved(&cfg["key"]) {
+                let name = provider(cfg).map_or("API", |i| config::PRESETS[i].0);
+                let hotkey = cfg["hotkey"].as_str().filter(|s| !s.is_empty()).unwrap_or("Ctrl+Win");
                 format!("{name} · {hotkey}")
             } else {
-                tr(
-                    self.en,
-                    ("Только локально · ИИ не настроен", "Local only · AI not configured"),
-                )
-                .into()
+                t("Только локально · ИИ не настроен", "Local only · AI not configured").into()
             };
-            let dict_sub = tr(self.en, ("Диктовка без интернета", "Offline dictation"));
-            let sub_h =
-                height(self.measure(Face::Small, &ai_sub, half)).max(height(self.measure(Face::Small, dict_sub, half)))
-                    + self.s(4);
-            self.scene.items.extend([
-                Item::Text(rect(self.x, self.y, half, sub_h), Face::Small, self.p.dim, ai_sub),
-                Item::Text(
-                    rect(self.x + half + gap, self.y, self.w - half - gap, sub_h),
+            let (x, y, w) = (self.x, self.y, self.w);
+            self.w = (w - self.s(8)) / 2;
+            self.label(Face::Small, &ai);
+            let bottom = self.y;
+            self.x += self.w + self.s(8);
+            self.y = y;
+            self.label(Face::Small, t("Диктовка без интернета", "Offline dictation"));
+            (self.x, self.w) = (x, w);
+            self.y = bottom.max(self.y) + self.s(4) - self.s(2) + self.s(12);
+            self.card(10, |f| {
+                let update = (!cfg!(feature = "microsoft-store")).then_some(Task("update"));
+                f.buttons([Pick(Mode, 1)].into_iter().chain(update), None);
+                f.label(
                     Face::Small,
-                    self.p.dim,
-                    dict_sub.into(),
-                ),
-            ]);
-            self.y += sub_h + self.s(12);
-
-            // Compact Live + Updates container (bottom card of v3.2.2 Home).
-            let pad = self.s(10);
-            let card_top = self.y;
-            let slot = self.scene.items.len();
-            self.scene
-                .items
-                .push(Item::Panel(RECT::default(), self.p.panel, self.s(12)));
-            let (ox, ow) = (self.x, self.w);
-            (self.x, self.w) = (ox + pad, ow - pad * 2);
-            self.y += pad;
-            let live_lbl = tr(self.en, ("Живой разговор", "Live conversation"));
-            let upd_lbl = tr(self.en, caption(Task("update")).0);
-            let pad_x = 2 * self.s(8);
-            let lw = (self.w - gap) / 2;
-            let one_line = height(self.measure(Face::Button, "A", self.w));
-            let fits_one = |s| {
-                let m = self.measure(Face::Button, s, lw - pad_x);
-                width(m) <= lw - pad_x && height(m) <= one_line
-            };
-            let side_by_side = !cfg!(feature = "microsoft-store") && fits_one(live_lbl) && fits_one(upd_lbl);
-            let live_h = self.s(36);
-            let live_w = if side_by_side { lw } else { self.w };
-            self.button(
-                Pick(Mode, 1),
-                rect(self.x, self.y, live_w, live_h),
-                live_lbl,
-                cur == 1,
-                if cur == 1 { Tone::Outlined } else { Tone::Neutral },
-            );
-            if !side_by_side {
-                self.y += live_h + self.s(6);
-            }
-            if !cfg!(feature = "microsoft-store") {
-                let offset = if side_by_side { lw + gap } else { 0 };
-                self.button(
-                    Task("update"),
-                    rect(self.x + offset, self.y, self.w - offset, live_h),
-                    upd_lbl,
-                    false,
-                    Tone::Neutral,
-                );
-                self.y += live_h + self.s(8);
-            }
-            self.label(
-                Face::Small,
-                self.p.dim,
-                tr(
-                    self.en,
-                    (
+                    t(
                         "Добавьте ключи в настройках. Голосовые команды настроек работают офлайн.",
                         "Add API keys in Settings. Offline voice commands work without internet.",
                     ),
-                ),
-            );
-            self.y += pad;
-            self.scene.items[slot] = Item::Panel(rect(ox, card_top, ow, self.y - card_top), self.p.panel, self.s(12));
-            (self.x, self.w) = (ox, ow);
-
-            // Inline key wizard step when user triggered quick provider setup.
-            if self.view.state.step != Step::Provider {
-                self.gap(10);
-                self.wizard_inline();
-            }
+                );
+            });
             self.gap(10);
-        }
-        fn wizard_inline(&mut self) {
-            let v = self.view.state;
-            let pad = self.s(12);
-            let top = self.y;
-            let slot = self.scene.items.len();
-            self.scene
-                .items
-                .push(Item::Panel(RECT::default(), self.p.panel, self.s(12)));
-            let (ox, ow) = (self.x, self.w);
-            (self.x, self.w) = (ox + pad, ow - pad * 2);
-            self.y += pad;
-            match v.step {
-                Step::Key => {
-                    self.label(
-                        Face::Section,
-                        self.p.ink,
-                        tr(self.en, caption(Pick(Provider, v.draft)).0),
-                    );
-                    let hint = if v.draft_saved {
-                        (
-                            "Пустое поле сохранит текущий ключ.",
-                            "Leave blank to keep your saved key.",
-                        )
-                    } else if v.draft == 6 {
-                        ("Локальный ключ необязателен.", "Local key is optional.")
+            if v.step != Step::Provider {
+                self.card(12, |f| {
+                    let action = if v.step == Step::Key {
+                        f.label(Face::Section, tr(en, caption(Pick(Provider, v.draft)).0));
+                        let hint = if v.draft_saved {
+                            t(
+                                "Пустое поле сохранит текущий ключ.",
+                                "Leave blank to keep your saved key.",
+                            )
+                        } else if v.draft == 6 {
+                            t("Локальный ключ необязателен.", "Local key is optional.")
+                        } else {
+                            t(
+                                "Вставьте ключ — Windows защитит его через DPAPI.",
+                                "Paste your key — Windows protects it with DPAPI.",
+                            )
+                        };
+                        f.label(Face::Small, hint);
+                        f.gap(4);
+                        f.input(Key, ("Ключ API", "API key"));
+                        Apply(Key)
                     } else {
-                        (
-                            "Вставьте ключ — Windows защитит его через DPAPI.",
-                            "Paste your key — Windows protects it with DPAPI.",
-                        )
+                        f.label(
+                            Face::Body,
+                            t("Профиль сохранён на этом компьютере.", "Profile saved on this device."),
+                        );
+                        f.gap(6);
+                        Finish
                     };
-                    self.label(Face::Small, self.p.dim, tr(self.en, hint));
-                    self.gap(4);
-                    self.input(Key, ("Ключ API", "API key"));
-                    self.buttons([Apply(Key), Setup].into_iter(), Some(Apply(Key)), false);
-                }
-                Step::Done => {
-                    self.label(
-                        Face::Body,
-                        self.p.ink,
-                        tr(
-                            self.en,
-                            ("Профиль сохранён на этом компьютере.", "Profile saved on this device."),
-                        ),
-                    );
-                    self.gap(6);
-                    self.buttons([Finish, Setup].into_iter(), Some(Finish), false);
-                }
-                Step::Provider => (),
+                    f.buttons([action, Setup], Some(action));
+                });
+                self.gap(10);
             }
-            self.y += pad;
-            self.scene.items[slot] = Item::Panel(rect(ox, top, ow, self.y - top), self.p.panel, self.s(12));
-            (self.x, self.w) = (ox, ow);
-        }
-        fn heading(&mut self, gap: i32, title: Text) {
-            self.gap(gap);
-            self.rule();
-            self.label(Face::Section, self.p.ink, tr(self.en, title));
-            self.gap(4);
-        }
-        fn choices(&mut self, group: Group) {
-            self.buttons((0..group.captions().len()).map(|i| Pick(group, i)), None, true);
         }
         fn settings(&mut self) {
-            self.label(Face::Hero, self.p.ink, tr(self.en, ("Настройки", "Settings")));
+            let (cfg, en) = (self.view.cfg, self.en);
+            let saved = |field: Field| key_saved(at(cfg, field.path()));
+            self.label(Face::Hero, tr(en, caption(Pick(Nav, 1)).0));
             self.gap(8);
-            let saved = key_saved(&self.view.cfg["key"]);
-            let key_header = if saved {
+            self.label(Face::Section, config::tr(en, "Провайдер и ключи", "Provider & keys"));
+            let header = if saved(Key) {
                 (
                     "Ключи API · ✓ сохранён на этом компьютере",
                     "API keys · ✓ saved on this computer",
@@ -10465,27 +10248,13 @@ mod ui {
                     "API keys are stored on this computer",
                 )
             };
-            self.label(
-                Face::Section,
-                self.p.ink,
-                tr(self.en, ("Провайдер и ключи", "Provider & keys")),
-            );
-            self.label(Face::Small, self.p.dim, tr(self.en, key_header));
+            self.label(Face::Small, tr(en, header));
             self.gap(8);
-
-            // Provider pills (outlined red active state matching v3.2.2).
-            let providers = (0..Provider.captions().len())
-                .map(|i| Pick(Provider, i))
-                .chain([Claude]);
-            self.buttons(providers, None, true);
+            self.choices(Provider);
             self.gap(4);
-
-            // Active endpoint hint + Model & Key fields.
-            let endpoint = self.view.cfg["endpoint"].as_str().unwrap_or(config::PRESETS[0].1);
-            self.label(Face::Small, self.p.dim, &format!("API: {endpoint}"));
-            self.gap(4);
-
-            let key_lbl = if saved {
+            let endpoint = cfg["endpoint"].as_str().unwrap_or(config::PRESETS[0].1);
+            self.label(Face::Small, &format!("API: {endpoint}"));
+            let key = if saved(Key) {
                 (
                     "Ключ API · ✓ сохранён (вставьте новый для замены)",
                     "API key · ✓ saved (paste new to replace)",
@@ -10496,91 +10265,60 @@ mod ui {
                     "API key · stored per service",
                 )
             };
-            self.input(Key, key_lbl);
-            self.buttons([Apply(Key)].into_iter(), Some(Apply(Key)), false);
-            self.gap(4);
-            self.input(
-                Model,
-                ("Модель для управления компьютером", "Model for chat & computer control"),
-            );
-            self.buttons([Apply(Model)].into_iter(), None, false);
-
-            // Dedicated RouterAI Decision 2 key slot when OpenCode Go is selected.
-            if go_router(self.view.cfg) {
-                self.gap(4);
-                let r_saved = key_saved(at(self.view.cfg, RouterKey.path()));
-                let r_lbl = if r_saved {
-                    (
-                        "Ключ RouterAI · Decision 2 · ✓ сохранён",
-                        "RouterAI · Decision 2 key · ✓ saved",
-                    )
-                } else {
-                    (
-                        "Ключ RouterAI · Decision 2 (отдельно от OpenCode Go)",
-                        "RouterAI · Decision 2 key (separate from OpenCode Go)",
-                    )
-                };
-                self.input(RouterKey, r_lbl);
-                self.buttons([Apply(RouterKey)].into_iter(), None, false);
+            let router = if saved(RouterKey) {
+                (
+                    "Ключ RouterAI · Decision 2 · ✓ сохранён",
+                    "RouterAI · Decision 2 key · ✓ saved",
+                )
+            } else {
+                (
+                    "Ключ RouterAI · Decision 2 (отдельно от OpenCode Go)",
+                    "RouterAI · Decision 2 key (separate from OpenCode Go)",
+                )
+            };
+            let model = ("Модель для управления компьютером", "Model for chat & computer control");
+            for (field, title) in [(Key, key), (Model, model), (RouterKey, router)] {
+                if field != RouterKey || go_router(cfg) {
+                    self.gap(4);
+                    self.input(field, title);
+                }
             }
-
             self.heading(6, ("Режим живого разговора", "Live conversation engine"));
             self.choices(Engine);
-            if native(self.view.cfg) != 0 {
-                let live_lbl = if key_saved(at(self.view.cfg, LiveKey.path())) {
+            if native(cfg) != 0 {
+                self.input(LiveModel, ("Модель Live", "Live model ID"));
+                self.gap(4);
+                let live = if saved(LiveKey) {
                     ("Ключ Live · ✓ сохранён", "Live key · ✓ saved")
                 } else {
                     ("Ключ API для Live", "Live API key")
                 };
-                self.input(LiveModel, ("Модель Live", "Live model ID"));
-                self.buttons([Apply(LiveModel)].into_iter(), None, false);
-                self.gap(4);
-                self.input(LiveKey, live_lbl);
-                self.buttons([Apply(LiveKey)].into_iter(), Some(Apply(LiveKey)), false);
+                self.input(LiveKey, live);
             }
-
             self.heading(6, ("Голос и тихий режим", "Voice & quiet mode"));
-            self.buttons(
-                [Pick(Voice, 0), Pick(Voice, 1), Task("preview")].into_iter(),
-                None,
-                true,
-            );
-            self.label(Face::Small, self.p.dim, tr(self.en, ("Тихий режим", "Quiet mode")));
+            self.choices(Voice);
+            self.label(Face::Small, config::tr(en, "Тихий режим", "Quiet mode"));
             self.choices(Quiet);
-
             self.heading(8, ("Язык интерфейса и речи", "Interface & speech language"));
-            self.label(Face::Small, self.p.dim, tr(self.en, ("Интерфейс", "Interface")));
-            self.choices(Interface);
-            self.label(Face::Small, self.p.dim, tr(self.en, ("Речь", "Speech")));
-            self.choices(Speech);
-
+            for (group, label) in [(Interface, ("Интерфейс", "Interface")), (Speech, ("Речь", "Speech"))] {
+                self.label(Face::Small, tr(en, label));
+                self.choices(group);
+            }
             self.heading(8, ("Звук, клавиши и тема", "Audio, hotkeys & theme"));
             for group in [Theme, Spoken, Hints, Shortcut, Activation] {
                 self.choices(group);
             }
-
-            self.gap(6);
-            self.rule();
-
-            // Local folders & maintenance.
-            let mut maint = vec![Folder, Reset, Task("diagnostics")];
-            if !cfg!(feature = "microsoft-store") {
-                maint.push(Task("update"));
-            }
-            self.buttons(maint.into_iter(), None, false);
-            if !cfg!(feature = "microsoft-store") {
-                self.label(
-                    Face::Small,
-                    self.p.dim,
-                    tr(self.en, ("Автообновления", "Automatic updates")),
-                );
+            self.rule(6);
+            let update = (!cfg!(feature = "microsoft-store")).then_some(Task("update"));
+            self.buttons([Folder, Reset, Task("diagnostics")].into_iter().chain(update), None);
+            if update.is_some() {
+                self.label(Face::Small, config::tr(en, "Автообновления", "Automatic updates"));
                 self.gap(3);
                 self.choices(Updates);
             }
             self.gap(8);
         }
     }
-
     fn compose(dc: HDC, fonts: &Fonts, p: &Palette, dpi: u32, w: i32, view: View<'_>) -> Scene {
         let en = english(view.cfg);
         let margin = scale(if w < scale(420, dpi) { 12 } else { 20 }, dpi);
@@ -12069,6 +11807,8 @@ fn fixed_error(error: &dyn std::error::Error, fallback: &'static str) -> &'stati
         SETTINGS,
         "Откройте настройки WinDive · Open WinDive settings",
         "Settings queue unavailable",
+        "Остановлено · Stopped",
+        "Откройте источник для проверки · Open the source to verify",
         MODELS,
         MIC,
         FOCUS,
@@ -12125,6 +11865,14 @@ fn fixed_error(error: &dyn std::error::Error, fallback: &'static str) -> &'stati
 fn preflight(text: &str) -> R {
     check()?;
     brain::preflight(text).map_err(|_| BLOCKED.into())
+}
+fn instruction(s: &str, literal: bool) -> &str {
+    if literal {
+        return s;
+    }
+    s.split_once(',')
+        .filter(|(name, _)| matches!(name.trim().to_lowercase().as_str(), "виндайв" | "windive"))
+        .map_or(s, |(_, cmd)| cmd.trim_start())
 }
 fn dispatch_control(text: &str, literal: bool, target: Option<Focus>) -> R<bool> {
     check()?;
@@ -12441,7 +12189,7 @@ impl Studio {
             }
         }
         check()?;
-        let text = text.trim();
+        let text = instruction(text.trim(), dictate);
         let spoken = !cli && c["audio"]["spoken"] != false;
         if text.is_empty()
             || (dictate && end_dictation(text))
@@ -12791,7 +12539,8 @@ fn cli_control(args: &[String]) -> R {
             }
             let literal = command == "--dictate";
             let text = read_cli_instruction(literal)?;
-            if dispatch_control(&text, literal, target)? {
+            let text = instruction(&text, literal);
+            if dispatch_control(text, literal, target)? {
                 eprintln!("WinDive: {}", if literal { "dictation" } else { "desktop" });
             } else {
                 let c = if go {
@@ -12799,7 +12548,7 @@ fn cli_control(args: &[String]) -> R {
                 } else {
                     config::load().map_err(|_| SETTINGS)?
                 };
-                let answer = reply(target, &c, &text, |_| Ok(()))?;
+                let answer = reply(target, &c, text, |_| Ok(()))?;
                 writeln!(std::io::stdout().lock(), "{answer}")?;
                 eprintln!("WinDive: reply");
             }
