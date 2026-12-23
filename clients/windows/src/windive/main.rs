@@ -30,13 +30,16 @@ impl Checked for bool {
     }
 }
 fn check() -> R {
-    (!STOP.load(SeqCst)).ensure("Остановлено")
+    (!STOP.load(SeqCst) && unsafe { GetAsyncKeyState(27) } >= 0).ensure("Остановлено")
 }
 fn wait(ms: u64) -> R {
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end {
         check()?;
-        thread::sleep((end - Instant::now()).min(Duration::from_millis(6)))
+        thread::sleep(
+            end.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(6)),
+        )
     }
     check()
 }
@@ -204,14 +207,8 @@ mod config {
             let modulus = field("<Modulus>", "</Modulus>")?;
             let exponent = field("<Exponent>", "</Exponent>")?;
             let bits = u32::try_from(modulus.len() * 8)?;
-            let header = [
-                BCRYPT_RSAPUBLIC_MAGIC.0,
-                bits,
-                u32::try_from(exponent.len())?,
-                bits / 8,
-                0,
-                0,
-            ];
+            let exponent_len = u32::try_from(exponent.len())?;
+            let header = [BCRYPT_RSAPUBLIC_MAGIC.0, bits, exponent_len, bits / 8, 0, 0];
             let mut blob: Vec<_> = header.into_iter().flat_map(u32::to_le_bytes).collect();
             blob.extend(exponent);
             blob.extend(modulus);
@@ -379,8 +376,7 @@ mod speech {
                 }
             }
         }
-        /// Capture mono PCM16 at 16 kHz. `mic` is an active endpoint ID, or empty for the default.
-        /// Silent packets and idle periods both deliver zero-filled chunks.
+        /// Default microphone, mono PCM16 at 16 kHz including silent packets.
         pub fn capture(mut consume: impl FnMut(&[i16]) -> R<bool>) -> R {
             let mut stream = Stream::<IAudioCaptureClient>::new(eCapture, MIC_RATE)?;
             stream.start()?;
@@ -445,9 +441,7 @@ mod speech {
                     let padding = unsafe { self.0.client.GetCurrentPadding()? };
                     let count = samples.len().min(self.0.capacity.saturating_sub(padding) as usize);
                     if count == 0 {
-                        if !self.0.started {
-                            self.0.start()?;
-                        }
+                        self.0.start()?;
                         thread::sleep(POLL);
                         continue;
                     }
@@ -461,7 +455,7 @@ mod speech {
                         ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), dst, count * 2);
                         self.0.service.ReleaseBuffer(frames, 0)?;
                     }
-                    if !self.0.started && padding + frames >= prime {
+                    if padding + frames >= prime {
                         self.0.start()?;
                     }
                     samples = &samples[count..];
@@ -469,16 +463,12 @@ mod speech {
                 check()
             }
             pub fn drain(&mut self) -> R {
-                if !self.0.started && unsafe { self.0.client.GetCurrentPadding()? } > 0 {
-                    self.0.start()?;
-                }
-                loop {
+                while unsafe { self.0.client.GetCurrentPadding()? } > 0 {
                     check()?;
-                    if !self.0.started || unsafe { self.0.client.GetCurrentPadding()? } == 0 {
-                        return Ok(());
-                    }
+                    self.0.start()?;
                     thread::sleep(POLL);
                 }
+                check()
             }
         }
     }
@@ -967,14 +957,11 @@ mod speech {
         tensor(rt, shape, &vec![0.0_f32; elements(shape)?])
     }
     fn best(scores: &[f32]) -> R<usize> {
-        scores
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, s)| s.is_finite())
+        let finite = scores.iter().enumerate().filter(|(_, n)| n.is_finite());
+        let (index, _) = finite
             .reduce(|a, b| if b.1 > a.1 { b } else { a })
-            .map(|(i, _)| i)
-            .ok_or_else(|| "Invalid speech decoder scores".into())
+            .ok_or("Invalid speech decoder scores")?;
+        Ok(index)
     }
     struct Transducer {
         decoder: Session,
@@ -984,15 +971,12 @@ mod speech {
     impl Transducer {
         fn predict(&mut self, rt: &Ort, token: usize) -> R {
             let x = tensor(rt, &[1, 1], &[token as i64])?;
-            let initial;
-            let state = if let Some((_, state)) = self.pred.split_first() {
-                state
-            } else {
-                let shape = [1, 1, PREDICTOR as i64];
-                initial = [zeros(rt, &shape)?, zeros(rt, &shape)?];
-                &initial
+            let shape = [1, 1, PREDICTOR as i64];
+            let mut prediction = match &self.pred[..] {
+                [_, a, b] => self.decoder.run([&x, a, b])?,
+                [] => self.decoder.run([&x, &zeros(rt, &shape)?, &zeros(rt, &shape)?])?,
+                _ => return Err("Invalid decoder state".into()),
             };
-            let mut prediction = self.decoder.run([&x].into_iter().chain(state))?;
             let (_, dec) = prediction[0].read::<f32>()?;
             prediction[0] = tensor(rt, &[1, PREDICTOR as i64, 1], dec)?;
             self.pred = prediction;
@@ -1034,36 +1018,22 @@ mod speech {
         }
     }
 
-    fn flush_frames(len: usize, started: bool) -> usize {
-        let fresh = if started { len.saturating_sub(HOP) } else { len };
-        fresh.div_ceil(HOP).min(STEPS)
-    }
     fn dedup_flush_tail(text: &mut String, before: usize) {
         let (head, tail) = text.split_at(before);
-        let trimmed = tail.trim_start();
-        let separated = trimmed.len() < tail.len() || head.ends_with(char::is_whitespace);
-        if !separated || trimmed.is_empty() {
-            return;
-        }
         let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        let Some(prev) = head
-            .split_whitespace()
-            .next_back()
-            .map(clean)
-            .filter(|w| w.chars().count() >= 2)
-        else {
-            return;
-        };
-        let first_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        if clean(&trimmed[..first_end]) == prev {
-            let rest = trimmed[first_end..].trim_start();
-            let keep_space = !rest.is_empty() && !head.ends_with(char::is_whitespace);
-            let suffix = rest.to_owned();
-            text.truncate(before);
-            if keep_space {
-                text.push(' ');
-            }
-            text.push_str(&suffix);
+        let prev = clean(head.split_whitespace().next_back().unwrap_or_default());
+        let first = tail.split_whitespace().next().unwrap_or_default();
+        if (head.ends_with(char::is_whitespace) || tail.starts_with(char::is_whitespace))
+            && prev.chars().count() >= 2
+            && clean(first) == prev
+        {
+            let rest = tail.trim_start()[first.len()..].trim_start();
+            let gap = if rest.is_empty() || head.ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            text.replace_range(before.., &format!("{gap}{rest}"));
         }
     }
     struct Asr {
@@ -1157,7 +1127,8 @@ mod speech {
             Ok(())
         }
         fn flush(&mut self, rt: &Ort) -> R {
-            let valid = flush_frames(self.pcm.len(), !self.front_state.is_empty());
+            let overlap = if self.front_state.is_empty() { 0 } else { HOP };
+            let valid = self.pcm.len().saturating_sub(overlap).div_ceil(HOP).min(STEPS);
             if valid == 0 {
                 return Ok(());
             }
@@ -1167,38 +1138,14 @@ mod speech {
             dedup_flush_tail(&mut self.text, before);
             Ok(())
         }
-        fn reset(&mut self) -> String {
-            self.pcm.clear();
-            self.front_state.clear();
-            self.step_state.clear();
-            self.decoder.pred.clear();
-            std::mem::take(&mut self.text)
-        }
     }
-
-    #[derive(Default)]
-    struct End {
-        armed: bool,
-    }
-    impl End {
-        fn tick(&mut self, end: f32, vad: f32, fresh: &mut bool) {
-            if vad >= 0.5 {
-                self.armed = true;
-                *fresh = false; // cancel even an EOU from an earlier model tick in this feed
-            } else if self.armed && end >= 0.65 && vad <= 0.25 {
-                self.armed = false;
-                *fresh = true;
-            }
-        }
-    }
-
     struct Eou {
         graph: Session,
         mel: Mel,
         pcm: Vec<f32>,
         frames: Vec<f32>,
         state: Vec<Owned>,
-        end: End,
+        armed: bool,
         rng: u32,
     }
     impl Eou {
@@ -1212,16 +1159,9 @@ mod speech {
                 pcm: Vec::with_capacity(FRAME),
                 frames: Vec::with_capacity(10 * MELS),
                 state: Vec::new(),
-                end: End::default(),
+                armed: false,
                 rng: 1,
             }))
-        }
-        fn reset(&mut self) {
-            self.pcm.clear();
-            self.frames.clear();
-            self.state.clear();
-            self.end = End::default();
-            self.rng = 1;
         }
         fn feed(&mut self, rt: &Ort, mut pcm: &[i16]) -> R<bool> {
             // Only the model's VAD can arm or cancel EOU. Loud background audio
@@ -1248,7 +1188,13 @@ mod speech {
                 let out = self.graph.step([&features], &mut self.state)?;
                 let (end, vad) = (out[0].scalar::<f32>()?, out[1].scalar::<f32>()?);
                 (end.is_finite() && vad.is_finite()).ensure("Non-finite GigaEdge EOU/VAD output")?;
-                self.end.tick(end, vad, &mut fresh);
+                if vad >= 0.5 {
+                    self.armed = true;
+                    fresh = false;
+                } else if self.armed && end >= 0.65 && vad <= 0.25 {
+                    self.armed = false;
+                    fresh = true;
+                }
                 self.frames.clear();
             }
             Ok(fresh)
@@ -1282,22 +1228,11 @@ mod speech {
             self.asr.feed(&self.rt, pcm)?;
             self.eou.as_mut().map_or(Ok(false), |eou| eou.feed(&self.rt, pcm))
         }
-        pub fn partial(&self) -> &str {
-            &self.asr.text
-        }
-        pub fn finish(&mut self) -> R<String> {
-            let result = self.asr.flush(&self.rt);
-            let text = self.reset();
-            result.map(|_| text.trim().to_owned())
-        }
-        pub fn reset(&mut self) -> String {
-            if let Some(eou) = &mut self.eou {
-                eou.reset();
-            }
-            self.asr.reset()
+        pub fn finish(mut self) -> R<String> {
+            self.asr.flush(&self.rt)?;
+            Ok(self.asr.text.trim().to_owned())
         }
     }
-
     unsafe extern "C" {
         fn wd_edge_voice_new(root: *const u16, files: *const u8, files_size: usize, api: *const c_void, env: P) -> P;
         fn wd_edge_voice_free(engine: P);
@@ -1417,6 +1352,9 @@ fn pack() -> R<PathBuf> {
         .max()
         .ok_or_else(|| "No installed speech pack".into())
 }
+fn target(view: &V, id: u64) -> Option<&V> {
+    view["items"].as_array()?.iter().find(|item| id > 0 && item["id"] == id)
+}
 mod browser {
     use super::*;
     use std::{
@@ -1479,7 +1417,7 @@ mod browser {
                 const control = button && box(button) ? button : e;
                 const xy = box(control);
                 if (!xy) continue;
-                add(control, 'video', clean(e.getAttribute('aria-label')) || 'Video', xy, {
+                add(e, 'video', clean(e.getAttribute('aria-label')) || 'Video', xy, {
                     paused: e.paused, time: Math.round(e.currentTime * 10) / 10,
                     duration: Number.isFinite(e.duration) ? Math.round(e.duration) : null,
                     player: media.indexOf(e), ended: e.ended
@@ -1504,7 +1442,7 @@ mod browser {
                 if (!xy) continue;
                 const name = clean(e.innerText) || clean(e.getAttribute('aria-label')) ||
                     clean(e.title) || clean(e.querySelector('img[alt]')?.alt);
-                add(e, 'link', name, xy, {href: e.href});
+                add(e, 'link', name, xy, {href: e.href, section:e.pathname.split('/')[1].slice(0,30)});
             }
             const walker = d.createTreeWalker(d.body, NodeFilter.SHOW_TEXT);
             const range = d.createRange();
@@ -1768,10 +1706,8 @@ mod browser {
             self.serial += 1;
             let id = self.serial;
             let mut msg = json!({"id":id,"method":method,"params":params});
-            if !["Target.", "Browser.", "SystemInfo."]
-                .iter()
-                .any(|p| method.starts_with(p))
-            {
+            let domain = method.split('.').next().unwrap_or_default();
+            if !matches!(domain, "Target" | "Browser" | "SystemInfo") {
                 msg["sessionId"] = json!(self.tabs.get(self.at).ok_or("No active tab")?.session);
             }
             self.send(msg)?;
@@ -1809,12 +1745,10 @@ mod browser {
                     };
                     self.send(json!({"id":0,"sessionId":session,"method":action,"params":args}))?;
                     if main && !allow {
-                        let reason = if p["request"]["method"] != "GET" {
-                            "method"
-                        } else if !allowed(s(&p["request"]["url"])) {
-                            "route"
-                        } else {
-                            "sensitive"
+                        let reason = match &p["request"] {
+                            req if req["method"] != "GET" => "method",
+                            req if !allowed(s(&req["url"])) => "route",
+                            _ => "sensitive",
                         };
                         return Err(format!("Unsafe document navigation blocked: {reason}").into());
                     }
@@ -1904,10 +1838,7 @@ mod browser {
             let args = json!({"objectId":object,"ownProperties":true,"generatePreview":false});
             let props = self.call("Runtime.getProperties", args)?;
             let props = props["result"].as_array().ok_or("Missing document properties")?;
-            let data = props
-                .iter()
-                .find(|p| p["name"] == "data")
-                .ok_or("Missing document data")?;
+            let data = props.iter().find(|p| p["name"] == "data").ok_or("Missing data")?;
             let mut view: V = serde_json::from_str(s(&data["value"]["value"])).map_err(|_| "Invalid document data")?;
             let url = s(&view["url"]);
             location(url)?;
@@ -1941,7 +1872,7 @@ mod browser {
                 let info = targets
                     .iter()
                     .find(|t| t["targetId"] == tab.target)
-                    .ok_or("Owned tab closed")?;
+                    .ok_or("Tab closed")?;
                 let url = s(&info["url"]);
                 location(url)?;
                 let title = s(&info["title"]);
@@ -1962,21 +1893,13 @@ mod browser {
             let view = self.scan("base")?;
             let title = s(&view["title"]);
             (safe_text(title)).ensure("Sensitive page title")?;
-            let visible = |k: &str| {
-                s(&view[k])
-                    .lines()
-                    .filter(|l| safe_text(l))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let text = visible("text");
-            let article = visible("article");
+            let lines = |t: &str| t.lines().filter(|l| safe_text(l)).collect::<Vec<_>>().join("\n");
+            let [text, article] = ["text", "article"].map(|k| lines(s(&view[k])));
             let mut items = view["items"].clone();
-            let fields = ["id", "role", "name", "paused", "time", "duration", "empty"];
+            let fields = ["id", "role", "name", "paused", "time", "duration", "empty", "section"];
             for item in items.as_array_mut().ok_or("Missing targets")? {
-                item.as_object_mut()
-                    .unwrap()
-                    .retain(|k, _| fields.contains(&k.as_str()));
+                let fields_only = item.as_object_mut().ok_or("Invalid item")?;
+                fields_only.retain(|k, _| fields.contains(&k.as_str()));
             }
             let output = json!({
                 "url":view["url"],"title":title,"text":text,"article":article,"items":items,
@@ -1989,20 +1912,14 @@ mod browser {
         fn backend(&mut self, item: &V) -> R<u64> {
             let args = json!({"objectId":item["node"],"depth":0});
             let node = self.call("DOM.describeNode", args)?;
-            node["node"]["backendNodeId"]
-                .as_u64()
-                .ok_or_else(|| "Detached target".into())
+            node["node"]["backendNodeId"].as_u64().ok_or("Detached target".into())
         }
-
         fn bind(&mut self, previous: &V, view: &V, missing: &'static str) -> R<V> {
             let backend = self.backend(previous)?;
             let items = view["items"].as_array().ok_or("Missing live targets")?;
             for item in items {
-                if item["role"] == previous["role"]
-                    && item["name"] == previous["name"]
-                    && item["href"] == previous["href"]
-                    && self.backend(item)? == backend
-                {
+                let same = ["role", "name", "href"].iter().all(|&k| item[k] == previous[k]);
+                if same && self.backend(item)? == backend {
                     return Ok(item.clone());
                 }
             }
@@ -2115,6 +2032,14 @@ mod browser {
             }
             Err("Совпадение не видно".into())
         }
+        pub(super) fn page(&mut self, direction: i64) -> R<String> {
+            self.base = self.scan("base")?;
+            let title = s(&self.base["title"]).to_owned();
+            safe_text(&title).ensure("Sensitive page title")?;
+            let receipt = self.scroll(self.base.clone(), direction)?;
+            (receipt["fullPages"] == 1).ensure("Достигнут край страницы")?;
+            Ok(format!("{title} · {receipt}"))
+        }
         fn scroll(&mut self, mut view: V, pages: i64) -> R<V> {
             ((-10..=10).contains(&pages) && pages != 0).ensure("Invalid page count")?;
             let start = view["y"].as_i64().ok_or("Missing scroll position")?;
@@ -2127,10 +2052,10 @@ mod browser {
                 (h >= 80 && w >= 80 && h <= 32000).ensure("Invalid viewport")?;
                 let args = json!({
                     "x":w/2,"y":h/2,"yDistance":-direction*h,
-                    "speed":(h*3).clamp(1200,12000),"gestureSourceType":"mouse","preventFling":true
+                    "speed":(h*6).clamp(1800,12000),"gestureSourceType":"mouse","preventFling":true
                 });
                 self.call("Input.synthesizeScrollGesture", args)?;
-                wait(70)?;
+                wait(32)?;
                 view = self.live()?;
                 let current = view["y"].as_i64().ok_or("Missing scroll position")?;
                 let moved = (current - previous) * direction;
@@ -2248,11 +2173,7 @@ mod browser {
                 "scroll" => self.scroll(view, amount),
                 "click" | "type" | "select" | "play" | "pause" => {
                     let target = id()?;
-                    let old = self.base["items"]
-                        .as_array()
-                        .and_then(|items| items.iter().find(|item| item["id"] == target))
-                        .ok_or("Target was not observed")?
-                        .clone();
+                    let old = crate::target(&self.base, target as u64).ok_or("Unseen target")?.clone();
                     let item = self.bind(&old, &view, "Unbound before action")?;
                     match op {
                         "click" => {
@@ -2278,10 +2199,10 @@ mod browser {
         pub(super) fn act(&mut self, step: &V) -> R<V> {
             check()?;
             self.base.is_object().ensure("Observe before each browser action")?;
-            let seconds = match s(&step["op"]) {
-                "pause" => 38,
-                "tile" => 25,
-                _ => 15,
+            let seconds = if matches!(s(&step["op"]), "pause" | "tile" | "layout") {
+                38
+            } else {
+                15
             };
             self.end = Instant::now() + Duration::from_secs(seconds);
             let result = self.dispatch(step);
@@ -2294,13 +2215,15 @@ mod planner {
     use super::*;
 
     const POLICY: &str = r#"You are WinDive, a multilingual desktop planner. Understand RU/EN and other languages.
-Ответь на языке пользователя. Follow the user's latest correction, not superseded instructions.
+Ответь на языке пользователя. Follow the user's latest correction, not superseded instructions. Use exact quotes only when answering.
 Return exactly ONE JSON object, no markdown:
 {"op":"...","id":0,"value":"","amount":0,"proof":"..."}
 For a split view from blank, ONLY op layout: value=2..6 HTTPS URLs separated by spaces, LAST opens separately, amount=1 right or -1 left, id=0.
 open, tab: navigate current or new tab to an authorized HTTPS URL in value.
 switch, tile: existing one-based tab number in id.
-Observed id only: link→click, search→type, text→select, video→play/pause. Prefer first-party search, avoid redirects.
+Only observed ids: link→click, search→type (draft ONLY), text→select, video→play/pause. Section is the first path segment.
+For requested searches open public results directly (YouTube /results?search_query= or Google /search?q=) with the FINAL corrected query. Encode spaces as +. Never submit forms.
+Click only observed video links (section watch), not channels. For news use a topical feed, then links to actual articles.
 find: literal visible-page search in value. scroll: signed whole pages in amount, positive down.
 play/pause: amount in seconds when requested, otherwise zero.
 Outside layout, open first, tab for more, window for separate. For existing windows tile by tab id with left/right.
@@ -2387,10 +2310,7 @@ Authorized site allowlist: "#;
         (safe_text(proof) && safe_text(value) && (!proof.is_empty() || op == "stop"))
             .ensure("Unsafe or empty evidence")?;
         let text = !value.trim().is_empty();
-        let role = view["items"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| id > 0 && item["id"] == id))
-            .and_then(|item| item["role"].as_str());
+        let role = target(view, id).and_then(|item| item["role"].as_str());
         let valid = match op {
             "layout" => id == 0 && amount.unsigned_abs() == 1 && text && view["url"] == "about:blank",
             "click" => role == Some("link") && amount == 0,
@@ -2465,15 +2385,14 @@ mod flow {
             .split_once(' ')
             .filter(|(verb, _)| matches!(verb.to_lowercase().as_str(), "открой" | "open"))
             .map_or(task, |(_, url)| url);
-        let scroll = |amount: i32| Some(json!({"op":"scroll","amount":amount}));
-        let local = match lower.trim_end_matches(['!', '.']) {
-            "прокрути вниз" | "пролистай вниз" | "scroll down" => scroll(1),
-            "прокрути вверх" | "пролистай вверх" | "scroll up" => scroll(-1),
-            _ => browser::public(url).then(|| json!({"op":"open","value":url})),
-        };
+        match lower.trim_end_matches(['!', '.']) {
+            "прокрути вниз" | "пролистай вниз" | "scroll down" => return b.page(1),
+            "прокрути вверх" | "пролистай вверх" | "scroll up" => return b.page(-1),
+            _ => (),
+        }
+        let local = browser::public(url).then(|| json!({"op":"open","value":url}));
         let mut view = observe(b)?;
-        let mut history = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let (mut history, mut seen) = (Vec::new(), std::collections::HashSet::new());
         let mut repair = true;
         for _ in 0..10 {
             check()?;
@@ -2495,7 +2414,8 @@ mod flow {
             let explicit = mentions(&lower, "прокрут|пролист|scroll");
             let y = (op != "scroll" || explicit).then_some(&view["y"]);
             let key = json!([view["url"], view["tab"], y, op, step["id"], step["amount"], value]);
-            (seen.insert(key.to_string())).ensure("Действие уже выполнялось")?;
+            let key = key.to_string();
+            (!seen.contains(&key)).ensure("Действие уже выполнялось")?;
             if std::env::var_os("WIN_DIVE_METRICS").is_some() {
                 let tabs = view["tabs"].as_array().map_or(0, Vec::len);
                 eprintln!("op={op} y={} tabs={tabs}", view["y"]);
@@ -2534,6 +2454,7 @@ mod flow {
                 }
                 result => result?,
             };
+            seen.insert(key);
             let next = observe(b)?;
             check()?;
             let title = next["title"].as_str().unwrap_or("");
@@ -2545,9 +2466,6 @@ mod flow {
             if op == "scroll" {
                 let same = next["url"] == view["url"] && next["tab"] == view["tab"];
                 (same && receipt["y"] == next["y"]).ensure("Позиция изменилась")?;
-                if local.is_some() {
-                    (receipt["fullPages"] == 1).ensure("Достигнут край страницы")?;
-                }
             }
             if matches!(op, "tile" | "layout") {
                 let tabs = next["tabs"].as_array().ok_or("Нет вкладок")?;
@@ -2570,9 +2488,11 @@ fn listen() -> R<String> {
     let start = Instant::now();
     speech::audio::capture(|samples| {
         (start.elapsed() < Duration::from_secs(28)).ensure("Не услышал команду")?;
-        Ok(engine.feed(samples)? && !engine.partial().is_empty())
+        engine.feed(samples)
     })?;
-    engine.finish()
+    let result = engine.finish()?;
+    (!result.is_empty()).ensure("Не расслышал. Повторите команду")?;
+    Ok(result)
 }
 fn say(text: &str, speaker: i32) -> R {
     (safe_text(text)).ensure("Конфиденциальный текст")?;
@@ -2634,11 +2554,8 @@ fn preflight(task: &str) -> R {
     let lower = task.trim().to_lowercase();
     (!lower.is_empty() && task.len() <= 4096 && safe_text(task) && !mentions(&lower, BLOCK))
         .ensure("Действие запрещено")?;
-    let stop = matches!(
-        lower.trim_end_matches(['!', '.']),
-        "стоп" | "отмена" | "stop" | "cancel"
-    );
-    (!stop).ensure("Остановлено")
+    let action = lower.trim_end_matches(['!', '.']);
+    (!matches!(action, "стоп" | "отмена" | "stop" | "cancel")).ensure("Остановлено")
 }
 impl Session {
     fn task(&mut self, task: &str) -> R<String> {
@@ -2650,7 +2567,8 @@ impl Session {
             let _finish = Guard(&done, |d| d.store(true, SeqCst));
             flow::run(self, task.trim())
         });
-        if matches!(&result, Err(e) if e.to_string().starts_with("Unsafe document")) {
+        if matches!(&result, Err(e) if mentions(&e.to_string(),"Unsafe document|Chrome disconnected|connection lost|connection failed|Tab closed"))
+        {
             self.browser.take();
         }
         check()?;
@@ -2731,6 +2649,11 @@ fn run() -> R {
     match args.as_slice() {
         ["--version"] => writeln!(io::stdout(), "WinDive {VERSION}").map_err(Into::into),
         ["--self-test"] => self_test(),
+        ["--status"] => {
+            let configured = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+            let status = json!({"version":VERSION,"speech_pack_found":pack().is_ok(),"go_configured":configured("WINDIVE_GO"),"router_configured":configured("WINDIVE_ROUTER")});
+            Ok(writeln!(io::stderr(), "{status}")?)
+        }
         ["--dictate"] => dictate(false),
         ["--listen", "dictation"] => dictate(true),
         ["--listen"] => {
@@ -2803,12 +2726,14 @@ fn boundaries() {
 fn ui() -> R {
     use windows::{
         Win32::{
-            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-            UI::WindowsAndMessaging::*,
+            Foundation::*,
+            Graphics::Gdi::*,
+            UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
         },
         core::{PCWSTR, w},
     };
-    unsafe extern "system" fn events(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    const PANEL: COLORREF = COLORREF(0x242222);
+    unsafe extern "system" fn events(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         unsafe {
             match m {
                 WM_CLOSE => {
@@ -2816,90 +2741,162 @@ fn ui() -> R {
                     PostQuitMessage(0);
                 }
                 WM_COMMAND if matches!(w.0, 1 | 3) => {
-                    let _ = PostMessageW(Some(hwnd), WM_APP, w, l);
+                    let _ = PostMessageW(Some(h), WM_APP, w, l);
                 }
                 WM_COMMAND if w.0 == 2 => STOP.store(true, SeqCst),
-                _ => return DefWindowProcW(hwnd, m, w, l),
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                    let dc = HDC(w.0 as _);
+                    SetTextColor(dc, COLORREF(0xf9f8f8));
+                    SetBkColor(dc, PANEL);
+                    SetDCBrushColor(dc, PANEL);
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as _);
+                }
+                WM_DRAWITEM if l.0 != 0 => {
+                    let d = &*(l.0 as *const DRAWITEMSTRUCT);
+                    let dc = d.hDC;
+                    let mut rect = d.rcItem;
+                    let accent = d.CtlID == 1 || d.itemState.0 & ODS_SELECTED.0 != 0;
+                    SetDCBrushColor(dc, if accent { COLORREF(0x3420eb) } else { COLORREF(0x383433) });
+                    FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+                    SetTextColor(dc, COLORREF(0xffffff));
+                    SetBkMode(dc, TRANSPARENT);
+                    let font = SendMessageW(d.hwndItem, WM_GETFONT, None, None);
+                    let old = SelectObject(dc, HGDIOBJ(font.0 as _));
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(d.hwndItem, &mut buf) as usize;
+                    DrawTextW(dc, &mut buf[..n], &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(dc, old);
+                    if d.itemState.0 & ODS_FOCUS.0 != 0 {
+                        FrameRect(dc, &rect, HBRUSH(GetStockObject(WHITE_BRUSH).0));
+                    }
+                    return LRESULT(1);
+                }
+                _ => return DefWindowProcW(h, m, w, l),
             }
             LRESULT(0)
         }
     }
     unsafe {
+        let dpi = GetDpiForSystem() as i32;
+        let px = |v: i32| (v * dpi + 48) / 96;
         let class = w!("WinDive.Kernel");
         let wc = WNDCLASSW {
             lpszClassName: class,
             lpfnWndProc: Some(events),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(6usize as _),
+            hbrBackground: CreateSolidBrush(COLORREF(0x151313)),
             ..Default::default()
         };
         (RegisterClassW(&wc) != 0).ensure("Ошибка запуска")?;
-        let create = |parent, kind, title, id: usize, (x, y, w, h), style| {
+        let mut lf = LOGFONTW {
+            lfHeight: -px(16),
+            lfWeight: 500,
+            lfQuality: CLEARTYPE_QUALITY,
+            ..Default::default()
+        };
+        lf.lfFaceName[..8].copy_from_slice(&wide("Segoe UI")[..8]);
+        let font = CreateFontIndirectW(&lf);
+        let make = |parent, kind, title, id: usize, style, rect: [i32; 4]| {
+            let top = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let ex = if style == WS_POPUP { top } else { Default::default() };
             let menu = (id != 0).then_some(HMENU(id as _));
-            let flags = style | WS_VISIBLE;
-            let ex = Default::default();
-            let hwnd = CreateWindowExW(ex, kind, title, flags, x, y, w, h, parent, menu, None, None)?;
-            let font = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
-            SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            Ok::<_, windows::core::Error>(hwnd)
+            let [x, y, width, height] = rect.map(px);
+            let h = CreateWindowExW(ex, kind, title, style, x, y, width, height, parent, menu, None, None)?;
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+            if matches!(id, 1..=3) || style == WS_POPUP {
+                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+                if SetWindowRgn(h, Some(region), true) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
+            }
+            Ok::<_, windows::core::Error>(h)
         };
         let frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let title = w!("WinDive   •   Рабочая сессия");
-        let h = create(None, class, title, 0, (80, 60, 510, 195), frame)?;
+        let h = make(None, class, w!("WinDive"), 0, frame, [80, 60, 576, 320])?;
+        let child = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+        let button = child | WINDOW_STYLE(BS_OWNERDRAW as u32);
         let edit =
-            |name, id, y, height, flags| create(Some(h), w!("EDIT"), name, id, (12, y, 470, height), WS_CHILD | flags);
-        let input = edit(w!(""), 4, 10, 26, WS_BORDER | WINDOW_STYLE(128))?;
-        for (id, x, name) in [
-            (1, 12, w!("Выполнить")),
-            (3, 172, w!("Микрофон")),
-            (2, 332, w!("Стоп · Esc")),
+            |title, id, y, height, flags| make(Some(h), w!("EDIT"), title, id, child | flags, [24, y, 510, height]);
+        let input = edit(w!(""), 4, 24, 36, WINDOW_STYLE(128))?;
+        let cue = LPARAM(w!("Что нужно сделать?").0 as _);
+        SendMessageW(input, EM_SETCUEBANNER, Some(WPARAM(1)), Some(cue));
+        for (id, x, width, title) in [
+            (1, 24, 186, w!("Выполнить  →")),
+            (3, 222, 168, w!("Управление")),
+            (2, 402, 132, w!("■  Стоп")),
         ] {
-            create(Some(h), w!("BUTTON"), name, id, (x, 43, 150, 28), WS_CHILD)?;
+            make(Some(h), w!("BUTTON"), title, id, button, [x, 76, width, 42])?;
         }
-        let style = WS_VSCROLL | WINDOW_STYLE(4 | 2048);
-        let output = edit(w!("Задайте вопрос или адрес HTTPS"), 5, 80, 65, style)?;
+        let intro = w!("Диктовка в пустое поле   ·   Ctrl + Alt + D");
+        let output = edit(intro, 5, 136, 114, WS_VSCROLL | WINDOW_STYLE(4 | 2048))?;
+        let bubble = make(None, class, w!("WinDive"), 0, WS_POPUP, [24, 24, 232, 56])?;
+        let stop = make(Some(bubble), w!("BUTTON"), w!(""), 2, button, [6, 6, 220, 44])?;
         let label = |s: &str| SetWindowTextW(output, PCWSTR(wide(s).as_ptr()));
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let hotkey = RegisterHotKey(Some(h), 6, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'D' as u32);
+        if hotkey.is_err() {
+            label("Диктовка недоступна. Ctrl + Alt + D уже занято.")?;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
         let (send, recv) = std::sync::mpsc::channel::<String>();
         let destination = h.0 as usize;
         let worker = thread::spawn(move || {
             let mut session = Session::default();
-            for task in rx {
-                let answer = (if task.is_empty() { listen() } else { Ok(task) }).and_then(|s| session.task(&s));
+            for (id, task) in rx {
+                let answer = match id {
+                    6 => dictate(true).map(|_| "Текст вставлен".into()),
+                    3 => listen().and_then(|s| session.task(&s)),
+                    _ => session.task(&task),
+                };
                 send.send(answer.unwrap_or_else(|e| e.to_string())).ok()?;
                 PostMessageW(Some(HWND(destination as _)), WM_APP + 1, WPARAM(0), LPARAM(0)).ok()?;
             }
             Some(())
         });
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetFocus(Some(input));
         let mut busy = false;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if let Ok(result) = recv.try_recv() {
+                busy = false;
+                let _ = ShowWindow(bubble, SW_HIDE);
                 label(&result)?;
-                busy = false
             }
-            if !busy && msg.message == WM_APP && matches!(msg.wParam.0, 1 | 3) {
-                let mut buf = [0u16; 2048];
-                let n = GetWindowTextW(input, &mut buf);
-                let text = String::from_utf16_lossy(&buf[..n as usize]);
-                let voice = msg.wParam.0 == 3;
-                if voice || !text.trim().is_empty() {
-                    STOP.store(false, SeqCst);
-                    busy = true;
-                    label(if voice {
-                        "Запуск микрофона…"
-                    } else {
-                        "Выполняю…"
-                    })?;
-                    tx.send(if voice { String::new() } else { text })?;
+            let enter = msg.message == WM_KEYDOWN && msg.wParam.0 == 13 && msg.hwnd == input;
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 27 {
+                STOP.store(true, SeqCst);
+            } else if enter || matches!(msg.message, WM_APP | WM_HOTKEY) {
+                let id = if enter { 1 } else { msg.wParam.0 };
+                if !busy {
+                    let mut buf = [0u16; 4098];
+                    let n = GetWindowTextW(input, &mut buf) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    if id != 1 || !text.trim().is_empty() {
+                        STOP.store(false, SeqCst);
+                        busy = true;
+                        let state = match id {
+                            3 => w!("Управление    ■  Стоп"),
+                            6 => w!("Диктовка    ■  Стоп"),
+                            _ => w!("Выполняю    ■  Стоп"),
+                        };
+                        SetWindowTextW(stop, state)?;
+                        let _ = ShowWindow(bubble, SW_SHOWNOACTIVATE);
+                        label("Выполняю…")?;
+                        tx.send((id, text))?;
+                    }
                 }
+            } else if !IsDialogMessageW(h, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
         }
+        STOP.store(true, SeqCst);
         drop(tx);
         let _ = worker.join();
+        let _ = DestroyWindow(bubble);
         let _ = DestroyWindow(h);
+        let _ = DeleteObject(font.into());
+        let _ = UnregisterClassW(class, None);
     }
     Ok(())
 }
