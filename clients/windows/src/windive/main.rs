@@ -116,7 +116,7 @@ fn post(router: bool, payload: V) -> R<V> {
     } else {
         ("WINDIVE_GO", w!("opencode.ai"), chat, 9500)
     };
-    let key = std::env::var(var).map_err(|_| "Нет ключа провайдера")?;
+    let key = connection::key(var).ok_or("Откройте «Настройки» и подключите провайдера.")?;
     (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).ensure("Проверьте профиль")?;
     static SESSION: OnceLock<String> = OnceLock::new();
     let mut auth = format!("Authorization: Bearer {key}\r\nContent-Type: application/json\r\n");
@@ -481,7 +481,7 @@ mod speech {
             }
             Ok(())
         }
-        fn file(&mut self, base: &Path, name: &str, pin: &Json) -> R<PathBuf> {
+        pub(super) fn file(&mut self, base: &Path, name: &str, pin: &Json) -> R<PathBuf> {
             (relative(name)).ensure("Invalid speech file name")?;
             let expected = pin["sha256"].as_str().ok_or("Missing speech file hash")?;
             let path = base.join(name);
@@ -508,8 +508,20 @@ mod speech {
             if data_encoding::HEXLOWER.encode(&digest) != expected {
                 return Err(format!("Speech file hash mismatch: {name}").into());
             }
-            self.held.push(reader.into_inner());
+            let mut checked = reader.into_inner();
+            std::io::Seek::rewind(&mut checked)?;
+            self.held.push(checked);
             Ok(path)
+        }
+        pub(super) fn checked(path: &Path, digest: &str, size: u64) -> R<File> {
+            let mut pins = Self::default();
+            let name = path.file_name().and_then(|s| s.to_str()).ok_or("Invalid name")?;
+            pins.file(
+                path.parent().ok_or("Invalid path")?,
+                name,
+                &serde_json::json!({"sha256":digest,"size":size}),
+            )?;
+            pins.held.pop().ok_or_else(|| "Missing file".into())
         }
         fn read(&mut self, base: &Path, name: &str, pins: &Json) -> R<Vec<u8>> {
             self.file(base, name, &pins[name])?;
@@ -1247,8 +1259,688 @@ mod speech {
         }
     }
 }
+mod setup {
+    //! Pinned Sber checkpoint and Microsoft CPU runtime. The caller owns the
+    //! exclusive staging directory and removes it on failure or cancellation.
+    use std::{
+        ffi::{OsString, c_void},
+        fs::{self, File},
+        io::{Seek, Write},
+        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    use windows::{
+        Win32::{
+            Networking::WinHttp::*,
+            System::{SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW},
+        },
+        core::{PCWSTR, w},
+    };
+
+    use super::speech::Pins;
+
+    struct Source<'a> {
+        label: &'static str,
+        host: &'static str,
+        path: &'a str,
+        file: &'a str,
+        size: u64,
+        digest: &'a str,
+    }
+    const RUNTIME: Source = Source {
+        label: "ONNX Runtime",
+        host: "files.pythonhosted.org",
+        path: "/packages/4a/93/aba75358133b3a941d736816dd392f687e7eab77215a6e429879080b76b6/onnxruntime-1.23.2-cp313-cp313-win_amd64.whl",
+        file: "onnxruntime.whl",
+        size: 13_470_276,
+        digest: "1f9cc0a55349c584f083c1c076e611a7c35d5b867d5d6e6d6c823bf821978088",
+    };
+    // Only native binaries, their license and accompanying notices. No Python code.
+    #[rustfmt::skip]
+const MEMBERS: &[(&str, u64, &str)] = &[
+    ("onnxruntime/capi/onnxruntime.dll", 15_709_728, "c23ac24e40ef4f94201d2b9265482ec211a28dfbf2c480273de35db97a38adbb"),
+    ("onnxruntime/capi/onnxruntime_providers_shared.dll", 22_048, "bc86bd4cb1bb500d0b081150aaba714d329378a4d02b0388bff112675dfb89bc"),
+    ("onnxruntime/LICENSE", 1_094, "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"),
+    ("onnxruntime/ThirdPartyNotices.txt", 333_022, "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6"),
+    ("onnxruntime/Privacy.md", 2_490, "bfb7712b075f3f07e3ebee5dc2a296d1de32dbf71ad28663f73d1538cb6c3b08"),
+];
+    const CANCELLED: &str = "Загрузка отменена.";
+    const DISK: &str = "Не удалось сохранить модель. Проверьте свободное место и доступ к папке.";
+    const UNPACK: &str = "Не удалось распаковать ONNX Runtime. Проверьте наличие tar.exe в System32.";
+
+    fn check(stop: &AtomicBool) -> Result<(), String> {
+        if stop.load(Ordering::Acquire) {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    struct Http(*mut c_void);
+    impl Drop for Http {
+        fn drop(&mut self) {
+            // SAFETY: the uniquely owned synchronous handle is released exactly once.
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+
+    enum Failure {
+        Network,
+        Http(u32),
+        Fatal(&'static str),
+    }
+    impl Http {
+        fn new(p: *mut c_void) -> Result<Self, Failure> {
+            if p.is_null() {
+                Err(Failure::Network)
+            } else {
+                Ok(Self(p))
+            }
+        }
+    }
+
+    fn transfer(
+        src: &Source,
+        file: &mut File,
+        stop: &AtomicBool,
+        emit: &mut impl FnMut(String),
+    ) -> Result<(), Failure> {
+        let host: Vec<_> = src.host.encode_utf16().chain([0]).collect();
+        let path: Vec<_> = src.path.encode_utf16().chain([0]).collect();
+        let network = |_| Failure::Network;
+        let active = || {
+            if stop.load(Ordering::Acquire) {
+                Err(Failure::Fatal(CANCELLED))
+            } else {
+                Ok(())
+            }
+        };
+        // SAFETY: all buffers live through the synchronous calls and the handles
+        // drop in reverse order. Signed CDN URLs are required for the Hugging Face assets.
+        unsafe {
+            active()?;
+            let null = PCWSTR::null();
+            let session = Http::new(WinHttpOpen(
+                w!("WinDive/5"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                null,
+                null,
+                0,
+            ))?;
+            WinHttpSetTimeouts(session.0, 5000, 8000, 8000, 15000).map_err(network)?;
+            let conn = Http::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
+            let req = Http::new(WinHttpOpenRequest(
+                conn.0,
+                w!("GET"),
+                PCWSTR(path.as_ptr()),
+                null,
+                null,
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            ))?;
+            let redirects = if src.host == "huggingface.co" {
+                WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+            } else {
+                WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+            };
+            WinHttpSetOption(
+                Some(req.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&redirects.to_ne_bytes()),
+            )
+            .map_err(network)?;
+            let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+            WinHttpSetOption(
+                Some(req.0),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disabled.to_ne_bytes()),
+            )
+            .map_err(network)?;
+            active()?;
+            WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(network)?;
+            active()?;
+            WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(network)?;
+            let mut status = 0u32;
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null,
+                Some((&mut status as *mut u32).cast()),
+                &mut 4,
+                std::ptr::null_mut(),
+            )
+            .map_err(network)?;
+            if status != 200 {
+                return Err(Failure::Http(status));
+            }
+            let mut buf = [0u8; 65536];
+            let mut total = 0u64;
+            let mut last = 0;
+            loop {
+                active()?;
+                let mut n = 0;
+                WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).map_err(network)?;
+                if n == 0 {
+                    break;
+                }
+                total += u64::from(n);
+                if total > src.size {
+                    return Err(Failure::Fatal("Получено больше данных, чем указано в описании модели."));
+                }
+                file.write_all(&buf[..n as usize]).map_err(|_| Failure::Fatal(DISK))?;
+                let percent = total * 100 / src.size;
+                if percent >= last + 2 || percent == 100 {
+                    emit(format!("{} · {percent} %", src.label));
+                    last = percent;
+                }
+            }
+            if total != src.size {
+                return Err(Failure::Network);
+            }
+        }
+        Ok(())
+    }
+
+    fn download(src: &Source, dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<File, String> {
+        check(stop)?;
+        let path = dir.join(src.file);
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)
+            .map_err(|_| DISK)?;
+        emit(format!("{} · подключение к {}", src.label, src.host));
+        for attempt in 0..2 {
+            let result = transfer(src, &mut file, stop, emit);
+            check(stop)?;
+            match result {
+                Ok(()) => break,
+                Err(Failure::Fatal(message)) => return Err(message.into()),
+                Err(Failure::Network | Failure::Http(408 | 429 | 500..=599)) if attempt == 0 => {
+                    emit(format!("{} · повторная попытка загрузки", src.label));
+                    for _ in 0..10 {
+                        check(stop)?;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    file.set_len(0).and_then(|_| file.rewind()).map_err(|_| DISK)?;
+                }
+                Err(Failure::Http(code)) => return Err(format!("{} · HTTP {code}. Загрузка остановлена.", src.host)),
+                Err(Failure::Network) => {
+                    return Err(format!(
+                        "Не удалось загрузить {}. Проверьте соединение с {}.",
+                        src.label, src.host
+                    ));
+                }
+            }
+        }
+        file.sync_all().map_err(|_| DISK)?;
+        drop(file);
+        check(stop)?;
+        emit(format!("{} · проверка SHA-256", src.label));
+        let locked = Pins::checked(&path, src.digest, src.size)
+            .map_err(|_| format!("{} не прошёл проверку SHA-256.", src.label))?;
+        check(stop)?;
+        Ok(locked)
+    }
+
+    fn system_tar() -> Result<PathBuf, String> {
+        let mut buf = [0u16; 32768];
+        // SAFETY: the system receives the true size of the destination.
+        let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(UNPACK.into());
+        }
+        let tar = PathBuf::from(OsString::from_wide(&buf[..n])).join("tar.exe");
+        if !tar.is_absolute() || !tar.is_file() {
+            return Err(UNPACK.into());
+        }
+        Ok(tar)
+    }
+
+    fn extract(tar: &Path, dir: &Path, stop: &AtomicBool) -> Result<(), String> {
+        check(stop)?;
+        let runtime = dir.join("runtime");
+        fs::create_dir(&runtime).map_err(|_| DISK)?;
+        let mut child = Command::new(tar)
+            .current_dir(dir)
+            .args(["-xf", RUNTIME.file, "-C", "runtime"])
+            .args(MEMBERS.iter().map(|e| e.0))
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| UNPACK)?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err(UNPACK.into()),
+                Ok(None) if !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(90) => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    check(stop)?;
+                    return Err(UNPACK.into());
+                }
+            }
+        }
+        for &(name, size, hash) in MEMBERS {
+            check(stop)?;
+            Pins::checked(&runtime.join(name), hash, size)
+                .map_err(|_| format!("ONNX Runtime · файл {name} не прошёл проверку SHA-256."))?;
+        }
+        Ok(())
+    }
+
+    fn runtime(dir: &Path, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+        check(stop)?;
+        let tar = system_tar()?;
+        let wheel = download(&RUNTIME, dir, stop, emit)?;
+        // verified_file denies writes and deletion until the extractor has exited.
+        emit("Распаковываю ONNX Runtime…".into());
+        extract(&tar, dir, stop)?;
+        drop(wheel);
+        fs::remove_file(dir.join(RUNTIME.file)).map_err(|_| DISK)?;
+        Ok(())
+    }
+    fn voice_file(
+        dir: &Path,
+        file: &str,
+        size: u64,
+        digest: &str,
+        stop: &AtomicBool,
+        emit: &mut impl FnMut(String),
+    ) -> Result<(), String> {
+        // This path is exclusively from the embedded, hash-pinned file list.
+        let remote = if file == "LICENSE.txt" || file.starts_with("eou/model/") {
+            file.to_owned()
+        } else {
+            format!("tts/{file}")
+        };
+        let path = format!("/ai-sage/GigaEdge-Models/resolve/d73a095e41605a0c943b3058d37b63e62c77fb5f/{remote}");
+        let src = Source {
+            label: "GigaEdge TTS",
+            host: "huggingface.co",
+            path: &path,
+            file,
+            size,
+            digest,
+        };
+        if let Some(parent) = dir.join(file).parent() {
+            fs::create_dir_all(parent).map_err(|_| DISK)?;
+        }
+        download(&src, dir, stop, emit)?;
+        Ok(())
+    }
+
+    mod materialize {
+        //! Construct the exact streaming ONNX graph from the pinned upstream Giga checkpoint.
+        //! No pickle interpreter. The embedded layout contains operator topology and tensor
+        //! offsets only. Every learned tensor is expanded from the local, SHA-verified file.
+        //! See LAYOUT.md and GigaAM-LICENSE. The input file stays locked for this operation.
+        use std::{
+            ffi::c_void,
+            fs::File,
+            io::{BufWriter, Read, Seek, SeekFrom, Write},
+            path::Path,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        const INVALID: &str = "Схема преобразования GigaAM не прошла проверку.";
+        const DISK: &str = "Не удалось собрать GigaAM. Проверьте свободное место на диске.";
+        type R<T> = Result<T, String>;
+        #[link(name = "cabinet")]
+        unsafe extern "system" {
+            fn CreateDecompressor(algorithm: u32, alloc: *const c_void, handle: *mut *mut c_void) -> i32;
+            fn Decompress(
+                handle: *mut c_void,
+                input: *const u8,
+                len: usize,
+                output: *mut u8,
+                capacity: usize,
+                used: *mut usize,
+            ) -> i32;
+            fn CloseDecompressor(handle: *mut c_void) -> i32;
+        }
+        fn unpack() -> R<Vec<u8>> {
+            let (source, size) = (&include_bytes!("giga/rnnt.layout")[..], 1_085_805);
+            let mut out = vec![0u8; size];
+            let mut used = 0;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: XPRESS_HUFF (4) is provided by Windows. All pointers/lengths
+            // refer to live allocations. Only the built-in graph layout reaches it.
+            unsafe {
+                if CreateDecompressor(4, std::ptr::null(), &mut handle) == 0 {
+                    return Err(INVALID.into());
+                }
+                let ok = Decompress(
+                    handle,
+                    source.as_ptr(),
+                    source.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut used,
+                );
+                CloseDecompressor(handle);
+                if ok == 0 || used != size {
+                    return Err(INVALID.into());
+                }
+            }
+            Ok(out)
+        }
+
+        // Compile-time-independent IEEE binary16 -> binary32 expansion. ONNX expects
+        // the original exporter's IEEE bits, including signed zero and subnormals.
+        fn float(h: u16) -> f32 {
+            let exp = (h >> 10) & 31;
+            let fraction = u32::from(h & 1023);
+            let sign = u32::from(h & 0x8000) << 16;
+            let magnitude = match exp {
+                0 => (fraction as f32 * (1.0 / 16777216.0)).to_bits(),
+                31 => 0x7f800000 | (fraction << 13),
+                _ => ((u32::from(exp) + 112) << 23) | (fraction << 13),
+            };
+            f32::from_bits(sign | magnitude)
+        }
+        fn word(data: &mut &[u8]) -> R<usize> {
+            let Some((n, rest)) = data.split_at_checked(4) else {
+                return Err(INVALID.into());
+            };
+            *data = rest;
+            Ok(u32::from_le_bytes(n.try_into().unwrap()) as usize)
+        }
+        fn literal(data: &mut &[u8], out: &mut impl Write) -> R<()> {
+            let size = word(data)?;
+            let (bytes, rest) = data.split_at_checked(size).ok_or(INVALID)?;
+            out.write_all(bytes).map_err(|_| DISK)?;
+            *data = rest;
+            Ok(())
+        }
+
+        fn tensor(data: &mut &[u8], input: &mut File, out: &mut impl Write, table: &[f32]) -> R<()> {
+            let op = word(data)?;
+            let offset = word(data)?;
+            let n = word(data)?;
+            let width = word(data)?;
+            let factor = f32::from_bits(word(data)? as u32);
+            if n == 0 || n > 8_388_608 {
+                return Err(INVALID.into());
+            }
+            let size = match op {
+                0 => n,
+                1 | 2 | 4 => n * 2,
+                5 => n * 4,
+                3 if matches!(width, 1 | 3) && n % width == 0 => ((n / width - 1) * 5 + width) * 2,
+                _ => return Err(INVALID.into()),
+            };
+            let mut buffer = vec![0u8; size];
+            input.seek(SeekFrom::Start(offset as u64)).map_err(|_| DISK)?;
+            input.read_exact(&mut buffer).map_err(|_| DISK)?;
+            if op == 0 {
+                return out.write_all(&buffer).map_err(|_| DISK.into());
+            }
+            let half = |i: usize| table[u16::from_le_bytes([buffer[i * 2], buffer[i * 2 + 1]]) as usize];
+            let mut values = vec![0f32; n];
+            match op {
+                1 => {
+                    for (i, y) in values.iter_mut().enumerate() {
+                        *y = half(i) * factor;
+                    }
+                }
+                2 | 5 if width > 0 && n % width == 0 => {
+                    // Blocked transpose bounds cache misses on the large MatMul weights.
+                    let cols = n / width;
+                    for base in (0..width).step_by(32) {
+                        for col in 0..cols {
+                            for row in base..(base + 32).min(width) {
+                                values[row * cols + col] = if op == 5 {
+                                    let i = (col * width + row) * 4;
+                                    f32::from_le_bytes(buffer[i..i + 4].try_into().map_err(|_| INVALID)?)
+                                } else {
+                                    half(col * width + row) * factor
+                                };
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    for (i, y) in values.iter_mut().enumerate() {
+                        *y = half(i / width * 5 + i % width);
+                    }
+                }
+                4 if n == 1 => values[0] = half(0) * half(0),
+                _ => return Err(INVALID.into()),
+            }
+            // SAFETY: only little-endian Windows x64 is packaged. This immutable
+            // byte slice is bounded by the initialized f32 vector and never escapes.
+            let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+            out.write_all(bytes).map_err(|_| DISK.into())
+        }
+
+        pub(super) fn assemble(
+            input: &mut File,
+            network: &Path,
+            graphs: &[&str],
+            stop: &AtomicBool,
+            emit: &mut impl FnMut(String),
+        ) -> R<()> {
+            let decoded = unpack()?;
+            let total = 404;
+            let mut data = decoded.as_slice();
+            let table: Vec<f32> = (0..=u16::MAX).map(float).collect();
+            let mut completed = 0;
+            let mut last = 0;
+            for name in graphs
+                .iter()
+                .copied()
+                .chain(["window.npy", "mel.npy", "streaming.json", "raw.json"])
+            {
+                let mut file = BufWriter::new(File::create_new(network.join(name)).map_err(|_| DISK)?);
+                let count = word(&mut data)?;
+                for _ in 0..count {
+                    if stop.load(Ordering::Acquire) {
+                        return Err("Установка GigaAM отменена.".into());
+                    }
+                    literal(&mut data, &mut file)?;
+                    tensor(&mut data, input, &mut file, &table)?;
+                    completed += 1;
+                    if completed > total {
+                        return Err(INVALID.into());
+                    }
+                    let pct = completed * 100 / total;
+                    if pct >= last + 5 {
+                        emit(format!("Подготовка GigaAM v4 · {pct} %"));
+                        last = pct;
+                    }
+                }
+                literal(&mut data, &mut file)?;
+                file.flush().and_then(|_| file.get_ref().sync_all()).map_err(|_| DISK)?;
+            }
+            if !data.is_empty() || completed != total {
+                return Err(INVALID.into());
+            }
+            Ok(())
+        }
+    }
+
+    pub fn ready(pack: &Path) -> bool {
+        let Ok((manifest, _)) = super::config::registries() else {
+            return false;
+        };
+        let edge = pack.with_file_name(super::speech::TTS);
+        let matches = |root: &Path, files: &serde_json::Value| {
+            files.as_object().is_some_and(|map| {
+                map.iter().all(|(n, p)| {
+                    root.join(n)
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && Some(m.len()) == p["size"].as_u64())
+                })
+            })
+        };
+        matches(&pack.join("dictation"), &manifest["profiles"]["dictation"]["files"])
+            && matches(&edge, &manifest["gigaedge"]["tts"]["files"])
+            && matches(&edge.join("eou"), &manifest["gigaedge"]["eou"]["files"])
+            && ["onnxruntime.dll", "onnxruntime_providers_shared.dll"]
+                .iter()
+                .all(|n| pack.join("runtime/onnxruntime/capi").join(n).is_file())
+    }
+    pub fn prerequisites() -> std::result::Result<(), &'static str> {
+        let mut buf = [0u16; 32768];
+        let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err("Не удалось найти папку Windows.");
+        }
+        let dir = PathBuf::from(OsString::from_wide(&buf[..n]));
+        if !dir.join("tar.exe").is_file() {
+            return Err("В Windows отсутствует tar.exe. Восстановите системные компоненты.");
+        }
+        if !["vcruntime140.dll", "msvcp140.dll"]
+            .iter()
+            .all(|f| dir.join(f).is_file())
+        {
+            return Err(
+                "Сначала установите Microsoft Visual C++ x64. Инструкции • learn.microsoft.com/cpp/windows/latest-supported-vc-redist",
+            );
+        }
+        Ok(())
+    }
+    pub fn setup(mut emit: impl FnMut(String)) -> super::R<String> {
+        use super::{STOP, config, speech};
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::HSTRING;
+        let stop = &STOP;
+        prerequisites()?;
+        let profile = super::profile()?;
+        let mut pins = Pins::default();
+        fs::create_dir_all(&profile)?;
+        pins.open_dirs(&profile)?;
+        let root = profile.join("Models");
+        fs::create_dir_all(&root)?;
+        pins.open_dirs(&root)?;
+        let _lock = speech::no_reparse(0, 0x04000000)
+            .write(true)
+            .create_new(true)
+            .open(root.join(".setup-v5.lock"))
+            .map_err(|_| "Установка уже запущена или папка недоступна.")?;
+        let (reg, _) = config::registries()?;
+        let dict = &reg["profiles"]["dictation"];
+        let src = &dict["source"];
+        let verify = |p: &Path| -> super::R {
+            drop(speech::Engine::new(p)?);
+            drop(speech::Voice::new(p)?);
+            Ok(())
+        };
+        if let Ok(p) = super::pack()
+            && ready(&p)
+        {
+            emit("Проверяю речевые модели…".into());
+            if verify(&p).is_ok() {
+                return Ok("Речь готова. Нажмите «Прослушать» или Ctrl + Win.".into());
+            }
+        }
+        check(stop)?;
+        let mut free = 0;
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(root.as_os_str()), Some(&mut free), None, None)? };
+        if free < 2_200_000_000 {
+            return Err("Освободите 2,2 ГБ для установки речи.".into());
+        }
+        let tmp = super::profile()?.join("tmp");
+        fs::create_dir_all(&tmp)?;
+        pins.open_dirs(&tmp)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let stage = tmp.join(format!("run-{}-{stamp}", std::process::id()));
+        fs::create_dir(&stage)?;
+        struct Staging(PathBuf);
+        impl Drop for Staging {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage = Staging(stage.clone());
+        let dir = stage.join("asr");
+        fs::create_dir(&dir)?;
+        let edge = stage.join(speech::TTS);
+        let mut guard = Pins::default();
+        guard.open_dirs(&dir)?;
+        runtime(&dir, stop, &mut emit)?;
+        let ckpt = Source {
+            label: "GigaAM v4",
+            host: "cdn.chatwm.opensmodel.sberdevices.ru",
+            path: src["path"].as_str().ok_or(DISK)?,
+            file: "rnnt.ckpt",
+            size: src["size"].as_u64().ok_or(DISK)?,
+            digest: src["sha256"].as_str().ok_or(DISK)?,
+        };
+        let mut input = download(&ckpt, &dir, stop, &mut emit)?;
+        let out = dir.join("dictation");
+        fs::create_dir(&out)?;
+        let graphs = dict["graphs"]
+            .as_array()
+            .ok_or(DISK)?
+            .iter()
+            .map(|v| v.as_str().ok_or(DISK))
+            .collect::<Result<Vec<_>, _>>()?;
+        materialize::assemble(&mut input, &out, &graphs, stop, &mut emit)?;
+        drop(input);
+        fs::remove_file(dir.join(ckpt.file))?;
+        fs::write(dir.join("GigaAM-LICENSE"), include_bytes!("giga/GigaAM-LICENSE"))?;
+        for (name, prefix) in [("eou", "eou/"), ("tts", "")] {
+            let files = reg["gigaedge"][name]["files"].as_object().ok_or(DISK)?;
+            for (i, (file, pin)) in files.iter().enumerate() {
+                let file = format!("{prefix}{file}");
+                let total = files.len();
+                let mut last = Instant::now() - Duration::from_secs(1);
+                voice_file(
+                    &edge,
+                    &file,
+                    pin["size"].as_u64().ok_or(DISK)?,
+                    pin["sha256"].as_str().ok_or(DISK)?,
+                    stop,
+                    &mut |msg| {
+                        if last.elapsed() >= Duration::from_millis(350) {
+                            let info = if msg.ends_with('%') {
+                                msg.split('·').next_back().unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            emit(format!("Голос · {} из {total}  {info}", i + 1));
+                            last = Instant::now();
+                        }
+                    },
+                )?;
+            }
+        }
+        emit("Проверяю распознавание и голос…".into());
+        verify(&dir)?;
+        check(stop)?;
+        drop(guard);
+        let dest = root.join(format!("voice-v5-{stamp:020}"));
+        for retry in 0..=8 {
+            check(stop)?;
+            match fs::rename(&stage, &dest) {
+                Ok(()) => break,
+                Err(e) if retry < 8 && e.raw_os_error() == Some(32) => std::thread::sleep(Duration::from_millis(160)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok("Речь готова. Нажмите «Прослушать» или Ctrl + Win.".into())
+    }
+}
 fn profile() -> R<PathBuf> {
-    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local profile")?).join("WinDive"))
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local profile")?);
+    (p.is_absolute() && matches!(p.components().next(),Some(std::path::Component::Prefix(pref)) if matches!(pref.kind(),std::path::Prefix::Disk(_)))).ensure("Требуется локальный профиль Windows")?;
+    Ok(p.join("WinDive"))
 }
 fn pack() -> R<PathBuf> {
     let root = profile()?.join("Models");
@@ -1256,6 +1948,20 @@ fn pack() -> R<PathBuf> {
     use std::path::{Component, Prefix};
     let drive = matches!(dir.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)));
     (dir.is_absolute() && drive).ensure("Local models required")?;
+    if let Ok(entries) = fs::read_dir(&dir)
+        && let Some(p) = entries
+            .flatten()
+            .filter(|p| {
+                let name = p.file_name();
+                name.to_str()
+                    .and_then(|n| n.strip_prefix("voice-v5-"))
+                    .is_some_and(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map(|e| e.path().join("asr"))
+            .max()
+    {
+        return Ok(p);
+    }
     fs::read_dir(dir)
         .map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -5614,7 +6320,7 @@ mod flow {
             && local.is_none()
             && !hint
             && session.browser.is_some()
-            && std::env::var_os("WINDIVE_ROUTER").is_some();
+            && connection::key("WINDIVE_ROUTER").is_some();
         let (mut view, quick) = thread::scope(|sc| -> R<_> {
             let worker = use_router.then(|| sc.spawn(|| reflex::decide(task)));
             let snapshot = match session.browser.as_mut() {
@@ -6012,29 +6718,118 @@ fn listen_command(session: &mut Session) -> R<String> {
     let task = command_input(&listen()?)?;
     session.task(&task)
 }
-const MISSING_SPEECH: &str =
-    "В WinDive 3.2.2 откройте «Установка» и установите GigaAM и GigaEdge для этого пользователя Windows.";
+const MISSING_SPEECH: &str = "Откройте «Настройки» и нажмите «Скачать модели речи».";
 const SAMPLE: &str = "Привет! Так звучит мой голос. Какую задачу выполним сегодня?";
 fn speaker() -> i32 {
     let mut byte = [0; 2];
     let file = profile().ok().and_then(|p| fs::File::open(p.join("speaker-v5")).ok());
     i32::from(file.is_some_and(|mut f| f.read(&mut byte).ok() == Some(1) && byte[0] == b'1'))
 }
+mod connection {
+    use super::*;
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::Cryptography::*,
+        },
+        core::PCWSTR,
+    };
+    fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        if data.is_empty() || data.len() > 65536 {
+            return Err("Повреждён профиль WinDive".into());
+        }
+        let src = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr().cast_mut(),
+        };
+        let mut dst = CRYPT_INTEGER_BLOB::default();
+        // DPAPI binds the entire profile, including its destination, to this Windows user.
+        unsafe {
+            let result = if protect {
+                CryptProtectData(
+                    &src,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut dst,
+                )
+            } else {
+                CryptUnprotectData(&src, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut dst)
+            };
+            result.map_err(|_| "Не удалось открыть профиль текущего пользователя Windows")?;
+            if dst.pbData.is_null() {
+                return Err("Пустой профиль".into());
+            }
+            let bytes = std::slice::from_raw_parts_mut(dst.pbData, dst.cbData as usize);
+            let out = bytes.to_vec();
+            bytes.fill(0);
+            let _ = LocalFree(Some(HLOCAL(dst.pbData.cast())));
+            Ok(out)
+        }
+    }
+
+    pub const NAMES: [&str; 2] = ["WINDIVE_GO", "WINDIVE_ROUTER"];
+    fn path() -> R<PathBuf> {
+        Ok(profile()?.join("connections-v5.bin"))
+    }
+    fn read() -> R<V> {
+        let file = path()?;
+        if !file.try_exists()? {
+            return Ok(json!({}));
+        }
+        (fs::metadata(&file)?.len() <= 65536).ensure("Проверьте профиль")?;
+        let mut data = dpapi(&fs::read(file)?, false)?;
+        let v = serde_json::from_slice(&data);
+        data.fill(0);
+        let v: V = v?;
+        v.is_object().ensure("Профиль недоступен")?;
+        Ok(v)
+    }
+    pub fn key(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| read().ok()?[name].as_str().map(String::from))
+    }
+    pub fn save(values: [String; 2]) -> R {
+        let mut v = read()?;
+        let mut changed = false;
+        for (name, value) in NAMES.into_iter().zip(values) {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            (value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic())).ensure("Проверьте формат")?;
+            v[name] = json!(value);
+            changed = true;
+        }
+        changed.ensure("Пустые поля")?;
+        let mut data = serde_json::to_vec(&v)?;
+        let result = dpapi(&data, true);
+        data.fill(0);
+        super::atomic_pref(&path()?, &result?)
+    }
+}
 fn select_speaker(male: bool) -> R {
+    atomic_pref(&profile()?.join("speaker-v5"), if male { b"1" } else { b"0" })
+}
+fn atomic_pref(dest: &std::path::Path, contents: &[u8]) -> R {
     let path = profile()?;
     fs::create_dir_all(&path)?;
     let tmp = path.join(format!("speaker-{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&tmp)?;
-    let written = file.write_all(if male { b"1" } else { b"0" });
+    let written = file.write_all(contents);
     drop(file);
-    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path.join("speaker-v5"))) {
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, dest)) {
         let _ = fs::remove_file(tmp);
         return Err(e.into());
     }
     Ok(())
 }
 fn features() -> V {
-    let configured = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let configured = |k| connection::key(k).is_some();
     let path = pack().ok();
     let edge = path.as_ref().map(|p| p.with_file_name(speech::TTS));
     json!({"version":VERSION,"speaker":speaker(),"speech_pack_found":path.is_some(),
@@ -12232,12 +13027,123 @@ mod desk {
         assert!(!permitted("Пароль") && !permitted("Secret") && !permitted("Payment"));
     }
 }
+mod feed {
+    use super::*;
+    use windows::{Win32::Security::Cryptography::*, core::PCWSTR};
+    const PUBLIC: &str = include_str!("../../desktop/updates.pub");
+    const PRODUCT: &str = "WinDive-Rust-Windows-x64";
+    const INVALID: &str = "Неверная подпись обновления WinDive";
+    pub fn digest(data: &[u8]) -> Result<[u8; 32], String> {
+        let mut bytes = [0; 32];
+        let mut n = 32;
+        unsafe {
+            CryptHashCertificate2(
+                BCRYPT_SHA256_ALGORITHM,
+                0,
+                None,
+                Some(data),
+                Some(bytes.as_mut_ptr()),
+                &mut n,
+            )
+        }
+        .map_err(|_| "SHA-256")?;
+        Ok(bytes)
+    }
+    pub(crate) fn verify(payload: &[u8], signature: &str) -> Result<(), String> {
+        let decode = |s: &str| data_encoding::BASE64.decode(s.as_bytes()).map_err(|_| INVALID);
+        let modulus = decode(
+            PUBLIC
+                .split_once("<Modulus>")
+                .ok_or(INVALID)?
+                .1
+                .split('<')
+                .next()
+                .ok_or(INVALID)?,
+        )?;
+        let exponent = decode(
+            PUBLIC
+                .split_once("<Exponent>")
+                .ok_or(INVALID)?
+                .1
+                .split('<')
+                .next()
+                .ok_or(INVALID)?,
+        )?;
+        let sig = decode(signature)?;
+        if modulus.len() < 256 || modulus.len() != sig.len() {
+            return Err(INVALID.into());
+        }
+        let mut blob = Vec::new();
+        for n in [
+            0x31415352,
+            (modulus.len() * 8) as u32,
+            exponent.len() as u32,
+            modulus.len() as u32,
+            0,
+            0,
+        ] {
+            blob.extend(n.to_le_bytes())
+        }
+        blob.extend(exponent);
+        blob.extend(modulus);
+        let hash = digest(payload)?;
+        unsafe {
+            let mut alg = BCRYPT_ALG_HANDLE::default();
+            let mut key = BCRYPT_KEY_HANDLE::default();
+            BCryptOpenAlgorithmProvider(
+                &mut alg,
+                BCRYPT_RSA_ALGORITHM,
+                PCWSTR::null(),
+                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+            )
+            .ok()
+            .map_err(|_| INVALID)?;
+            let r = BCryptImportKeyPair(alg, None, BCRYPT_RSAPUBLIC_BLOB, &mut key, &blob, 0);
+            let _ = BCryptCloseAlgorithmProvider(alg, 0);
+            r.ok().map_err(|_| INVALID)?;
+            let pad = BCRYPT_PKCS1_PADDING_INFO {
+                pszAlgId: BCRYPT_SHA256_ALGORITHM,
+            };
+            let result = BCryptVerifySignature(
+                key,
+                Some(std::ptr::from_ref(&pad).cast()),
+                &hash,
+                &sig,
+                BCRYPT_PAD_PKCS1,
+            );
+            let _ = BCryptDestroyKey(key);
+            result.ok().map_err(|_| INVALID.to_string())
+        }
+    }
+
+    pub fn check(feed: &str, exe: &str) -> R {
+        (fs::metadata(feed)?.len() <= 8192 && fs::metadata(exe)?.len() <= 48 * 1024 * 1024).ensure(INVALID)?;
+        let data: V = serde_json::from_slice(&fs::read(feed)?)?;
+        let hash = data_encoding::HEXLOWER.encode(&digest(&fs::read(exe)?)?);
+        (data["product"] == PRODUCT
+            && data["version"] == VERSION
+            && data["sha256"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&hash)))
+        .ensure(INVALID)?;
+        let signed = data["sha256"].as_str().ok_or(INVALID)?;
+        verify(
+            format!("{PRODUCT}\n{VERSION}\n{signed}").as_bytes(),
+            data["signature"].as_str().ok_or(INVALID)?,
+        )?;
+        Ok(())
+    }
+}
 fn run() -> R {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let mut session = Session::default();
     match args.as_slice() {
         ["--version"] => writeln!(io::stdout(), "WinDive {VERSION}").map_err(Into::into),
+        ["--verify-update", manifest, exe] => feed::check(manifest, exe),
+        ["--verify-models", path] => {
+            config::registries()?;
+            (fs::metadata(path)?.len() <= 131072 && fs::read(path)? == include_bytes!("giga/models.json"))
+                .ensure("Манифест не совпадает с подписанным реестром выпуска")
+        }
         ["--self-test"] => {
             config::registries()?;
             let deny = !safe_text("password = example") && !allowed("https://example.com");
@@ -12249,6 +13155,11 @@ fn run() -> R {
             Ok(writeln!(io::stderr(), "{status}")?)
         }
         ["--sample-pcm"] => render_pcm(&mut speech::Voice::new(&pack()?)?, SAMPLE),
+        ["--setup-speech"] => {
+            let message = setup::setup(|s| eprintln!("{s}"))?;
+            println!("{message}");
+            Ok(())
+        }
         ["--dictate"] => dictate(false),
         ["--listen", "dictation"] => dictate(true),
         ["--vision"] => Err("Для отправки очищенного снимка в OpenCode Go укажите --vision --share".into()),
@@ -12371,33 +13282,82 @@ fn ui() -> R {
             (false, false) => "Проверьте ответ",
         }
     }
-    fn settings(h: HWND) -> R<i32> {
+
+    thread_local! {
+        static INSTALL:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
+        static PREFS:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+        static CURRENT:std::cell::Cell<u32>=const{std::cell::Cell::new(11)};
+    }
+    const SETTINGS: [(i32, [i32; 4]); 10] = [
+        (15, [424, 15, 116, 36]),
+        (11, [20, 97, 156, 42]),
+        (12, [184, 97, 156, 42]),
+        (13, [348, 97, 192, 42]),
+        (14, [20, 151, 408, 42]),
+        (2, [436, 151, 104, 42]),
+        (16, [36, 253, 216, 23]),
+        (17, [308, 253, 216, 23]),
+        (18, [20, 301, 520, 39]),
+        (5, [36, 370, 488, 78]),
+    ];
+    fn page(h: HWND, on: bool) -> R {
         unsafe {
-            let mut pos = RECT::default();
-            GetWindowRect(GetDlgItem(Some(h), 10)?, &mut pos)?;
-            let menu = CreatePopupMenu()?;
-            let result = (|| -> R<i32> {
-                let voice = speaker();
-                for (index, name) in [w!("Женский голос · GigaEdge"), w!("Мужской голос · GigaEdge")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    AppendMenuW(
-                        menu,
-                        if voice == index as i32 { MF_CHECKED } else { MF_STRING },
-                        index + 1,
-                        name,
-                    )?;
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r)?;
+            PREFS.set(on);
+            CURRENT.set(11 + speaker() as u32);
+            for &(id, _) in MAIN.iter().chain(SETTINGS.iter()) {
+                if id == 2 || id == 5 {
+                    continue;
                 }
-                AppendMenuW(menu, MF_STRING, 3, w!("Прослушать голос"))?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(menu, MF_STRING, 4, w!("Модели и подключение"))?;
-                Ok(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pos.left, pos.bottom, None, h, None).0)
-            })();
-            DestroyMenu(menu)?;
-            result
+                let control = GetDlgItem(Some(h), id)?;
+                if !on && matches!(id, 16 | 17) {
+                    SetWindowTextW(control, w!(""))?;
+                }
+                let _ = ShowWindow(control, if (id >= 11) == on { SW_SHOW } else { SW_HIDE });
+            }
+            arrange(h, Some((r.left, r.top)))?;
+            let _ = SetFocus(Some(GetDlgItem(Some(h), if on { 14 } else { 4 })?));
+            Ok(())
         }
     }
+    fn readiness(h: HWND) -> R<String> {
+        let installed = pack().is_ok_and(|p| setup::ready(&p));
+        if INSTALL.get() == 0 && installed {
+            INSTALL.set(4);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+            SetWindowTextW(
+                GetDlgItem(Some(h), 14)?,
+                if installed {
+                    w!("Проверить и восстановить речь")
+                } else {
+                    w!("Скачать модели речи  ·  780 МБ")
+                },
+            )?;
+        }
+        let status = |id: usize| {
+            if connection::key(connection::NAMES[id]).is_some() {
+                "есть ключ"
+            } else {
+                "нет ключа"
+            }
+        };
+        Ok(format!(
+            "{}\r\nOpenCode Go — {}  ·  RouterAI — {}",
+            if let Err(reason) = setup::prerequisites() {
+                reason
+            } else if installed {
+                "Модели найдены. Выберите голос и нажмите «Прослушать»."
+            } else {
+                "Для диктовки и голоса скачайте GigaAM и GigaEdge."
+            },
+            status(0),
+            status(1)
+        ))
+    }
+
     const MAIN: [(i32, [i32; 4]); 8] = [
         (10, [292, 16, 112, 33]),
         (9, [198, 16, 86, 33]),
@@ -12422,6 +13382,18 @@ fn ui() -> R {
         };
         spec.lfFaceName[..8].copy_from_slice(&wide("Segoe UI")[..8]);
         unsafe { CreateFontIndirectW(&spec) }
+    }
+    fn credential(h: HWND) -> R<String> {
+        unsafe {
+            let n = GetWindowTextLengthW(h);
+            (0..=4096).contains(&n).ensure("Проверьте длину ключа")?;
+            let mut text = vec![0u16; 4098];
+            let used = GetWindowTextW(h, &mut text);
+            let value = String::from_utf16(&text[..used.max(0) as usize]);
+            text.fill(0);
+            (used == n).ensure("Поле изменилось")?;
+            Ok(value?)
+        }
     }
     fn caption(h: HWND) -> String {
         let mut title = [0; 96];
@@ -12623,13 +13595,14 @@ fn ui() -> R {
             }
             let fill = match (down, d.CtlID) {
                 (true, _) => 0xff53313d,
-                (_, 1) => RED,
+                (_, 1 | 14) => RED,
+                (_, id) if id == CURRENT.get() => 0xff48141e,
                 (_, 2) => 0xff32191f,
                 _ => 0xff26262d,
             };
             let edge = if fg {
                 WHITE
-            } else if d.CtlID == 1 {
+            } else if matches!(d.CtlID, 1 | 14) || d.CtlID == CURRENT.get() {
                 0xffff4858
             } else {
                 0xff3d3d45
@@ -12679,6 +13652,25 @@ fn ui() -> R {
                     gp::GdipGraphicsClear(self.g, BASE);
                 }
                 self.ribbon(0., 0., "");
+                if PREFS.get() {
+                    self.label("Настройки", [73, 6, 408, 56], 24, 650, WHITE, DT_LEFT);
+                    self.label("Голос  ·  GigaEdge", [22, 57, 304, 90], 15, 600, WHITE, DT_LEFT);
+                    let (note, col) = match INSTALL.get() {
+                        1 => ("Загрузка…", MUTED),
+                        2 => ("Готово  ·  офлайн", 0xff75dfb0),
+                        3 => ("Проверьте установку", 0xffff9797),
+                        4 => ("Модели найдены", MUTED),
+                        _ => ("Нужна загрузка", 0xffffc488),
+                    };
+                    self.label(note, [270, 57, 536, 90], 14, 500, col, DT_RIGHT);
+                    self.label("OpenCode Go", [24, 202, 266, 236], 15, 600, WHITE, DT_LEFT);
+                    self.label("RouterAI", [296, 202, 536, 236], 15, 600, WHITE, DT_LEFT);
+                    for x in [20., 292.] {
+                        self.panel([x, 240., 248., 48.], 13., PANEL, EDGE);
+                    }
+                    self.panel([20., 355., 520., 106.], 14., PANEL, EDGE);
+                    return;
+                }
                 self.panel([20., 88., 520., 58.], 14., PANEL, 0xff55535d);
                 self.panel([20., 244., 520., 110.], 14., PANEL, EDGE);
                 self.panel([414., 17., 124., 30.], 10., 0xff232329, EDGE);
@@ -12704,7 +13696,11 @@ fn ui() -> R {
             let (w, hgt, items) = if strip {
                 (320, 64, STRIP.as_slice())
             } else {
-                (560, 374, MAIN.as_slice())
+                if PREFS.get() {
+                    (560, 468, SETTINGS.as_slice())
+                } else {
+                    (560, 374, MAIN.as_slice())
+                }
             };
             let mut r = RECT {
                 right: px(w),
@@ -12792,7 +13788,7 @@ fn ui() -> R {
                         let _ = DeleteObject(HGDIOBJ(old as _));
                     }
                 }
-                WM_COMMAND if matches!(w.0, 1 | 3 | 7 | 9 | 10) && !strip && chord::idle() => {
+                WM_COMMAND if matches!(w.0, 1 | 3 | 7 | 9 | 10..=15 | 18) && !strip && chord::idle() => {
                     let _ = PostMessageW(Some(h), WM_APP, w, l);
                 }
                 WM_COMMAND if w.0 == 2 => {
@@ -12956,6 +13952,12 @@ fn ui() -> R {
         for (parent, id, title) in [
             (h, 9, w!("Файлы…")),
             (h, 10, w!("Настройки")),
+            (h, 11, w!("Женский")),
+            (h, 12, w!("Мужской")),
+            (h, 13, w!("Прослушать")),
+            (h, 14, w!("Скачать модели речи")),
+            (h, 15, w!("←  Назад")),
+            (h, 18, w!("Сохранить ключи на этом компьютере")),
             (h, 1, w!("Выполнить   →")),
             (h, 3, w!("Команда")),
             (h, 7, w!("Разговор")),
@@ -12965,14 +13967,35 @@ fn ui() -> R {
         ] {
             child(parent, w!("BUTTON"), title, id, WINDOW_STYLE(BS_OWNERDRAW as u32))?;
         }
+        for (id, title) in [(16, w!("Ключ OpenCode Go")), (17, w!("Ключ RouterAI"))] {
+            let field = child(
+                h,
+                w!("EDIT"),
+                w!(""),
+                id,
+                WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as _),
+            )?;
+            SendMessageW(field, EM_SETLIMITTEXT, Some(WPARAM(4097)), None);
+            SendMessageW(field, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(title.0 as _)));
+        }
         let intro = w!(
             "Введите задачу или нажмите «Команда» и скажите её.\r\n\r\nДля диалога выберите «Разговор». Диктовка — Ctrl + Win."
         );
         let read_only = WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32);
         let output = child(h, w!("EDIT"), intro, 5, read_only)?;
+        let first = !pack().is_ok_and(|p| setup::ready(&p));
+        page(h, first)?;
         arrange(h, None)?;
         arrange(bubble, None)?;
-        let label = |s: &str| SetWindowTextW(output, PCWSTR(wide(s).as_ptr()));
+        let label = |s: &str| -> R {
+            let _ = ShowScrollBar(output, SB_VERT, false);
+            SetWindowTextW(output, PCWSTR(wide(s).as_ptr()))?;
+            if SendMessageW(output, EM_GETLINECOUNT, None, None).0 > 3 {
+                let _ = ShowScrollBar(output, SB_VERT, true);
+            }
+            Ok(())
+        };
+        let _ = ShowScrollBar(output, SB_VERT, false);
         let state = |s: &str| -> R {
             SetWindowTextW(bubble, PCWSTR(wide(s).as_ptr()))?;
             let _ = InvalidateRect(Some(bubble), None, false);
@@ -12997,7 +14020,8 @@ fn ui() -> R {
                     6 => start
                         .ok_or_else(|| "Нет подтверждённого поля диктовки".into())
                         .and_then(chord::Start::dictate),
-                    10 => pack()
+                    14 => setup::setup(|s| emit(None, format!("install:{s}"))),
+                    13 => pack()
                         .and_then(|p| speech::Voice::new(&p))
                         .and_then(|mut v| say(&mut v, SAMPLE))
                         .map(|_| "Проба голоса завершена".into()),
@@ -13009,7 +14033,12 @@ fn ui() -> R {
             }
         });
         let _ = ShowWindow(h, SW_SHOW);
-        let _ = SetFocus(Some(input));
+        if first {
+            label(&readiness(h)?)?;
+            let _ = SetFocus(Some(GetDlgItem(Some(h), 14)?));
+        } else {
+            let _ = SetFocus(Some(input));
+        }
         chord::busy(false);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -13027,6 +14056,10 @@ fn ui() -> R {
                     }
                 };
                 let Some(ok) = done else {
+                    if let Some(info) = result.strip_prefix("install:") {
+                        label(info)?;
+                        continue;
+                    }
                     // Only fixed UI statuses may reach the floating window.
                     if matches!(result.as_str(), "Слушаю" | "Думаю" | "Отвечаю" | "Скажите «Виндайв»")
                     {
@@ -13037,6 +14070,12 @@ fn ui() -> R {
                 let status = completion(ok, STOP.load(SeqCst));
                 let _ = KillTimer(Some(bubble), 1);
                 UI_LEVEL.store(0, SeqCst);
+                if INSTALL.get() == 1 {
+                    INSTALL.set(if ok { 2 } else { 3 });
+                }
+                if PREFS.get() {
+                    let _ = readiness(h);
+                }
                 label(&result)?;
                 chord::busy(false);
                 // Never reshow a dismissed strip or activate either window on completion.
@@ -13052,7 +14091,12 @@ fn ui() -> R {
             }
             let enter = msg.message == WM_KEYDOWN && msg.wParam.0 == 13 && msg.hwnd == input;
             if msg.message == WM_KEYDOWN && msg.wParam.0 == 27 {
-                STOP.store(true, SeqCst);
+                if PREFS.get() && chord::idle() {
+                    page(h, false)?;
+                    SetWindowTextW(output, intro)?;
+                } else {
+                    STOP.store(true, SeqCst);
+                }
             } else if enter || msg.hwnd == h && matches!(msg.message, WM_APP | WM_HOTKEY) {
                 let id = if enter { 1 } else { msg.wParam.0 };
                 if chord::idle() {
@@ -13072,51 +14116,60 @@ fn ui() -> R {
                             };
                             Some(start)
                         }
-                        (WM_APP, 10) if msg.lParam.0 == GetDlgItem(Some(h), 10)?.0 as isize => match settings(h) {
-                            Ok(choice @ (1 | 2)) => {
-                                label(if select_speaker(choice == 2).is_err() {
-                                    "Не удалось сохранить голос в профиле Windows."
-                                } else if choice == 2 {
-                                    "Выбран мужской голос GigaEdge."
-                                } else {
-                                    "Выбран женский голос GigaEdge."
-                                })?;
+                        (WM_APP, 10..=15 | 18) if msg.lParam.0 == GetDlgItem(Some(h), id as i32)?.0 as isize => {
+                            if (id == 10) == PREFS.get() {
                                 continue;
                             }
-                            Ok(3) => {
-                                if let Err(e) = pack() {
-                                    label(&e.to_string())?;
+                            match id {
+                                10 => {
+                                    page(h, true)?;
+                                    label(&readiness(h)?)?;
                                     continue;
                                 }
-                                if features()["voice_files_found"] != true {
+                                15 => {
+                                    page(h, false)?;
+                                    let _ = ShowScrollBar(output, SB_VERT, false);
+                                    SetWindowTextW(output, intro)?;
+                                    continue;
+                                }
+                                11 | 12 => {
+                                    if select_speaker(id == 12).is_ok() {
+                                        CURRENT.set(id as u32);
+                                        for v in [11, 12] {
+                                            let _ = InvalidateRect(Some(GetDlgItem(Some(h), v)?), None, false);
+                                        }
+                                        label(if id == 11 {
+                                            "Женский голос выбран."
+                                        } else {
+                                            "Мужской голос выбран."
+                                        })?;
+                                    } else {
+                                        label("Не удалось сохранить голос.")?
+                                    }
+                                    continue;
+                                }
+                                13 if !pack().is_ok_and(|p| setup::ready(&p)) => {
                                     label(MISSING_SPEECH)?;
                                     continue;
                                 }
-                                None
+                                18 => {
+                                    let a = GetDlgItem(Some(h), 16)?;
+                                    let b = GetDlgItem(Some(h), 17)?;
+                                    let saved = (|| -> R { connection::save([credential(a)?, credential(b)?]) })();
+                                    SetWindowTextW(a, w!(""))?;
+                                    SetWindowTextW(b, w!(""))?;
+                                    if saved.is_ok() {
+                                        label(&readiness(h)?)?
+                                    } else {
+                                        label(
+                                            "Введите ключ в поле нужного провайдера. Пустое поле оставляет прежний ключ.",
+                                        )?
+                                    }
+                                    continue;
+                                }
+                                _ => None,
                             }
-                            Ok(4) => {
-                                let f = features();
-                                let found = |key: &str| if f[key] == true { "есть" } else { "нет" };
-                                let hint = if f["voice_files_found"] != true {
-                                    MISSING_SPEECH
-                                } else {
-                                    "Для проверки звука выберите «Прослушать голос»."
-                                };
-                                label(&format!(
-                                    "Файлы GigaAM — {} · GigaEdge — {}\r\nКлючи OpenCode Go — {} · RouterAI — {}\r\n{hint}",
-                                    found("speech_pack_found"),
-                                    found("voice_files_found"),
-                                    found("go_configured"),
-                                    found("router_configured")
-                                ))?;
-                                continue;
-                            }
-                            Ok(_) => continue,
-                            Err(_) => {
-                                label("Не удалось открыть настройки.")?;
-                                continue;
-                            }
-                        },
+                        }
                         (WM_APP, 1 | 3 | 7) if !enter => {
                             let button = GetDlgItem(Some(h), id as i32)?;
                             if msg.lParam.0 != button.0 as isize {
@@ -13149,11 +14202,20 @@ fn ui() -> R {
                         3 => "Управление",
                         6 => "Диктовка",
                         7 => "Живой разговор",
-                        10 => "Проба голоса",
+                        13 => "Проба голоса",
+                        14 => "Установка",
                         _ => "Выполняю",
                     })?;
-                    let _ = ShowWindow(bubble, SW_SHOWNOACTIVATE);
-                    SetTimer(Some(bubble), 1, 48, None);
+                    if id == 14 {
+                        INSTALL.set(1);
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                    if id != 14 {
+                        let _ = ShowWindow(bubble, SW_SHOWNOACTIVATE);
+                        SetTimer(Some(bubble), 1, 48, None);
+                    } else {
+                        let _ = ShowWindow(bubble, SW_HIDE);
+                    }
                     label("Выполняю…")?;
                     tx.send((id, text, start))?;
                 }
