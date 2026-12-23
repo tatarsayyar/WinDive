@@ -449,7 +449,7 @@ mod speech {
     use windows::Win32::Security::Cryptography::*;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::core::{HSTRING, PCWSTR};
-    const TTS: &str = "gigaedge-tts";
+    pub(super) const TTS: &str = "gigaedge-tts";
     pub(super) fn no_reparse(share: u32, flags: u32) -> OpenOptions {
         let mut opts = OpenOptions::new();
         opts.share_mode(share).custom_flags(flags | 0x0020_0000); // OPEN_REPARSE_POINT
@@ -1247,13 +1247,23 @@ mod speech {
         }
     }
 }
+fn profile() -> R<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local profile")?).join("WinDive"))
+}
 fn pack() -> R<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local profile")?).join("WinDive/Models");
+    let root = profile()?.join("Models");
     let dir = fs::read_link(&root).unwrap_or(root);
     use std::path::{Component, Prefix};
     let drive = matches!(dir.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)));
     (dir.is_absolute() && drive).ensure("Local models required")?;
-    fs::read_dir(dir)?
+    fs::read_dir(dir)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(e.kind(), MISSING_SPEECH)
+            } else {
+                e
+            }
+        })?
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("gigaam-v4-"))
         .map(|e| e.path())
@@ -1261,7 +1271,7 @@ fn pack() -> R<PathBuf> {
             p.join("dictation/streaming.json").is_file() && p.join("runtime/onnxruntime/capi/onnxruntime.dll").is_file()
         })
         .max()
-        .ok_or_else(|| "No installed speech pack".into())
+        .ok_or_else(|| MISSING_SPEECH.into())
 }
 fn text(v: &V) -> &str {
     v.as_str().unwrap_or_default()
@@ -6002,12 +6012,41 @@ fn listen_command(session: &mut Session) -> R<String> {
     let task = command_input(&listen()?)?;
     session.task(&task)
 }
+const MISSING_SPEECH: &str =
+    "В WinDive 3.2.2 откройте «Установка» и установите GigaAM и GigaEdge для этого пользователя Windows.";
+const SAMPLE: &str = "Привет! Так звучит мой голос. Какую задачу выполним сегодня?";
+fn speaker() -> i32 {
+    let mut byte = [0; 2];
+    let file = profile().ok().and_then(|p| fs::File::open(p.join("speaker-v5")).ok());
+    i32::from(file.is_some_and(|mut f| f.read(&mut byte).ok() == Some(1) && byte[0] == b'1'))
+}
+fn select_speaker(male: bool) -> R {
+    let path = profile()?;
+    fs::create_dir_all(&path)?;
+    let tmp = path.join(format!("speaker-{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = file.write_all(if male { b"1" } else { b"0" });
+    drop(file);
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path.join("speaker-v5"))) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+fn features() -> V {
+    let configured = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let path = pack().ok();
+    let edge = path.as_ref().map(|p| p.with_file_name(speech::TTS));
+    json!({"version":VERSION,"speaker":speaker(),"speech_pack_found":path.is_some(),
+        "voice_files_found":edge.as_ref().is_some_and(|p|p.join("model/models/voice.json").is_file()),
+        "go_configured":configured("WINDIVE_GO"),"router_configured":configured("WINDIVE_ROUTER")})
+}
 fn say(voice: &mut speech::Voice, text: &str) -> R {
     safe_text(text).ensure("Конфиденциальный текст")?;
     let mut player = speech::audio::Player::new()?;
     let mut result = Ok(());
     let line = text.lines().next().unwrap_or_default();
-    voice.speak(line, 0, &mut |p| {
+    voice.speak(line, speaker(), &mut |p| {
         result = player.play(p);
         result.is_ok()
     })?;
@@ -6018,7 +6057,7 @@ fn render_pcm(voice: &mut speech::Voice, text: &str) -> R {
     safe_text(text).ensure("Конфиденциальный текст")?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut result = Ok(());
-    voice.speak(text, 0, &mut |pcm| {
+    voice.speak(text, speaker(), &mut |pcm| {
         result = check().and_then(|_| {
             for sample in pcm {
                 out.write_all(&sample.to_le_bytes())?;
@@ -12206,10 +12245,10 @@ fn run() -> R {
             Ok(writeln!(io::stdout(), "WinDive {VERSION}")?)
         }
         ["--status"] => {
-            let configured = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-            let status = json!({"version":VERSION,"speech_pack_found":pack().is_ok(),"go_configured":configured("WINDIVE_GO"),"router_configured":configured("WINDIVE_ROUTER")});
+            let status = features();
             Ok(writeln!(io::stderr(), "{status}")?)
         }
+        ["--sample-pcm"] => render_pcm(&mut speech::Voice::new(&pack()?)?, SAMPLE),
         ["--dictate"] => dictate(false),
         ["--listen", "dictation"] => dictate(true),
         ["--vision"] => Err("Для отправки очищенного снимка в OpenCode Go укажите --vision --share".into()),
@@ -12332,7 +12371,35 @@ fn ui() -> R {
             (false, false) => "Проверьте ответ",
         }
     }
-    const MAIN: [(i32, [i32; 4]); 7] = [
+    fn settings(h: HWND) -> R<i32> {
+        unsafe {
+            let mut pos = RECT::default();
+            GetWindowRect(GetDlgItem(Some(h), 10)?, &mut pos)?;
+            let menu = CreatePopupMenu()?;
+            let result = (|| -> R<i32> {
+                let voice = speaker();
+                for (index, name) in [w!("Женский голос · GigaEdge"), w!("Мужской голос · GigaEdge")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    AppendMenuW(
+                        menu,
+                        if voice == index as i32 { MF_CHECKED } else { MF_STRING },
+                        index + 1,
+                        name,
+                    )?;
+                }
+                AppendMenuW(menu, MF_STRING, 3, w!("Прослушать голос"))?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                AppendMenuW(menu, MF_STRING, 4, w!("Модели и подключение"))?;
+                Ok(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pos.left, pos.bottom, None, h, None).0)
+            })();
+            DestroyMenu(menu)?;
+            result
+        }
+    }
+    const MAIN: [(i32, [i32; 4]); 8] = [
+        (10, [292, 16, 112, 33]),
         (9, [198, 16, 86, 33]),
         (4, [36, 107, 488, 24]),
         (1, [20, 158, 156, 44]),
@@ -12614,10 +12681,9 @@ fn ui() -> R {
                 self.ribbon(0., 0., "");
                 self.panel([20., 88., 520., 58.], 14., PANEL, 0xff55535d);
                 self.panel([20., 244., 520., 110.], 14., PANEL, EDGE);
-                self.panel([394., 17., 144., 30.], 10., 0xff232329, EDGE);
+                self.panel([414., 17., 124., 30.], 10., 0xff232329, EDGE);
                 self.label("WinDive", [73, 6, 223, 56], 24, 650, WHITE, DT_LEFT);
-                self.label("Ctrl + Win", [394, 17, 538, 47], 14, 550, WHITE, DT_CENTER);
-                self.label("Диктовка", [284, 17, 382, 47], 14, 400, MUTED, DT_RIGHT);
+                self.label("Ctrl + Win", [414, 17, 538, 47], 14, 550, WHITE, DT_CENTER);
                 self.label("Задача", [24, 56, 300, 84], 14, 600, MUTED, DT_LEFT);
                 self.label("Enter   ↵", [401, 56, 536, 84], 13, 400, MUTED, DT_RIGHT);
                 self.label("Ответ", [24, 212, 328, 240], 14, 600, MUTED, DT_LEFT);
@@ -12726,7 +12792,7 @@ fn ui() -> R {
                         let _ = DeleteObject(HGDIOBJ(old as _));
                     }
                 }
-                WM_COMMAND if matches!(w.0, 1 | 3 | 7 | 9) && !strip && chord::idle() => {
+                WM_COMMAND if matches!(w.0, 1 | 3 | 7 | 9 | 10) && !strip && chord::idle() => {
                     let _ = PostMessageW(Some(h), WM_APP, w, l);
                 }
                 WM_COMMAND if w.0 == 2 => {
@@ -12889,6 +12955,7 @@ fn ui() -> R {
         SendMessageW(input, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.0 as _)));
         for (parent, id, title) in [
             (h, 9, w!("Файлы…")),
+            (h, 10, w!("Настройки")),
             (h, 1, w!("Выполнить   →")),
             (h, 3, w!("Команда")),
             (h, 7, w!("Разговор")),
@@ -12898,7 +12965,9 @@ fn ui() -> R {
         ] {
             child(parent, w!("BUTTON"), title, id, WINDOW_STYLE(BS_OWNERDRAW as u32))?;
         }
-        let intro = w!("Введите задачу или нажмите «Команда» и скажите её.\r\n\r\nДля диалога выберите «Разговор».");
+        let intro = w!(
+            "Введите задачу или нажмите «Команда» и скажите её.\r\n\r\nДля диалога выберите «Разговор». Диктовка — Ctrl + Win."
+        );
         let read_only = WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32);
         let output = child(h, w!("EDIT"), intro, 5, read_only)?;
         arrange(h, None)?;
@@ -12928,6 +12997,10 @@ fn ui() -> R {
                     6 => start
                         .ok_or_else(|| "Нет подтверждённого поля диктовки".into())
                         .and_then(chord::Start::dictate),
+                    10 => pack()
+                        .and_then(|p| speech::Voice::new(&p))
+                        .and_then(|mut v| say(&mut v, SAMPLE))
+                        .map(|_| "Проба голоса завершена".into()),
                     3 => listen_command(&mut session),
                     7 => live(&mut session, |s| emit(None, s.into())),
                     _ => session.task(&task),
@@ -12999,6 +13072,51 @@ fn ui() -> R {
                             };
                             Some(start)
                         }
+                        (WM_APP, 10) if msg.lParam.0 == GetDlgItem(Some(h), 10)?.0 as isize => match settings(h) {
+                            Ok(choice @ (1 | 2)) => {
+                                label(if select_speaker(choice == 2).is_err() {
+                                    "Не удалось сохранить голос в профиле Windows."
+                                } else if choice == 2 {
+                                    "Выбран мужской голос GigaEdge."
+                                } else {
+                                    "Выбран женский голос GigaEdge."
+                                })?;
+                                continue;
+                            }
+                            Ok(3) => {
+                                if let Err(e) = pack() {
+                                    label(&e.to_string())?;
+                                    continue;
+                                }
+                                if features()["voice_files_found"] != true {
+                                    label(MISSING_SPEECH)?;
+                                    continue;
+                                }
+                                None
+                            }
+                            Ok(4) => {
+                                let f = features();
+                                let found = |key: &str| if f[key] == true { "есть" } else { "нет" };
+                                let hint = if f["voice_files_found"] != true {
+                                    MISSING_SPEECH
+                                } else {
+                                    "Для проверки звука выберите «Прослушать голос»."
+                                };
+                                label(&format!(
+                                    "Файлы GigaAM — {} · GigaEdge — {}\r\nКлючи OpenCode Go — {} · RouterAI — {}\r\n{hint}",
+                                    found("speech_pack_found"),
+                                    found("voice_files_found"),
+                                    found("go_configured"),
+                                    found("router_configured")
+                                ))?;
+                                continue;
+                            }
+                            Ok(_) => continue,
+                            Err(_) => {
+                                label("Не удалось открыть настройки.")?;
+                                continue;
+                            }
+                        },
                         (WM_APP, 1 | 3 | 7) if !enter => {
                             let button = GetDlgItem(Some(h), id as i32)?;
                             if msg.lParam.0 != button.0 as isize {
@@ -13031,6 +13149,7 @@ fn ui() -> R {
                         3 => "Управление",
                         6 => "Диктовка",
                         7 => "Живой разговор",
+                        10 => "Проба голоса",
                         _ => "Выполняю",
                     })?;
                     let _ = ShowWindow(bubble, SW_SHOWNOACTIVATE);

@@ -26,8 +26,9 @@ jobs:
       - name: Verify and identify the laptop build
         run: |
           $exe = Get-Item target/release/WinDive.exe
-          & $exe.FullName --self-test
-          if ($LASTEXITCODE -ne 0 -or $exe.Length -gt 15MB) { throw 'Invalid binary' }
+          $check = Start-Process -FilePath $exe.FullName -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+          if ($check.ExitCode -ne 0) { throw "Self-test failed ($($check.ExitCode))" }
+          if ($exe.Length -gt 15MB) { throw "Size limit exceeded ($($exe.Length))" }
           $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
           "$hash  WinDive.exe" | Set-Content target/release/SHA256SUMS.txt -Encoding ascii
           "WinDive $($exe.VersionInfo.ProductVersion) · $env:GITHUB_SHA · SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
