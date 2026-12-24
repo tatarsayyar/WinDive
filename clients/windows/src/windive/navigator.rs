@@ -19,9 +19,17 @@ pub struct Navigator {
 }
 
 fn owns(g: &Guard, (x, y): (i32, i32)) -> bool {
-    g.valid()
-        && g.view.is_some_and(|v| v.contains((x, y)))
-        && unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize == g.window }
+    if !g.valid() || !g.view.is_some_and(|v| v.contains((x, y))) {
+        return false;
+    }
+    let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    if root.0 as isize == g.window {
+        return true;
+    }
+    // Same-process tooltips, popovers and dropdown menus (Chrome/Electron/CAD)
+    // live in auxiliary top-level HWNDs owned by the active app's PID.
+    let owner_pid = crate::platform::win::probe::owner_of(crate::platform::win::probe::hwnd(g.window)).0;
+    owner_pid != 0 && crate::platform::win::probe::owner_of(root).0 == owner_pid
 }
 fn send(input: &mut WinInput, events: &[E]) -> R<()> {
     input.post(events)

@@ -114,16 +114,69 @@ fn paint(img: &mut Bgra, ui: &[Value]) -> usize {
     }
     labels.len()
 }
+// Resample any viewport to exact 1000x1000 pixels so both pixel-coordinate VLMs
+// (e.g. DeepSeek V4.1) and 0..1000-normalized VLMs produce identical 1:1 coordinates.
+fn resize_1000(src: &Bgra) -> Bgra {
+    const N: usize = 1000;
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    if sw == 0 || sh == 0 {
+        return Bgra::black(N as u32, N as u32);
+    }
+    if sw == N && sh == N {
+        return Bgra {
+            width: src.width,
+            height: src.height,
+            data: src.data.clone(),
+        };
+    }
+    let mut out = Bgra::black(N as u32, N as u32);
+    let x_map: Vec<(usize, usize, u32)> = (0..N)
+        .map(|x| {
+            let fx = (x as f64 + 0.5) * (sw as f64) / (N as f64) - 0.5;
+            let fx = fx.clamp(0.0, (sw - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = ((fx - x0 as f64) * 256.0).round() as u32;
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+    for y in 0..N {
+        let fy = (y as f64 + 0.5) * (sh as f64) / (N as f64) - 0.5;
+        let fy = fy.clamp(0.0, (sh - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = ((fy - y0 as f64) * 256.0).round() as u32;
+        let inv_y = 256 - wy;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let dst_row = y * N * 4;
+        for (x, &(o0, o1, wx)) in x_map.iter().enumerate() {
+            let inv_x = 256 - wx;
+            let d = dst_row + x * 4;
+            for c in 0..3 {
+                let top = u32::from(src.data[row0 + o0 + c]) * inv_x + u32::from(src.data[row0 + o1 + c]) * wx;
+                let bot = u32::from(src.data[row1 + o0 + c]) * inv_x + u32::from(src.data[row1 + o1 + c]) * wx;
+                out.data[d + c] = ((top * inv_y + bot * wy + 32768) >> 16) as u8;
+            }
+            out.data[d + 3] = 255;
+        }
+    }
+    out
+}
+
 impl Scene {
     pub(crate) fn marked(&self, _frame: &Frame, limit: u32, ui: &[Value]) -> Result<(Vec<u8>, usize), String> {
-        let mut small = self.reduced(limit)?;
-        let count = paint(std::sync::Arc::make_mut(&mut small), ui);
-        Ok((model_jpeg(&small, limit)?, count))
+        let base = self.reduced(limit.max(1440))?;
+        let mut small = resize_1000(&base);
+        let count = paint(&mut small, ui);
+        Ok((encode_planner(&small, 1440, true)?, count))
     }
     pub(crate) fn gridded(&self, limit: u32) -> Result<Vec<u8>, String> {
-        let mut small = self.reduced(limit)?;
-        paint_grid(std::sync::Arc::make_mut(&mut small));
-        model_jpeg(&small, limit)
+        let base = self.reduced(limit.max(1440))?;
+        let mut small = resize_1000(&base);
+        paint_grid(&mut small);
+        encode_planner(&small, 1440, true)
     }
 }
 #[test]
@@ -136,4 +189,6 @@ fn crowded_marks_never_stack() {
     let mut grid = Bgra::black(200, 160);
     paint_grid(&mut grid);
     assert!(grid.data.contains(&231));
+    let sq = resize_1000(&grid);
+    assert_eq!((sq.width, sq.height), (1000, 1000));
 }

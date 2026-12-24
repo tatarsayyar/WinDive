@@ -196,6 +196,7 @@ pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bo
         let uia_el = match &field {
             Field::Automation(_, el, _) => Some(el.clone()),
             Field::Native(h) => super::focus_api().and_then(|api| unsafe { api.ElementFromHandle(probe::hwnd(*h)).ok() }),
+            Field::Window(_) => None,
         };
         if let Some(el) = uia_el.as_ref()
             && let Some(p) = pattern(el)
@@ -429,6 +430,7 @@ impl Expectation {
                 let (position, value) = (place(el), value_projection(el,text));
                 (position.is_some() || value.is_some()).then_some(Self::Automation(position,value))
             }
+            Field::Window(_) => None,
         }
         .unwrap_or(Self::Unsupported)
     }
@@ -508,8 +510,19 @@ impl TextWitness {
                 candidate = Field::browser_address(pid);
             }
         }
-        let field = Field::bind(pid, false).ok_or(BLOCKED)?;
-        let expected = Expectation::new(&field, text);
+        let (field, expected) = if let Some(field) = Field::bind(pid, false) {
+            let expected = Expectation::new(&field, text);
+            (field, expected)
+        } else if !address
+            && !url
+            && !crate::drive::private_text(text)
+            && !crate::drive::sensitive(text)
+            && let Some(field) = Field::bind_canvas(focus.0, pid)
+        {
+            (field, Expectation::Unsupported)
+        } else {
+            return Err(BLOCKED.into());
+        };
         if !addressed::valid_focus(focus, addressed::focus()) {
             return Err(BLOCKED.into());
         }
@@ -532,6 +545,7 @@ impl TextWitness {
                 el.CurrentClassName()
                     .is_ok_and(|s| !s.to_string().to_ascii_lowercase().contains("richedit"))
             },
+            Field::Window(_) => false,
         }
     }
 

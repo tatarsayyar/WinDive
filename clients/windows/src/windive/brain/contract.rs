@@ -33,7 +33,7 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"shape":{"type":"string","enum":["arrow","ring"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"x2":coord,"y2":coord,"shape":{"type":"string","enum":["rect"]},"value":string}))
         ]});
-        object(json!({"steps":{"type":"array","items":step,"minItems":1,"maxItems":6}}))
+        object(json!({"memo":string,"steps":{"type":"array","items":step,"minItems":1,"maxItems":6}}))
     })
 }
 pub(super) fn configure(req: &mut Value, responses: bool, caps: &Capabilities) {
@@ -185,7 +185,13 @@ fn tool_is_closed_and_never_runs_multiple_or_unknown_calls() {
 // Providers can acknowledge strict mode without enforcing it. Validate the
 // same finite set of branches locally, before semantic bounds/gesture checks.
 pub(super) fn validate(doc: &Value) -> Result<(), &'static str> {
-    if doc.as_object().is_none_or(|m| m.len() != 1 || !m.contains_key("steps")) {
+    let Some(map) = doc.as_object() else {
+        return Err("bad_envelope");
+    };
+    if !map.contains_key("steps")
+        || map.keys().any(|k| !matches!(k.as_str(), "steps" | "memo"))
+        || map.get("memo").is_some_and(|m| !m.is_string())
+    {
         return Err("bad_envelope");
     }
     let steps = doc["steps"]
@@ -222,6 +228,8 @@ pub(super) fn validate(doc: &Value) -> Result<(), &'static str> {
 #[test]
 fn strict_envelope_rejects_ambiguous_tools_even_if_provider_accepts_them() {
     assert!(validate(&json!({"steps":[{"action":"type_text","text":"hello","finish":true}]})).is_ok());
+    assert!(validate(&json!({"memo":"1/3 added box","steps":[{"action":"click","x":100,"y":200,"finish":false}]})).is_ok());
+    assert!(validate(&json!({"memo":123,"steps":[{"action":"done","value":"ok"}]})).is_err());
     assert!(validate(&json!({"steps":[{"action":"type_text","text":"hello","value":"other"}]})).is_err());
     assert!(validate(&json!({"steps":[{"action":"focus_window","hwnd":"42"}]})).is_err());
     assert!(validate(&json!({"action":"click","steps":[{"action":"done","value":"ok"}]})).is_err());
@@ -337,7 +345,26 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.remove("value");
                 }
             }
-            Some("wait" | "press" | "scroll" | "smooth_scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
+            Some("wait") => {
+                a.remove("finish");
+                if !a.contains_key("value")
+                    && let Some(ms) = a.remove("ms").or_else(|| a.remove("duration_ms"))
+                {
+                    a.insert("value".into(), ms);
+                }
+                if let Some(v) = a.get("value") {
+                    if v.is_number() {
+                        let value = v.to_string();
+                        a.insert("value".into(), json!(value));
+                    } else if let Some(s) = v.as_str() {
+                        let cleaned = s.trim().trim_end_matches("ms").trim();
+                        if !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                            a.insert("value".into(), json!(cleaned));
+                        }
+                    }
+                }
+            }
+            Some("press" | "scroll" | "smooth_scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
                 let value = a["value"].to_string();
                 a.insert("value".into(), json!(value));
             }
@@ -358,6 +385,26 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
             steps[0]["finish"] = json!(false);
         }
         steps.truncate(1);
+    }
+    if steps.len() > 1 {
+        while steps.len() > 1 && steps.last().is_some_and(|s| s["action"] == "done") {
+            steps.pop();
+        }
+        if let Some(wi) = steps.iter().position(|s| s["action"] == "wait") {
+            steps.truncate(wi + 1);
+        }
+        if let Some(di) = steps.iter().position(|s| s["action"] == "drag")
+            && di + 1 < steps.len()
+            && !steps[di..].iter().all(|s| matches!(s["action"].as_str(), Some("click" | "drag")) && s.get("x").is_some())
+        {
+            steps.truncate(di + 1);
+        }
+        let last = steps.len() - 1;
+        for step in &mut steps[..last] {
+            if step.get("finish").is_some_and(|v| v == true) {
+                step["finish"] = json!(false);
+            }
+        }
     }
     let wire = doc.to_string();
     super::normalize_plan(&wire).map_err(|_| super::invalid_reason(&wire))?;

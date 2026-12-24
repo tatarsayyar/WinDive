@@ -252,7 +252,7 @@ fn permission(label: &str) -> bool {
     let s = label.trim().to_lowercase();
     matches!(
         s.as_str(),
-        "да" | "yes" | "разрешить" | "allow" | "grant" | "продолжить" | "continue" | "подтвердить" | "approve"
+        "разрешить" | "allow" | "grant"
     ) || ["allow ", "grant ", "разрешить ", "предоставить доступ"]
         .iter()
         .any(|w| s.starts_with(w))

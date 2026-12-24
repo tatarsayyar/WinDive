@@ -23,6 +23,48 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+fn trace_step(entry: &Value) {
+    if std::env::var_os("WINDIVE_TRACE_STEPS").is_none() {
+        return;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return;
+    };
+    let dir = local.join("WinDive");
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("trace-steps.jsonl"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{entry}");
+    }
+}
+
+fn summarize_steps(steps: &[Value]) -> Vec<Value> {
+    steps
+        .iter()
+        .map(|s| {
+            let mut o = serde_json::Map::new();
+            for k in ["action", "x", "y", "x2", "y2", "id", "op", "finish", "hwnd", "exe"] {
+                if let Some(v) = s.get(k) {
+                    o.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(v) = s.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                let safe = if private_text(v) || sensitive(v) {
+                    "[redacted]".to_owned()
+                } else {
+                    v.chars().take(36).collect()
+                };
+                o.insert("val".into(), json!(safe));
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct ClickGuard {
     last: Option<(isize, u128, Vec<Point>)>,
@@ -1007,15 +1049,12 @@ pub(crate) fn sensitive(name: &str) -> bool {
     if session::blocked(name) { return true; }
     let s = name.trim().to_lowercase();
     [
-        "delete",
-        "remove",
         "send",
         "pay",
         "buy",
         "purchase",
         "post",
         "отправить",
-        "удалить",
         "оплатить",
         "купить",
         "перевести деньги",
@@ -1573,6 +1612,11 @@ impl Drive {
         // owner, JPEG or screen pixels between commands (including errors).
         let mut device=DEVICE.with(|d|d.take());
         let result=self.plan_turns(cfg,task,emit,&mut device);
+        if let Err(ref e) = result {
+            trace_step(&json!({"event":"exit_err","err":e}));
+        } else {
+            trace_step(&json!({"event":"exit_ok","result":self.result}));
+        }
         if let Some(mut cap)=device {
             cap.end_preview();
             // An active managed tab normally needs no further WGC frames.
@@ -1593,7 +1637,10 @@ impl Drive {
             Ok(())
         };
         let mut history = Vec::new();
+        let mut working_memo = String::new();
+        let mut recent_clicks: std::collections::VecDeque<(i64, i64)> = std::collections::VecDeque::new();
         let mut notes: Vec<Value>=Vec::new();
+        let origin_window=crate::scene::window();
         let request = task.to_lowercase();
         let multi_step = request.matches(',').count() >= 2
             || [
@@ -1601,16 +1648,20 @@ impl Drive {
                 "скача", "download", "сохрани", "save", "->", "→",
             ]
             .iter()
-            .any(|w| request.contains(w));
+            .any(|w| request.contains(w))
+            || (browser(origin_window)
+                && !browsing::site_search(&request)
+                && !request.contains("поиск")
+                && !request.contains("find")
+                && (request.contains(" и ") || request.contains(" and ")));
         let switch_requested = ["переключи", "перейди в окно", "switch", "перенеси"]
             .iter().any(|s| request.contains(s));
         let named_tab = switch_requested.then(||browsing::requested_title(&request)).flatten();
         let mut switched_to=None;
         let mut readout=None;
         let transfer = requested_write(&request) && switch_requested;
-        let selecting=selection_only(&request);
+        let selecting = !multi_step && selection_only(&request);
         let mut selection_redirected=false;
-        let origin_window=crate::scene::window();
         let mut written_to = None;
         let mut delivered_to = None;
         let mut saved_in = None;
@@ -1714,7 +1765,7 @@ impl Drive {
             if turns > if required_drags>0 {110} else {96} {
                 return Err("Задача требует уточнения после серии наблюдений.".into());
             }
-            if stagnant_turns >= 8 {
+            if stagnant_turns >= if multi_step { 10 } else { 8 } {
                 return Err("Нет видимого прогресса после серии попыток. Уточните шаг.".into());
             }
             if retries >= 6 {
@@ -1786,7 +1837,7 @@ impl Drive {
                     Some("open" | "open_url" | "open_path" | "switch")
                 ) || browser_shortcut(last)
             });
-            let limit=if cascade.detailed() || web_workflow && stagnant_turns > 0 {1440}else{1024};
+            let limit=if cascade.detailed() || web_workflow || multi_step {1440}else{1024};
             let original=crate::lab::baseline();
             let location_only=is_browser && turns==1 && require_navigation && !guide_only && !transfer && !original && browsing::current_tab(task);
             let observe=|nav:&mut navigator::Navigator| Targets::read(nav,&scene,&view,&guard,opening,task);
@@ -1908,8 +1959,12 @@ impl Drive {
             if no_delta {
                 if let Some(last) = history.last() {
                     let action = last["action"].as_str().unwrap_or("input");
-                    feedback::note(&mut notes, "no_delta", &format!(
-                        "{action} had no visible effect. Inspect focus, open menus and current values. Do not repeat the target. Try a different available control or a visible keyboard shortcut."));
+                    let msg = if action == "scroll" {
+                        "scroll had no visible effect. Remember: NEGATIVE value scrolls DOWN (-12), POSITIVE scrolls UP (+12). If cursor is over a nested scrollable table/panel, move x,y to the page margin or press PageDown.".to_owned()
+                    } else {
+                        format!("{action} had no visible effect. A single-shot drawing/placement tool may have deactivated after the previous item, or focus is elsewhere. Re-select the toolbar tool icon first, check open menus/dialogs, or try a different visible control or shortcut.")
+                    };
+                    feedback::note(&mut notes, "no_delta", &msg);
                 }
                 stagnant_turns = stagnant_turns.saturating_add(1);
                 if self.trace && history.last().is_some_and(|a| a["action"]=="drag") {println!("stroke_qa=no_delta");}
@@ -1923,6 +1978,12 @@ impl Drive {
                     progress.clicks.reset();
                 }
                 if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
+                if sampled
+                    && multi_step
+                    && history.last().is_some_and(|a| a["finish"] == true)
+                {
+                    feedback::note(&mut notes, "finish_check", "Your previous step had finish=true and the screen changed. Inspect the current screen and memo: if all requested outputs (such as Save/Export/Download) are complete, return done immediately without repeating steps.");
+                }
                 if sampled
                     && !multi_step
                     && history.last().is_some_and(|a| {
@@ -1949,11 +2010,14 @@ impl Drive {
             };
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let ui=ax.map();
+            let ui_count = ui.len();
             let marks=ui.len()>=10 && std::env::var("WINDIVE_SET_OF_MARK").as_deref()==Ok("1");
             let client_ui = ui.iter().filter(|n| n["bounds"][1].as_u64().is_some_and(|top| top >= 160)).count();
             let needs_grid = !original
                 && required_drags == 0
-                && (client_ui < 25
+                && (web_workflow
+                    || multi_step
+                    || client_ui < 25
                     || (no_delta
                         && history.last().is_some_and(|a| {
                             matches!(a["action"].as_str(), Some("click" | "double_click" | "right_click" | "drag"))
@@ -2004,6 +2068,9 @@ impl Drive {
                 });
             }
             let mut context = Vec::new();
+            if !working_memo.is_empty() {
+                context.push(json!({"action":"memo","state":working_memo}));
+            }
             if history.len() > 8 {
                 let older = &history[..history.len() - 8];
                 let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -2220,7 +2287,7 @@ impl Drive {
             input.windows=registry.context(&cfg.key);
             if multi_step && !guide_only && !observe_only && tools.is_none() {
                 feedback::note(&mut input.history,"objective",
-                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. A menu, selection or drawing is intermediate when delivery is requested. Verify export in the app or download UI before done. Never resubmit an uncertain download. One action per menu or dialog change.");
+                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. A menu, selection or drawing is intermediate when delivery is requested. After clicking Save/Export/Download, once the export dialog closes or browser download icon turns active/blue, call done immediately — NEVER re-export. One action per menu or dialog change.");
             }
             if !visible_read && written_to==Some(window) && !multi_step {
                 input.history.push(json!({"action":"verified_input","effect":"The editor confirmed the text. Do NOT repeat it. If no other work remains, return done."}));
@@ -2322,10 +2389,11 @@ impl Drive {
                 Err(e) if e == brain::VETO && veto_retries < 2 => {
                     veto_retries += 1;
                     stagnant_turns = stagnant_turns.saturating_add(1);
-                    feedback::note(&mut notes, "forbidden_shortcut", "Shortcut (Delete, Ctrl+Enter, Win+R) is blocked for safety and was NOT sent. Use Backspace, Escape, Enter, click outside the box, or a menu action instead.");
+                    feedback::note(&mut notes, "forbidden_shortcut", "Shortcut (Win+R / shell launch) is blocked for safety and was NOT sent. Use app menus, shortcuts, or visible controls instead.");
                     continue;
                 }
                 Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) => {
+                    trace_step(&json!({"turn": turns, "t_ms": started.elapsed().as_millis(), "slot": slot, "invalid_plan": reason, "err": e}));
                     stagnant_turns = stagnant_turns.saturating_add(1);
                     if cascade.rejected(slot) && self.trace {println!("planner slot={} fallback",slot+1);}
                     if self.trace && !log.iter().any(|s|s.starts_with("invalid_plan:")) {println!("invalid_plan:{reason}");}
@@ -2348,6 +2416,24 @@ impl Drive {
                 return Err("Ожидалось открытие папки без других действий".into());
             }
             let mut steps=steps;
+            if let Some(first) = steps.first_mut().and_then(Value::as_object_mut)
+                && let Some(m) = first.remove("_memo").and_then(|v| v.as_str().map(str::to_owned))
+                && !private_text(&m)
+                && (cfg.key.is_empty() || !m.contains(&cfg.key))
+            {
+                working_memo = m;
+            }
+            trace_step(&json!({
+                "turn": turns,
+                "t_ms": started.elapsed().as_millis(),
+                "slot": slot,
+                "ui": ui_count,
+                "stagnant": stagnant_turns,
+                "no_delta": no_delta,
+                "memo": working_memo,
+                "steps": summarize_steps(&steps),
+                "last_note": notes.last().and_then(|n| n["action"].as_str()).unwrap_or("")
+            }));
             retries = 0;
             let mut missing_fact = false;
             for step in &mut steps {
@@ -2400,8 +2486,11 @@ impl Drive {
                 if tools.is_some() || paper.is_some() {
                     return Err("Холст уже выбран. Новых штрихов нет.".into());
                 }
-                let sheet = sketch::Tools::detect(&scene, &ax)
-                    .ok_or("Не вижу доступный холст Paint. Проверьте окно редактора.")?;
+                let Some(sheet) = sketch::Tools::detect(&scene, &ax) else {
+                    stagnant_turns = stagnant_turns.saturating_add(1);
+                    feedback::note(&mut notes, "invalid_plan", "sketch is only for native MS Paint. In browser or other editors, interact directly using click/drag coordinates (0..1000).");
+                    continue 'observe;
+                };
                 freehand = sheet.pencil_available(&scene);
                 paper = Some(sheet);
                 required_drags = required_drags.max(1);
@@ -2421,7 +2510,7 @@ impl Drive {
                 }
                 let value=step["value"].as_str().unwrap_or("");
                 let fingerprint=crate::settings::digest(step.to_string().as_bytes())?;
-                if cascade.replay(slot,fingerprint) {
+                if !multi_step && cascade.replay(slot,fingerprint) {
                     replay.blocked(&mut notes)?;
                     cascade.rejected(slot);
                     continue 'observe;
@@ -3000,12 +3089,12 @@ impl Drive {
                 let fingerprint = ax.signature(&a, field.as_ref())?;
                 // An explicitly requested second/third tab is not a replay.
                 // Views::repeat already enforced the task's exact upper bound.
-                if edit && cascade.already_executed(fingerprint) {
+                if edit && !multi_step && cascade.already_executed(fingerprint) {
                     feedback::note(&mut notes,"duplicate_blocked","This input was already attempted here. Do not repeat it; continue with the next requested step (e.g. click/menu/export) or verify.");
                     if transfer { verify_only = true; }
                     continue 'observe;
                 }
-                if !(paper_drag && a["action"]=="click") && new_view.is_none() && cascade.replay(slot, fingerprint) {
+                if !multi_step && !(paper_drag && a["action"]=="click") && new_view.is_none() && cascade.replay(slot, fingerprint) {
                     if cascade.rejected(slot) {replay.0=false;}
                     replay.blocked(&mut notes)?;
                     if self.trace {println!("cascade_replay_blocked");}
@@ -3074,8 +3163,13 @@ impl Drive {
                         fallback=true;try_alternative(&mut notes);continue 'observe;
                     }
                     "error" => return Err(v.to_owned()),
+                    "highlight" if !guide_only => {
+                        stagnant_turns = stagnant_turns.saturating_add(1);
+                        feedback::note(&mut notes, "invalid_plan", "Execution task: do not use highlight. Perform the required click, drag, press, or menu export instead.");
+                        continue 'observe;
+                    }
                     "done" | "say" | "answer" | "highlight" => {
-                        if kind!="highlight" && canvas.retry(&mut notes)? {
+                        if kind!="highlight" && !web_workflow && (tools.is_some() || required_drags > 0) && canvas.retry(&mut notes)? {
                             if self.trace {println!("canvas_recheck");}
                             self.wait(100)?;
                             continue 'observe;
@@ -3134,9 +3228,10 @@ impl Drive {
                         } else {self.apply_focused(&a,&ax,&guard,task,field.as_ref())}
                     } {
                         Err(e) if matches!(kind.as_str(),"type"|"ax")
-                            && e.contains("безопасное поле ввода") && guard.valid() => {
+                            && (e.contains("безопасное поле ввода") || (!transfer && e.contains("Ввод прерван. Проверьте поле")))
+                            && guard.valid() => {
                             stagnant_turns = stagnant_turns.saturating_add(1);
-                            feedback::note(&mut notes,"pending_focus","No focused editable text field was detected. Click inside an input box (or double-click a canvas shape to open its text editor) before using type_text.");
+                            feedback::note(&mut notes,"pending_focus","Focus changed or no editable field was active before typing. Inspect the latest screenshot, click/double-click the exact target using the 200/400/600/800 ruler, then type.");
                             continue 'observe;
                         }
                         Err(e) if matches!(kind.as_str(),"type"|"ax")
@@ -3162,7 +3257,7 @@ impl Drive {
                 if kind=="press" {
                     let key=v.to_ascii_lowercase().replace("control+","ctrl+");
                     // Do not let retries or fallback undo earlier user work.
-                    if matches!(key.as_str(),"ctrl+z"|"ctrl+y"|"ctrl+shift+z"|"alt+backspace") {
+                    if !multi_step && matches!(key.as_str(),"ctrl+z"|"ctrl+y"|"ctrl+shift+z"|"alt+backspace") {
                         if steps.peek().is_none() {
                             self.wait(65)?;
                             if guard.valid() {
@@ -3173,6 +3268,12 @@ impl Drive {
                             }
                         }
                         return Err(crate::i18n::bi("Shortcut sent once. Check the document.", "Сочетание нажато один раз. Проверьте документ.").into());
+                    }
+                    if kind == "press" && v.eq_ignore_ascii_case("f2")
+                        && steps.peek().is_some_and(|next| next["action"] == "type")
+                        && guard.valid()
+                    {
+                        self.wait(70)?;
                     }
                     if !multi_step && a["finish"]==true && !transfer && !requested_write(&request) && !file_details
                         && steps.peek().is_none() && matches!(key.as_str(),"ctrl+home"|"ctrl+end"|"ctrl+a") {
@@ -3219,6 +3320,19 @@ impl Drive {
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
                     if kind!="move" {replay.0=false;}
+                    if multi_step && kind=="click"
+                        && let (Some(cx), Some(cy)) = (a["x"].as_i64(), a["y"].as_i64())
+                    {
+                        let hits = recent_clicks.iter().filter(|(px, py)| (px - cx).abs() <= 16 && (py - cy).abs() <= 16).count();
+                        if hits >= 3 {
+                            feedback::note(&mut notes, "repeat_hint", &format!(
+                                "You clicked near ({cx},{cy}) {} times recently. If this is toggling a panel/list item or failing to edit a value, STOP clicking it — inspect top toolbar icons, try double_click/Backspace, or pick a different visible control.",
+                                hits + 1
+                            ));
+                        }
+                        if recent_clicks.len() >= 12 { recent_clicks.pop_front(); }
+                        recent_clicks.push_back((cx, cy));
+                    }
                     if self.trace && completed_steps==0 {println!("first_action_ms={}",started.elapsed().as_millis());}
                     completed_steps += 1;
                     if tools.is_some() && paper_drag {
@@ -3260,13 +3374,13 @@ impl Drive {
                 if kind=="type" || kind=="ax" && !v.is_empty() {
                     saved_in=None;
                     if self.sent_text && !self.verified_note {
-                        if self.text_proof == Some(false) {
+                        if self.text_proof == Some(false) && (!multi_step || transfer) {
                             return Err(crate::i18n::bi("The field did not match. Check the text.", "Текст не совпал. Проверьте поле.").into());
                         }
                         if transfer {
                             return Err(crate::i18n::bi("Input sent but not confirmed. Check the field.", "Ввод отправлен, но не подтверждён. Проверьте поле.").into());
                         }
-                        // Canvas/SVG/WebGL/Electron editors may lack UIA TextPattern readback.
+                        // Canvas/SVG/WebGL/Electron editors may clear hidden textareas or lack UIA readback.
                         // Continue to visual re-observation instead of aborting a multi-step task.
                         a["effect"] = json!("Text sent (no UIA readback). Inspect the next screenshot to verify it appeared; do not retype unless missing.");
                     }
@@ -3366,6 +3480,17 @@ impl Drive {
                         && scene.current() && guard.valid()
                     {
                         self.wait(35)?;
+                        continue;
+                    }
+                    if matches!(kind.as_str(), "click" | "double_click")
+                        && steps.peek().is_some_and(|next| {
+                            next["action"] == "type"
+                                || (next["action"] == "press"
+                                    && next["value"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("ctrl+a")))
+                        })
+                        && scene.current() && guard.valid()
+                    {
+                        self.wait(if kind == "double_click" { 90 } else { 65 })?;
                         continue;
                     }
                     if steps.peek().is_some_and(|next| next["action"]=="wait_for") {

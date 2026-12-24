@@ -405,6 +405,7 @@ fn writable(el:&IUIAutomationElement, editor:bool) -> bool {
 enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),
+    Window(isize),
 }
 fn in_browser_document(api:&IUIAutomation, el:&IUIAutomationElement) -> bool {
     use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
@@ -576,6 +577,29 @@ impl Field {
         let el = Self::focused(&api, pid, continuous)?;
         Some(Self::Automation(api, el, continuous))
     }
+    // Safe fallback for canvas/SVG/WebGL/custom editors (draw.io, Photopea, CAD, 3D)
+    // whose focused host is Pane/Group/Custom/Text or deep DOM rather than UIA_EditControlTypeId.
+    // Still enforces exact foreground owner and positively rejects any password field.
+    fn bind_canvas(hwnd: isize, pid: u32) -> Option<Self> {
+        if native_edit(pid).is_err() {
+            return None;
+        }
+        if unsafe { GetForegroundWindow().0 as isize != hwnd } || probe::owner_of(probe::hwnd(hwnd)).0 != pid {
+            return None;
+        }
+        if let Some(api) = focus_api()
+            && let Ok(el) = unsafe { api.GetFocusedElement() }
+        {
+            if unsafe { el.CurrentIsPassword().is_ok_and(|pw| pw.as_bool()) } {
+                return None;
+            }
+            let name = unsafe { el.CurrentName().ok().map(|s| s.to_string()).unwrap_or_default() };
+            if crate::drive::private_text(&name) {
+                return None;
+            }
+        }
+        Some(Self::Window(hwnd))
+    }
     // Query equality on this one UIA element. The provider compares the proposed
     // value. We never request the field contents through ValuePattern.
     fn equals(&self, text: &str) -> bool {
@@ -605,6 +629,16 @@ impl Field {
             // SAFETY: compare two handles from the same thread's UIA client.
             Self::Automation(api, bound, continuous) => Self::focused(api, pid, *continuous)
                 .is_some_and(|now| unsafe { api.CompareElements(bound, &now).is_ok_and(|same| same.as_bool()) }),
+            Self::Window(hwnd) => {
+                let fg = unsafe { GetForegroundWindow().0 as isize == *hwnd };
+                fg && probe::owner_of(probe::hwnd(*hwnd)).0 == pid
+                    && native_edit(pid).is_ok()
+                    && focus_api().is_none_or(|api| {
+                        unsafe { api.GetFocusedElement() }
+                            .ok()
+                            .is_none_or(|el| unsafe { !el.CurrentIsPassword().is_ok_and(|pw| pw.as_bool()) })
+                    })
+            }
         }
     }
 }
