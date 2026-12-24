@@ -685,7 +685,12 @@ fn delayed_utterance_requires_a_continuous_dictation_lease() {
 fn confirm_prefix(valid: impl Fn() -> bool, exact: impl Fn() -> bool, patience: Duration) -> bool {
     let start = Instant::now();
     while valid() {
-        if exact() { return valid(); }
+        if exact() {
+            // Editors can briefly echo input before validation reverts the edit.
+            std::thread::sleep(Duration::from_millis(45));
+            if !valid() { return false; }
+            if exact() { return valid(); }
+        }
         if start.elapsed() >= patience { break; }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -695,6 +700,10 @@ fn confirm_prefix(valid: impl Fn() -> bool, exact: impl Fn() -> bool, patience: 
 #[test]
 fn delayed_dictation_proof_never_follows_focus_or_resends() {
     use std::cell::Cell;
+    let reads=Cell::new(0);
+    assert!(!confirm_prefix(|| {let i=reads.get();reads.set(i+1);i!=1}, || true, Duration::from_millis(180)));
+    let transient = Cell::new(true);
+    assert!(!confirm_prefix(|| true, || transient.replace(false), Duration::ZERO));
     let visible = Cell::new(false);
     assert!(confirm_prefix(|| true, || visible.replace(true), Duration::from_millis(500)));
     assert!(!confirm_prefix(|| visible.get(), || { visible.set(false); true }, Duration::ZERO));
@@ -905,8 +914,8 @@ impl Session {
                 || recipient.field.equals(&expected),
                 if bound && !engine.verified_note { Duration::from_millis(1600) } else { Duration::ZERO },
             );
+            engine.verified_note = confirmed;
             if confirmed {
-                engine.verified_note = true;
                 recipient.prefix = Some(expected);
             }
         }

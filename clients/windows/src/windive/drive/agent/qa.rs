@@ -295,56 +295,109 @@ impl Stroke {
     }
 }
 
-// Prefer the actual control state to a whole-screen pixel delta (a spinner
-// or a caret is not proof of toggling a setting). Keep only an opaque ID.
-pub(super) struct Toggle {
+// Check the same control on a fresh tree. Caret or spinner pixels are not evidence.
+enum Expected {
+    Checked(bool),
+    Expanded(bool),
+    Slider(u64),
+}
+pub(super) struct ControlChange {
     owner: isize,
     id: Vec<i32>,
-    before: bool,
+    kind: i32,
+    expected: Expected,
 }
-impl Toggle {
-    pub fn arm(ax: &Targets, a: &Value) -> Option<Self> {
-        let target = match a["action"].as_str()? {
-            "ax" if a["op"] != "focus" && a["value"].as_str().unwrap_or("").is_empty() => ax.get(&a["id"]).ok()?,
-            "click" => {
-                let (x, y) = ax.point(a, false).ok()?;
-                let mut matches = ax.nodes.iter().filter(|n| {
-                    let [l, t, r, b] = n.rect;
-                    n.toggle.is_some() && (l..r).contains(&x) && (t..b).contains(&y)
-                });
-                let one = matches.next()?;
-                if matches.next().is_some() {
-                    return None;
-                }
-                one
-            }
-            _ => return None,
-        };
-        // A toolbar button or menu may expose TogglePattern while opening a panel.
-        // Only an explicit toggle or a checkbox requires an inverted boolean.
-        if a["op"] != "toggle" && target.kind != crate::platform::uia::control::CHECK_BOX {
-            return None;
-        }
-        if target.runtime_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            owner: ax.window,
-            id: target.runtime_id.clone(),
-            before: target.toggle?,
+impl ControlChange {
+    pub fn receipt(&self) -> Option<&'static str> {
+        Some(match self.expected {
+            Expected::Checked(true) => "checked",
+            Expected::Checked(false) => "unchecked",
+            Expected::Expanded(true) => "expanded",
+            Expected::Expanded(false) => "collapsed",
+            Expected::Slider(_) => return None,
         })
     }
+    pub fn would_reverse(&self, next: &Self) -> bool {
+        self.owner==next.owner && self.kind==next.kind && self.id==next.id &&
+        matches!((&self.expected,&next.expected),
+            (Expected::Checked(a),Expected::Checked(b)) |
+            (Expected::Expanded(a),Expected::Expanded(b)) if a!=b)
+    }
+
+    pub fn arm(ax: &Targets, a: &Value) -> Option<Self> {
+        use crate::platform::uia::control as c;
+        let action = a["action"].as_str()?;
+        let key = a["value"].as_str().unwrap_or("");
+        let expected = |n: &LiveControl| -> Option<Expected> {
+            if n.runtime_id.is_empty() || action=="drag" && n.kind!=c::SLIDER { return None; }
+            if a["op"]=="toggle" || n.kind==c::CHECK_BOX {
+                if action=="press" && key!="space" {return None;}
+                return Some(Expected::Checked(!n.toggle?));
+            }
+            match n.kind {
+                c::BUTTON if n.toggle.is_none() && (action!="press" || matches!(key,"space"|"enter")) =>
+                    Some(Expected::Expanded(!n.expanded?)),
+                c::SLIDER if action=="drag" || action=="press" && matches!(key,"left"|"right"|"up"|"down"|"pageup"|"pagedown") =>
+                    Some(Expected::Slider(n.range?)),
+                _ => None,
+            }
+        };
+        let key_target = match action {
+            "ax" if key.is_empty() && a["op"]!="focus" => Some(ax.get(&a["id"]).ok()?),
+            "click" | "press" | "drag" => None,
+            _ => return None,
+        };
+        let (x,y) = if matches!(action,"click"|"drag") {ax.point(a,false).ok()?} else {(0,0)};
+        let mut hits=ax.nodes.iter().filter(|n| {
+            if let Some(target)=key_target {return std::ptr::eq(*n,target);}
+            if action=="press" {return n.focus;}
+            let [l,t,r,b]=n.rect;
+            (l..r).contains(&x) && (t..b).contains(&y)
+        }).filter_map(|n| Some((n,expected(n)?)));
+        let (n,expected)=hits.next()?;
+        if hits.next().is_some() {return None;}
+        Some(Self{owner:ax.window,id:n.runtime_id.clone(),kind:n.kind,expected})
+    }
     pub fn verified(&self, ax: &Targets) -> bool {
-        self.owner == ax.window
-            && ax
-                .nodes
-                .iter()
-                .any(|n| n.runtime_id == self.id && n.toggle == Some(!self.before))
+        if self.owner!=ax.window {return false;}
+        let mut hits=ax.nodes.iter().filter(|n| n.runtime_id==self.id);
+        let Some(n)=hits.next() else {return false;};
+        hits.next().is_none() && n.kind==self.kind && match self.expected {
+            Expected::Checked(value)=>n.toggle==Some(value),
+            Expected::Expanded(value)=>n.expanded==Some(value),
+            Expected::Slider(bits)=>n.range.is_some_and(|v| f64::from_bits(v)!=f64::from_bits(bits)),
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_change_requires_fresh_state_and_identity() {
+        use crate::platform::uia::control as c;
+        let mut ax=Targets{window:7,bounds:[0.,0.,800.,600.],nodes:vec![LiveControl{
+            runtime_id:vec![21],rect:[10,10,100,100],focus:true,kind:c::BUTTON,
+            expanded:Some(false),..Default::default()}]};
+        let press=|key:&str| serde_json::json!({"action":"press","value":key});
+        let drag=serde_json::json!({"action":"drag","x":50,"y":50,"x2":500,"y2":500});
+        assert!(ControlChange::arm(&ax,&drag).is_none());
+        let p=ControlChange::arm(&ax,&press("enter")).unwrap();
+        assert!(!p.verified(&ax));
+        ax.nodes[0].expanded=Some(true);
+        assert!(p.verified(&ax));
+        assert_eq!(p.receipt(),Some("expanded"));
+        let reverse=ControlChange::arm(&ax,&press("enter")).unwrap();
+        assert!(p.would_reverse(&reverse));
+        assert!(!p.would_reverse(&p));
+        ax.nodes[0].kind=c::SLIDER;
+        ax.nodes[0].range=Some(2f64.to_bits());
+        let slider=ControlChange::arm(&ax,&press("right")).unwrap();
+        assert!(!slider.verified(&ax));
+        ax.nodes[0].range=Some(3f64.to_bits());
+        assert!(slider.verified(&ax));
+        ax.nodes[0].runtime_id=vec![22];
+        assert!(!slider.verified(&ax));
+    }
     #[test]
     fn browser_infobar_is_not_document_evidence() {
         let bounds = [-1297, 0, 0, 1108];
@@ -404,13 +457,16 @@ mod tests {
         let click = serde_json::json!({"action":"click","x":500,"y":500});
         ax.nodes[0].rect = [380,280,420,320];
         ax.nodes[0].kind = crate::platform::uia::control::BUTTON;
-        assert!(Toggle::arm(&ax, &click).is_none());
+        assert!(ControlChange::arm(&ax, &click).is_none());
         ax.nodes[0].kind = crate::platform::uia::control::CHECK_BOX;
-        let p = Toggle::arm(&ax, &click).unwrap();
+        let p = ControlChange::arm(&ax, &click).unwrap();
         assert!(!p.verified(&ax));
         ax.nodes[0].toggle = Some(true);
         assert!(p.verified(&ax));
+        let reverse=ControlChange::arm(&ax,&click).unwrap();
+        assert!(p.would_reverse(&reverse));
         ax.window = 2;
+        assert!(!p.would_reverse(&ControlChange::arm(&ax,&click).unwrap()));
         assert!(!p.verified(&ax));
     }
 

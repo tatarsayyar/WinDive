@@ -1870,7 +1870,9 @@ impl Drive {
         let mut ink_check=None::<qa::Stroke>;
         let mut rolled_back=false;
         let mut need_repair=false;
-        let mut toggle=None::<qa::Toggle>;
+        let mut toggle=None::<qa::ControlChange>;
+        let mut receipts=Vec::<qa::ControlChange>::new();
+        let mut reversal_blocked=false;
         let mut toggle_poll=0;
         let mut base=UiBase::default();
         let started = Instant::now();
@@ -2083,11 +2085,12 @@ impl Drive {
             }
             // No intervening action, no crossing owners. Check the gesture before
             // crediting it to Canvas or letting a queued gesture cover the damage.
+            let control_verified=toggle.is_some();
             if let Some(proof)=toggle.as_ref() {
                 if !proof.verified(&ax) {
                     if toggle_poll>=2 {
                         if self.trace {println!("qa_toggle=unconfirmed");}
-                        return Err("Изменение переключателя не подтверждено. Повторный клик отменён.".into());
+                        return Err("Состояние элемента не изменилось или недоступно. Проверьте результат.".into());
                     }
                     toggle_poll+=1;
                     retries=retries.saturating_sub(1);
@@ -2095,7 +2098,10 @@ impl Drive {
                     continue 'observe;
                 }
                 if self.trace {println!("qa_toggle=verified");}
-                toggle=None;
+                if let Some(proof)=toggle.take() && let Some(state)=proof.receipt() {
+                    feedback::note(&mut notes,"control_state",&format!("Verified: last control is {state}. Do not toggle it again. Compare with the goal, then finish or continue with a different target."));
+                    receipts.push(proof);
+                }
                 toggle_poll=0;
             }
             if let Some(ink)=ink_check.take() {
@@ -2153,6 +2159,7 @@ impl Drive {
             for (index,before) in pending.drain(..).enumerate() {
                 no_delta |= !before.observe(&mut scene,&mut history,&mut canvas,self.trace,index)?;
             }
+            if control_verified { no_delta=false; }
             if let Some((owner,step))=sampled_action.take() && owner==window && sampled
                 && let Some((id,book))=card.as_mut() && *id==window {
                 book.feedback(&step,!no_delta);
@@ -3021,6 +3028,7 @@ impl Drive {
                 // A planner's suggestion to wait is not evidence of a
                 // transition. Reobserve once; never dispatch clicks/keys.
                 read_rejections+=1;
+                feedback::note(&mut notes,"read_result","Return ONE answer with the requested visible facts or error. No batch, done, wait or interaction.");
                 if self.trace {println!("invalid_plan:read_only");}
                 if read_rejections>=3 {return Err("Не удалось подтвердить ответ по текущей странице.".into());}
                 if read_rejections>1 {cascade.rejected(slot);}
@@ -3393,6 +3401,18 @@ impl Drive {
                 }
                 let kind = a["action"].as_str().unwrap_or_default().to_owned();
                 let v = a["value"].as_str().unwrap_or_default();
+                let next_change=if !paper_drag && (kind!="drag" || required_drags==0 && tools.is_none()) {
+                    qa::ControlChange::arm(&ax,&a)
+                } else {None};
+                if let Some(next)=&next_change && receipts.iter().any(|p|p.would_reverse(next)) {
+                    if reversal_blocked {
+                        return Err(crate::i18n::bi("Kept the changed control. Check the result.",
+                            "Повторное переключение остановлено. Проверьте результат.").into());
+                    }
+                    reversal_blocked=true;
+                    feedback::note(&mut notes,"duplicate_blocked","This would undo a verified change. No input was sent. Inspect the current state. Answer if complete, otherwise choose a different target or error.");
+                    continue 'observe;
+                }
                 let selects_tab = is_browser && browsing::selects_tab(&a,&ax);
                 let tick = Instant::now();
                 capture(device)?;
@@ -3457,6 +3477,13 @@ impl Drive {
                         continue 'observe;
                     }
                     "done" | "say" | "answer" | "highlight" => {
+                        if no_delta && sampled && !observe_only && !guide_only && !verify_only
+                            && kind!="highlight" && history.last().is_some_and(|h| matches!(
+                                h["action"].as_str(), Some("click"|"double_click"|"ax"|"drag")))
+                            && !self.verified_note && delivery_signal.is_none() {
+                            return Err(crate::i18n::bi("No visible change. Check the target.",
+                                "Не вижу изменения. Проверьте результат.").into());
+                        }
                         if kind!="highlight" && !web_workflow && (tools.is_some() || required_drags > 0) && canvas.retry(&mut notes)? {
                             if self.trace {println!("canvas_recheck");}
                             self.wait(100)?;
@@ -3604,7 +3631,7 @@ impl Drive {
                 }
                 navigation.committed(&a)?;
                 sampled_action=(!paper_drag && matches!(kind.as_str(),"ax"|"click"|"double_click"|"press"|"drag")).then(||(window,a.clone()));
-                if !paper_drag {toggle=qa::Toggle::arm(&ax,&a);}
+                toggle=next_change;
                 if kind != "wait" {
                     if let Some(key)=new_view {views.commit(key);}
                     if kind!="move" {replay.0=false;}
@@ -3715,7 +3742,7 @@ impl Drive {
                 }
                 if inline_edit==Some(window) && kind=="click" { inline_edit=None; }
                 history.push(a);
-                if toggle.is_some() {
+                if toggle.is_some() && kind!="drag" {
                     transition=Some(Transition::new(window,hash,110));
                     continue 'observe;
                 }

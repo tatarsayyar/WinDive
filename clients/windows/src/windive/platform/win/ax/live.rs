@@ -78,6 +78,7 @@ pub struct LiveControl {
     pub toggle: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    pub range: Option<u64>, // finite slider reading, local verification only
 }
 impl LiveControl {
     pub fn center(&self) -> (i32, i32) {
@@ -118,6 +119,7 @@ impl LiveTree {
                 UIA_ToggleToggleStatePropertyId,
                 UIA_SelectionItemIsSelectedPropertyId,
                 UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_RangeValueValuePropertyId,
             ] {
                 base.cache.AddProperty(id).map_err(err("live property"))?;
             }
@@ -126,6 +128,7 @@ impl LiveTree {
                 UIA_TogglePatternId,
                 UIA_SelectionItemPatternId,
                 UIA_ExpandCollapsePatternId,
+                UIA_RangeValuePatternId,
             ] {
                 base.cache.AddPattern(pattern).map_err(err("live pattern"))?;
             }
@@ -199,6 +202,10 @@ impl LiveTree {
                         .and_then(|v| v.CachedIsSelected())
                         .ok()
                         .map(|v| v.as_bool()),
+                    range: if kind == uia::control::SLIDER {
+                        e.GetCachedPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                            .and_then(|p| p.CachedValue()).ok().filter(|v| v.is_finite()).map(f64::to_bits)
+                    } else { None },
                     expanded: e
                         .GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
                         .and_then(|v| v.CachedExpandCollapseState())
