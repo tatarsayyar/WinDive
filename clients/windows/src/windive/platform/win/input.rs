@@ -142,19 +142,31 @@ impl Drop for WinInput {
 }
 pub fn activate_window(h: HWND) {
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
+            SwitchToThisWindow(h, true);
+            std::thread::sleep(Duration::from_millis(45));
         }
         if GetForegroundWindow() == h || SetForegroundWindow(h).as_bool() {
             return;
         }
+        SwitchToThisWindow(h, true);
+        if GetForegroundWindow() == h {
+            return;
+        }
         let us = windows::Win32::System::Threading::GetCurrentThreadId();
-        let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        if other != 0 && other != us && windows::Win32::System::Threading::AttachThreadInput(us, other, true).as_bool()
-        {
-            let _ = BringWindowToTop(h);
-            let _ = SetForegroundWindow(h);
-            let _ = windows::Win32::System::Threading::AttachThreadInput(us, other, false);
+        let fg = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let tgt = GetWindowThreadProcessId(h, None);
+        let a_fg = fg != 0 && fg != us && windows::Win32::System::Threading::AttachThreadInput(us, fg, true).as_bool();
+        let a_tgt = tgt != 0 && tgt != us && tgt != fg && windows::Win32::System::Threading::AttachThreadInput(us, tgt, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if a_tgt {
+            let _ = windows::Win32::System::Threading::AttachThreadInput(us, tgt, false);
+        }
+        if a_fg {
+            let _ = windows::Win32::System::Threading::AttachThreadInput(us, fg, false);
         }
     }
 }

@@ -22,8 +22,8 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll","press","select_text"]},"value":string,"finish":{"type":"boolean"}})),
         object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
             object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
-            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),
-            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"exe":string,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","restore_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","restore_window","close_window"]},"exe":string,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["type_text"]},"text":string,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["type_text"]},"fact":{"type":"integer","minimum":1,"maximum":8},"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["ax"]},"id":string,"op":{"type":"string","enum":["activate","focus","toggle"]},"value":string})),
@@ -261,7 +261,7 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.entry("value").or_insert(json!(""));
                 }
             }
-            Some("focus_window" | "minimize_window" | "maximize_window" | "close_window") => {
+            Some("focus_window" | "minimize_window" | "maximize_window" | "restore_window" | "close_window") => {
                 a.entry("finish").or_insert(json!(false));
                 if !a.contains_key("exe")
                     && !a.contains_key("hwnd")

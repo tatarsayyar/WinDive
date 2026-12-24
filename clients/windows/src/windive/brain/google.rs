@@ -189,7 +189,7 @@ pub(super) fn decide(slot: &Slot, v: &Observation, preview: &[u8], stop: &Atomic
 }
 fn decide_inner(slot: &Slot, v: &Observation, preview: &[u8], stop: &AtomicBool) -> Result<Decision, String> {
     let last = v.history.iter().rev().find(|v|matches!(v["action"].as_str(),
-        Some("click"|"ax"|"drag"|"type"|"press"|"scroll"|"open"|"switch"|"open_url"|"open_path"|"focus_window"|"maximize_window"|"minimize_window"|"close_window"|"objects"|"browser_read"|"media")));
+        Some("click"|"ax"|"drag"|"type"|"press"|"scroll"|"open"|"switch"|"open_url"|"open_path"|"focus_window"|"maximize_window"|"minimize_window"|"restore_window"|"close_window"|"objects"|"browser_read"|"media")));
     let single=last.is_none() && !v.artwork && !v.ui.iter().any(|n|
         matches!(n["role"].as_str(),Some("field"|"document"|"edit")) && n["focus"]!=false)
         && v.history.iter().all(|h|matches!(h["action"].as_str(),Some("browser"|"ui_delta"|"tabs"|"section"|"window"|"context")));

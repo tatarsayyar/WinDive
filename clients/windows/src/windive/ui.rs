@@ -149,9 +149,9 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (CHOOSE, "Provider", [32, 145, 258, 34]),
     (ROUTES, "Live", [298, 145, 268, 34]),
     (SHOW_HINT, "Показать без клика", [45, 435, 252, 32]),
-    (TTS_VOICE, "Голос озвучки", [32, 357, 226, 29]),
-    (TTS_PREVIEW, "Прослушать", [264, 357, 112, 29]),
-    (QUIET, "Тихий режим", [382, 357, 184, 29]),
+    (TTS_VOICE, "Голос озвучки", [32, 357, 212, 29]),
+    (TTS_PREVIEW, "Прослушать", [250, 357, 134, 29]),
+    (QUIET, "Тихий режим", [390, 357, 176, 29]),
     (ENDPOINT, "", [32, 201, 534, 35]),
     (KEY, "", [32, 259, 534, 35]),
     (MODEL, "", [32, 317, 340, 35]),
@@ -777,7 +777,7 @@ fn error_code(message: &str) -> &'static str {
     for (needle, code) in [
         ("429", "HTTP_429"), ("401", "HTTP_401"), ("403", "HTTP_403"),
         ("http 5", "HTTP_5XX"), ("таймаут", "TIMEOUT"), ("timed out", "TIMEOUT"),
-        ("истекло время", "TIMEOUT"), ("ключ", "API_KEY"), ("api key", "API_KEY"),
+        ("истекло время", "TIMEOUT"), ("api key", "API_KEY"),
         ("gigaam", "SPEECH_PACK"), ("микрофон", "MICROPHONE"), ("microphone", "MICROPHONE"),
         ("текст команды", "EMPTY_TASK"), ("enter a command", "EMPTY_TASK"),
         ("live ws", "LIVE_CONNECTION"), ("профил", "PROFILE"), ("profile", "PROFILE"),
@@ -788,6 +788,9 @@ fn error_code(message: &str) -> &'static str {
         ("winhttp", "NETWORK"), ("модел", "MODEL"), ("model", "MODEL"),
     ] {
         if m.contains(needle) { return code; }
+    }
+    if m.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with("ключ")) {
+        return "API_KEY";
     }
     "FAILED"
 }

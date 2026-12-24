@@ -2240,7 +2240,7 @@ impl Drive {
                 std::env::var_os("WINDIVE_WINDOW_INSPECTION").is_some();
             #[cfg(feature="desktop-lab")]
             if window_probe && (steps.len()!=1 || !matches!(steps[0]["action"].as_str(),
-                Some("list_windows"|"minimize_window"|"focus_window"|"maximize_window"|"answer"|"error"))) {
+                Some("list_windows"|"minimize_window"|"focus_window"|"maximize_window"|"restore_window"|"answer"|"error"))) {
                 return Err(BLOCKED.into());
             }
             if steps.first().is_some_and(|v| v["action"] == "sketch") {
@@ -2263,11 +2263,15 @@ impl Drive {
                 continue 'observe;
             }
             if steps.iter().any(native_tool) {
-                if guide_only || observe_only || verify_only || steps.len()!=1 || !guard.valid() || !scene.current() {
+                if guide_only || observe_only || verify_only || steps.len()!=1 {
                     return Err(BLOCKED.into())
                 }
                 let step=&steps[0];
                 let action=step["action"].as_str().ok_or(BLOCKED)?;
+                let is_win_tool = matches!(action, "list_windows"|"focus_window"|"minimize_window"|"maximize_window"|"restore_window"|"close_window");
+                if !is_win_tool && (!guard.valid() || !scene.current()) {
+                    continue 'observe;
+                }
                 let value=step["value"].as_str().unwrap_or("");
                 let fingerprint=crate::settings::digest(step.to_string().as_bytes())?;
                 if cascade.replay(slot,fingerprint) {
@@ -2295,16 +2299,32 @@ impl Drive {
                     return Ok(());
                 }
                 let result=self.native_step(&registry,action,value,cfg,task)?;
-                if action=="focus_window" {window_cycle.dispatched(window);}
+                if matches!(action,"focus_window"|"restore_window") {window_cycle.dispatched(window);}
                 if matches!(action,"browser_read"|"objects") {window_cycle.reset();tab_cycle.reset();}
-                if action=="focus_window" {
+                let terminal=step["finish"]==true && matches!(action,"focus_window"|"maximize_window"|"minimize_window"|"restore_window")
+                    && !transfer && !requested_write(&request) && !file_details && required_drags==0
+                    && !history_readback && !tabs && !browsing::needs_readback(&request)
+                    && (!require_navigation || matches!(action,"focus_window"|"restore_window") && !request.contains("://"));
+                if matches!(action,"focus_window"|"restore_window") {
                     switched_to=Some(crate::scene::window());
                     feedback::note(&mut notes,"window_active","Focus verified only. Inspect the new screen. Finish if the entire request is satisfied, otherwise perform the remaining work here. Never repeat the switch.");
                 }
-                if matches!(action,"browser_read"|"maximize_window"|"minimize_window") {navigation.navigated=true;}
+                if matches!(action,"browser_read"|"focus_window"|"maximize_window"|"minimize_window"|"restore_window") {navigation.navigated=true;}
                 history.push(json!({"action":action,"value":value,"effect":result}));
                 cascade.commit(slot,fingerprint);
                 completed_steps+=1;
+                if terminal {
+                    self.check(true)?;
+                    let label=match action {
+                        "minimize_window"=>crate::i18n::bi("Window minimized.", "Окно свёрнуто."),
+                        "maximize_window"=>crate::i18n::bi("Window maximized.", "Окно развёрнуто."),
+                        "restore_window"=>crate::i18n::bi("Window restored.", "Окно восстановлено."),
+                        _=>crate::i18n::bi("Window active.", "Окно активно."),
+                    };
+                    self.result=Some(label.into());
+                    emit(label.into());
+                    return Ok(());
+                }
                 continue 'observe;
             }
             if tools.is_some() && required_drags>0 && !guide_only && canvas_relaunch(&steps) {
@@ -2783,7 +2803,7 @@ impl Drive {
                 // A fallback can repeat Ctrl+L after the first planner already
                 // focused the address bar. Skip only this non-editing step and
                 // still require the normal focused-field and URL checks.
-                if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"|"ctrl+f"))
+                if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"))
                     && !address_batch && (!require_navigation || browsing::site_search(&request)) && !task.contains("://")
                     && !request.contains("адресн") && !request.contains("address bar") && !request.contains("omnibox")
                     && !request.contains(a["value"].as_str().unwrap_or("")) {
@@ -2960,6 +2980,15 @@ impl Drive {
                     let key=v.to_ascii_lowercase().replace("control+","ctrl+");
                     // Do not let retries or fallback undo earlier user work.
                     if matches!(key.as_str(),"ctrl+z"|"ctrl+y"|"ctrl+shift+z"|"alt+backspace") {
+                        if steps.peek().is_none() {
+                            self.wait(65)?;
+                            if guard.valid() {
+                                let label=crate::i18n::bi("Done.","Готово.");
+                                self.result=Some(label.into());
+                                emit(label.into());
+                                return Ok(());
+                            }
+                        }
                         return Err(crate::i18n::bi("Shortcut sent once. Check the document.", "Сочетание нажато один раз. Проверьте документ.").into());
                     }
                     if a["finish"]==true && !transfer && !requested_write(&request) && !file_details
@@ -3178,7 +3207,7 @@ impl Drive {
 }
 
 fn native_tool(step:&Value)->bool {
-    matches!(step["action"].as_str(),Some("list_windows"|"select_text"|"focus_window"|"maximize_window"|"minimize_window"|"close_window"|"objects"|"browser_read"|"media"))
+    matches!(step["action"].as_str(),Some("list_windows"|"select_text"|"focus_window"|"maximize_window"|"minimize_window"|"restore_window"|"close_window"|"objects"|"browser_read"|"media"))
 }
 impl Drive {
     fn native_step(&mut self,registry:&window::WindowRegistry,kind:&str,value:&str,cfg:&Settings,task:&str)->ResultOf<Value>{

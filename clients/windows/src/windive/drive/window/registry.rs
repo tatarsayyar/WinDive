@@ -125,7 +125,7 @@ impl WindowRegistry {
     // A model may choose the handle, but cannot substitute a different
     // executable for the one explicitly identified in a single-app request.
     fn named(&self, action:&str, value:&str, request:&str)->Result<&Window,String> {
-        let w=self.find(action,value)?;
+        let w=self.find_for(action,value,request)?;
         let names=request.split(|ch:char| !ch.is_alphanumeric() && !matches!(ch,'.'|'-'|'_'))
             .filter_map(|s| apps::alias(s.trim_matches('.'))).collect::<std::collections::BTreeSet<_>>();
         if names.len()==1 && !names.iter().any(|name|w.matches(name)) {
@@ -134,20 +134,65 @@ impl WindowRegistry {
         Ok(w)
     }
 
+    #[cfg(test)]
     fn find(&self, action:&str, value: &str) -> Result<&Window, String> {
-        let mut candidates = self.0.iter().filter(|w| w.matches(value.trim()));
-        let first = candidates.next().ok_or("Нет такого окна. Обновите список окон.")?;
-        let Some(other) = candidates.next() else {return Ok(first);};
+        self.find_for(action, value, "")
+    }
+
+    fn find_for(&self, action:&str, value: &str, request: &str) -> Result<&Window, String> {
+        let matched: Vec<&Window> = self.0.iter().filter(|w| w.matches(value.trim())).collect();
+        let Some(&first) = matched.first() else {
+            return Err("Нет такого окна. Обновите список окон.".into());
+        };
+        if matched.len() == 1 {
+            return Ok(first);
+        }
+        // Disambiguate multiple windows of the same executable using explicit title words in the request.
+        if !request.is_empty() {
+            let req_words: Vec<String> = request
+                .split(|c: char| !c.is_alphanumeric())
+                .map(|w| w.to_lowercase())
+                .filter(|w| w.chars().count() >= 4 && apps::alias(w).is_none())
+                .collect();
+            if !req_words.is_empty() {
+                let scored: Vec<(&Window, usize)> = matched
+                    .iter()
+                    .map(|&w| {
+                        let t = w.title.to_lowercase();
+                        let hits = req_words.iter().filter(|rw| t.contains(rw.as_str())).count();
+                        (w, hits)
+                    })
+                    .collect();
+                let best = scored.iter().map(|&(_, h)| h).max().unwrap_or(0);
+                if best > 0 {
+                    let top: Vec<&Window> = scored.into_iter().filter(|&(_, h)| h == best).map(|(w, _)| w).collect();
+                    if top.len() == 1 {
+                        return Ok(top[0]);
+                    }
+                }
+            }
+        }
+        let low = request.to_lowercase();
+        let wants_iconic = low.contains("панел") || low.contains("свёрн") || low.contains("сверн")
+            || low.contains("taskbar") || low.contains("minim");
+        if matches!(action, "minimize_window" | "maximize_window" | "restore_window")
+            || (action == "focus_window" && !wants_iconic)
+        {
+            let fg: Vec<&Window> = matched.iter().copied().filter(|w| w.foreground).collect();
+            if fg.len() == 1 {
+                return Ok(fg[0]);
+            }
+        }
         let preferred = |w:&Window| match action {
             "minimize_window" | "maximize_window" => w.foreground,
-            "focus_window" => w.iconic,
+            "focus_window" | "restore_window" => w.iconic,
             _ => false,
         };
         let front_pid = self.0.iter().find(|window| window.foreground && window.matches(value))
             .map(|window| window.pid);
-        let mut preferred = std::iter::once(first).chain(std::iter::once(other)).chain(candidates)
+        let mut preferred = matched.into_iter()
             .filter(|window| preferred(window)
-                && (action != "focus_window" || front_pid.is_none_or(|pid| pid == window.pid)));
+                && (!matches!(action, "focus_window" | "restore_window") || front_pid.is_none_or(|pid| pid == window.pid)));
         match (preferred.next(), preferred.next()) {
             (Some(window), None) => Ok(window),
             _ => Err("Несколько окон этого приложения. Уточните окно.".into()),
@@ -184,12 +229,18 @@ impl Drive {
                 "maximize_window" => {
                     let _ = ShowWindowAsync(h, SW_MAXIMIZE);
                 }
+                "restore_window" => {
+                    let _ = ShowWindowAsync(h, SW_SHOWNORMAL);
+                    crate::platform::win::input::activate_window(h);
+                }
                 "close_window" if w.class != "#32770" => PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))
                     .map_err(|_| "Окно не приняло запрос на закрытие.")?,
                 _ => return Err("Недопустимое действие с окном.".into()),
             }
         }
-        let until = Instant::now() + Duration::from_millis(650);
+        let start = Instant::now();
+        let until = start + Duration::from_millis(950);
+        let mut retried = false;
         loop {
             self.check(true)?;
             let bound = w.still_bound();
@@ -198,6 +249,7 @@ impl Drive {
                     "focus_window" => bound && GetForegroundWindow() == h && !IsIconic(h).as_bool(),
                     "minimize_window" => bound && IsIconic(h).as_bool(),
                     "maximize_window" => bound && IsZoomed(h).as_bool(),
+                    "restore_window" => bound && !IsIconic(h).as_bool() && !IsZoomed(h).as_bool() && GetForegroundWindow() == h,
                     "close_window" => !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool(),
                     _ => false,
                 }
@@ -206,6 +258,14 @@ impl Drive {
                 self.check(true)?;
                 crate::diagnostic::effect(crate::diagnostic::Effect::WindowVerified);
                 return Ok(());
+            }
+            if !retried && bound && start.elapsed() >= Duration::from_millis(180)
+                && matches!(action, "focus_window" | "restore_window") {
+                retried = true;
+                if action == "restore_window" {
+                    unsafe { let _ = ShowWindowAsync(h, SW_SHOWNORMAL); }
+                }
+                crate::platform::win::input::activate_window(h);
             }
             if !bound || Instant::now() >= until {
                 return Err("Изменение окна не подтверждено. Проверьте состояние.".into());

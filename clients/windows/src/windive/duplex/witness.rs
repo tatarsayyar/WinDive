@@ -201,16 +201,24 @@ pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bo
         unsafe {
             let doc=p.DocumentRange().ok()?;
             let first=doc.FindText(&needle,false,false).ok()?;
-            let last=doc.FindText(&needle,true,false).ok()?;
+            if first.CompareEndpoints(START,&first,END).ok()? >= 0 {return None;}
+            // Forward search past `first` works across all UIA TextPattern providers (including Word).
+            let tail=doc.Clone().ok()?;
+            tail.MoveEndpointByRange(START,&first,END).ok()?;
+            if tail.FindText(&needle,false,false).is_ok() || !field.current(pid) || !current() {return None;}
             let same=|r:&IUIAutomationTextRange| {
                 first.CompareEndpoints(START,r,START).ok()==Some(0)
                     && first.CompareEndpoints(END,r,END).ok()==Some(0)
             };
-            if !same(&last) || first.CompareEndpoints(START,&first,END).ok()? >= 0
-                || !field.current(pid) || !current() {return None;}
             attempted=true;
             first.Select().ok()?;
-            Some(same(&selection(&p)?) && field.current(pid) && current())
+            let until=Instant::now()+Duration::from_millis(160);
+            loop {
+                if !field.current(pid) || !current() {return Some(false);}
+                if selection(&p).is_some_and(|r| same(&r)) {return Some(true);}
+                if Instant::now()>=until {return Some(false);}
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
     })().filter(|ok| *ok).map(Ok).unwrap_or(if attempted { Err(()) } else { Ok(false) })
 }
@@ -227,7 +235,15 @@ pub(crate) fn editor_boundary(owner:isize, key:&str) -> bool {
         unsafe {
             let d=p.DocumentRange().ok()?;
             let first=r.CompareEndpoints(START,&d,START).ok()?==0;
-            let last=r.CompareEndpoints(END,&d,END).ok()?==0;
+            let mut last=r.CompareEndpoints(END,&d,END).ok()?==0;
+            // Rich editors like Word keep an immutable trailing paragraph break (\r) at DocumentRange::END.
+            if !last && key=="ctrl+end" && let Ok(tail)=d.Clone()
+                && tail.MoveEndpointByRange(START,&d,END).is_ok()
+                && tail.MoveEndpointByUnit(START,TextUnit_Character,-1).ok()==Some(-1)
+                && tail.GetText(2).ok().is_some_and(|s| matches!(s.to_string().as_str(),"\r"|"\n"))
+            {
+                last=r.CompareEndpoints(END,&tail,START).ok()==Some(0);
+            }
             let empty=r.CompareEndpoints(START,&r,END).ok()?==0;
             Some(field.current(pid) && match key {
                 "ctrl+a"=>first && last && !empty,
