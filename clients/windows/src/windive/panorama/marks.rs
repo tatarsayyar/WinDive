@@ -49,21 +49,22 @@ fn paint_grid(img: &mut Bgra) {
     if w < 120 || h < 120 {
         return;
     }
-    // Blend subtle dashed 0..1000 reference lines at 200/400/600/800 so vision models
-    // on low-UIA canvases (3D/CAD/editors) anchor directly to normalized 0..1000 space.
+    // Blend subtle dotted 0..1000 reference lines at 200/400/600/800 so vision models
+    // on low-UIA canvases (3D/CAD/editors) anchor directly to normalized 0..1000 space
+    // without obscuring fine wires, pixels, or small toolbar icons.
     let blend = |img: &mut Bgra, x: usize, y: usize| {
         let pos = (y * w + x) * 4;
         for (c, tint) in [0usize, 1, 2].into_iter().zip([210u16, 170, 50]) {
-            img.data[pos + c] = ((u16::from(img.data[pos + c]) * 3 + tint * 2) / 5) as u8;
+            img.data[pos + c] = ((u16::from(img.data[pos + c]) * 3 + tint) / 4) as u8;
         }
     };
     for tick in [200usize, 400, 600, 800] {
         let x = (tick * (w - 1)) / 1000;
         let y = (tick * (h - 1)) / 1000;
-        for py in (0..h).step_by(4) {
+        for py in (0..h).step_by(8) {
             blend(img, x, py);
         }
-        for px in (0..w).step_by(4) {
+        for px in (0..w).step_by(8) {
             blend(img, px, y);
         }
         let digits = [tick / 100, 0, 0];

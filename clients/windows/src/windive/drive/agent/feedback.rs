@@ -180,10 +180,15 @@ pub(super) struct Before {
     owner: isize,
     area: Option<[i32; 4]>,
     gray: Vec<u8>,
+    local_area: Option<[i32; 4]>,
+    local_gray: Vec<u8>,
     ink: Vec<Point>,
 }
 fn changed(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 32).take(8).count() >= 8
+}
+fn changed_local(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 14).take(12).count() >= 12
 }
 // A consecutive missing run means something different from scattered
 // antialiasing misses. Never credit pixels without a change in this ROI.
@@ -214,16 +219,23 @@ impl Before {
         let &(x,y)=path.first().ok_or(STALE)?;
         let bounds=path.iter().fold([x,y,x,y],|[l,t,r,b],&(u,v)|[l.min(u),t.min(v),r.max(u),b.max(v)]);
         let area=Some([bounds[0]-3,bounds[1]-3,bounds[2]+4,bounds[3]+4]);
-        Ok(Some(Self{owner:scene.window,area,gray:scene.grayscale(area)?,ink:path.to_vec()}))
+        Ok(Some(Self{owner:scene.window,area,gray:scene.grayscale(area)?,local_area:None,local_gray:Vec::new(),ink:path.to_vec()}))
     }
     pub fn sample(scene: &mut panorama::Scene, ax: &Targets, step: &Value) -> ResultOf<Option<Self>> {
+        let mut local_area = None;
         let area = match step["action"].as_str() {
             Some("drag") => {
                 let (x, y) = ax.point(step, false)?;
                 let (u, v) = ax.point(step, true)?;
                 Some([x.min(u) - 3, y.min(v) - 3, x.max(u) + 4, y.max(v) + 4])
             }
-            Some("click" | "double_click" | "type") => None,
+            Some("click" | "double_click") => {
+                if let Ok((x, y)) = ax.point(step, false) {
+                    local_area = Some([x - 28, y - 28, x + 28, y + 28]);
+                }
+                None
+            }
+            Some("type") => None,
             Some("ax") if step["value"].as_str().is_some_and(|s| !s.is_empty()) => None,
             Some("press")
                 if step["value"]
@@ -234,16 +246,25 @@ impl Before {
             }
             _ => return Ok(None),
         };
+        let local_gray = match local_area {
+            Some(r) => scene.grayscale(Some(r))?,
+            None => Vec::new(),
+        };
         Ok(Some(Self {
             owner: scene.window,
             area,
             gray: scene.grayscale(area)?,
+            local_area,
+            local_gray,
             ink: Vec::new(),
         }))
     }
     pub fn awaiting_change(&self, scene:&mut panorama::Scene) -> ResultOf<bool> {
         if self.owner != scene.window {return Ok(false);}
-        if !changed(&self.gray,&scene.grayscale(self.area)?) {return Ok(true);}
+        let global_hit = changed(&self.gray, &scene.grayscale(self.area)?);
+        let local_hit = self.local_area.is_some()
+            && changed_local(&self.local_gray, &scene.grayscale(self.local_area)?);
+        if !global_hit && !local_hit {return Ok(true);}
         // WGC may deliver a partially drawn stroke: a delta in the first
         // few pixels alone does not prove Paint has presented the mouse-up.
         Ok(!self.ink.is_empty() && !ink_proof(&self.ink,scene.lightness().ok_or(STALE)?).2)
@@ -260,6 +281,8 @@ impl Before {
             self.area.is_none()
         } else {
             changed(&self.gray, &scene.grayscale(self.area)?)
+                || (self.local_area.is_some()
+                    && changed_local(&self.local_gray, &scene.grayscale(self.local_area)?))
         };
         for a in history.iter_mut() {
             if a["_pending"] != index {

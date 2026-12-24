@@ -495,7 +495,7 @@ impl Observation {
         // Start with the stable task, followed by the evolving observation.
         format!(r#"{{"task":{},"windows":{},"UIA":{},"history":{},"session_memory":{}}}"#,
             json!(self.task), self.windows, ui,
-            serde_json::to_string(&self.history[self.history.len().saturating_sub(8)..]).expect("JSON values"),
+            serde_json::to_string(&self.history[self.history.len().saturating_sub(12)..]).expect("JSON values"),
             serde_json::to_string(&self.session_memory).expect("JSON values"))
     }
 
@@ -736,7 +736,7 @@ fn passive(a: &Value) -> bool {
         _ => false,
     }
 }
-const VETO: &str = "Для опасного действия требуется ваше подтверждение вручную.";
+pub(crate) const VETO: &str = "Для опасного действия требуется ваше подтверждение вручную.";
 
 // Match the key aliases and whitespace accepted by drive::events. A modifier
 // or an extra key must not hide an activation from the focused-control guard.

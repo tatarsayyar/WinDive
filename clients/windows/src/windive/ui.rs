@@ -789,6 +789,7 @@ fn error_code(message: &str) -> &'static str {
         ("неизвестное сочетание клавиш","UNKNOWN_KEY"),
         ("опасное действие","BLOCKED"),
         ("повторяются без результата","LOOP_GUARD"),
+        ("нет видимого прогресса","STAGNATION"),
         ("серии наблюдений","TURN_LIMIT"),
         ("окно сменилось","STALE_WINDOW"), ("окно или элемент изменились","STALE_WINDOW"),
         ("действие прервано","USER_INTERRUPTED"), ("ввод прерван","USER_INTERRUPTED"),
