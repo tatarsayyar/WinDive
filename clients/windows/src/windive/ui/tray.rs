@@ -393,15 +393,12 @@ pub(super) fn wait_for_audio(hwnd: HWND, hide_when_ready: bool) {
     WAITING.set(hide_when_ready && unsafe { IsWindowVisible(hwnd).as_bool() });
 }
 pub(super) fn ready(hwnd: HWND) {
-    // A user who restored the window explicitly must never lose it on a
-    // later reconnect.
+    // Keep the taskbar button visible so Windows 11 tray overflow never makes
+    // WinDive look closed when a voice session starts.
     if WAITING.replace(false) && MODE.get() == Mode::Live {
-        if sync(hwnd) {
-            hide(hwnd);
-        } else {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            }
+        let _ = sync(hwnd);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
     }
 }
@@ -564,7 +561,9 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
-        WM_SIZE | WM_SYSCOMMAND if minimize_requested(msg, wp, available()) && sync(hwnd) => hide(hwnd),
+        // Keep the taskbar button visible on Minimize / auto-minimize during tasks
+        // so Windows 11's hidden tray overflow (^) never makes WinDive appear crashed.
+        // Only explicit Close (X) hides to the tray.
         WM_TIMER if wp.0 == RETRY && enabled() => {
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY
             // distinguishes that case from a genuinely missing registration.

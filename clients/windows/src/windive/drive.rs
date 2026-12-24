@@ -169,6 +169,38 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
     }
     None
 }
+/// Single-app launch commands handled locally without an API key or cloud latency.
+fn quick_open_app(task: &str) -> Option<&'static str> {
+    let lower = task.trim().to_lowercase();
+    let clean = lower.trim_end_matches(['.', '!', '?']).trim();
+    if [",", " и ", " and ", "затем", "then", "напиши", "найди", "введи", "http", "://", "сайт"]
+        .iter()
+        .any(|w| clean.contains(w))
+    {
+        return None;
+    }
+    let rest = ["открой ", "запусти ", "open ", "launch "]
+        .iter()
+        .find_map(|p| clean.strip_prefix(p))?
+        .trim();
+    if rest == "браузер" || rest == "browser" {
+        return Some("браузер");
+    }
+    crate::apps::alias(rest)
+}
+
+#[test]
+fn quick_open_app_handles_single_launches_only() {
+    assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
+    assert_eq!(quick_open_app("open browser!"), Some("браузер"));
+    assert_eq!(quick_open_app("Открой Chrome"), Some("chrome.exe"));
+    assert_eq!(quick_open_app("Открой блокнот"), Some("notepad.exe"));
+    assert_eq!(quick_open_app("Открой калькулятор"), Some("calc.exe"));
+    assert!(quick_open_app("Открой браузер и найди погоду").is_none());
+    assert!(quick_open_app("Открой сайт example.org").is_none());
+    assert!(quick_open_app("Открой PowerShell").is_none());
+}
+
 #[test]
 fn explicit_hotkeys_only() {
     assert_eq!(local("Ctrl + F").unwrap(),press("ctrl+f"));
@@ -715,6 +747,19 @@ impl Drive {
             && window::registry::is_browser(crate::scene::window()) {
             self.find_in_browser(literal)?;
             if let Some(status) = self.result.as_ref() {emit(status.clone());}
+            return Ok(());
+        }
+        if let Some(target) = quick_open_app(task) {
+            crate::apps::init();
+            let opened = self.input.open_app(target)?;
+            let label = if crate::i18n::ui() == crate::i18n::Lang::Ru {
+                format!("Открыто: {opened}.")
+            } else {
+                format!("Opened: {opened}.")
+            };
+            self.caption = Some((crate::scene::window(), label.clone(), None));
+            self.result = Some(label.clone());
+            emit(label);
             return Ok(());
         }
         if let Some(steps)=local(task) {
