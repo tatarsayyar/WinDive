@@ -95,6 +95,12 @@ impl WindowRegistry {
         Self(windows)
     }
 
+    // Numeric handles are opaque OS identifiers only in a typed window action.
+    pub(in crate::drive) fn window_id(&self, kind: &str, value: &str) -> bool {
+        matches!(kind, "focus_window" | "minimize_window" | "maximize_window" | "restore_window" | "close_window")
+            && value.parse::<isize>().is_ok_and(|id| id > 0 && self.0.iter().any(|w| w.hwnd == id))
+    }
+
     pub(in crate::drive) fn context(&self, key: &str) -> Value {
         let public = |s: &str| -> String {
             if (!key.is_empty() && s.contains(key)) || crate::drive::private_text(s) {
@@ -308,6 +314,15 @@ mod tests {
         assert_eq!(other.context("Codex.exe")[0]["title"], "[private]");
         assert_eq!(other.context("")[1]["title"], "Codex");
     }
+    #[test]
+    fn numeric_handles_are_scoped_to_window_actions() {
+        let registry = WindowRegistry(vec![win(123456789, "explorer.exe")]);
+        assert!(crate::drive::private_text("123456789"));
+        assert!(registry.window_id("restore_window", "123456789"));
+        assert!(!registry.window_id("type", "123456789"));
+        assert!(!registry.window_id("minimize_window", "123456780"));
+    }
+
     #[test]
     fn ambiguous_target_needs_a_handle() {
         let registry = WindowRegistry(vec![win(1, "CodeX.exe"), win(2, "Codex.exe")]);

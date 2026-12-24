@@ -229,14 +229,14 @@ impl Before {
                 let (u, v) = ax.point(step, true)?;
                 Some([x.min(u) - 3, y.min(v) - 3, x.max(u) + 4, y.max(v) + 4])
             }
-            Some("click" | "double_click") => {
+            Some("click" | "double_click" | "right_click") => {
                 if let Ok((x, y)) = ax.point(step, false) {
                     local_area = Some([x - 28, y - 28, x + 28, y + 28]);
                 }
                 None
             }
             Some("type") => None,
-            Some("ax") if step["value"].as_str().is_some_and(|s| !s.is_empty()) => None,
+            Some("ax") => None,
             Some("press")
                 if step["value"]
                     .as_str()
@@ -309,7 +309,7 @@ impl Before {
             let effect = if delta {
                 if matches!(kind.as_str(), "click" | "double_click" | "drag") {
                     format!(
-                        "Executed {kind} and visible change detected on screen. If this satisfied the user's goal, return done now; do not look for the pre-action state."
+                        "{kind} changed the view. Check the requested outcome."
                     )
                 } else {
                     "Visible change detected.".to_owned()

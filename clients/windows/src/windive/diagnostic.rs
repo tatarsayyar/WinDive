@@ -15,7 +15,15 @@ static EFFECT: AtomicUsize = AtomicUsize::new(0);
 #[repr(usize)]
 pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown, SelectionVerified }
 pub fn effect(value: Effect) { EFFECT.store(value as usize, Relaxed); }
-pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
+// One bounded counter snapshot. No screen data or model-provided strings.
+static PROGRESS: AtomicUsize = AtomicUsize::new(0);
+const CAUSES: &[&str] = &["none", "no_delta", "invalid_plan", "duplicate_blocked", "click_no_effect",
+    "pending_focus", "navigation_required", "page_focus", "unavailable", "missing_edit"];
+pub fn progress(turn: usize, inputs: usize, cause: Option<&str>) {
+    let index = CAUSES.iter().position(|s| Some(*s) == cause).unwrap_or(0);
+    PROGRESS.store(turn.min(255) << 16 | inputs.min(255) << 8 | index, Relaxed);
+}
+pub fn reset() { PROGRESS.store(0, Relaxed); STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
 pub fn accepted() { STEER.store(true, Relaxed); }
 pub fn released(count: usize) { HELD.store(count, Relaxed); }
 
@@ -32,9 +40,10 @@ fn line(stage: &'static str, code: &str) -> Option<String> {
     };
     let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown","selection_verified"]
         [EFFECT.load(Relaxed)];
+    let progress = PROGRESS.load(Relaxed);
     Some(format!(
-        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect}\n",
-        crate::VERSION, STEER.load(Relaxed)
+        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect} turn={} history={} hint={}\n",
+        crate::VERSION, STEER.load(Relaxed), progress >> 16, progress >> 8 & 255, CAUSES[progress & 255]
     ))
 }
 fn write(file: &str, stage: &'static str, code: &str) {

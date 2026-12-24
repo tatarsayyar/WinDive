@@ -777,7 +777,7 @@ impl Targets {
                 let label = n.name.to_lowercase();
                 words.iter().filter(|w| label.contains(**w)).count()
             };
-            (!(calc && display_node(n)), !n.focus, std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
+            (!(calc && display_node(n)), !n.focus, crate::platform::uia::role(n.kind) != "menuitem", std::cmp::Reverse(score), !primary, n.name.trim().is_empty())
         });
     }
     fn witness(&self, now: &[LiveControl], field: bool) -> Option<Option<LiveControl>> {
@@ -1593,8 +1593,15 @@ impl Drive {
             Ok(())
         };
         let mut history = Vec::new();
-        let mut notes=Vec::new();
+        let mut notes: Vec<Value>=Vec::new();
         let request = task.to_lowercase();
+        let multi_step = request.matches(',').count() >= 2
+            || [
+                "затем", "потом", "после этого", "and then", "экспорт", "export",
+                "скача", "download", "сохрани", "save", "->", "→",
+            ]
+            .iter()
+            .any(|w| request.contains(w));
         let switch_requested = ["переключи", "перейди в окно", "switch", "перенеси"]
             .iter().any(|s| request.contains(s));
         let named_tab = switch_requested.then(||browsing::requested_title(&request)).flatten();
@@ -1646,15 +1653,21 @@ impl Drive {
         let mut fallback=false;
         let mut last_button: Option<(isize, LiveControl)> = None;
         let mut cascade = brain::Cascade::new(cfg)?;
-        let mut required_drags = feedback::requested_strokes(task);
+        // A requested artifact can be made with menus, vertices, text or gestures.
+        // A browser editor is not a native freehand surface.
+        let web_workflow = multi_step && browser(origin_window);
+        let mut required_drags = if web_workflow { 0 } else { feedback::requested_strokes(task) };
         cascade.route(required_drags>0);
         let mut planner_requests = 0;
         cascade.preheat();
         let mut completed_steps = 0;
+        let mut planned_at = None;
         let mut previous_slot = None;
         let history_key=(!super::guidance_only(task) && !guidance(task)).then(|| browsing::history_key(task)).flatten();
         let history_readback=history_key.is_some() && browsing::history_readback(task);
-        let require_navigation = history_key.is_some() || browsing::requested(task);
+        let require_navigation = history_key.is_some()
+            || browsing::requested(task) && !(web_workflow && !request.contains("://")
+                && !browsing::current_tab(task) && (request.contains("->") || request.contains('→') || task.contains("\\")));
         let mut freehand = required_drags > 0 && ["наброс","эскиз","карандаш","от руки","скетч","штрих","freehand","sketch","pencil"]
             .iter().any(|s|request.contains(s));
         let mut verify_only = false;
@@ -1773,7 +1786,7 @@ impl Drive {
                     Some("open" | "open_url" | "open_path" | "switch")
                 ) || browser_shortcut(last)
             });
-            let limit=if cascade.detailed(){1440}else{1024};
+            let limit=if cascade.detailed() || web_workflow && stagnant_turns > 0 {1440}else{1024};
             let original=crate::lab::baseline();
             let location_only=is_browser && turns==1 && require_navigation && !guide_only && !transfer && !original && browsing::current_tab(task);
             let observe=|nav:&mut navigator::Navigator| Targets::read(nav,&scene,&view,&guard,opening,task);
@@ -1883,6 +1896,7 @@ impl Drive {
                 }
             }
             let sampled=pending.len()==1;
+            let observed_input = !pending.is_empty();
             let mut no_delta = false;
             for (index,before) in pending.drain(..).enumerate() {
                 no_delta |= !before.observe(&mut scene,&mut history,&mut canvas,self.trace,index)?;
@@ -1892,22 +1906,23 @@ impl Drive {
                 book.feedback(&step,!no_delta);
             }
             if no_delta {
+                if let Some(last) = history.last() {
+                    let action = last["action"].as_str().unwrap_or("input");
+                    feedback::note(&mut notes, "no_delta", &format!(
+                        "{action} had no visible effect. Inspect focus, open menus and current values. Do not repeat the target. Try a different available control or a visible keyboard shortcut."));
+                }
                 stagnant_turns = stagnant_turns.saturating_add(1);
                 if self.trace && history.last().is_some_and(|a| a["action"]=="drag") {println!("stroke_qa=no_delta");}
                 cascade.unchanged();
             } else {
-                if sampled {
+                if observed_input {
+                    // A successful change supersedes failed attempts at the old control.
+                    notes.retain(|n| !matches!(n["action"].as_str(),
+                        Some("no_delta"|"page_focus"|"pending_focus"|"invalid_plan"|"click_no_effect"|"duplicate_blocked")));
                     stagnant_turns = 0;
                     progress.clicks.reset();
                 }
                 if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
-                let multi_step = request.matches(',').count() >= 2
-                    || [
-                        "затем", "потом", "после этого", "and then", "экспорт", "export",
-                        "скача", "download", "сохрани", "save", "->", "→",
-                    ]
-                    .iter()
-                    .any(|w| request.contains(w));
                 if sampled
                     && !multi_step
                     && history.last().is_some_and(|a| {
@@ -1973,7 +1988,7 @@ impl Drive {
                 && owner == window
                 && let Some(last) = history.last_mut().filter(|a| a["action"] == "scroll") {
                 let changed = before != hash;
-                if changed && last["finish"]==true && last.get("until").is_none()
+                if !multi_step && changed && last["finish"]==true && last.get("until").is_none()
                     && !require_navigation && !browsing::visible_read(task,false) && !transfer && !guide_only
                     && required_drags==0 && !requested_write(&request)
                     && guard.valid() && scene.current() {
@@ -1981,6 +1996,7 @@ impl Drive {
                     self.result=Some(crate::i18n::bi("Scrolled.", "Страница прокручена.").into());
                     return Ok(());
                 }
+                if changed { stagnant_turns = 0; }
                 last["effect"] = json!(if changed {
                     "Viewport changed. The entire wheel gesture was sent. For simple scrolling return done now. Continue only for another requested step or an unseen destination. Do not undo the scroll."
                 } else {
@@ -2001,10 +2017,9 @@ impl Drive {
                     .map(|(k, v)| format!("{k}x{v}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                context.push(json!({"action":"prior_steps","completed":older.len(),"summary":summary}));
+                context.push(json!({"action":"prior_steps","attempts":older.len(),"summary":summary}));
             }
             context.extend(history[history.len().saturating_sub(8)..].iter().cloned());
-            context.extend(notes.iter().rev().take(3).rev().cloned());
             let mut missing_parts=Vec::new();
             if strokes.is_empty() && let Some(t)=tools{
                 for a in history.iter().filter(|v|v.get("paper").is_some()){
@@ -2031,7 +2046,9 @@ impl Drive {
             } else if is_browser && browsing::site_search(&request) && !search_filled {
                 feedback::note(&mut context, "site_search", "Activate the page search control identified by its accessible name. Once the page field appears, enter the exact requested query. Do not use Ctrl+L or Ctrl+F. After opening the result, verify the article.");
             }
-            if is_browser && !require_navigation {
+            if is_browser && (!require_navigation || navigation.navigated) && web_workflow {
+                feedback::note(&mut context,"page","Stay in the web app. Prefer visible menuitem or button IDs. For submenus hover with move and inspect the next image. Use the page, never browser toolbar, shortcuts for navigating or browser_read. If the address bar has focus, dismiss it with Esc.");
+            } else if is_browser && !require_navigation {
                 feedback::note(&mut context,"page","Use the actual page controls. Never substitute browser address bar or Find for an in-page field. Preserve literal words exactly. If opening a search field, activate the page search control alone, then reobserve.");
             }
             if saved_edit {
@@ -2088,7 +2105,7 @@ impl Drive {
                 }
             } else if is_browser && browsing::current_tab(task) && require_navigation && !navigation.navigated {
                 feedback::note(&mut context, "browser", "Stay in this tab. Never use open_url or create a tab. Use one 3-step batch: press ctrl+l, type URL or search query, press enter. Inspect the next page before answering.");
-            } else if is_browser && (ax.nodes.is_empty() || task.contains("https://") || task.contains("http://")) {
+            } else if is_browser && require_navigation && !navigation.navigated && task.contains("://") {
                 feedback::note(&mut context,"browser","For URL navigation use ONE batch of three steps without @id: press ctrl+l, type the full requested URL, press enter. Focus is checked automatically.");
             } else if is_calc {
                 feedback::note(&mut context,"calculator","Use press only, one per digit. Operator keys: multiply/add/divide/subtract. End with enter. Max SIX steps per batch. For longer expressions send only first operand and operator now, remaining digits and enter next turn. Never repeat entered digits. After enter read display, not keys.");
@@ -2196,13 +2213,20 @@ impl Drive {
                 (!guide_only).then(||(planner.clone(),ui.clone()))
             }else{None};
             let registry=window::WindowRegistry::read();
+            // Current refusal / focus evidence must survive the planner's bounded history.
+            context.extend(notes.iter().rev().take(3).rev().cloned());
             let mut input = self.observation(task, context, ui, jpeg, preview);
+            crate::diagnostic::progress(turns as usize, history.len(), notes.last().and_then(|n| n["action"].as_str()));
             input.windows=registry.context(&cfg.key);
-            if !visible_read && written_to==Some(window) {
+            if multi_step && !guide_only && !observe_only && tools.is_none() {
+                feedback::note(&mut input.history,"objective",
+                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. A menu, selection or drawing is intermediate when delivery is requested. Verify export in the app or download UI before done. Never resubmit an uncertain download. One action per menu or dialog change.");
+            }
+            if !visible_read && written_to==Some(window) && !multi_step {
                 input.history.push(json!({"action":"verified_input","effect":"The editor confirmed the text. Do NOT repeat it. If no other work remains, return done."}));
             } else if selecting && !visible_read {
                 input.history.push(json!({"action":"selection_only","effect":"Use select_text with value and finish=true for exact text in editor. Do not type or open Find. If ambiguous, return error."}));
-            } else if !visible_read && ax.nodes.iter().any(|n| n.focus && n.enabled && matches!(n.kind,50004|50030)) {
+            } else if !visible_read && !multi_step && ax.nodes.iter().any(|n| n.focus && n.enabled && matches!(n.kind,50004|50030)) {
                 input.history.push(json!({"action":"focused_editor","effect":"Editor already focused. Use type_text directly. Do not click to re-focus."}));
             }
             input.artwork=tools.is_some() || required_drags>0;
@@ -2249,6 +2273,18 @@ impl Drive {
                 }
                 planner_requests += 1;
             }
+            // Bound every retry path, including stale UIA targets and rejected batches.
+            // Camera refreshes and queued gestures never spend this planning budget.
+            if queued.is_none() && let Some((last, previous)) = planned_at && last == completed_steps {
+                if stagnant_turns == previous {
+                    stagnant_turns = stagnant_turns.saturating_add(1);
+                }
+                if stagnant_turns >= 2 {
+                    feedback::note(&mut input.history, "retry",
+                        "No new input was sent. Discard the old plan. Inspect the latest image and use one different visible control or return error. No action batch.");
+                }
+            }
+            if queued.is_none() { planned_at = Some((completed_steps, stagnant_turns)); }
             let hedge = cascade.hedge(slot);
             thread::spawn(move || {
                 if let Some(stroke) = queued {
@@ -2420,7 +2456,7 @@ impl Drive {
                 };
                 if matches!(action,"focus_window"|"restore_window") {window_cycle.dispatched(window);}
                 if matches!(action,"browser_read"|"objects") {window_cycle.reset();tab_cycle.reset();}
-                let terminal=step["finish"]==true && matches!(action,"maximize_window"|"minimize_window"|"restore_window")
+                let terminal=!multi_step && step["finish"]==true && matches!(action,"maximize_window"|"minimize_window"|"restore_window")
                     && !transfer && !requested_write(&request) && !file_details && required_drags==0
                     && !history_readback && !tabs && !browsing::needs_readback(&request)
                     && (!require_navigation || action=="restore_window" && !request.contains("://"));
@@ -2647,6 +2683,7 @@ impl Drive {
             if !guide_only && require_navigation && !navigation.navigated
                 && steps.iter().any(browsing::final_reply)
             {
+                stagnant_turns = stagnant_turns.saturating_add(1);
                 feedback::note(&mut notes, "navigation_required",
                     "Navigation required before answering. Open the requested destination first. Verify it on screen.");
                 if self.trace { println!("navigation_required"); }
@@ -2938,9 +2975,10 @@ impl Drive {
                 // focused the address bar. Skip only this non-editing step and
                 // still require the normal focused-field and URL checks.
                 if is_browser && a["action"]=="press" && matches!(a["value"].as_str(),Some("ctrl+l"|"alt+d"|"f6"))
-                    && !address_batch && (!require_navigation || browsing::site_search(&request)) && !task.contains("://")
+                    && (!address_batch || web_workflow && !require_navigation) && (!require_navigation || browsing::site_search(&request)) && !task.contains("://")
                     && !request.contains("адресн") && !request.contains("address bar") && !request.contains("omnibox")
                     && !request.contains(a["value"].as_str().unwrap_or("")) {
+                    stagnant_turns = stagnant_turns.saturating_add(1);
                     feedback::note(&mut notes, "page_focus", "Use a page field, not the browser toolbar.");
                     cascade.rejected(slot);
                     continue 'observe;
@@ -3004,7 +3042,7 @@ impl Drive {
                     if let Err(e)=self.nav.observer().verify(target, &guard) {
                         if transient_uia(&e) && transient<6 {transient+=1; retries=retries.saturating_sub(1);}
                         self.active()?;
-                        let hint=if is_browser {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
+                        let hint=if is_browser && require_navigation && !navigation.navigated && task.contains("://") {"Target changed. No input. For URL navigation use press ctrl+l then type full https URL then press enter, no ax."} else {"Target changed. No input. Use fresh controls."};
                         feedback::note(&mut notes,"unavailable",hint);
                         self.wait(120)?;
                         if self.trace {
@@ -3136,7 +3174,7 @@ impl Drive {
                         }
                         return Err(crate::i18n::bi("Shortcut sent once. Check the document.", "Сочетание нажато один раз. Проверьте документ.").into());
                     }
-                    if a["finish"]==true && !transfer && !requested_write(&request) && !file_details
+                    if !multi_step && a["finish"]==true && !transfer && !requested_write(&request) && !file_details
                         && steps.peek().is_none() && matches!(key.as_str(),"ctrl+home"|"ctrl+end"|"ctrl+a") {
                         self.wait(65)?;
                         if guard.valid() && crate::duplex::editor_boundary(window,&key) && guard.valid(){return Ok(());}
@@ -3253,7 +3291,7 @@ impl Drive {
                 if history.len() >= if tools.is_some(){128}else{96} {
                     history.remove(0);
                 }
-                if edit && a["finish"]==true && self.verified_note && !address_batch && steps.peek().is_none() && required_drags==0 {
+                if !multi_step && edit && a["finish"]==true && self.verified_note && !address_batch && steps.peek().is_none() && required_drags==0 {
                     self.result=Some(self.text_result().to_string());
                     return Ok(());
                 }
@@ -3360,7 +3398,10 @@ fn native_tool(step:&Value)->bool {
 impl Drive {
     fn native_step(&mut self,registry:&window::WindowRegistry,kind:&str,value:&str,cfg:&Settings,task:&str)->ResultOf<Value>{
         self.active()?;
-        if private_text(value)||sensitive(value)||(!cfg.key.is_empty() && value.contains(&cfg.key)){return Err(BLOCKED.into())}
+        if (!cfg.key.is_empty() && value.contains(&cfg.key))
+            || (!registry.window_id(kind, value) && (private_text(value) || sensitive(value))) {
+            return Err(BLOCKED.into());
+        }
         let stop=self.stop.clone();
         let output=match kind {
             "objects"=>{
