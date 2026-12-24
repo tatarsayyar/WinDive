@@ -554,9 +554,12 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             return false;
         }
         WM_CLOSE if !enabled() => quit(hwnd),
-        WM_CLOSE if sync(hwnd) => hide(hwnd),
+        // Always keep a recoverable taskbar button on Close (X) / Minimize so
+        // Windows 11's hidden tray overflow (^) never makes WinDive appear gone.
+        // Only explicit Quit ("Выйти из WinDive" / Ctrl+Q) exits the process.
         WM_CLOSE => {
             WAITING.set(false);
+            let _ = sync(hwnd);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }

@@ -410,6 +410,15 @@ fn load_at(root: &Path) -> Settings {
         Ok(Some(s)) => s,
     };
     let mut s = read_api(root, &state.endpoint);
+    if s.provider == Provider::Api && s.key.trim().is_empty() && ui_route() != 4 {
+        for fallback in [GO, GOOGLE, OPENAI, ROUTER] {
+            let candidate = read_api(root, fallback);
+            if candidate.provider == Provider::Api && !candidate.key.trim().is_empty() {
+                s = candidate;
+                break;
+            }
+        }
+    }
     s.speech = state.speech;
     s.provider = state.provider;
     s.opencode_model = state.opencode_model;

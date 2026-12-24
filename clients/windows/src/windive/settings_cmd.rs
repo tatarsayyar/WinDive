@@ -82,8 +82,15 @@ pub(crate) fn parse(raw: &str) -> Option<Action> {
         "проверь модель" | "test model" => Operation(self::Operation::Probe),
         "открой папку моделей речи" | "open speech models folder" => Operation(self::Operation::SpeechFolder),
         "открой папку моделей голоса" | "open voice models folder" => Operation(self::Operation::VoiceFolder),
-        "скачай модель речи" | "download speech model" => Operation(self::Operation::DownloadSpeech),
-        "скачай модель голоса" | "download voice model" => Operation(self::Operation::DownloadVoice),
+        "скачай модель речи" | "download speech model"
+            | "обнови языковые пакеты" | "обнови языковой пакет" | "обнови пакеты речи"
+            | "обнови пакет речи" | "обнови модель речи" | "обнови модели" | "обнови модель"
+            | "update language packs" | "update language pack" | "update speech model" | "update models" => {
+            Operation(self::Operation::DownloadSpeech)
+        }
+        "скачай модель голоса" | "download voice model"
+            | "обнови модель голоса" | "обнови голос" | "обнови озвучку"
+            | "update voice model" => Operation(self::Operation::DownloadVoice),
         _ => {
             for (prefix, both) in [("язык ", true), ("language ", true), ("отвечай на ", false), ("reply in ", false)] {
                 if let Some(value) = text.strip_prefix(prefix) { return language(value).map(|l| Languages(l, both)); }
