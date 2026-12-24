@@ -2214,30 +2214,14 @@ impl Drive {
                 let result=self.native_step(&registry,action,value,cfg,task)?;
                 if action=="focus_window" {window_cycle.dispatched(window);}
                 if matches!(action,"browser_read"|"objects") {window_cycle.reset();tab_cycle.reset();}
-                let terminal=step["finish"]==true && matches!(action,"focus_window"|"maximize_window"|"minimize_window")
-                    && !transfer && !requested_write(&request) && !file_details && required_drags==0
-                    && !history_readback && !tabs && !browsing::needs_readback(&request)
-                    && (!require_navigation || action=="focus_window" && !request.contains("://"));
-                if self.trace && matches!(action,"focus_window"|"maximize_window"|"minimize_window") {
-                    println!("verified_window={action} terminal={terminal}");
+                if action=="focus_window" {
+                    switched_to=Some(crate::scene::window());
+                    feedback::note(&mut notes,"window_active","Focus verified only. Inspect the new screen. Finish if the entire request is satisfied, otherwise perform the remaining work here. Never repeat the switch.");
                 }
-                if action=="focus_window" {switched_to=Some(crate::scene::window());}
-                if matches!(action,"browser_read"|"focus_window"|"maximize_window"|"minimize_window") {navigation.navigated=true;}
+                if matches!(action,"browser_read"|"maximize_window"|"minimize_window") {navigation.navigated=true;}
                 history.push(json!({"action":action,"value":value,"effect":result}));
                 cascade.commit(slot,fingerprint);
                 completed_steps+=1;
-                // Only the registry can confirm the process-bound Win32 effect.
-                if terminal {
-                    self.check(true)?;
-                    let label=match action {
-                        "minimize_window"=>crate::i18n::bi("Window minimized.", "Окно свёрнуто."),
-                        "maximize_window"=>crate::i18n::bi("Window maximized.", "Окно развёрнуто."),
-                        _=>crate::i18n::bi("Window active.", "Окно активно."),
-                    };
-                    self.result=Some(label.into());
-                    emit(label.into());
-                    return Ok(());
-                }
                 continue 'observe;
             }
             if tools.is_some() && required_drags>0 && !guide_only && canvas_relaunch(&steps) {
