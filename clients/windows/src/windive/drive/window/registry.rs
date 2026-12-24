@@ -172,6 +172,7 @@ impl Drive {
         if !w.still_bound() {
             return Err("Выбранное окно изменилось.".into());
         }
+        crate::diagnostic::effect(crate::diagnostic::Effect::WindowPending);
         // SAFETY: we use the handle from our own process-verified snapshot, not an
         // arbitrary number supplied by the model. Never close dialogs or processes.
         unsafe {
@@ -202,6 +203,8 @@ impl Drive {
                 }
             };
             if done {
+                self.check(true)?;
+                crate::diagnostic::effect(crate::diagnostic::Effect::WindowVerified);
                 return Ok(());
             }
             if !bound || Instant::now() >= until {

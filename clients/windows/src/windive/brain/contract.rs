@@ -22,9 +22,10 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll"]},"value":string,"finish":{"type":"boolean"}})),
         object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
             object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
-            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"}})),
-            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"exe":string})),
+            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"exe":string,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["type_text"]},"text":string,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["type_text"]},"fact":{"type":"integer","minimum":1,"maximum":8},"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["ax"]},"id":string,"op":{"type":"string","enum":["activate","focus","toggle"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["click","double_click","right_click","move"]},"x":coord,"y":coord})),
             object(json!({"action":{"type":"string","enum":["drag"]},"x":coord,"y":coord,"x2":coord,"y2":coord})),
@@ -261,6 +262,7 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                 }
             }
             Some("focus_window" | "minimize_window" | "maximize_window" | "close_window") => {
+                a.entry("finish").or_insert(json!(false));
                 if !a.contains_key("exe")
                     && !a.contains_key("hwnd")
                     && let Some(val) = a.remove("value")
@@ -295,6 +297,11 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
             let single = step.to_string();
             super::normalize_plan(&single).map_err(|_| super::invalid_reason(&single))?;
         }
+        // A later step makes this focus an intermediate action, even if the
+        // provider supplied a contradictory terminal flag.
+        if steps[0]["action"] == "focus_window" {
+            steps[0]["finish"] = json!(false);
+        }
         steps.truncate(1);
     }
     let wire = doc.to_string();
@@ -322,6 +329,13 @@ fn new_snapshot_required_before_input() {
     let plan = super::normalize_plan(&canonical(&batch.to_string()).unwrap()).unwrap();
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0]["action"], "focus_window");
+    assert_eq!(plan[0]["finish"], false);
+    let fact = canonical(r#"{"action":"type_text","fact":2,"finish":true}"#).unwrap();
+    assert_eq!(super::normalize_plan(&fact).unwrap()[0]["fact"], 2);
+    assert!(canonical(r#"{"action":"type_text","text":"x","fact":2,"finish":true}"#).is_err());
+    assert!(canonical(r#"{"action":"type_text","fact":9,"finish":true}"#).is_err());
+    let one = canonical(r#"{"action":"focus_window","hwnd":123,"finish":true}"#).unwrap();
+    assert_eq!(super::normalize_plan(&one).unwrap()[0]["finish"], true);
     batch["steps"][1] = json!({"action":"click","x":1234,"y":1});
     assert!(canonical(&batch.to_string()).is_err());
 }

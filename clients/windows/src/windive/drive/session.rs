@@ -332,7 +332,23 @@ pub(crate) fn denied(label: &str, task: &str) -> bool {
 
 impl Memory {
     pub fn snapshot(&self) -> Vec<Value> {
-        self.0.iter().cloned().collect()
+        self.0.iter().enumerate().map(|(i,item)| {
+            let mut row=item.clone();
+            if let Some(answer)=self.fact(i+1) {
+                row["fact"]=json!(i+1);
+                row["result"]=json!(answer);
+            }
+            row
+        }).collect()
+    }
+
+    // References belong only to this filtered, bounded observation. Never resolve
+    // an operation status, a truncated answer or arbitrary user text as input.
+    pub(super) fn fact(&self, index: usize) -> Option<&str> {
+        let value=self.0.get(index.checked_sub(1)?)?["result"].as_str()?;
+        let answer=value.strip_prefix("Ответ · ")?.trim();
+        (!answer.is_empty() && value.chars().count()<512 && !answer.chars().any(char::is_control))
+            .then_some(answer)
     }
 
     pub fn remember(&mut self, task: &str, key: &str, result: &str) {
@@ -354,6 +370,17 @@ impl Memory {
             .push_back(json!({"user":task.trim().chars().take(512).collect::<String>(),
                 "result":result.chars().take(512).collect::<String>()}));
     }
+}
+
+#[test]
+fn only_complete_public_answers_can_be_referenced() {
+    let mut m=Memory::default();
+    m.remember("read", "", "Ответ · Север");
+    m.remember("change", "", "not completed");
+    m.remember("read", "", &format!("Ответ · {}", "д".repeat(512)));
+    assert_eq!(m.snapshot()[0]["fact"], 1);
+    assert_eq!(m.fact(1),Some("Север"));
+    for i in [0,2,3,4] {assert!(m.fact(i).is_none());}
 }
 
 #[test]

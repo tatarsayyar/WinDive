@@ -61,7 +61,14 @@ impl Drive {
                     .is_none_or(|o| if self.remote { o.input_valid() } else { o.valid() })
         })?;
         self.sent_text = true;
+        use crate::diagnostic::{effect, Effect};
+        effect(Effect::TextSent);
         self.text_proof = field.verify(text);
+        effect(match self.text_proof {
+            Some(true) => Effect::TextVerified,
+            Some(false) => Effect::TextMismatch,
+            None => Effect::TextUnknown,
+        });
         self.verified_note = self.text_proof == Some(true);
         if address && !self.verified_note {
             // Unverified input is not a license to press Enter or send it twice.

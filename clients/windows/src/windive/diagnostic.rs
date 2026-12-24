@@ -10,7 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 static STEER: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); }
+// The last witnessed effect survives a later planner failure. Fixed tags only.
+static EFFECT: AtomicUsize = AtomicUsize::new(0);
+#[repr(usize)]
+pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown }
+pub fn effect(value: Effect) { EFFECT.store(value as usize, Relaxed); }
+pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
 pub fn accepted() { STEER.store(true, Relaxed); }
 pub fn released(count: usize) { HELD.store(count, Relaxed); }
 
@@ -25,8 +30,10 @@ fn line(stage: &'static str, code: &str) -> Option<String> {
         usize::MAX => "unknown".to_string(),
         n => n.to_string(),
     };
+    let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown"]
+        [EFFECT.load(Relaxed)];
     Some(format!(
-        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held}\n",
+        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect}\n",
         crate::VERSION, STEER.load(Relaxed)
     ))
 }

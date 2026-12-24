@@ -1,0 +1,12 @@
+[package]
+name = "gigaedge-sys"
+version = "0.1.0"
+edition = "2024"
+links = "windive_gigaedge"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[build-dependencies]
+cc = "1"

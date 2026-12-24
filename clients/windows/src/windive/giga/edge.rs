@@ -9,12 +9,8 @@ const ERROR: &str = "Не удалось подготовить официаль
 const BAD: &str = "Некорректные данные GigaEdge TTS";
 const RUNTIME: &str = "runtime/onnxruntime/capi/onnxruntime.dll";
 
-unsafe extern "C" {
-    fn wd_edge_voice_new(root:*const u16, names:*const u8, length:usize, api:*const P, env:P) -> P;
-    fn wd_edge_voice_free(voice:P);
-    fn wd_edge_voice_speak(voice:P, text:*const u8, length:usize, speaker:i32,
-        emit:unsafe extern "C" fn(P,*const i16,usize)->i32, ctx:P)->i32;
-}
+use gigaedge_sys::{wd_edge_voice_free, wd_edge_voice_new, wd_edge_voice_speak};
+
 pub struct Edge {
     engine: P,
     _env: Obj,

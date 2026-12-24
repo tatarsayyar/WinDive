@@ -205,6 +205,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gigaedge-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -469,11 +476,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "windive"
-version = "5.2.1"
+version = "5.2.2"
 dependencies = [
- "cc",
  "data-encoding",
  "ed25519-dalek",
+ "gigaedge-sys",
  "serde_json",
  "tungstenite",
  "windows",

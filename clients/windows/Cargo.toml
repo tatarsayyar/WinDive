@@ -18,6 +18,7 @@ name = "WinDive"
 path = "src/windive/main.rs"
 
 [dependencies]
+gigaedge-sys = { path = "gigaedge-sys" }
 serde_json.workspace = true
 tungstenite.workspace = true
 data-encoding = "=2.11.1"
@@ -73,6 +74,3 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[build-dependencies]
-cc = "1"
