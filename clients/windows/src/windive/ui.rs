@@ -775,6 +775,9 @@ fn set(hwnd: HWND, value: &str) {
 fn error_code(message: &str) -> &'static str {
     let m = message.to_lowercase();
     for (needle, code) in [
+        ("сочетание клавиш диктовки", "HOTKEY_CONFIG"), ("dictation shortcut", "HOTKEY_CONFIG"),
+        ("курсор вне активного окна", "POINTER_OUTSIDE"), ("текст не совпал", "TEXT_MISMATCH"),
+        ("переключателя не подтверждено", "TOGGLE_UNVERIFIED"),
         ("429", "HTTP_429"), ("401", "HTTP_401"), ("403", "HTTP_403"),
         ("http 5", "HTTP_5XX"), ("таймаут", "TIMEOUT"), ("timed out", "TIMEOUT"),
         ("истекло время", "TIMEOUT"), ("api key", "API_KEY"),
@@ -1474,11 +1477,17 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     let deferred = DEFER_SETTINGS.take();
     let Some(job) = JOB.take() else { return };
     let previous = MODE.get();
+    let esc_stop = job.stop.load(Ordering::Acquire)
+        && crate::platform::win::monitor::escape_count() == 2 && job.hotkey;
+    let stopped_by_user = previous == Mode::Stopping && job.stop.load(Ordering::Acquire)
+        && result.as_ref().is_err_and(|e| matches!(e.as_str(), "Остановлено" | "Действие прервано" | "Ввод прерван"));
     let completed = result.is_ok() && previous != Mode::Stopping && !job.stop.load(Ordering::Acquire);
     // The dictation worker records verified, copied, unconfirmed, etc.
     // A normal second Ctrl+Win is also Mode::Stopping. Keep its actual result.
     if !DICTATING.get() || result.is_err() {
-        crate::diagnostic::step(ACTION.get(), if result.is_err() { "failed" }
+        crate::diagnostic::step(ACTION.get(), if esc_stop { "ESC_STOP" }
+            else if stopped_by_user { "stopped" }
+            else if result.is_err() { "failed" }
             else if previous == Mode::Stopping { "stopped" } else { "finished" });
     }
     unsafe {
@@ -1533,7 +1542,11 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
             status(hwnd, bi("Model checked.", "Модель проверена."), false);
         }
     }
-    if previous == Mode::Stopping && !was_dictating && result.is_ok()
+    if esc_stop {
+        status(hwnd, bi("Stopped with Esc.", "Остановлено по Esc."), false);
+    } else if stopped_by_user {
+        status(hwnd, bi("Stopped.", "Остановлено."), false);
+    } else if previous == Mode::Stopping && !was_dictating && result.is_ok()
         && !(job.downloading && result.is_ok())
         && !STATUS.with_borrow(|s| s.0.starts_with(super::STOPPED))
     {

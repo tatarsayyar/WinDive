@@ -524,6 +524,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             crate::brain::meter::report();
             outcome?
         }
+        (Some("--task"), [task]) if task.to_str().is_some_and(|s| s.trim_start().starts_with('/')) => {
+            return crate::runtime::cli(args);
+        }
         (Some("--task"), [task]) => {
             let mut cfg=load();
             if std::env::var("WINDIVE_TEST_MODEL").as_deref()==Ok("gpt-6.1-terra") {

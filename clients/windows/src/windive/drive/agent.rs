@@ -3383,7 +3383,7 @@ impl Drive {
                 if kind=="type" || kind=="ax" && !v.is_empty() {
                     saved_in=None;
                     if self.sent_text && !self.verified_note {
-                        if self.text_proof == Some(false) && (!multi_step || transfer) {
+                        if self.text_proof == Some(false) {
                             return Err(crate::i18n::bi("The field did not match. Check the text.", "Текст не совпал. Проверьте поле.").into());
                         }
                         if transfer {

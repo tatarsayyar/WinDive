@@ -218,7 +218,7 @@ impl Mix {
         }
     }
 }
-fn trim(t: &dsp::Timeline, duration: u64) -> R<Cuts> {
+fn trim(t: &dsp::Timeline, duration: u64) -> R<Option<Cuts>> {
     let mut out = vec![];
     let mut at = 0;
     for &(a, b) in &t.silence {
@@ -233,10 +233,8 @@ fn trim(t: &dsp::Timeline, duration: u64) -> R<Cuts> {
     if duration > at + 160 {
         out.push((at, duration))
     }
-    if out.is_empty() || out.len() > 2048 || out == [(0, duration)] {
-        return Err("Нет подходящих пауз для обрезки.".into());
-    }
-    Ok(out)
+    if out.len() > 2048 { return Err("Слишком много фрагментов для одной операции.".into()); }
+    Ok((!out.is_empty() && out != [(0, duration)]).then_some(out))
 }
 fn transcript(pcm: &[i16], time: &dsp::Timeline, stop: &AtomicBool) -> R<Vec<Value>> {
     let path = crate::settings::load().speech;
@@ -386,7 +384,7 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         .map_err(|_| IO)?;
     let out = sibling(src, "_index.json")?;
     if out.try_exists().map_err(|_| IO)? {
-        return Err(IO.into());
+        return Err("Файл индекса уже существует. Выберите другое имя копии.".into());
     }
     let run = Run::new()?;
     room(&run, &out, SIDECARS)?;
@@ -435,7 +433,15 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
             let (a, b) = span.ok_or(BAD)?;
             checked_edl(&json!({"edits":[{"op":"keep","start_ms":a,"end_ms":b}]}), dur)?
         }
-        "--media-trim" => trim(&tl, dur)?,
+        "--media-trim" => match trim(&tl, dur)? {
+            Some(cuts) => cuts,
+            None => {
+                check(stop)?;
+                println!("trim=no_eligible_pause");
+                return Ok(crate::i18n::bi("No suitable pauses (700 ms minimum). No new file created.",
+                    "Нет подходящих пауз от 700 мс. Новый файл не создан.").into());
+            }
+        },
         "--media-ai" => plan(&media, &tl, &words, sheet.as_deref(), stop)?,
         "--media-index" | "--media-transcribe" => vec![],
         _ => return Err(BAD.into()),

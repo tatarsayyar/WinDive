@@ -166,11 +166,21 @@ fn profile() -> io::Result<PathBuf> {
         .ok_or(io::ErrorKind::NotFound.into())
 }
 
-fn load_choice() -> io::Result<Choice> {
+fn decode_choice(bytes: &[u8]) -> io::Result<(Choice, bool)> {
+    if let [code @ 1..=3] = bytes { return Ok((Choice::decode(*code), false)); }
+    let label = std::str::from_utf8(bytes).unwrap_or_default().trim_start_matches('\u{feff}').trim();
+    let choice = [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off].into_iter()
+        .find(|key| key.label().eq_ignore_ascii_case(label))
+        .or_else(|| matches!(label, "Off" | "Выкл.").then_some(Choice::Off))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok((choice, true))
+}
+
+fn load_choice() -> io::Result<(Choice, bool)> {
     match fs::read(profile()?) {
-        Ok(bytes) if bytes.len() == 1 => Ok(Choice::decode(bytes[0])),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Choice::CtrlWin),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+        Ok(bytes) => decode_choice(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Choice::CtrlWin, false)),
+        Err(e) => Err(e),
     }
 }
 
@@ -298,7 +308,11 @@ pub(super) fn install(hwnd: HWND) {
                 "Не удалось прочитать сочетание клавиш диктовки.",
             )
         })
-        .and_then(|choice| apply(hwnd, choice, false));
+        .and_then(|(choice, legacy)| {
+            apply(hwnd, choice, false)?;
+            if legacy { save_choice(choice).map_err(|_| save_error())?; }
+            Ok(())
+        });
     set(child(hwnd, PREF_MODE), &caption());
     if let Err(error) = result {
         status(hwnd, error, true);
@@ -512,10 +526,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires a disposable LocalAppData and a live Windows keyboard hook"]
+    fn migrate_live_shortcut() {
+        let path = profile().unwrap();
+        assert!(path.parent().unwrap().parent().unwrap().file_name().unwrap() == "WinDive.TestProfile");
+        assert_eq!(fs::read(&path).unwrap(), b"Ctrl+Win");
+        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), windows::core::w!("STATIC"),
+            None, WINDOW_STYLE::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
+        install(window);
+        assert_eq!(shortcut(), Some("Ctrl+Win"));
+        assert!(HOOK.get().is_some());
+        remove(window);
+        unsafe { DestroyWindow(window).unwrap(); }
+        assert_eq!(fs::read(&path).unwrap(), [1]);
+        assert_eq!(load_choice().unwrap(), (Choice::CtrlWin, false));
+    }
+
+    #[test]
     fn settings_round_trip_and_unknown_preferences_stay_off() {
         for choice in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
             assert_eq!(Choice::decode(choice as u8), choice);
         }
         assert_eq!(Choice::decode(255), Choice::Off);
+        assert_eq!(decode_choice(b"Ctrl+Win").unwrap(), (Choice::CtrlWin, true));
+        assert_eq!(decode_choice(b"Ctrl+Alt+D\r\n").unwrap(), (Choice::CtrlAltD, true));
+        assert_eq!(decode_choice(&[3]).unwrap(), (Choice::Off, false));
+        assert!(decode_choice(b"bad").is_err());
     }
 }

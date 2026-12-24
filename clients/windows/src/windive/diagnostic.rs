@@ -23,7 +23,7 @@ pub fn progress(turn: usize, inputs: usize, cause: Option<&str>) {
     let index = CAUSES.iter().position(|s| Some(*s) == cause).unwrap_or(0);
     PROGRESS.store(turn.min(255) << 16 | inputs.min(255) << 8 | index, Relaxed);
 }
-pub fn reset() { PROGRESS.store(0, Relaxed); STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
+pub fn reset() { crate::platform::win::monitor::reset_escape_count(); PROGRESS.store(0, Relaxed); STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
 pub fn accepted() { STEER.store(true, Relaxed); }
 pub fn released(count: usize) { HELD.store(count, Relaxed); }
 
@@ -42,8 +42,9 @@ fn line(stage: &'static str, code: &str) -> Option<String> {
         [EFFECT.load(Relaxed)];
     let progress = PROGRESS.load(Relaxed);
     Some(format!(
-        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect} turn={} history={} hint={}\n",
-        crate::VERSION, STEER.load(Relaxed), progress >> 16, progress >> 8 & 255, CAUSES[progress & 255]
+        "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect} turn={} history={} hint={} esc={}\n",
+        crate::VERSION, STEER.load(Relaxed), progress >> 16, progress >> 8 & 255, CAUSES[progress & 255],
+        crate::platform::win::monitor::escape_count()
     ))
 }
 fn write(file: &str, stage: &'static str, code: &str) {

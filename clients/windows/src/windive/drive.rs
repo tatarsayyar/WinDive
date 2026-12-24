@@ -423,7 +423,7 @@ impl Drop for Drive {
 impl Drive {
     pub fn new(stop: Arc<AtomicBool>) -> Result<Self, String> {
         Ok(Self {
-            stop,
+            stop: stop.clone(),
             generation: Arc::new(AtomicU64::new(0)),
             epoch: 0,
             sequence: Arc::new(AtomicU64::new(0)),
@@ -441,7 +441,7 @@ impl Drive {
             planned: false,
             remote: false,
             input: WinInput::default(),
-            monitor: Monitor::start()?,
+            monitor: Monitor::start(stop)?,
             nav: Default::default(),
             result: None,
             caption: None,

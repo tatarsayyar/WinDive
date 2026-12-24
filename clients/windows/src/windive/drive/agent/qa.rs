@@ -305,7 +305,7 @@ pub(super) struct Toggle {
 impl Toggle {
     pub fn arm(ax: &Targets, a: &Value) -> Option<Self> {
         let target = match a["action"].as_str()? {
-            "ax" if a["op"] != "focus" => ax.get(&a["id"]).ok()?,
+            "ax" if a["op"] != "focus" && a["value"].as_str().unwrap_or("").is_empty() => ax.get(&a["id"]).ok()?,
             "click" => {
                 let (x, y) = ax.point(a, false).ok()?;
                 let mut matches = ax.nodes.iter().filter(|n| {
@@ -320,6 +320,11 @@ impl Toggle {
             }
             _ => return None,
         };
+        // A toolbar button or menu may expose TogglePattern while opening a panel.
+        // Only an explicit toggle or a checkbox requires an inverted boolean.
+        if a["op"] != "toggle" && target.kind != crate::platform::uia::control::CHECK_BOX {
+            return None;
+        }
         if target.runtime_id.is_empty() {
             return None;
         }
@@ -396,11 +401,12 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let p = Toggle {
-            owner: 1,
-            id: vec![42],
-            before: false,
-        };
+        let click = serde_json::json!({"action":"click","x":500,"y":500});
+        ax.nodes[0].rect = [380,280,420,320];
+        ax.nodes[0].kind = crate::platform::uia::control::BUTTON;
+        assert!(Toggle::arm(&ax, &click).is_none());
+        ax.nodes[0].kind = crate::platform::uia::control::CHECK_BOX;
+        let p = Toggle::arm(&ax, &click).unwrap();
         assert!(!p.verified(&ax));
         ax.nodes[0].toggle = Some(true);
         assert!(p.verified(&ax));

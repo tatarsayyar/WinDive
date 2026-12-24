@@ -41,7 +41,13 @@ impl Drive {
         self.verified_note = false;
         self.text_proof = None;
         self.check(true)?;
-        let field = TextWitness::begin(text, address)?;
+        let mut field = TextWitness::begin(text, address)?;
+        let scalar = self.planned && !address && field.scalar_target(text);
+        if scalar {
+            self.execute(&json!({"action":"press","value":"ctrl+a"}), [0.;4])?;
+            self.wait(35)?;
+            if !field.valid() { return Err("Поле ввода сменилось.".into()); }
+        }
         let batch = field.can_batch();
         self.check(true)?;
         self.edit_risk = Some(crate::scene::window());
@@ -70,6 +76,9 @@ impl Drive {
             None => Effect::TextUnknown,
         });
         self.verified_note = self.text_proof == Some(true);
+        if scalar && !self.verified_note {
+            return Err("Число в поле не подтверждено. Проверьте значение.".into());
+        }
         if address && !self.verified_note {
             // Unverified input is not a license to press Enter or send it twice.
             return Err("Не удалось проверить введённый адрес. Переход отменён.".into());

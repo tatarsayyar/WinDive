@@ -414,6 +414,7 @@ enum Expectation {
     Native(Range),
     Automation(Option<Place>, Option<[u8;32]>),
     Address,
+    Number(f64),
     EmptyEdit,
     Unsupported,
 }
@@ -565,6 +566,18 @@ impl TextWitness {
     }
 
     /// No readback is different from a confirmed mismatch. Neither permits a retry.
+    // A spin control represents one scalar. Never select a whole document or
+    // an ordinary numeric-looking edit on the basis of the incoming text.
+    pub(crate) fn scalar_target(&mut self, text: &str) -> bool {
+        use windows::Win32::UI::Accessibility::UIA_SpinnerControlTypeId;
+        let Field::Automation(_, el, _) = &self.field else { return false };
+        let Ok(value) = text.replace(',', ".").parse::<f64>() else { return false };
+        if !value.is_finite() || unsafe { el.CurrentControlType() }.ok() != Some(UIA_SpinnerControlTypeId)
+            || !self.valid() { return false; }
+        self.expected = Expectation::Number(value);
+        true
+    }
+
     pub fn verify(&self, text: &str) -> Option<bool> {
         if matches!(self.expected, Expectation::Unsupported) {
             return None;
@@ -578,12 +591,18 @@ impl TextWitness {
                 (Field::Native(h), Expectation::Native(want)) => Range::native(*h).map(|now| now == *want),
                 (Field::Automation(_, el, _), Expectation::Automation(pos, value)) => {
                     if let Some(expected) = value
-                        && edit_value(el).and_then(|v| crate::settings::digest(v.as_bytes()).ok()) == Some(*expected) {
-                        Some(true)
+                        && let Some(actual) = edit_value(el).and_then(|v| crate::settings::digest(v.as_bytes()).ok()) {
+                        // A correct substring cannot overrule a different whole field.
+                        Some(actual == *expected)
                     } else {
                         pos.and_then(|position| inserted(el, position, text, until))
                     }
                 }
+                (Field::Automation(_, el, _), Expectation::Number(want)) => unsafe {
+                    use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
+                    el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                        .and_then(|p| p.CurrentValue()).ok().map(|actual| actual == *want)
+                },
                 (_, Expectation::Address | Expectation::EmptyEdit) => Some(self.field.equals(text)),
                 _ => None,
             };

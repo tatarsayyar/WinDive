@@ -806,9 +806,14 @@ pub fn work(
             _ if local_only => return Err("Для облачного монтажа нужен сетевой режим.".into()),
             _=>"--media-ai"
         };
+        // Media has no input executor but needs the same global cancellation hook.
+        let _monitor = platform::win::monitor::Monitor::start(stop.clone())?;
+        diagnostic::released(0);
         emit(i18n::bi("Analyzing media…","Анализирую медиа…").into());
         let src=std::path::Path::new(path.trim().trim_matches('"'));
-        emit(media::index(src,action,None,&stop)?);
+        let outcome = media::index(src,action,None,&stop);
+        println!("media held=0 esc={}", platform::win::monitor::escape_count());
+        emit(outcome?);
         return Ok(())
     }
     let mut engine = drive::Drive::new(stop.clone())?;

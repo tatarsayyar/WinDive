@@ -2,7 +2,7 @@
 use crate::platform::keys::EXTRA_INFO;
 use std::{
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
@@ -83,11 +83,24 @@ fn notify(keep_dictation: bool) {
     }
     EVENTS.fetch_add(1, SeqCst);
 }
+// The low-level hook runs on its installing thread, including during blocking work.
+thread_local! {
+    static CANCEL: OnceLock<Arc<AtomicBool>> = const { OnceLock::new() };
+}
+static ESC_COUNT: AtomicUsize = AtomicUsize::new(0);
+pub fn escape_count() -> usize { ESC_COUNT.load(SeqCst) }
+pub fn reset_escape_count() { ESC_COUNT.store(0, SeqCst); }
 fn escape() {
     let now = clock();
     let prev = ESC.swap(now, SeqCst);
     if prev > 0 && now.saturating_sub(prev) <= 600_000 {
+        ESC_COUNT.store(2, SeqCst);
         STOP.store(true, SeqCst);
+        CANCEL.with(|token| {
+            if let Some(stop) = token.get() { stop.store(true, SeqCst); }
+        });
+    } else if !STOP.load(SeqCst) {
+        ESC_COUNT.store(1, SeqCst);
     }
 }
 pub fn exercise_escape() {
@@ -165,7 +178,7 @@ impl Drop for Hook {
     }
 }
 impl Monitor {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(stop: Arc<AtomicBool>) -> Result<Self, String> {
         if RUNNING.swap(true, SeqCst) {
             return Err("Управление уже активно".into());
         }
@@ -186,6 +199,8 @@ impl Monitor {
                 };
                 let mut m = MSG::default();
                 let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+                CANCEL.with(|slot| { let _ = slot.set(stop); });
+                ESC_COUNT.store(0, SeqCst);
                 ESC.store(0, SeqCst);
                 PRESSED.store(false, SeqCst);
                 STOP.store(false, SeqCst);
