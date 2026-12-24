@@ -843,6 +843,35 @@ fn replayed_commit(last: &Value, next: &Value) -> bool {
             .is_some_and(|(a,b)| a.abs_diff(b)<=3))
 }
 
+fn replay_guard(
+    last: &Value,
+    next: &Value,
+    completed_steps: usize,
+    replay_redirect: &mut Option<usize>,
+) -> Result<bool, String> {
+    if !replayed_commit(last, next) {
+        return Ok(false);
+    }
+    if *replay_redirect == Some(completed_steps) {
+        return Err("Повторный клик остановлен. Проверьте результат первого нажатия.".into());
+    }
+    *replay_redirect = Some(completed_steps);
+    Ok(true)
+}
+
+#[test]
+fn committed_click_replay_stops_without_progress() {
+    let last = json!({"action":"click","finish":true,"x":170,"y":90});
+    let same = json!({"action":"click","x":169,"y":92});
+    let changed = json!({"action":"click","x":210,"y":90});
+    let mut redirect = None;
+
+    assert_eq!(replay_guard(&last, &same, 1, &mut redirect), Ok(true));
+    assert!(replay_guard(&last, &same, 1, &mut redirect).is_err());
+    assert_eq!(replay_guard(&last, &changed, 1, &mut redirect), Ok(false));
+    assert_eq!(replay_guard(&last, &same, 2, &mut redirect), Ok(true));
+}
+
 #[test]
 fn committed_click_is_not_a_second_insert() {
     let previous=json!({"action":"click","finish":true,"x":170,"y":90});
@@ -2676,8 +2705,8 @@ impl Drive {
             }
             if page_delivery && is_browser && !verify_only
                 && let (Some(last),Some(next))=(history.last(),steps.first())
-                && replayed_commit(last,next) && replay_redirect!=Some(completed_steps) {
-                replay_redirect=Some(completed_steps);
+                && replay_guard(last, next, completed_steps, &mut replay_redirect)?
+            {
                 feedback::note(&mut notes,"duplicate_blocked",
                     "Your last click was committed and changed the screen. A second click at the same position was suppressed. Use the existing selection, inspect newly opened dialogs, and continue without inserting another item.");
                 continue 'observe;
