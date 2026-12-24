@@ -16,7 +16,7 @@ try {
     if ($version -cnotmatch '^\d+\.\d+\.\d+(-rc\d+)?$') {throw "Required Windows resources missing"}
     $packageVersion=($metadata.packages | Where-Object name -eq 'windive').version
     $appSource=[IO.File]::ReadAllText("$PSScriptRoot\..\src\windive\main.rs")
-    if ($version -cne $packageVersion -or $appSource -cnotmatch '(?m)^[ \t]*pub const VERSION: &str = env!\("CARGO_PKG_VERSION"\);[ \t]*\r?$') {
+    if ($version -cne $packageVersion -or !$appSource.Contains(('const VERSION: &str = "{0}";' -f $version))) {
         throw 'WinDive version mismatch between Cargo, the update client and Windows resources.'
     }
     if (!$OutputDirectory) {$OutputDirectory="$PSScriptRoot\out\WinDive-$version"}

@@ -15,10 +15,7 @@ if ($Store) {
 }
 $paths=@('ui.rs','i18n.rs')+@(Get-ChildItem "$ui/ui/*.rs" -File | Sort-Object Name | ForEach-Object { "ui/$($_.Name)" })
 $source=($paths | ForEach-Object { [IO.File]::ReadAllText("$ui/$_").Replace("`r`n","`n") }) -join "`n"
-# Keep the read-only -Check path available in Windows PowerShell as well.
-$sha = [Security.Cryptography.SHA256]::Create()
-try { $stamp = $version + ' ' + [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '') }
-finally { $sha.Dispose() }
+$stamp=$version+' '+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
 $manifest=Join-Path $dest 'gallery.txt'
 if ($Check) {
     if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -First 1) -cne $stamp) {
@@ -34,11 +31,13 @@ if ($Check) {
     Write-Host "Verified all six screenshots for $version"
     return
 }
+$oldLocal=$env:LOCALAPPDATA
 $oldGallery=$env:WINDIVE_GALLERY
 $scratch=[IO.Directory]::CreateTempSubdirectory('windive-gallery-').FullName
 try {
+    $env:LOCALAPPDATA=Join-Path $scratch 'empty'
     $env:WINDIVE_GALLERY=$scratch
-    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive @features ui::gallery::release_gallery -- --exact
+    cargo test --locked --manifest-path "$root/clients/Cargo.toml" -p windive --bin WinDive @features ui::gallery::release_gallery -- --exact --ignored
     if ($LASTEXITCODE) { throw 'Native UI render failed' }
     [IO.Directory]::CreateDirectory($dest) | Out-Null
     Add-Type -AssemblyName System.Drawing
@@ -73,6 +72,7 @@ try {
     }
     [IO.File]::WriteAllText($manifest,(@($stamp)+$sums -join "`n")+"`n")
 } finally {
+    $env:LOCALAPPDATA=$oldLocal
     $env:WINDIVE_GALLERY=$oldGallery
     foreach ($lang in 'en','ru') {
         foreach ($screen in 'home','setup','settings') {
@@ -80,5 +80,20 @@ try {
             if (Test-Path -LiteralPath $rawFile) { Remove-Item -LiteralPath $rawFile }
         }
     }
-    [IO.Directory]::Delete($scratch)
+    # The status bar can write diagnostics in the gallery's temporary profile.
+    $profileRoot=Join-Path $scratch 'empty'
+    $logDir=Join-Path $profileRoot 'WinDive'
+    foreach ($directory in @($profileRoot,$logDir)) {
+        if ((Test-Path -LiteralPath $directory) -and
+            ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected link in gallery output'
+        }
+    }
+    foreach ($entry in 'last-step.txt','last-error.txt') {
+        $file=Join-Path $logDir $entry
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
+    }
+    foreach ($directory in @($logDir,$profileRoot,$scratch)) {
+        if (Test-Path -LiteralPath $directory) { [IO.Directory]::Delete($directory) }
+    }
 }
