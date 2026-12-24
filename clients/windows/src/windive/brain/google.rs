@@ -70,7 +70,7 @@ pub(super) fn generate(
     }
     if image.auxiliary.is_some() || instruction.starts_with(super::RULES) && crate::settings::registry::json_mode(&cfg.endpoint, model)!=Some(false) {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
-        if caps.schema && !image.artwork && image.auxiliary.is_none(){
+        if caps.schema && image.auxiliary.is_none(){
             body["generationConfig"]["responseJsonSchema"]=super::contract::schema().clone();
         }
     }
@@ -190,7 +190,7 @@ pub(super) fn decide(slot: &Slot, v: &Observation, preview: &[u8], stop: &Atomic
 fn decide_inner(slot: &Slot, v: &Observation, preview: &[u8], stop: &AtomicBool) -> Result<Decision, String> {
     let last = v.history.iter().rev().find(|v|matches!(v["action"].as_str(),
         Some("click"|"ax"|"drag"|"type"|"press"|"scroll"|"open"|"switch"|"open_url"|"open_path"|"focus_window"|"maximize_window"|"minimize_window"|"restore_window"|"close_window"|"objects"|"browser_read"|"media")));
-    let single=last.is_none() && !v.artwork && !v.ui.iter().any(|n|
+    let single=last.is_none() && !v.ui.iter().any(|n|
         matches!(n["role"].as_str(),Some("field"|"document"|"edit")) && n["focus"]!=false)
         && v.history.iter().all(|h|matches!(h["action"].as_str(),Some("browser"|"ui_delta"|"tabs"|"section"|"window"|"context")));
     let verify=verify_last(&v.history);

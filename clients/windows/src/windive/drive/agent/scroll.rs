@@ -178,14 +178,12 @@ impl Drive {
                 if sent == 0 && visible(&ax.nodes, target, ax.bounds) {
                     break;
                 }
-                if sent % 3 == 0
-                    && self
-                        .nav
-                        .observer()
-                        .cached()
-                        .is_some_and(|frame| frame.window == guard.window && visible(&frame.nodes, target, ax.bounds))
-                {
-                    break;
+                if sent % 3 == 0 {
+                    let watcher=self.nav.observer();
+                    let frame=watcher.cached().filter(|f|f.time>=started)
+                        .or_else(||(sent%9==0).then(||watcher.read(85).ok()).flatten());
+                    if frame.is_some_and(|f|f.window==guard.window && f.valid() && f.time>=started
+                        && visible(&f.nodes,target,ax.bounds)) {break;}
                 }
             }
             if sent % 7 == 0 && lines.unsigned_abs() >= 15 && edge.stable(viewport(ax.bounds)) {

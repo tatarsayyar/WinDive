@@ -21,7 +21,7 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","answer","done","error","say","wait","wait_for","browser_read","media","objects"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll","press","select_text"]},"value":string,"finish":{"type":"boolean"}})),
         object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
-            object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
+            object(json!({"action":{"type":"string","enum":["list_windows"]}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","restore_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","restore_window","close_window"]},"exe":string,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["type_text"]},"text":string,"finish":{"type":"boolean"}})),
@@ -443,13 +443,6 @@ fn new_snapshot_required_before_input() {
     assert_eq!(super::normalize_plan(&one).unwrap()[0]["finish"], true);
     batch["steps"][1] = json!({"action":"click","x":1234,"y":1});
     assert!(canonical(&batch.to_string()).is_err());
-}
-
-#[test]
-fn sketch_requests_an_adapter_not_arbitrary_ink() {
-    assert!(canonical(r#"{"action":"sketch"}"#).is_ok());
-    assert!(canonical(r#"{"action":"sketch","paths":[]}"#).is_err());
-    assert!(canonical(r#"{"steps":[{"action":"sketch"},{"action":"press","value":"enter"}]}"#).is_err());
 }
 
 #[test]

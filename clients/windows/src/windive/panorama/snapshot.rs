@@ -132,7 +132,7 @@ impl Reference {
     pub fn reduced(&self, region: [usize; 4], limit: u32) -> Arc<Bgra> {
         self.small.get(region, limit, || self.reduce(region, limit))
     }
-    fn reduce(&self, [left, top, width, height]: [usize; 4], limit: u32) -> Bgra {
+    pub(super) fn reduce(&self, [left, top, width, height]: [usize; 4], limit: u32) -> Bgra {
         let stride = self.pixels.width as usize;
         let [l, t, r, b] = self.clip;
         let w = (width * limit as usize / width.max(height)).clamp(1, width);

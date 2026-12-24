@@ -44,6 +44,28 @@ fn draw_badge(img: &mut Bgra, l: usize, t: usize, glyphs: &[usize]) {
     }
 }
 
+// Planner-only feedback. Clip even the halo to fully unmasked output pixels.
+fn crosshair(img: &mut Bgra, (x,y): (u32,u32), [ox,oy,w,h]: [usize;4], [l,t,r,b]: [usize;4]) {
+    let (iw,ih)=(img.width as usize,img.height as usize);
+    if x>1000 || y>1000 || iw==0 || ih==0 || w==0 || h==0 {return;}
+    let cx=(x as usize*(iw-1)+500)/1000;
+    let cy=(y as usize*(ih-1)+500)/1000;
+    let left=(l.saturating_sub(ox)*iw).div_ceil(w);
+    let top=(t.saturating_sub(oy)*ih).div_ceil(h);
+    let right=(r.saturating_sub(ox)*iw/w).min(iw);
+    let bottom=(b.saturating_sub(oy)*ih/h).min(ih);
+    if !(left..right).contains(&cx) || !(top..bottom).contains(&cy) {return;}
+    for v in cy.saturating_sub(11).max(top)..(cy+12).min(bottom) {
+        for u in cx.saturating_sub(11).max(left)..(cx+12).min(right) {
+            let (dx,dy)=(u.abs_diff(cx),v.abs_diff(cy));
+            if dx.min(dy)>2 {continue;}
+            let color=if dx.min(dy)<=1 && dx.max(dy)<=10 {[64,0,255,255]} else {[255;4]};
+            let i=4*(v*iw+u);
+            img.data[i..i+4].copy_from_slice(&color);
+        }
+    }
+}
+
 fn paint_grid(img: &mut Bgra) {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 120 || h < 120 {
@@ -166,19 +188,50 @@ fn resize_1000(src: &Bgra) -> Bgra {
 }
 
 impl Scene {
-    pub(crate) fn marked(&self, _frame: &Frame, limit: u32, ui: &[Value]) -> Result<(Vec<u8>, usize), String> {
-        let base = self.reduced(limit.max(1440))?;
-        let mut small = resize_1000(&base);
-        let count = paint(&mut small, ui);
-        Ok((encode_planner(&small, 1440, true)?, count))
-    }
-    pub(crate) fn gridded(&self, limit: u32) -> Result<Vec<u8>, String> {
-        let base = self.reduced(limit.max(1440))?;
-        let mut small = resize_1000(&base);
-        paint_grid(&mut small);
-        encode_planner(&small, 1440, true)
+    pub(crate) fn annotated(&self, limit:u32, fine:bool, ui:Option<&[Value]>, grid:bool,
+        target:Option<(u32,u32)>) -> Result<(Vec<u8>,usize),String> {
+        let square=grid || ui.is_some();
+        let mut image=if square {
+            let base=self.reduced(limit.max(1440))?;
+            resize_1000(&base)
+        } else {
+            // An owned reduction, never the cached image or validation reference.
+            self.raw.as_ref().ok_or(CHANGED)?.reduce(self.region,limit)
+        };
+        let count=if let Some(nodes)=ui {paint(&mut image,nodes)} else {
+            if grid {paint_grid(&mut image);}
+            0
+        };
+        if let (Some(at),Some(raw))=(target,&self.raw) {
+            crosshair(&mut image,at,self.region,raw.clip);
+        }
+        Ok((encode_planner(&image,if square {1440}else{limit},fine || square)?,count))
     }
 }
+#[test]
+fn crosshair_has_contrast_and_clips_at_edges() {
+    for bg in [0,255] {
+        for (at,cx,cy) in [((0,0),0usize,0usize),((500,500),20,15),((1000,1000),40,30)] {
+            let mut img=Bgra::black(41,31);
+            for p in img.data.chunks_exact_mut(4) {p[..3].fill(bg);}
+            crosshair(&mut img,at,[0,0,41,31],[0,0,41,31]);
+            let i=4*(cy*41+cx);
+            assert_eq!(&img.data[i..i+4],&[64,0,255,255]);
+            if cx==20 {assert_eq!(&img.data[i+4*86..i+4*87],&[255;4]);}
+        }
+    }
+}
+
+#[test]
+fn crosshair_respects_mask_and_crop_origin() {
+    let mut img=Bgra::black(41,31);
+    crosshair(&mut img,(500,500),[100,50,41,31],[120,65,141,81]);
+    for (i,p) in img.data.chunks_exact(4).enumerate() {
+        if i%41<20 || i/41<15 {assert_eq!(p,&[0,0,0,255]);}
+    }
+    assert_eq!(img.data[4*(15*41+20)+2],255);
+}
+
 #[test]
 fn crowded_marks_never_stack() {
     let mut copy = Bgra::black(120, 60);

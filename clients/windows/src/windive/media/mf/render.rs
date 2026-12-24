@@ -22,7 +22,7 @@ fn timeline(keep: &[(u64, u64)], duration: u64) -> M<(Vec<Cut>, u64)> {
     }
     Ok((cuts, offset))
 }
-fn encode(rt: &Runtime, src: &Source, path: &Path, cuts: &[Cut], mix: &super::super::Mix, stop: &AtomicBool) -> M<()> {
+fn encode(rt: &Runtime, src: &mut Source, path: &Path, cuts: &[Cut], mix: &super::super::Mix, stop: &AtomicBool) -> M<()> {
     let video = src.video.as_ref().ok_or_else(bad)?;
     if src.audio_tracks > 1 || src.channels > 2 || src.audio.is_some() && !matches!(src.hz, 44100 | 48000) {
         return Err(bad());
@@ -57,7 +57,8 @@ fn encode(rt: &Runtime, src: &Source, path: &Path, cuts: &[Cut], mix: &super::su
         }
         writer.BeginWriting()?;
         let period = 10_000_000 * (src.rate as u32) as u64 / (src.rate >> 32);
-        src.samples(stop, cuts.last().ok_or_else(bad)?.end, |is_video, t, s| {
+        // The writer has already negotiated its input; reject any layout drift.
+        src.samples(stop, cuts.last().ok_or_else(bad)?.end, false, |src,is_video,t,s| {
             bytes(&s, |raw| {
                 let len = if is_video {
                     s.GetSampleDuration()
@@ -171,10 +172,10 @@ pub(in crate::media) fn render(
     }
     check(stop).map_err(error)?;
     let rt = Runtime::new()?;
-    let source = Source::open(&rt, src).map_err(error)?;
+    let mut source = Source::open(&rt, src).map_err(error)?;
     let (cuts, duration) = timeline(keep, source.duration).map_err(error)?;
     // The caller owns a private run directory and publishes only after decode.
-    encode(&rt, &source, dest, &cuts, mix, stop).map_err(error)?;
+    encode(&rt, &mut source, dest, &cuts, mix, stop).map_err(error)?;
     verify(&rt, dest, &source, duration, stop).map_err(error)?;
     check(stop).map_err(error)
 }

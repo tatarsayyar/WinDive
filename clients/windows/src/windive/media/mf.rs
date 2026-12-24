@@ -40,7 +40,11 @@ pub(super) struct Decoded {
     pub scenes_ms: Vec<u64>,
     pub frames: Vec<Frame>,
 }
+#[track_caller]
 fn bad() -> Error {
+    if std::env::var_os("WINDIVE_PROFILE").is_some() {
+        println!("mf_reject line={}",std::panic::Location::caller().line());
+    }
     Error::from_hresult(E_FAIL)
 }
 fn check(stop: &AtomicBool) -> M<()> {
@@ -158,6 +162,15 @@ impl Source {
                     let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
                     width = (size >> 32) as u32;
                     height = size as u32;
+                    // The decoder may advertise macroblock storage while the
+                    // original media type describes the visible aperture.
+                    if let Ok(native_size)=native.GetUINT64(&MF_MT_FRAME_SIZE) {
+                        let visible=native_size as u32;
+                        if (native_size>>32) as u32==width && (2..=8192).contains(&visible)
+                            && visible%2==0 && visible.next_multiple_of(16)==height {
+                            height=visible;
+                        }
+                    }
                     rate = ty
                         .GetUINT64(&MF_MT_FRAME_RATE)
                         .or_else(|_| native.GetUINT64(&MF_MT_FRAME_RATE))?;
@@ -207,29 +220,36 @@ impl Source {
             })
         }
     }
-    fn unchanged(&self, index: u32, video: bool) -> M<bool> {
-        // Decoder discovery (e.g. first H.264 SPS) can raise a change
-        // notification even when the negotiated pixel/audio layout is stable.
+    fn sync_format(&mut self,index:u32,video:bool,initial:bool)->M<bool> {
+        // Decoder discovery may refine pitch or AAC output before the first
+        // sample. Once a stream has delivered data, its layout is immutable.
         unsafe {
-            let ty = self.reader.GetCurrentMediaType(index)?;
+            let ty=self.reader.GetCurrentMediaType(index)?;
             if video {
-                let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
-                let (width, height) = ((size >> 32) as u32, size as u32);
-                // H.264 output may be padded to a macroblock (534 -> 544).
-                // The source's visible aperture remains unchanged.
-                Ok(ty.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12
-                    && width == self.width
-                    && (height == self.height || height == self.height.next_multiple_of(16))
-                    && ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(self.width) as usize == self.stride)
+                let size=ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                let (width,height)=((size>>32) as u32,size as u32);
+                let pitch=ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width) as usize;
+                if ty.GetGUID(&MF_MT_SUBTYPE)?!=MFVideoFormat_NV12 || width!=self.width
+                    || !(height==self.height || height==self.height.next_multiple_of(16))
+                    || !(width as usize..=16384).contains(&pitch) || pitch%2!=0
+                    || !initial && pitch!=self.stride {return Ok(false);}
+                self.stride=pitch;
             } else {
-                Ok(ty.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_PCM
-                    && ty.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)? == 16
-                    && ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize == self.channels
-                    && ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as usize == self.hz)
+                let hz=ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as usize;
+                let channels=ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
+                if ty.GetGUID(&MF_MT_SUBTYPE)?!=MFAudioFormat_PCM
+                    || ty.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?!=16
+                    || !(8000..=192000).contains(&hz) || !(1..=8).contains(&channels)
+                    || !initial && (hz!=self.hz || channels!=self.channels) {return Ok(false);}
+                self.hz=hz;
+                self.channels=channels;
             }
+            Ok(true)
         }
     }
-    fn samples(&self, stop: &AtomicBool, end: u64, mut apply: impl FnMut(bool, u64, IMFSample) -> M<()>) -> M<()> {
+    fn samples(&mut self, stop:&AtomicBool, end:u64, negotiate:bool,
+        mut apply:impl FnMut(&Self,bool,u64,IMFSample)->M<()>) -> M<()> {
+        let mut delivered=[false;2];
         let (mut v_end, mut a_end) = (self.video.is_none(), self.audio.is_none());
         let mut empty = 0;
         for _ in 0..2_000_000 {
@@ -261,13 +281,17 @@ impl Source {
             if !is_video && self.audio.as_ref().is_none_or(|t| t.index != index) {
                 return Err(bad());
             }
-            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 && !self.unchanged(index, is_video)? {
+            let track=usize::from(is_video);
+            let first=!delivered[track];
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 || first && sample.is_some())
+                && !self.sync_format(index,is_video,negotiate && first)? {
                 return Err(bad());
             }
             if let Some(sample) = sample {
                 empty = 0;
                 if time >= 0 && (time as u64) < end {
-                    apply(is_video, time as u64, sample)?;
+                    apply(self,is_video,time as u64,sample)?;
+                    delivered[track]=true;
                 }
             } else {
                 empty += 1;
@@ -298,18 +322,18 @@ struct Nv12<'a> {
 }
 impl<'a> Nv12<'a> {
     fn planes(raw: &'a [u8], width: usize, height: usize, stride: usize) -> M<Self> {
-        let pitch = if raw.len() == width * height * 3 / 2 {
-            width
-        } else {
-            stride
+        if !(2..=8192).contains(&width) || !(2..=8192).contains(&height)
+            || width%2!=0 || height%2!=0 || !(width..=16384).contains(&stride) {return Err(bad());}
+        // ConvertToContiguousBuffer can remove row padding but retain coded
+        // luma rows. Accept only exact, bounded NV12 plane layouts.
+        let layout=|pitch:usize| {
+            let rows=raw.len().checked_mul(2)?/(3*pitch);
+            (pitch%2==0 && (height..=height+64).contains(&rows) && rows%2==0
+                && rows*pitch*3/2==raw.len()).then_some((pitch,rows))
         };
-        if pitch < width || width == 0 || height == 0 {
-            return Err(bad());
-        }
-        let rows = raw.len() * 2 / (3 * pitch);
-        if rows < height || rows > height + 64 || rows % 2 != 0 || rows * pitch * 3 / 2 != raw.len() {
-            return Err(bad());
-        }
+        let (pitch,rows)=if raw.len()==width*height*3/2 {(width,height)}
+            else {layout(stride).or_else(||layout(width).filter(|&(_,rows)|rows==height.next_multiple_of(16)))
+                .ok_or_else(bad)?};
         let visible = height * pitch;
         let uv = rows * pitch;
         Ok(Self {
@@ -336,6 +360,19 @@ fn padded_nv12_keeps_chroma_at_the_actual_plane_boundary() {
     assert_eq!(view.uv.len(), 1280 * 267);
     assert!(Nv12::planes(&raw[1..], 1280, 534, 1280).is_err());
 }
+#[test]
+fn nv12_accepts_visible_and_coded_rows_without_guessing_chroma() {
+    for (pitch,rows) in [(640usize,360usize),(640,368),(768,368)] {
+        let mut raw=vec![0;pitch*rows*3/2];
+        raw[pitch*rows]=113;
+        let p=Nv12::planes(&raw,640,360,768).unwrap();
+        assert_eq!((p.pitch,p.y.len(),p.uv[0]),(pitch,pitch*360,113));
+        assert!(Nv12::planes(&raw[1..],640,360,768).is_err());
+    }
+    let mut pcm=Vec::new();
+    audio(&[3,0].repeat(2400),24000,1,0,&mut pcm).unwrap();
+    assert_eq!(pcm,vec![3;1600]);
+}
 fn bytes<T>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> M<T>) -> M<T> {
     struct Locked(IMFMediaBuffer);
     impl Drop for Locked {
@@ -360,7 +397,7 @@ fn bytes<T>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> M<T>) -> M<T> {
 }
 pub(super) fn decode(path: &Path, stop: &AtomicBool) -> Result<Decoded, String> {
     let rt = Runtime::new()?;
-    let src = Source::open(&rt, path).map_err(error)?;
+    let mut src = Source::open(&rt, path).map_err(error)?;
     let mut pcm = vec![];
     let mut frames: Vec<(u64, Frame)> = vec![];
     let mut next = 0;
@@ -369,13 +406,13 @@ pub(super) fn decode(path: &Path, stop: &AtomicBool) -> Result<Decoded, String> 
     let mut bin = None;
     let bins = if src.duration <= 60_000 * TICKS { 9 } else { 16 };
     let interval = (src.duration / (2 * bins)).clamp(1, 500 * TICKS);
-    src.samples(stop, src.duration, |video, t, s| {
+    src.samples(stop, src.duration, true, |src, video, t, s| {
         if video {
             if t < next {
                 return Ok(());
             }
             next = t + interval;
-            let frame = bytes(&s, |raw| sheet::thumbnail(&src, raw, t / TICKS))?;
+            let frame = bytes(&s, |raw| sheet::thumbnail(src, raw, t / TICKS))?;
             let luma: Vec<_> = frame
                 .bgra
                 .chunks_exact(4)
@@ -496,28 +533,30 @@ pub(super) fn export_wave(
     dst: &Path,
     mix: &super::Mix,
     keep: &[(u64, u64)],
+    format: (u32,u16),
     stop: &AtomicBool,
 ) -> Result<(), String> {
     use std::io::{BufWriter, Seek, SeekFrom, Write};
     let rt = Runtime::new()?;
-    let src = Source::open(&rt, path).map_err(error)?;
-    let hz = src.hz as u64;
-    let frame = src.channels * 2;
-    if src.audio.is_none() || hz == 0 || frame == 0 {
+    let mut src = Source::open(&rt, path).map_err(error)?;
+    // The first complete decode established the actual PCM layout. The
+    // independent export decode must agree before writing any sample data.
+    let hz = u64::from(format.0);
+    let frame = usize::from(format.1) * 2;
+    if src.audio.is_none() || !(8000..=192000).contains(&hz) || !(1..=8).contains(&format.1) {
         return Err(super::BAD.into());
     }
     let segments: Vec<_> = keep.iter().map(|&(a, b)| (a * hz / 1000, b * hz / 1000)).collect();
     let size = segments.iter().map(|&(a, b)| b - a).sum::<u64>() * frame as u64;
-    let header = wave_header(hz as u32, src.channels as u16, size).ok_or(super::BAD)?;
+    let header = wave_header(format.0,format.1,size).ok_or(super::BAD)?;
     let mut out = BufWriter::new(File::create_new(dst).map_err(|_| super::IO)?);
     out.write_all(&header).map_err(|_| super::IO)?;
     let mut cursor = 0;
     let mut written = 0u64;
     let mut block = Vec::new();
-    src.samples(stop, src.duration, |video, t, sample| {
-        if video {
-            return Ok(());
-        }
+    src.samples(stop, src.duration, true, |src,video,t,sample| {
+        if video {return Ok(());}
+        if src.hz as u64!=hz || src.channels*2!=frame {return Err(bad());}
         bytes(&sample, |raw| {
             if raw.len() % frame != 0 {
                 return Err(bad());

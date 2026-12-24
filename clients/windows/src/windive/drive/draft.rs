@@ -40,9 +40,11 @@ impl Drive {
         self.sent_text = false;
         self.verified_note = false;
         self.text_proof = None;
+        self.visual_edit = false;
         self.check(true)?;
         let mut field = TextWitness::begin(text, address)?;
-        let scalar = self.planned && !address && field.scalar_target(text);
+        let scalar = self.planned && !field.address() && field.scalar_target(text);
+        self.visual_edit = self.planned && field.visual_edit();
         if scalar {
             self.execute(&json!({"action":"press","value":"ctrl+a"}), [0.;4])?;
             self.wait(35)?;
@@ -76,10 +78,9 @@ impl Drive {
             None => Effect::TextUnknown,
         });
         self.verified_note = self.text_proof == Some(true);
-        if scalar && !self.verified_note {
-            return Err("Число в поле не подтверждено. Проверьте значение.".into());
-        }
-        if address && !self.verified_note {
+        // A spinner may expose its previous committed value until blur. The
+        // planner must inspect a fresh frame, not resend or assume success.
+        if field.address() && !self.verified_note {
             // Unverified input is not a license to press Enter or send it twice.
             return Err("Не удалось проверить введённый адрес. Переход отменён.".into());
         }

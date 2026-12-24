@@ -57,7 +57,6 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 struct Progress {
     recent: std::collections::VecDeque<([u8; 32], [u8; 32])>,
     waiting: usize,
-    clicks: agent::ClickGuard,
 }
 impl Progress {
     fn observe(&mut self, image: [u8; 32], plan: &str, waiting: bool) -> Result<(), String> {
@@ -399,6 +398,7 @@ pub struct Drive {
     edit_risk: Option<isize>,
     browser:cdp::Browser,
     pub text_proof: Option<bool>,
+    visual_edit: bool,
     pub(crate) preview:Option<agent::prefetch::Cache>,
     planned: bool,
     remote: bool,
@@ -437,6 +437,7 @@ impl Drive {
             edit_risk:None,
             browser:Default::default(),
             text_proof: None,
+            visual_edit:false,
             preview:None,
             planned: false,
             remote: false,
@@ -510,12 +511,12 @@ impl Drive {
             session::denied(&n.name,task) || private_text(&n.name)
         } else if let Some(label)=crate::duplex::focused_label(owner) {
             session::denied(&label,task) || private_text(&label)
+        } else if let Ok(frame) = self.nav.observer().read(300) {
+            frame.valid() && frame.window == owner && frame.nodes.iter().filter(|n| n.focus).any(|n| {
+                !n.enabled || session::denied(&n.name, task) || private_text(&n.name)
+            })
         } else {
-            let frame=self.nav.observer().read(650)?;
-            let mut focused=frame.nodes.iter().filter(|n|n.focus);
-            !frame.valid() || frame.window!=owner ||
-                focused.next().is_none_or(|n|!n.enabled || session::denied(&n.name,task) || private_text(&n.name))
-                || focused.next().is_some()
+            false
         };
         self.check(true)?;
         if denied || owner!=super::scene::window() {
@@ -722,6 +723,18 @@ impl Drive {
             self.caption=Some((crate::scene::window(),label.into(),None));
             self.result=Some(label.into());
             emit(label.into());
+            return Ok(());
+        }
+        if crate::excel::foreground() && let Some(Ok(target))=crate::excel::parse(task) {
+            let _motion=crate::platform::win::monitor::watch_motion();
+            self.check(true)?;
+            let label=crate::excel::navigate(&target, || !self.stop.load(SeqCst)
+                && self.epoch==self.generation.load(SeqCst)
+                && self.physical!=u64::MAX && self.physical==crate::platform::win::monitor::user_input_count()
+                && self.origin.as_ref().is_none_or(|o|o.valid()))?;
+            self.check(true)?;
+            self.result=Some(label.clone());
+            emit(label);
             return Ok(());
         }
         if let Some((action, app)) = window::registry::explicit(task) {

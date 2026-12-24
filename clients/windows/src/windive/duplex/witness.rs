@@ -273,6 +273,32 @@ pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bo
     })().filter(|ok| *ok).map(Ok).unwrap_or(if attempted { Err(()) } else { Ok(false) })
 }
 
+// A local observation, never a grant to select or replace anything. No text readback.
+pub(crate) fn selection_state(owner:isize) -> Option<&'static str> {
+    let focus=addressed::focus();
+    if focus.0!=owner || !addressed::valid_focus(focus,focus) {return None;}
+    let pid=probe::owner_of(probe::hwnd(owner)).0;
+    let field=Field::bind(pid,false)?;
+    if !field.current(pid) {return None;}
+    let (empty,caret,all)=match &field {
+        Field::Native(h)=>{
+            let r=Range::native(*h)?;
+            (r.length==0,r.start==r.end,r.start==0 && r.end==r.length)
+        }
+        Field::Automation(_,el,_)=>unsafe {
+            let p=pattern(el)?;
+            let d=p.DocumentRange().ok()?;
+            let r=selection(&p)?;
+            (d.CompareEndpoints(START,&d,END).ok()?==0,
+             r.CompareEndpoints(START,&r,END).ok()?==0,
+             r.CompareEndpoints(START,&d,START).ok()?==0 && r.CompareEndpoints(END,&d,END).ok()?==0)
+        },
+        Field::Window(_)=>return None,
+    };
+    let state=if empty {"empty"} else if caret {"caret"} else if all {"all_selected"} else {"partial_selection"};
+    (field.current(pid) && addressed::valid_focus(focus,addressed::focus())).then_some(state)
+}
+
 // Inspect endpoints only. Never copy a document or read a password.
 pub(crate) fn editor_boundary(owner:isize, key:&str) -> bool {
     fn matches(owner:isize,key:&str)->Option<bool>{
@@ -563,6 +589,14 @@ impl TextWitness {
 
     pub fn confirmed(&self, text: &str) -> bool {
         self.verify(text) == Some(true)
+    }
+
+    pub(crate) fn address(&self) -> bool {
+        matches!(self.expected, Expectation::Address)
+    }
+
+    pub(crate) fn visual_edit(&self) -> bool {
+        !self.address() && !matches!(&self.field, Field::Native(_))
     }
 
     /// No readback is different from a confirmed mismatch. Neither permits a retry.

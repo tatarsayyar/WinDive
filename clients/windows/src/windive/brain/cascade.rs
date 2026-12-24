@@ -191,6 +191,16 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
     if order.is_empty(){
         order.extend([(settings::GO,settings::GO_MODELS[0]), (settings::OPENAI,TERRA), (settings::ROUTER,settings::DEFAULT_MODEL)]);
     }
+    // Use the standard variant in the signed Go slot for automatic profiles.
+    // A manually chosen Fast route is still a distinct, explicit choice.
+    let standard = planner_id(settings::GO, settings::GO_AUTO);
+    if origin(&cfg.endpoint)==settings::GO && role_matches(settings::GO,settings::GO_AUTO,&cfg.model) {
+        for (endpoint,model) in &mut order {
+            if *endpoint==settings::GO && role_matches(endpoint,settings::GO_MODELS[0],model) {
+                *model=&standard;
+            }
+        }
+    }
     let first = order.iter().position(|&(endpoint, model)| {
         cfg.provider == Provider::Api && origin(&cfg.endpoint) == endpoint && role_matches(endpoint,model,&cfg.model)
             && !cfg.key.trim().is_empty()
@@ -232,7 +242,7 @@ impl Cascade {
         let auto=cfg.model.eq_ignore_ascii_case("auto");
         if auto {
             primary.model=match origin(&cfg.endpoint) {
-                settings::GO=>settings::GO_MODELS[0],
+                settings::GO=>settings::GO_AUTO,
                 REST=>settings::GOOGLE_MODELS[0],
                 settings::OPENAI=>TERRA,
                 settings::ROUTER=>settings::DEFAULT_MODEL,
@@ -427,37 +437,6 @@ impl Cascade {
         self.decision_used = true;
         Some(slot.clone())
     }
-    pub fn detailed(&self) -> bool {
-        self.escalate
-    }
-
-    pub fn route(&mut self, artwork: bool) {
-        if self.manual || !self.plans[0].fast() { return; }
-        if artwork {
-            if let Some(index) = self.plans.iter().position(|p| p.spatial()
-                && available(&p.cfg.endpoint, &p.cfg.model)) {
-                // Keep the original as a last resort if no other slot remains.
-                if index+1 == self.plans.len() {
-                    self.plans.push(self.plans[0].clone());
-                }
-                self.active = index;
-            }
-        } else if crate::lab::MEASURE.get().is_none()
-            && origin(&self.plans[0].cfg.endpoint) == settings::ROUTER
-            && self.plans[0].cfg.model == registry::id("planner.fast_fallback",settings::DEFAULT_MODEL)
-        {
-            let cfg = settings::for_endpoint(settings::GO);
-            if cfg.provider == Provider::Api && !cfg.key.is_empty() && super::is_go(&cfg.endpoint) {
-                // A provider key is bound to its configured profile. Signed
-                // role IDs and order replace a second local fallback table.
-                let go=Settings{model:registry::id("planner.fast",settings::GO_MODELS[0]),..cfg};
-                let Ok(mut chain)=fast_plans(&go,settings::for_endpoint) else {return};
-                chain.append(&mut self.plans);
-                dedup(&mut chain);
-                self.plans=chain;
-            }
-        }
-    }
     pub fn go_only(&self) -> bool {
         self.plans.iter().all(|p| origin(&p.cfg.endpoint) == settings::GO)
     }
@@ -514,19 +493,6 @@ impl Cascade {
             false
         }
     }
-    pub fn already_executed(&self,key:[u8;32])->bool {
-        self.committed.iter().any(|(_,step)|*step==key)
-    }
-    pub fn replay(&self, i: usize, key: [u8; 32]) -> bool {
-        self.committed.iter().any(|(slot, step)| *slot != i && *step == key)
-    }
-    // A contour, its details and its visual check share one perspective. Do
-    // not hand a partially executed gesture list to the text/navigation lane.
-    pub fn commit_layer(&mut self, i: usize, key: [u8; 32]) {
-        self.committed.push((i,key));
-        self.active=i;
-        self.accepted(i);
-    }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
         self.active = if i>0 && self.plans[i].spatial() && self.plans[0].fast()
@@ -566,13 +532,13 @@ fn auto_alias_keeps_manual_model_and_origin() {
     assert_eq!(c.plans[0].cfg.model,"manual");
     cfg.model="Auto".into();
     let c=Cascade::new(&cfg).unwrap();
-    assert_eq!(c.plans[0].cfg.model,settings::GO_MODELS[0]);
+    assert_eq!(c.plans[0].cfg.model,"deepseek-v4.1-flash");
     assert_eq!(c.plans[0].cfg.endpoint,settings::GO);
     assert_eq!(cfg.model,"Auto");
 }
 
 #[test]
-fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
+fn hybrid_escalates_on_no_change_and_releases_after_commit() {
     let mut cfg = settings::for_endpoint("https://sample.invalid");
     cfg.key = "fixture".into();
     cfg.model = settings::GO_MODELS[0].into();
@@ -583,24 +549,17 @@ fn hybrid_routes_spatial_work_but_not_navigation_and_escalates_on_no_change() {
             level: "none".into(), native: false,
         });
     }
-    c.route(false);
-    assert_eq!(c.pick().unwrap().0,0);
-    c.route(true);
-    assert_eq!(c.pick().unwrap().0,1);
-    assert!(!c.plans[1].fast()); // sequential failover, no speculative request
-    c.active=0;
-    assert_eq!(c.hedge(0).unwrap().0[0].0,1);
-    c.commit(0,[1;32]);
+    assert_eq!(c.pick().unwrap().0, 0);
+    assert!(!c.plans[1].fast());
+    assert_eq!(c.hedge(0).unwrap().0[0].0, 1);
+    c.commit(0, [1; 32]);
     c.unchanged();
-    assert_eq!(c.pick().unwrap().0,1);
-    c.commit_layer(1,[9;32]);
-    assert_eq!(c.pick().unwrap().0,1);
-    assert!(c.replay(0,[9;32]));
-    c.commit(1,[2;32]);
-    assert_eq!(c.pick().unwrap().0,0);
+    assert_eq!(c.pick().unwrap().0, 1);
+    c.commit(1, [2; 32]);
+    assert_eq!(c.pick().unwrap().0, 0);
     c.plans.remove(1);
     c.active = 0;
-    assert_eq!(c.hedge(0).unwrap().0[0].1.cfg.model,settings::DEFAULT_MODEL);
+    assert_eq!(c.hedge(0).unwrap().0[0].1.cfg.model, settings::DEFAULT_MODEL);
 }
 
 #[test]
@@ -636,6 +595,9 @@ fn fast_preset_never_expands_beyond_the_selected_chain() {
     let relay = profile(settings::ROUTER, settings::DEFAULT_MODEL);
     let all = |endpoint: &str| profile(endpoint, "custom");
     let models = |plans: Vec<Planner>| plans.into_iter().map(|p| p.cfg.model).collect::<Vec<_>>();
+    let standard = models(fast_plans(&profile(settings::GO, settings::GO_AUTO), all).unwrap());
+    assert_eq!(standard[0], "deepseek-v4.1-flash");
+    assert!(!standard.iter().any(|id| id.ends_with("-fast")));
     assert_eq!(models(fast_plans(&go, all).unwrap()),
         [settings::GO_MODELS[0], TERRA, settings::DEFAULT_MODEL, settings::GO_MODELS[2]]);
     assert_eq!(models(fast_plans(&terra, all).unwrap()), [TERRA, settings::DEFAULT_MODEL]);
@@ -736,7 +698,7 @@ fn failover_and_cancel() {
     assert!(trial.failed(0, "WinHTTP 12002"));
     let (backup, model) = trial.pick().unwrap();
     assert_eq!(model.cfg.model, LIGHT);
-    assert!(trial.replay(backup, first) && !trial.replay(backup, second));
+    assert_ne!(backup, 0);
     record(settings::ROUTER, "", None);
     println!("slot0=deepseek timeout_fallback=flash-lite distinct_fields=true");
     c.commit(0, first);
@@ -797,11 +759,8 @@ fn failover_and_cancel() {
         assert!(e.contains("429") && c.failed(0, &e));
         let (i, p) = c.pick().unwrap();
         assert_eq!(p.cfg.model, LIGHT);
-        assert!(c.replay(i, first) && !c.replay(i, second));
-        assert!(c.already_executed(first) && !c.already_executed(second));
         assert_eq!(call().unwrap(), b"ok");
         c.commit(i, second);
-        assert!(c.replay(i, first) && c.replay(0, second));
         assert_eq!(c.pick().unwrap().0, i);
         for slot in FAILURES.lock().unwrap().iter_mut().filter(|s| s.endpoint == url) {
             slot.until = Instant::now();

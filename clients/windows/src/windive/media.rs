@@ -467,7 +467,7 @@ pub(crate) fn index(src: &Path, action: &str, span: Option<(u64, u64)>, stop: &A
         if video {
             mf::render(src, &staged, &keep, &mix, stop)?
         } else {
-            mf::export_wave(src, &staged, &mix, &keep, stop)?
+            mf::export_wave(src, &staged, &mix, &keep, (media.rate,media.channels), stop)?
         }
         check(stop)?;
         let copy = mf::decode(&staged, stop)?;

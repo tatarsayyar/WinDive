@@ -516,7 +516,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--measure-routed"), [task]) if bound_pid().is_some_and(|id|id!=0) => {
             let mut cfg=settings::for_endpoint(settings::GO);
             if !crate::brain::is_go(&cfg.endpoint) || cfg.key.is_empty(){return Err("Missing Go profile".into());}
-            cfg.model=settings::registry::id("planner.fast", settings::GO_MODELS[0]);
+            cfg.model=settings::registry::id("planner.standard", settings::GO_AUTO);
             settings::validate(&cfg)?;
             ROUTED.set(()).map_err(|_|"Already measuring")?;
             MEASURE.set("none".into()).map_err(|_|"Already measuring")?;

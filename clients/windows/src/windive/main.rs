@@ -26,7 +26,6 @@ mod runtime;
 use runtime as lab;
 mod media;
 mod runtime_tmp;
-mod discovery;
 #[cfg(feature="desktop-lab")]
 mod livecheck;
 mod navigator;
@@ -56,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.11";
+const VERSION: &str = "5.2.12";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";

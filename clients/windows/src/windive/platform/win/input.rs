@@ -176,6 +176,10 @@ pub fn set_apps(apps: Applications) {
     let _ = APPS.set(apps);
 }
 fn open(raw: &str) -> Result<String, String> {
+    #[cfg(feature="desktop-lab")]
+    if crate::lab::bound_pid().is_some() {
+        return Err("Запуск приложения за пределами окна проверки запрещён.".into());
+    }
     use std::process::{Command, Stdio};
     let lower = raw.trim().to_lowercase();
     let switch = lower.strip_prefix("switch to ");

@@ -63,7 +63,7 @@ fn resolve(id: i32, base: &Settings, mut read: impl FnMut(&str) -> Settings) -> 
             continue;
         }
         cfg.model = match endpoint {
-            GO => settings::GO_MODELS[0],
+            GO => settings::GO_AUTO,
             OPENAI => "gpt-6.1-terra",
             _ => settings::DEFAULT_MODEL,
         }

@@ -253,6 +253,8 @@ pub const GO_MODELS: [&str; 6] = [
     "deepseek-v4.1-flash-fast", "deepseek-v4.1-flash", "glm-5.3-flash",
     "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1",
 ];
+// OpenCode Go publishes Flash 1214 under this ID. Fast is a distinct quota.
+pub const GO_AUTO: &str = GO_MODELS[1];
 pub fn go_effort(model: &str) -> Option<&'static str> {
     registry::effort(GO, model)
 }
@@ -271,7 +273,7 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
     ("RouterAPI · routerapi.ru", ROUTER_API, ""),
     ("OpenAI", OPENAI, FAST_OPENAI[0]),
-    ("OpenCode Go · API", GO, GO_MODELS[0]),
+    ("OpenCode Go · API", GO, GO_AUTO),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
     ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
     ("DeepSeek", "https://api.deepseek.com/v1", ""),

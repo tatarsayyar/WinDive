@@ -127,6 +127,13 @@ impl Book {
         Ok(())
     }
 }
+// Read-only positioning evidence for the planner. No workbook names, cell
+// contents, formulas or COM objects cross the foreground observation boundary.
+pub(crate) fn active_address() -> Option<String> {
+    let book=Book::bind().ok()?;
+    let cell=book.address().ok()?;
+    (address(&cell).as_deref()==Some(cell.as_str()) && book.same()).then_some(cell)
+}
 fn column(mut n: u32) -> Option<String> {
     if !(1..=16384).contains(&n) {
         return None;

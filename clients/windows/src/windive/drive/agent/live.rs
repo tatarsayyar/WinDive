@@ -689,7 +689,6 @@ impl Snapshot {
                 if let Some(plan)=signature.take() {
                     progress.observe(self.hash, &plan, false)?;
                 }
-                progress.clicks.before(&mut self.scene,&self.targets,&a)?;
                 let dispatched = d.apply(&a, &self.targets, &self.guard, "");
                 crate::overlay::finish(scene::window(), t);
                 if a["action"] == "switch" {
