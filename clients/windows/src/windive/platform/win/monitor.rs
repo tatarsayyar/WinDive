@@ -19,6 +19,9 @@ static INVALID: AtomicBool = AtomicBool::new(false);
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static SPEECH: AtomicU64 = AtomicU64::new(0);
 static MOTION: AtomicUsize = AtomicUsize::new(0);
+static ANCHOR_SET: AtomicBool = AtomicBool::new(false);
+static ANCHOR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static ANCHOR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static PANEL: AtomicIsize = AtomicIsize::new(0);
 static BUBBLE_GRIP: AtomicIsize = AtomicIsize::new(0);
@@ -59,7 +62,8 @@ pub fn interrupt_typing() {
 pub struct Motion;
 pub fn watch_motion() -> Motion {
     if MOTION.fetch_add(1, SeqCst) == 0 {
-        FIRST.store(0, SeqCst)
+        FIRST.store(0, SeqCst);
+        ANCHOR_SET.store(false, SeqCst);
     }
     Motion
 }
@@ -126,12 +130,28 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == 0 {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
             let msg = w.0 as u32;
-            if m.dwExtraInfo != EXTRA_INFO
-                && (matches!(
-                    msg,
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
-                ) || msg == WM_MOUSEMOVE && MOTION.load(SeqCst) > 0)
-            {
+            if m.dwExtraInfo == EXTRA_INFO {
+                if msg == WM_MOUSEMOVE {
+                    ANCHOR_X.store(m.pt.x, SeqCst);
+                    ANCHOR_Y.store(m.pt.y, SeqCst);
+                    ANCHOR_SET.store(true, SeqCst);
+                }
+            } else if matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+            ) || (msg == WM_MOUSEMOVE && MOTION.load(SeqCst) > 0 && {
+                if !ANCHOR_SET.swap(true, SeqCst) {
+                    ANCHOR_X.store(m.pt.x, SeqCst);
+                    ANCHOR_Y.store(m.pt.y, SeqCst);
+                    false
+                } else {
+                    let dx = (m.pt.x - ANCHOR_X.load(SeqCst)).abs();
+                    let dy = (m.pt.y - ANCHOR_Y.load(SeqCst)).abs();
+                    // Ignore accidental sub-12px mouse/desk jitter; deliberate takeover (>=12px),
+                    // any click, wheel, key, or Esc x2 still interrupts immediately.
+                    dx >= 12 || dy >= 12
+                }
+            }) {
                 let keep_dictation = msg == WM_LBUTTONDOWN && {
                     let target=WindowFromPoint(m.pt).0 as isize;
                     target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)

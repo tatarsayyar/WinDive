@@ -1980,7 +1980,10 @@ impl Drive {
                 if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
                 if sampled
                     && multi_step
-                    && history.last().is_some_and(|a| a["finish"] == true)
+                    && history.last().is_some_and(|a| {
+                        a["finish"] == true
+                            && matches!(a["action"].as_str(), Some("click" | "ax" | "press"))
+                    })
                 {
                     feedback::note(&mut notes, "finish_check", "Your previous step had finish=true and the screen changed. Inspect the current screen and memo: if all requested outputs (such as Save/Export/Download) are complete, return done immediately without repeating steps.");
                 }
@@ -2516,8 +2519,14 @@ impl Drive {
                     continue 'observe;
                 }
                 if action=="select_text" {
-                    if !task.contains(value) || sensitive(value) || private_text(value)
-                        || requested_write(&request) || transfer || required_drags>0 {return Err(BLOCKED.into());}
+                    if sensitive(value) || private_text(value) {
+                        return Err(BLOCKED.into());
+                    }
+                    if !task.contains(value) || requested_write(&request) || transfer || required_drags>0 {
+                        stagnant_turns = stagnant_turns.saturating_add(1);
+                        feedback::note(&mut notes, "invalid_plan", "select_text is only for read-only selection of an exact phrase from the user's request. To edit or replace text in an input or canvas shape, use click/double_click + press ctrl+a + type_text.");
+                        continue 'observe;
+                    }
                     let selected=crate::duplex::select_unique(window,value,|| guard.valid() && self.active().is_ok());
                     if selected.is_err() {
                         return Err(crate::i18n::bi("Selection may have changed. Check it before typing.",
@@ -3381,7 +3390,8 @@ impl Drive {
                             return Err(crate::i18n::bi("Input sent but not confirmed. Check the field.", "Ввод отправлен, но не подтверждён. Проверьте поле.").into());
                         }
                         // Canvas/SVG/WebGL/Electron editors may clear hidden textareas or lack UIA readback.
-                        // Continue to visual re-observation instead of aborting a multi-step task.
+                        // Brief settle so the rendered frame reflects the typed characters before re-observing.
+                        if multi_step { let _ = self.wait(180); }
                         a["effect"] = json!("Text sent (no UIA readback). Inspect the next screenshot to verify it appeared; do not retype unless missing.");
                     }
                     if transfer && self.verified_note && (!switch_requested || switched_to==Some(window)) {
