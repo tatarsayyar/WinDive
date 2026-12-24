@@ -527,9 +527,11 @@ fn pack(ui:&[Value],reading:bool)->String {
         rows.sort_by_key(|n| {
             let label=n["name"].as_str().unwrap_or_default().to_lowercase();
             if n["focus"]==true {0}
-            else if matches!(n["role"].as_str(),Some("field"|"edit")) || label.split_whitespace().any(|word|word=="search" || word.starts_with("поиск")) {1}
-            else if matches!(n["role"].as_str(),Some("button"|"checkbox"|"combobox")) {2}
-            else {3}
+            // Preserve the executor's menu priority when pruning the model view.
+            else if n["role"]=="menuitem" {1}
+            else if matches!(n["role"].as_str(),Some("field"|"edit")) || label.split_whitespace().any(|word|word=="search" || word.starts_with("поиск")) {2}
+            else if matches!(n["role"].as_str(),Some("button"|"checkbox"|"combobox")) {3}
+            else {4}
         });
     }
     let mut seen = std::collections::HashSet::new();
@@ -551,6 +553,17 @@ fn pack(ui:&[Value],reading:bool)->String {
         if seen.len() >= limit {break;}
     }
     lines
+}
+
+#[test]
+fn open_menu_survives_crowded_toolbar() {
+    let mut ui=vec![json!({"role":"menuitem","id":"@9","name":"Arrange"})];
+    ui.extend((0..40).map(|i|json!({"role":"button","name":format!("Option {i}")})));
+    ui.push(json!({"role":"edit","focus":true,"name":"Title"}));
+    let rows=compact(&ui);
+    assert_eq!(rows.lines().count(),30);
+    assert!(rows.lines().next().unwrap().contains("Title"));
+    assert!(rows.contains("@9 menuitem Arrange"));
 }
 
 #[test]

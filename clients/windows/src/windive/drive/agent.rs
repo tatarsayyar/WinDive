@@ -696,6 +696,171 @@ fn exe_of(window: isize) -> String {
     probe::image_path(probe::pid_of(probe::hwnd(window)))
         .and_then(|s| s.rsplit('\\').next().map(str::to_ascii_lowercase)).unwrap_or_default()
 }
+// Observe changes only. Never enumerate Downloads or send file names to a model.
+// One outstanding read per private directory handle. No worker or background scan.
+struct DeliverySignal {
+    dir: std::fs::File,
+    folder: std::path::PathBuf,
+    op: Box<std::cell::UnsafeCell<windows::Win32::System::IO::OVERLAPPED>>,
+    data: Box<std::cell::UnsafeCell<[u32; 2048]>>,
+    pending: bool,
+}
+
+impl DeliverySignal {
+    fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        windows::Win32::Foundation::HANDLE(self.dir.as_raw_handle())
+    }
+    fn watch(folder: &std::path::Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::*;
+        let dir=std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(folder).ok()?;
+        let mut signal=Self {dir,folder:folder.into(),pending:false,
+            op:Box::new(std::cell::UnsafeCell::new(Default::default())),
+            data:Box::new(std::cell::UnsafeCell::new([0;2048]))};
+        signal.arm().then_some(signal)
+    }
+    fn arm(&mut self) -> bool {
+        use windows::Win32::Storage::FileSystem::*;
+        // The boxes stay at fixed addresses until completion, including on early return.
+        unsafe {
+            *self.op.get()=Default::default();
+            self.pending=ReadDirectoryChangesW(self.handle(),self.data.get().cast(),8192,false,
+                FILE_NOTIFY_CHANGE_FILE_NAME,None,Some(self.op.get()),None).is_ok();
+        }
+        self.pending
+    }
+    fn changed(&self) -> bool {
+        use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        self.pending && unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0 }
+    }
+    fn completed(&mut self, request:&str) -> Option<u64> {
+        use windows::Win32::{System::IO::GetOverlappedResult,Storage::FileSystem::*};
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        let mut found=None;
+        let mut count=0;
+        while self.changed() {
+            let mut bytes=0;
+            self.pending=false;
+            // The file handle is signalled and there is no other I/O on it.
+            unsafe { GetOverlappedResult(self.handle(),self.op.get(),&mut bytes,true).ok()?; }
+            if bytes==0 || count>=8 {return None}
+            count+=1;
+            let data=self.data.get_mut();
+            let mut i=0;
+            while i+3<=bytes as usize/4 {
+                let next=data[i] as usize;
+                let kind=FILE_ACTION(data[i+1]);
+                let len=data[i+2] as usize;
+                if i*4+12+len>bytes as usize || len%2!=0 {return None}
+                if kind==FILE_ACTION_ADDED || kind==FILE_ACTION_RENAMED_NEW_NAME {
+                    let name=String::from_utf16(&data[i+3..].iter().flat_map(|w| [*w as u16, (*w>>16) as u16])
+                        .take(len/2).collect::<Vec<_>>()).ok()?;
+                    if let Some((_,ext))=name.rsplit_once('.')
+                        && !name.contains(['\\','/',':']) && !name.starts_with('.')
+                        && !matches!(ext.to_ascii_lowercase().as_str(),"tmp"|"part"|"partial"|"crdownload"| "download")
+                        && ext.len()>=2 && request.split(|c:char|!c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(ext)) {
+                        let path=self.folder.join(name);
+                        if found.as_ref().is_some_and(|prev|prev!=&path){return None}
+                        found=Some(path);
+                    }
+                }
+                if next==0 {break}
+                if next<12+len || next%4!=0 {return None}
+                i+=next/4;
+            }
+            if !self.arm(){return None}
+        }
+        // Metadata only. Refuse active writers, links and empty placeholders.
+        let f=std::fs::OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(found?).ok()?;
+        let m=f.metadata().ok()?;
+        (m.is_file() && m.len()>0 && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0==0).then_some(m.len())
+    }
+}
+impl Drop for DeliverySignal {
+    fn drop(&mut self) {
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        if self.pending {
+            // Cancellation can race completion. Drain before dropping either box.
+            unsafe {
+                let _=CancelIoEx(self.handle(),Some(self.op.get()));
+                let _=GetOverlappedResult(self.handle(),self.op.get(),&mut 0,true);
+            }
+        }
+    }
+}
+
+#[test]
+fn delivery_waits_for_rename_and_releases_handle() {
+    use std::fs;
+    let dir=std::env::temp_dir().join(format!("WinDive-notify-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let partial=dir.join("result.xml.crdownload");
+    let final_path=dir.join("result.xml");
+    let mut watch=DeliverySignal::watch(&dir).unwrap();
+    let poll=|w:&mut DeliverySignal|{
+        for _ in 0..100 {
+            if w.changed(){return w.completed("download xml")}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("missing directory notification");
+    };
+    fs::write(&partial,b"<doc/>").unwrap();
+    assert_eq!(poll(&mut watch),None);
+    fs::rename(&partial,&final_path).unwrap();
+    assert_eq!(poll(&mut watch),Some(6));
+    drop(watch);
+    fs::remove_file(final_path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+fn downloads_dir() -> ResultOf<String> {
+    // SAFETY: the Known Folder API allocates a caller-owned string.
+    unsafe {
+        let dir=SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).map_err(|_| "Нет папки загрузок")?;
+        let path=dir.to_string();
+        CoTaskMemFree(Some(dir.0.cast()));
+        path.map_err(|_| "Не удалось прочитать путь".into())
+    }
+}
+
+// A web export is not permission to inspect a local folder. A separate
+// destination or an explicit request to use Explorer remains actionable.
+fn in_page_delivery(request: &str) -> bool {
+    ["экспорт", "export", "скача", "download", "сохрани", "save"]
+        .iter().any(|s| request.contains(s))
+        && !["папк", "проводник", "загрузк", "директори", "folder", "explorer", "directory", "downloads", ":\\"]
+            .iter().any(|s| request.contains(s))
+}
+
+// A changed frame does not make a committed single click safe to replay.
+fn replayed_commit(last: &Value, next: &Value) -> bool {
+    last["finish"]==true && last["action"]=="click" && next["action"]=="click"
+        && ["x","y"].iter().all(|&axis| last[axis].as_i64().zip(next[axis].as_i64())
+            .is_some_and(|(a,b)| a.abs_diff(b)<=3))
+}
+
+#[test]
+fn committed_click_is_not_a_second_insert() {
+    let previous=json!({"action":"click","finish":true,"x":170,"y":90});
+    assert!(replayed_commit(&previous,&json!({"action":"click","x":169,"y":92})));
+    assert!(!replayed_commit(&previous,&json!({"action":"click","x":181,"y":90})));
+    assert!(!replayed_commit(&previous,&json!({"action":"press","value":"enter"})));
+}
+
+#[test]
+fn web_delivery_scope() {
+    for q in ["export as pdf", "скачай отчёт", "save a local copy"] {
+        assert!(in_page_delivery(q));
+    }
+    for q in ["открой загрузки", "скачай и открой папку", "export then show in explorer", r"save to c:\temp"] {
+        assert!(!in_page_delivery(q));
+    }
+}
+
 fn browser(window: isize) -> bool {
     window::is_browser(window)
 }
@@ -1123,21 +1288,12 @@ fn destination(a: &Value) -> ResultOf<String> {
     let normalized=normalized_local(value)?;
     let value=normalized.as_str();
     let path = if value == "Downloads" || value.starts_with("Downloads\\") {
-        // SAFETY: the Known Folder API allocates a caller-owned string.
-        unsafe {
-            let dir =
-                SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).map_err(|_| "Нет папки загрузок")?;
-            let s = dir.to_string();
-            CoTaskMemFree(Some(dir.0.cast()));
-            let mut base = s.map_err(|_| "Не удалось прочитать путь")?;
-            if let Some(tail) = value.strip_prefix("Downloads") {
-                if tail.contains("..") {
-                    return Err(BLOCKED.into());
-                }
-                base.push_str(tail);
-            }
-            base
+        let mut base=downloads_dir()?;
+        if let Some(tail) = value.strip_prefix("Downloads") {
+            if tail.contains("..") { return Err(BLOCKED.into()); }
+            base.push_str(tail);
         }
+        base
     } else {
         value.to_owned()
     };
@@ -1722,6 +1878,23 @@ impl Drive {
         let mut freehand = required_drags > 0 && ["наброс","эскиз","карандаш","от руки","скетч","штрих","freehand","sketch","pencil"]
             .iter().any(|s|request.contains(s));
         let mut verify_only = false;
+        let guide_only = super::guidance_only(task) || guidance(task);
+        let page_delivery = web_workflow && !guide_only && !switch_requested && !file_details && in_page_delivery(&request)
+            && !["затем","потом","после этого","then ","->","→"].iter().any(|w|request.contains(w));
+        let local_download = page_delivery && ["скачай", "скачать", "на компьютер", "download", "locally", "to my computer"]
+            .iter().any(|w|request.contains(w));
+        let mut delivery_signal = if local_download {
+            let path=downloads_dir().ok().map(std::path::PathBuf::from);
+            #[cfg(feature="desktop-lab")]
+            let path=if crate::lab::bound_pid().is_some() {
+                std::env::var_os("WINDIVE_BOUND_DOWNLOADS").map(std::path::PathBuf::from)
+            } else { path };
+            path.filter(|p| p.is_absolute() && !p.to_string_lossy().starts_with(r"\\"))
+                .as_deref().and_then(DeliverySignal::watch)
+        } else { None };
+        let mut delivery_review=false;
+        let mut inline_edit=None;
+        let mut replay_redirect=None;
         let mut paper:Option<sketch::Tools>=None;
         let mut strokes = std::collections::VecDeque::<Value>::new();
         let mut paper_owner = None;
@@ -1729,7 +1902,6 @@ impl Drive {
         let mut ink_review_retry=false;
         let mut last_wheel = None;
         let mut refresh_if_same = None;
-        let guide_only = super::guidance_only(task) || guidance(task);
         let search_origin = (!guide_only && browser(origin_window) && browsing::site_search(&request))
             .then(|| browsing::caption(origin_window));
         let search = if search_origin.is_some() { self.fill_site_search(task, origin_window)? } else { None };
@@ -2071,9 +2243,6 @@ impl Drive {
                 });
             }
             let mut context = Vec::new();
-            if !working_memo.is_empty() {
-                context.push(json!({"action":"memo","state":working_memo}));
-            }
             if history.len() > 8 {
                 let older = &history[..history.len() - 8];
                 let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -2290,7 +2459,44 @@ impl Drive {
             input.windows=registry.context(&cfg.key);
             if multi_step && !guide_only && !observe_only && tools.is_none() {
                 feedback::note(&mut input.history,"objective",
-                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. Inserting a new object is NOT idempotent: activate its tool once, then inspect the selection and edit it in place. Never double-click an insert control. A selection is intermediate when delivery is requested. After clicking Save/Export/Download, once the export dialog closes or browser download icon turns active/blue, call done immediately — NEVER re-export. One action per menu or dialog change.");
+                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. Inserting a new object is NOT idempotent: activate its tool once, then inspect the selection and edit it in place. Never double-click an insert control. A selection is intermediate when delivery is requested. One action per menu or dialog change.");
+            }
+            let submitted = window==origin_window && !observe_only && !verify_only && completed_steps>0
+                && history.last().is_some_and(|a|matches!(a["action"].as_str(), Some("ax"|"click"|"press"|"wait"|"wait_for")));
+            if let Some(watch)=delivery_signal.as_mut() && watch.changed() {
+                let mut receipt=watch.completed(&request);
+                if submitted {
+                    for _ in 0..12 {
+                        if receipt.is_some() {break}
+                        self.wait(35)?;
+                        receipt=watch.completed(&request);
+                    }
+                    if let Some(bytes)=receipt {
+                        self.active()?;
+                        if !guard.valid() || !scene.current(){return Err(STALE.into())}
+                        if self.trace {println!("download_observed bytes={bytes}");}
+                        let message=crate::i18n::bi("New file in Downloads. Contents unchecked.", "В загрузках появился файл. Содержимое не проверял.");
+                        self.result=Some(message.to_owned());
+                        emit(message.to_owned());
+                        return Ok(());
+                    }
+                    verify_only=true;
+                    feedback::note(&mut input.history,"verify",
+                        "Read only. Downloads changed but no matching completed file was observed. Inspect the browser status. Do not claim file contents.");
+                    if self.trace {println!("delivery_signal=review");}
+                }
+            }
+            if page_delivery && verify_only {
+                input.task=format!("Read-only verification. Original request for comparison only: {task}. Check visible output and browser download confirmation. Ignore unrelated unsaved source markers. Respond ONLY with one done if both are confirmed or error if uncertain. Never act.");
+                input.ui.clear();
+            }
+            if inline_edit==Some(window) && !verify_only {
+                // The editor may paint uncommitted text over a different document model.
+                input.task=format!("Only commit the inline edit just entered. Original goal for context: {task}. Click ONCE on an empty neutral part of the page workspace next to the edited object to leave edit mode. No menus, controls, typing or shortcuts. Return error if there is no safe blank area.");
+                input.ui.clear();
+            } else if page_delivery && is_browser && !verify_only {
+                feedback::note(&mut input.history,"delivery",
+                    "Stay in this tab. Finish each dialog using its primary button. An options dialog can lead to a filename dialog. A modal hides the prior state. Keep the existing work and prefilled filename unless explicitly asked to rename. Do not cancel to inspect the underlying document. Closing a dialog is not proof of delivery. After submission check the browser download status. Never repeat a submission, inspect folders or switch apps to verify.");
             }
             if !visible_read && written_to==Some(window) && !multi_step {
                 input.history.push(json!({"action":"verified_input","effect":"The editor confirmed the text. Do NOT repeat it. If no other work remains, return done."}));
@@ -2353,6 +2559,11 @@ impl Drive {
                     feedback::note(&mut input.history, "retry",
                         "No new input was sent. Discard the old plan. Inspect the latest image and use one different visible control or return error. No action batch.");
                 }
+            }
+            // The wire format keeps only the last twelve history entries. A modal
+            // obscures the work below it, so the last observation must survive truncation.
+            if !working_memo.is_empty() && !verify_only && inline_edit.is_none() {
+                input.history.push(json!({"action":"memo","state":working_memo}));
             }
             if queued.is_none() { planned_at = Some((completed_steps, stagnant_turns)); }
             let hedge = cascade.hedge(slot);
@@ -2437,6 +2648,50 @@ impl Drive {
                 "steps": summarize_steps(&steps),
                 "last_note": notes.last().and_then(|n| n["action"].as_str()).unwrap_or("")
             }));
+            // Check the whole batch before any action, including before shell dispatch.
+            // An export can complete while the model is thinking. Drop that stale
+            // action before it can touch the UI and review the new frame instead.
+            if submitted && delivery_signal.as_ref().is_some_and(DeliverySignal::changed) {
+                continue 'observe;
+            }
+            if delivery_signal.is_some() && !observe_only && !verify_only && steps.iter().any(browsing::final_reply) {
+                if delivery_review {
+                    return Err("Загрузка файла не подтверждена. Проверьте папку сохранения.".into());
+                }
+                delivery_review=true;
+                feedback::note(&mut notes, "delivery_check",
+                    "No local download observed. Inspect the current dialog for an unfinished step. Never restart the export. If there is no pending step and no delivery evidence, report error.");
+                self.wait(350)?;
+                continue 'observe;
+            }
+            if verify_only && !steps.iter().all(|a| browsing::final_reply(a) || a["action"]=="error") {
+                return Err("Не удалось подтвердить результат без повторного ввода.".into());
+            }
+            if inline_edit==Some(window) && !verify_only && !steps.is_empty() && steps[0]["action"]!="error" {
+                if steps[0]["action"]!="click" || steps[0].get("id").is_some() {
+                    feedback::note(&mut notes,"invalid_plan","Only a blank workspace click or error is allowed during edit commitment.");
+                    continue 'observe;
+                }
+                steps.truncate(1);
+            }
+            if page_delivery && is_browser && !verify_only
+                && let (Some(last),Some(next))=(history.last(),steps.first())
+                && replayed_commit(last,next) && replay_redirect!=Some(completed_steps) {
+                replay_redirect=Some(completed_steps);
+                feedback::note(&mut notes,"duplicate_blocked",
+                    "Your last click was committed and changed the screen. A second click at the same position was suppressed. Use the existing selection, inspect newly opened dialogs, and continue without inserting another item.");
+                continue 'observe;
+            }
+            if page_delivery && is_browser && steps.iter().any(|a| a["action"]=="open_path") {
+                if history.is_empty() || steps.len()!=1 {
+                    return Err("Папка не открыта. Уточните, куда сохранить файл.".into());
+                }
+                verify_only = true;
+                feedback::note(&mut notes,"verify",
+                    "No folder opened. Read only. Inspect this tab for a completed download or success message. If confirmed and all requirements met, return done. Otherwise return error. Do not claim disk verification.");
+                if self.trace { println!("delivery_verify_only"); }
+                continue 'observe;
+            }
             retries = 0;
             let mut missing_fact = false;
             for step in &mut steps {
@@ -2598,11 +2853,6 @@ impl Drive {
             if location_only && !location_batch(&steps) {
                 if self.trace {println!("location_full_observation");}
                 continue 'observe;
-            }
-            // One read-only recheck after strokes, an edit or a transfer.
-            // Do not authorize a new action or convert an error to success.
-            if verify_only && !steps.iter().all(|a| browsing::final_reply(a) || a["action"]=="error") {
-                return Err("Не удалось подтвердить результат без повторного ввода.".into());
             }
             if need_size && !guide_only && !recheck_size && steps.len()==1
                 && browsing::final_reply(&steps[0]) && !reports_size(&steps[0]) {
@@ -3380,6 +3630,8 @@ impl Drive {
                 }
                 let jump = viewport_jump(&a) && is_browser;
                 let target=if let Some(id)=a.get("id") {Some(ax.get(id)?)} else {field.as_ref()};
+                let commit_inline=local_download && is_browser && window==origin_window && edit && !address_batch
+                    && !v.trim().is_empty() && request.contains(&v.trim().to_lowercase());
                 if kind=="type" || kind=="ax" && !v.is_empty() {
                     saved_in=None;
                     if self.sent_text && !self.verified_note {
@@ -3426,6 +3678,13 @@ impl Drive {
                     transition=Some(Transition::new(window,hash,170));
                     continue 'observe;
                 }
+                if commit_inline {
+                    inline_edit=Some(window);
+                    history.push(a);
+                    transition=Some(Transition::new(window,hash,140));
+                    continue 'observe;
+                }
+                if inline_edit==Some(window) && kind=="click" { inline_edit=None; }
                 history.push(a);
                 if toggle.is_some() {
                     transition=Some(Transition::new(window,hash,110));
