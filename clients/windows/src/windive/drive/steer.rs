@@ -12,7 +12,15 @@ struct Active {
     editing: bool,
 }
 static PARKED: Mutex<Option<(std::time::Instant, cdp::Browser)>> = Mutex::new(None);
+// A GUI submit creates a fresh executor. Carry only its filtered, transient facts.
+static FACTS: Mutex<Option<(Instant, [u8; 32], session::Memory)>> = Mutex::new(None);
+const FACT_TTL: u64 = 600;
 pub(crate) fn expire_browser(force: bool) {
+    if let Ok(mut facts) = FACTS.lock()
+        && facts.as_ref().is_some_and(|(at, _, _)| force || at.elapsed().as_secs() >= FACT_TTL)
+    {
+        *facts = None;
+    }
     let parked = if let Ok(mut slot) = PARKED.lock()
         && slot
             .as_ref()
@@ -154,7 +162,22 @@ impl Drive {
         {
             self.browser = previous
         }
+        let profile = crate::settings::digest(
+            format!("{}\0{}\0{}\0{}", self.local_only, cfg.endpoint, cfg.model, cfg.key).as_bytes()
+        ).ok();
+        if let Ok(mut facts) = FACTS.lock()
+            && let Some((at, owner, memory)) = facts.take()
+            && at.elapsed().as_secs() < FACT_TTL && Some(owner) == profile
+        {
+            self.session_memory = memory;
+        }
         let r = self.execute_task(cfg, task, emit);
+        if let Some(owner) = profile
+            && !self.stop.load(SeqCst)
+            && let Ok(mut facts) = FACTS.lock()
+        {
+            *facts = Some((Instant::now(), owner, std::mem::take(&mut self.session_memory)));
+        }
         if r.is_ok()
             && !self.stop.load(SeqCst)
             && self.browser.active()
