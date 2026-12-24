@@ -2290,7 +2290,7 @@ impl Drive {
             input.windows=registry.context(&cfg.key);
             if multi_step && !guide_only && !observe_only && tools.is_none() {
                 feedback::note(&mut input.history,"objective",
-                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. A menu, selection or drawing is intermediate when delivery is requested. After clicking Save/Export/Download, once the export dialog closes or browser download icon turns active/blue, call done immediately — NEVER re-export. One action per menu or dialog change.");
+                    "Compare the latest screen to the entire task. Continue at the first unmet requirement. Inserting a new object is NOT idempotent: activate its tool once, then inspect the selection and edit it in place. Never double-click an insert control. A selection is intermediate when delivery is requested. After clicking Save/Export/Download, once the export dialog closes or browser download icon turns active/blue, call done immediately — NEVER re-export. One action per menu or dialog change.");
             }
             if !visible_read && written_to==Some(window) && !multi_step {
                 input.history.push(json!({"action":"verified_input","effect":"The editor confirmed the text. Do NOT repeat it. If no other work remains, return done."}));

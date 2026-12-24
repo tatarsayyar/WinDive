@@ -278,11 +278,14 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("LM Studio", "http://127.0.0.1:1234/v1", ""),
 ];
 
+pub(super) fn default_model(endpoint: &str) -> &'static str {
+    PRESETS.iter().find(|p| p.1 == endpoint).map_or("", |p| p.2)
+}
 fn empty(endpoint: &str) -> Settings {
     Settings {
         endpoint: endpoint.into(),
         key: String::new(),
-        model: PRESETS.iter().find(|p| p.1 == endpoint).map_or("", |p| p.2).into(),
+        model: default_model(endpoint).into(),
         speech: speech().display().to_string(),
         provider: Provider::Api,
         opencode_model: String::new(),
@@ -367,13 +370,13 @@ fn read_api(root: &Path, endpoint: &str) -> Settings {
         // A damaged or swapped file must not reactivate a legacy credential.
         if let Some(saved) = read(&path).filter(|s| s.endpoint == endpoint && s.provider == Provider::Api) {
             out.key = saved.key;
-            out.model = saved.model;
+            if !saved.model.trim().is_empty() { out.model = saved.model; }
         }
         return out;
     }
     if let Some(old) = read(&root.join(r"WinDive\profile-v1.dpapi")).filter(|s| s.endpoint == endpoint) {
         out.key = old.key;
-        out.model = old.model;
+        if !old.model.trim().is_empty() { out.model = old.model; }
         return out;
     }
     out

@@ -166,14 +166,12 @@ pub(super) fn labels(hwnd: HWND) {
         &format!("{} · {live}  ▾", bi("Conversation", "Разговор")),
     );
 }
-pub(super) fn saved(hwnd: HWND) {
+pub(super) fn saved(_hwnd: HWND) -> Result<(), String> {
     if !offline() && selected_mode() != CUSTOM {
-        if let Err(e) = settings::save_ui_route(0) {
-            status(hwnd, &e, true);
-            return;
-        }
+        settings::save_ui_route(0)?;
         CURRENT.store(0, Ordering::Release);
     }
+    Ok(())
 }
 pub(super) fn toggle_offline(hwnd: HWND) {
     apply_ui_setting(hwnd, Setting::Offline(!offline()));

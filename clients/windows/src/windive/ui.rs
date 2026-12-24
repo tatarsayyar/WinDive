@@ -660,14 +660,14 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
         } else if prefs {
             line(
                 [32, 73, 534, 24],
-                bi("API keys stay on this PC", "Ключи API хранятся на этом компьютере"),
+                bi("Choose a provider, paste the key and click Save.", "Выберите сервис, вставьте ключ и нажмите «Сохранить»."),
                 0,
                 p.ink,
             );
             for (y, name) in [
                 (179, bi("API address", "Адрес API")),
                 (237, bi("API key · stored securely for this provider", "Ключ API · сохраняется отдельно для каждого сервиса")),
-                (295, bi("Model for screen control", "Модель для управления компьютером")),
+                (295, bi("Model · automatic for preset providers", "Модель · для основных сервисов выбирается автоматически")),
             ] {
                 line([32, y, 534, 22], name, 0, p.muted);
             }
@@ -1118,11 +1118,33 @@ fn apply_setting(hwnd: HWND, action: Setting) -> Result<String, String> {
     settings_cmd::confirm(message, crate::settings::audio().spoken)
 }
 
-fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
+// Unsaved edits live only in this window, keyed by the exact endpoint.
+thread_local! {
+    static DRAFTS: RefCell<std::collections::HashMap<String,(String,String)>> = RefCell::default();
+}
+fn remember_provider(hwnd: HWND) {
     let cfg = settings(hwnd);
-    crate::settings::save_from_ui(&cfg).map_err(|error| scrub(&error, &cfg.key))?;
-    modes::saved(hwnd);
-    fill(hwnd, &load());
+    if !crate::settings::default_model(&cfg.endpoint).is_empty() {
+        DRAFTS.with_borrow_mut(|drafts| { drafts.insert(cfg.endpoint, (cfg.key, cfg.model)); });
+    }
+}
+fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
+    let mut cfg = settings(hwnd);
+    if cfg.model.is_empty() {
+        cfg.model = crate::settings::default_model(&cfg.endpoint).into();
+        set(child(hwnd, MODEL), &cfg.model);
+    }
+    crate::settings::save_from_ui(&cfg).map_err(|error| {
+        unsafe { let _ = SetFocus(Some(child(hwnd, if cfg.key.is_empty() { KEY } else { MODEL }))); }
+        scrub(&error, &cfg.key)
+    })?;
+    let saved = load();
+    if saved.endpoint != cfg.endpoint || saved.key != cfg.key || saved.model != cfg.model {
+        return Err(bi("Could not verify the saved connection.", "Не удалось подтвердить сохранение подключения.").into());
+    }
+    DRAFTS.with_borrow_mut(|d| { d.remove(&cfg.endpoint); });
+    modes::saved(hwnd)?;
+    fill(hwnd, &saved);
     page(hwnd, false);
     settings_cmd::confirm(bi("Settings saved.", "Настройки сохранены."), crate::settings::audio().spoken)
 }
@@ -1399,7 +1421,12 @@ fn choose(hwnd: HWND) {
     select_provider(hwnd, url);
 }
 fn select_provider(hwnd: HWND, url: &str) {
+    remember_provider(hwnd);
     let mut next = super::settings::for_endpoint(url);
+    if let Some((key,model)) = DRAFTS.with_borrow_mut(|d| d.remove(url)) {
+        next.key = key;
+        next.model = model;
+    }
     next.speech = text(child(hwnd, SPEECH));
     fill(hwnd, &next);
     modes::labels(hwnd);
@@ -2160,7 +2187,14 @@ fn command(hwnd: HWND, id: i32) {
         TAB => {
             let prefs = !PREFS.get();
             if !prefs {
+                remember_provider(hwnd);
                 fill(hwnd, &load());
+            } else {
+                let url = text(child(hwnd, ENDPOINT));
+                if let Some((key,model)) = DRAFTS.with_borrow_mut(|d| d.remove(&url)) {
+                    set(child(hwnd, KEY), &key);
+                    set(child(hwnd, MODEL), &model);
+                }
             }
             page(hwnd, prefs);
             status(
@@ -2224,7 +2258,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     catalog::filter(hwnd);
                 } else if id == ENDPOINT && code == EN_CHANGE {
                     clear_key(hwnd);
-                    set(child(hwnd, MODEL), "");
+                    set(child(hwnd, MODEL), crate::settings::default_model(text(child(hwnd, ENDPOINT)).trim()));
                     set(child(hwnd, CHOOSE), bi("Custom server    ▾", "Свой сервер    ▾"));
                 } else if code == BN_CLICKED {
                     command(hwnd, id);
@@ -2437,7 +2471,7 @@ fn create_controls(parent: HWND) -> windows::core::Result<()> {
                 None,
             );
             if edit {
-                SendMessageW(handle, EM_SETLIMITTEXT, Some(WPARAM(4096)), None);
+                SendMessageW(handle, EM_SETLIMITTEXT, Some(WPARAM(if id == KEY { 8192 } else { 4096 })), None);
                 if id == TASK {
                     let cue = wide(bi("Type a task or name a control to show", "Введите задачу или название кнопки"));
                     SendMessageW(handle, windows::Win32::UI::Controls::EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
