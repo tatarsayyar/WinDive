@@ -73,20 +73,33 @@ impl Before {
                 let (u, v) = ax.point(step, true)?;
                 Some([x.min(u) - 3, y.min(v) - 3, x.max(u) + 4, y.max(v) + 4])
             }
+            Some("stroke") => {
+                if let Some(arr) = step["points"].as_array()
+                    && arr.len() >= 4
+                {
+                    let mut pts = Vec::new();
+                    for pair in arr.chunks_exact(2) {
+                        if let Ok(p) = ax.point(&json!({"x": pair[0], "y": pair[1]}), false) {
+                            pts.push(p);
+                        }
+                    }
+                    pts.first().map(|&(x, y)| {
+                        let [l, t, r, b] = pts.iter().fold([x, y, x, y], |[l, t, r, b], &(u, v)| {
+                            [l.min(u), t.min(v), r.max(u), b.max(v)]
+                        });
+                        [l - 4, t - 4, r + 5, b + 5]
+                    })
+                } else {
+                    None
+                }
+            }
             Some("click" | "double_click" | "right_click") => {
                 if let Ok((x, y)) = ax.point(step, false) {
                     local_area = Some([x - 28, y - 28, x + 28, y + 28]);
                 }
                 None
             }
-            Some("type" | "ax") => None,
-            Some("press")
-                if step["value"].as_str().is_some_and(|s| {
-                    matches!(s.to_ascii_lowercase().as_str(), "enter" | "return" | "tab" | "shift+tab")
-                }) =>
-            {
-                None
-            }
+            Some("type" | "ax" | "press") => None,
             _ => return Ok(None),
         };
         let local_gray = match local_area {

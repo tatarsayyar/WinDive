@@ -132,9 +132,10 @@ impl WindowRegistry {
     // executable for the one explicitly identified in a single-app request.
     fn named(&self, action:&str, value:&str, request:&str)->Result<&Window,String> {
         let w=self.find_for(action,value,request)?;
+        let single_app_cmd = !request.contains(',') && request.split_whitespace().count() <= 5;
         let names=request.split(|ch:char| !ch.is_alphanumeric() && !matches!(ch,'.'|'-'|'_'))
             .filter_map(|s| apps::alias(s.trim_matches('.'))).collect::<std::collections::BTreeSet<_>>();
-        if names.len()==1 && !names.iter().any(|name|w.matches(name)) {
+        if single_app_cmd && names.len()==1 && !names.iter().any(|name|w.matches(name)) {
             return Err("Выбранное окно принадлежит другой программе.".into());
         }
         Ok(w)
@@ -178,15 +179,16 @@ impl WindowRegistry {
                 }
             }
         }
-        let low = request.to_lowercase();
-        let wants_iconic = low.contains("панел") || low.contains("свёрн") || low.contains("сверн")
-            || low.contains("taskbar") || low.contains("minim");
-        if matches!(action, "minimize_window" | "maximize_window" | "restore_window")
-            || (action == "focus_window" && !wants_iconic)
-        {
+        if matches!(action, "minimize_window" | "maximize_window" | "restore_window") {
             let fg: Vec<&Window> = matched.iter().copied().filter(|w| w.foreground).collect();
             if fg.len() == 1 {
                 return Ok(fg[0]);
+            }
+        }
+        if action == "focus_window" {
+            let bg: Vec<&Window> = matched.iter().copied().filter(|w| !w.foreground).collect();
+            if bg.len() == 1 {
+                return Ok(bg[0]);
             }
         }
         let preferred = |w:&Window| match action {

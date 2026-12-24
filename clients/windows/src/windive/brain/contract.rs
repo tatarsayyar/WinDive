@@ -29,6 +29,7 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["ax"]},"id":string,"op":{"type":"string","enum":["activate","focus","toggle"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["click","double_click","right_click","move"]},"x":coord,"y":coord,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["drag"]},"x":coord,"y":coord,"x2":coord,"y2":coord,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["stroke"]},"points":{"type":"array","items":coord,"minItems":4,"maxItems":80},"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"id":string,"shape":{"type":"string","enum":["arrow","ring","rect"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"shape":{"type":"string","enum":["arrow","ring"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"x2":coord,"y2":coord,"shape":{"type":"string","enum":["rect"]},"value":string}))
@@ -215,6 +216,11 @@ pub(super) fn validate(doc: &Value) -> Result<(), &'static str> {
                         Some("boolean") => v.is_boolean(),
                         Some("integer") => v.is_u64(),
                         Some("string") => v.is_string(),
+                        Some("array") => v.as_array().is_some_and(|a| {
+                            (4..=80).contains(&a.len())
+                                && a.len() % 2 == 0
+                                && a.iter().all(|n| n.as_u64().is_some_and(|x| x <= 1000))
+                        }),
                         _ => false,
                     }
                 })
@@ -260,14 +266,17 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.insert("text".into(), val);
                 }
             }
-            Some("ax" | "done" | "highlight" | "list_windows" | "sketch") => {
-                if a["action"] == "list_windows" || a["action"] == "sketch" {
+            Some("ax" | "done" | "highlight" | "list_windows") => {
+                if a["action"] == "list_windows" {
                     if a.get("value").is_some_and(|v| v == "") {
                         a.remove("value");
                     }
                 } else {
                     a.entry("value").or_insert(json!(""));
                 }
+            }
+            Some("stroke") => {
+                a.entry("finish").or_insert(json!(false));
             }
             Some("focus_window" | "minimize_window" | "maximize_window" | "restore_window" | "close_window") => {
                 a.entry("finish").or_insert(json!(false));

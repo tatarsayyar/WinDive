@@ -635,6 +635,15 @@ impl Targets {
                     return Err("Элемент не поддерживает переключение".into());
                 }
             }
+            "stroke" => {
+                let arr = a["points"].as_array().ok_or(STALE)?;
+                if arr.len() < 4 || arr.len() % 2 != 0 {
+                    return Err(STALE.into());
+                }
+                for pair in arr.chunks_exact(2) {
+                    self.point(&json!({"x": pair[0], "y": pair[1]}), false)?;
+                }
+            }
             "drag" => {
                 self.point(a, false)?;
                 self.point(a, true)?;
@@ -1147,6 +1156,30 @@ impl Drive {
                 }
                 Ok(())
             }
+            "stroke" => {
+                let arr = a["points"].as_array().ok_or(STALE)?;
+                let mut raw = Vec::with_capacity(arr.len() / 2);
+                for pair in arr.chunks_exact(2) {
+                    raw.push(targets.point(&json!({"x": pair[0], "y": pair[1]}), false)?);
+                }
+                let mut dense = Vec::with_capacity(raw.len() * 4);
+                for seg in raw.windows(2) {
+                    let (x0, y0) = seg[0];
+                    let (x1, y1) = seg[1];
+                    let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64) / 10.0).ceil().clamp(1.0, 40.0) as i32;
+                    if dense.is_empty() {
+                        dense.push((x0, y0));
+                    }
+                    for k in 1..=dist {
+                        dense.push((x0 + (x1 - x0) * k / dist, y0 + (y1 - y0) * k / dist));
+                    }
+                }
+                if dense.len() > 1200 {
+                    let stride = (dense.len() + 1199) / 1200;
+                    dense = dense.into_iter().step_by(stride).collect();
+                }
+                navigator::pencil(&mut self.input, g, &dense)
+            }
             "drag" => {
                 if let Some(id) = a.get("from_id") {
                     navigator::drag(
@@ -1639,10 +1672,38 @@ impl Drive {
                         last_note = Some(json!({"action":"unavailable","effect":"browser_read (CDP) unavailable in this window. Read from screenshot and UIA instead."}));
                         continue 'observe;
                     }
+                    Err(e) if is_win && e != BLOCKED => {
+                        stagnant_turns = stagnant_turns.saturating_add(1);
+                        last_note = Some(json!({"action":"unavailable","effect":format!("Window action failed ({e}). Use exact integer hwnd from windows.")}));
+                        continue 'observe;
+                    }
                     Err(e) => return Err(e),
                 };
-                history.push(json!({"action":act,"value":value,"effect":result}));
-                stagnant_turns = 0;
+                if matches!(act, "focus_window" | "restore_window") {
+                    self.wait(140)?;
+                }
+                let now_hwnd = crate::scene::window();
+                if matches!(act, "focus_window" | "restore_window") {
+                    let cap_raw = String::from_utf16_lossy(&browsing::caption(now_hwnd));
+                    let cap: String = if private_text(&cap_raw) || (!cfg.key.is_empty() && cap_raw.contains(&cfg.key)) {
+                        "[private]".to_owned()
+                    } else {
+                        cap_raw.chars().take(80).collect()
+                    };
+                    if now_hwnd == window {
+                        stagnant_turns = stagnant_turns.saturating_add(1);
+                        if stagnant_turns >= 2 {
+                            cascade.unchanged();
+                        }
+                        last_note = Some(json!({"action":"already_focused","effect":format!("Window '{cap}' (hwnd={now_hwnd}) is ALREADY foreground. Do NOT call focus_window again. Continue directly in this window (e.g. press ctrl+s, type_text, click) or return done if finished.")}));
+                        continue 'observe;
+                    }
+                    stagnant_turns = 0;
+                    history.push(json!({"action":act,"value":value,"effect":format!("Switched foreground to '{cap}' (hwnd={now_hwnd}).")}));
+                } else {
+                    stagnant_turns = 0;
+                    history.push(json!({"action":act,"value":value,"effect":result}));
+                }
                 completed_steps += 1;
                 let fp = crate::settings::digest(step.to_string().as_bytes())?;
                 cascade.commit(slot, fp);
@@ -1801,6 +1862,12 @@ impl Drive {
                         let [x, y] = ax.coords(pt);
                         last_pointer = Some((view, (x as u32, y as u32)));
                     }
+                } else if kind == "stroke"
+                    && let Some(pts) = a["points"].as_array()
+                    && pts.len() >= 2
+                    && let (Some(x), Some(y)) = (pts[pts.len() - 2].as_u64(), pts[pts.len() - 1].as_u64())
+                {
+                    last_pointer = Some((view, (x as u32, y as u32)));
                 }
                 if kind == "click" && let (Some(cx), Some(cy)) = (a["x"].as_i64(), a["y"].as_i64()) {
                     let hits = recent_clicks.iter().filter(|(px, py)| (px - cx).abs() <= 14 && (py - cy).abs() <= 14).count();
@@ -1877,11 +1944,11 @@ impl Drive {
                     self.wait(if kind == "double_click" { 85 } else { 60 })?;
                     continue;
                 }
-                if matches!(kind.as_str(), "open"|"open_url"|"open_path"|"switch"|"drag"|"click"|"double_click"|"move")
+                if matches!(kind.as_str(), "open"|"open_url"|"open_path"|"switch"|"drag"|"stroke"|"click"|"double_click"|"move")
                     || (kind == "press" && v.eq_ignore_ascii_case("enter"))
                 {
                     if steps_iter.peek().is_none() {
-                        let ms = if kind == "press" { 220 } else if kind.starts_with("open") { 180 } else if kind == "move" { 150 } else if kind == "drag" { 120 } else { 85 };
+                        let ms = if kind == "press" { 220 } else if kind.starts_with("open") { 180 } else if kind == "move" { 150 } else if matches!(kind.as_str(), "drag" | "stroke") { 120 } else { 85 };
                         transition = Some(Transition::new(window, hash, ms));
                         continue 'observe;
                     }
