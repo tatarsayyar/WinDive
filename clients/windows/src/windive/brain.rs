@@ -641,7 +641,6 @@ fn checked_plan(
                     s if s.starts_with("Истекло время") => "timeout",
                     _ => "unavailable",
                 };
-                crate::diagnostic::record("decision2", code);
                 cascade::pause_decision(&slot.url, &slot.model, error);
             } else {
                 cascade::decision_ok(&slot.url, &slot.model);
@@ -2112,7 +2111,7 @@ fn request_stream(
     let quick=budget==HttpBudget::Quick;
     let timeout=match budget {
         // Only the optional classifier runs in front of the planner.
-        HttpBudget::Quick if !warm && body.is_some() => Duration::from_millis(700),
+        HttpBudget::Quick if !warm && body.is_some() => Duration::from_millis(2500),
         HttpBudget::Quick=>Duration::from_secs(4),
         HttpBudget::Standard=>settings::registry::timeout(false),
         HttpBudget::Artwork=>settings::registry::timeout(true),

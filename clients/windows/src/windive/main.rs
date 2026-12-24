@@ -56,7 +56,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.6";
+const VERSION: &str = "5.2.7";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -770,7 +770,9 @@ fn live(
                 diagnostic::step("dictate", "canceled");
             }
             println!("live stopped sent={dispatched} errors={errors} resumes={resumes} inputs={inputs} confirmed={confirmed}");
-            emit(STOPPED.into())
+            emit(format!(
+                "{STOPPED} · действий {dispatched} · вводов {inputs} · подтверждено {confirmed} · сбоев {errors}"
+            ))
         }
         outcome
     })
@@ -840,12 +842,12 @@ pub fn work(
         result?;
         println!("task_done ms={} held={}", start.elapsed().as_millis(), engine.held_count());
         if engine.verified_note {
-            emit(i18n::bi("Text entered.", "Текст введён.").into());
+            emit(format!("Текст введён · {} мс", start.elapsed().as_millis()));
         } else if engine.result.is_none() {
             emit(if engine.sent_text {
                 i18n::bi("Text sent. Check the destination field.", "Текст отправлен. Проверьте поле ввода.").into()
             } else {
-                i18n::bi("Done", "Готово").into()
+                format!("{} · {} мс", i18n::bi("Done", "Готово"), start.elapsed().as_millis())
             });
         }
         Ok(())
