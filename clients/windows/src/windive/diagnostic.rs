@@ -13,7 +13,7 @@ static HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
 // The last witnessed effect survives a later planner failure. Fixed tags only.
 static EFFECT: AtomicUsize = AtomicUsize::new(0);
 #[repr(usize)]
-pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown }
+pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown, SelectionVerified }
 pub fn effect(value: Effect) { EFFECT.store(value as usize, Relaxed); }
 pub fn reset() { STEER.store(false, Relaxed); HELD.store(usize::MAX, Relaxed); EFFECT.store(0, Relaxed); }
 pub fn accepted() { STEER.store(true, Relaxed); }
@@ -30,7 +30,7 @@ fn line(stage: &'static str, code: &str) -> Option<String> {
         usize::MAX => "unknown".to_string(),
         n => n.to_string(),
     };
-    let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown"]
+    let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown","selection_verified"]
         [EFFECT.load(Relaxed)];
     Some(format!(
         "unix_ms={ms} build={} stage={stage} code={code} steer_accepted={} held={held} effect={effect}\n",

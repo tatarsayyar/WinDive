@@ -307,6 +307,49 @@ fn guide_never_dispatches_model_input() {
 
 // Only positive requests to transfer text require an observed edit.
 // Guidance, negative instructions and a pure switch must not cause typing.
+// A request to select text grants no permission to enter it. Enforce this
+// before dispatch, including batches, irrespective of the planner/provider.
+fn selection_only(request:&str) -> bool {
+    let mut quote = None;
+    let words: String = request.chars().map(|ch| {
+        if let Some(end) = quote {
+            if ch == end { quote = None; }
+            return ' ';
+        }
+        quote = match ch { '«'=>Some('»'), '“'=>Some('”'), '"'=>Some('"'), _=>None };
+        if quote.is_some() {' '} else {ch}
+    }).collect();
+    !requested_write(&words) && words.split(|c: char| !c.is_alphabetic())
+        .any(|w| matches!(w,"выдели"|"выделить"|"выделите"|"select"))
+}
+fn selection_would_edit(a:&Value)->bool {
+    match a["action"].as_str() {
+        Some("type"|"type_text") => true,
+        Some("ax") => a["op"]!="focus" || a["value"].as_str().is_some_and(|v|!v.is_empty()),
+        Some("close_window"|"drag"|"open_path"|"open_url"|"open"|"media"|"sketch") => true,
+        Some("press") => {
+            let key=a["value"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let base=key.rsplit('+').next().unwrap_or("");
+            !matches!(base,"home"|"end"|"left"|"right"|"up"|"down"|"pageup"|"pagedown"|"esc"|"escape")
+                && !matches!(key.as_str(),"ctrl+a"|"control+a")
+        }
+        _=>false
+    }
+}
+
+#[test]
+fn selecting_cannot_write_even_in_a_mixed_batch(){
+    assert!(selection_only("перейди в редактор и выдели название"));
+    assert!(selection_only("слово «пример» выдели"));
+    assert!(selection_would_edit(&json!({"action":"ax","op":"activate","value":""})));
+    assert!(!selection_only("напечатай select"));
+    assert!(!selection_only("вставь запрос «select имя»"));
+    for step in [json!({"action":"type","value":"x"}),json!({"action":"ax","value":"x"}),json!({"action":"press","value":"ctrl+v"})] {
+        assert!(selection_would_edit(&step));
+    }
+    assert!(!selection_would_edit(&json!({"action":"press","value":"ctrl+shift+left"})));
+}
+
 fn requested_write(request:&str)->bool {
     let mut previous="";
     for w in request.split(|c:char| !c.is_alphabetic() && c!='\'').filter(|s| !s.is_empty()) {
@@ -1524,6 +1567,8 @@ impl Drive {
         let mut switched_to=None;
         let mut readout=None;
         let transfer = requested_write(&request) && switch_requested;
+        let selecting=selection_only(&request);
+        let mut selection_redirected=false;
         let origin_window=crate::scene::window();
         let mut written_to = None;
         let mut delivered_to = None;
@@ -2025,7 +2070,15 @@ impl Drive {
                         self.wait(delay)?;
                         continue 'observe;
                     }
-                    qa::Read::Pixels=>(),
+                    qa::Read::Pixels(rows)=>{
+                        // Keep the screenshot authoritative. Visible non-sensitive text
+                        // supplements small print without sending duplicate UI labels.
+                        for text in rows {
+                            if !ui.iter().any(|v|v["name"]==text) {
+                                ui.push(json!({"role":"text","name":text}));
+                            }
+                        }
+                    }
                     qa::Read::Text(rows)=>{
                         ui=rows.iter().map(|s|json!({"role":"text","name":s})).collect();
                         document_rows=Some(rows);
@@ -2051,9 +2104,11 @@ impl Drive {
             let registry=window::WindowRegistry::read();
             let mut input = self.observation(task, context, ui, jpeg, preview);
             input.windows=registry.context(&cfg.key);
-            if written_to==Some(window) {
+            if !visible_read && written_to==Some(window) {
                 input.history.push(json!({"action":"verified_input","effect":"The editor confirmed the text. Do NOT repeat it. If no other work remains, return done."}));
-            } else if ax.nodes.iter().any(|n| n.focus && n.enabled && matches!(n.kind,50004|50030)) {
+            } else if selecting && !visible_read {
+                input.history.push(json!({"action":"selection_only","effect":"Use select_text with value and finish=true for exact text in editor. Do not type or open Find. If ambiguous, return error."}));
+            } else if !visible_read && ax.nodes.iter().any(|n| n.focus && n.enabled && matches!(n.kind,50004|50030)) {
                 input.history.push(json!({"action":"focused_editor","effect":"Editor already focused. Use type_text directly. Do not click to re-focus."}));
             }
             input.artwork=tools.is_some() || required_drags>0;
@@ -2169,6 +2224,15 @@ impl Drive {
                 }
                 if !cfg.key.is_empty() && step.to_string().contains(&cfg.key) {return Err(BLOCKED.into());}
             }
+            if selecting && steps.iter().any(selection_would_edit) {
+                if selection_redirected {
+                    return Err(crate::i18n::bi("Selection not verified. No input sent.",
+                        "Выделение не подтверждено. Ввод отменён.").into());
+                }
+                selection_redirected=true;
+                feedback::note(&mut notes,"selection_only","Selection only. Do not type. For an exact literal use select_text with value and finish=true.");
+                continue 'observe;
+            }
             // An attended desktop test may further restrict the normal executor.
             // Reject ALL pointer, text and keyboard events in an inspection of real windows.
             #[cfg(feature="desktop-lab")]
@@ -2210,6 +2274,25 @@ impl Drive {
                     replay.blocked(&mut notes)?;
                     cascade.rejected(slot);
                     continue 'observe;
+                }
+                if action=="select_text" {
+                    if !task.contains(value) || sensitive(value) || private_text(value)
+                        || requested_write(&request) || transfer || required_drags>0 {return Err(BLOCKED.into());}
+                    let selected=crate::duplex::select_unique(window,value,|| guard.valid() && self.active().is_ok());
+                    if selected.is_err() {
+                        return Err(crate::i18n::bi("Selection may have changed. Check it before typing.",
+                            "Выделение могло измениться. Проверьте его перед вводом.").into());
+                    }
+                    if selected != Ok(true) {
+                        return Err(crate::i18n::bi("Could not verify a unique selection. Check the text.",
+                            "Не удалось подтвердить однозначное выделение. Проверьте фрагмент.").into());
+                    }
+                    self.check(true)?;
+                    crate::diagnostic::effect(crate::diagnostic::Effect::SelectionVerified);
+                    let label=crate::i18n::bi("Text selected.","Текст выделен.");
+                    self.result=Some(label.into());
+                    emit(label.into());
+                    return Ok(());
                 }
                 let result=self.native_step(&registry,action,value,cfg,task)?;
                 if action=="focus_window" {window_cycle.dispatched(window);}
@@ -2726,7 +2809,7 @@ impl Drive {
                 // An explicitly requested second/third tab is not a replay.
                 // Views::repeat already enforced the task's exact upper bound.
                 if edit && cascade.already_executed(fingerprint) {
-                    feedback::note(&mut notes,"duplicate_blocked","That exact text is already in this field. Inspect the editor and finish without repeating it.");
+                    feedback::note(&mut notes,"duplicate_blocked","This input was attempted. Verify the intended destination and result. Never repeat it. If uncertain, return error.");
                     verify_only=true;
                     continue 'observe;
                 }
@@ -3095,7 +3178,7 @@ impl Drive {
 }
 
 fn native_tool(step:&Value)->bool {
-    matches!(step["action"].as_str(),Some("list_windows"|"focus_window"|"maximize_window"|"minimize_window"|"close_window"|"objects"|"browser_read"|"media"))
+    matches!(step["action"].as_str(),Some("list_windows"|"select_text"|"focus_window"|"maximize_window"|"minimize_window"|"close_window"|"objects"|"browser_read"|"media"))
 }
 impl Drive {
     fn native_step(&mut self,registry:&window::WindowRegistry,kind:&str,value:&str,cfg:&Settings,task:&str)->ResultOf<Value>{

@@ -781,6 +781,9 @@ fn error_code(message: &str) -> &'static str {
         ("gigaam", "SPEECH_PACK"), ("микрофон", "MICROPHONE"), ("microphone", "MICROPHONE"),
         ("текст команды", "EMPTY_TASK"), ("enter a command", "EMPTY_TASK"),
         ("live ws", "LIVE_CONNECTION"), ("профил", "PROFILE"), ("profile", "PROFILE"),
+        ("viewport_unpainted","VIEW_UNAVAILABLE"), ("лимит запросов opencode","TASK_BUDGET"),
+        ("selection not verified","SELECTION_UNVERIFIED"), ("выделение","SELECTION_UNVERIFIED"), ("unique selection","SELECTION_UNVERIFIED"),
+        ("не удалось подтвердить ответ","READ_UNVERIFIED"), ("несколько окон","AMBIGUOUS_WINDOW"),
         ("worker", "WORKER_EXIT"), ("поток", "WORKER_EXIT"),
         ("winhttp", "NETWORK"), ("модел", "MODEL"), ("model", "MODEL"),
     ] {

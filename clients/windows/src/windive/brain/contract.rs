@@ -19,7 +19,7 @@ pub(super) fn schema() -> &'static Value {
         let coord=json!({"type":"integer","minimum":0,"maximum":1000});
         let step=json!({"anyOf":[
             object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","answer","done","error","say","wait","wait_for","browser_read","media","objects"]},"value":string})),
-            object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll","press"]},"value":string,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll","press","select_text"]},"value":string,"finish":{"type":"boolean"}})),
         object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
             object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),

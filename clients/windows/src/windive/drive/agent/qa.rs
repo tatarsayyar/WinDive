@@ -90,7 +90,7 @@ fn excerpt(nodes: &[LiveControl], bounds: Rect, task: &str) -> Vec<String> {
 }
 
 pub(super) enum Read {
-    Pixels,
+    Pixels(Vec<String>),
     Retry(u64),
     Text(Vec<String>),
 }
@@ -142,7 +142,8 @@ impl Viewport {
                 println!("qa_viewport=painted retry={}", self.attempt);
             }
             *self = Self::default();
-            return Ok(Read::Pixels);
+            let rows = snap.as_ref().map(|f| excerpt(&f.nodes,bounds,task)).unwrap_or_default();
+            return Ok(Read::Pixels(rows));
         }
         self.owner = Some(window);
         if let Some(delay) = paint_delay(browser, self.attempt) {

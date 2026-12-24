@@ -185,6 +185,36 @@ fn place(el: &IUIAutomationElement) -> Option<Place> {
         Some(Place::Caret(pos))
     }
 }
+// UIA performs the search inside the focused provider. No clipboard or field readback.
+pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bool) -> Result<bool, ()> {
+    let mut current=|| allowed() && crate::scene::window()==owner;
+    if text.trim().is_empty() || !current() { return Ok(false); }
+    let mut attempted=false;
+    (|| -> Option<bool> {
+        let pid=probe::owner_of(probe::hwnd(owner)).0;
+        let field=Field::bind(pid,false)?;
+        let Field::Automation(_,el,_)=&field else {return None};
+        let p=pattern(el)?;
+        let needle=BSTR::from(text);
+        // SAFETY: all UIA calls stay in the executor apartment. Compare the
+        // first and last occurrence before making the only selection change.
+        unsafe {
+            let doc=p.DocumentRange().ok()?;
+            let first=doc.FindText(&needle,false,false).ok()?;
+            let last=doc.FindText(&needle,true,false).ok()?;
+            let same=|r:&IUIAutomationTextRange| {
+                first.CompareEndpoints(START,r,START).ok()==Some(0)
+                    && first.CompareEndpoints(END,r,END).ok()==Some(0)
+            };
+            if !same(&last) || first.CompareEndpoints(START,&first,END).ok()? >= 0
+                || !field.current(pid) || !current() {return None;}
+            attempted=true;
+            first.Select().ok()?;
+            Some(same(&selection(&p)?) && field.current(pid) && current())
+        }
+    })().filter(|ok| *ok).map(Ok).unwrap_or(if attempted { Err(()) } else { Ok(false) })
+}
+
 // Inspect endpoints only. Never copy a document or read a password.
 pub(crate) fn editor_boundary(owner:isize, key:&str) -> bool {
     fn matches(owner:isize,key:&str)->Option<bool>{
