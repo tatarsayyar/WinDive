@@ -1533,7 +1533,7 @@ impl Drive {
                 Err(e) if matches!(e.as_str(), brain::INVALID_ACTION | brain::BAD_REPLY) => {
                     trace_step(&json!({"turn": turns, "t_ms": started.elapsed().as_millis(), "slot": slot, "invalid_plan": reason, "err": e}));
                     stagnant_turns = stagnant_turns.saturating_add(1);
-                    if cascade.rejected(slot) && self.trace { println!("planner slot={} fallback", slot + 1); }
+                    if stagnant_turns >= 3 && cascade.rejected(slot) && self.trace { println!("planner slot={} fallback", slot + 1); }
                     if self.trace && !log.iter().any(|s| s.starts_with("invalid_plan:")) { println!("invalid_plan:{reason}"); }
                     let hint = brain::invalid_hint(reason);
                     last_note = Some(json!({"action":"invalid_plan","effect":format!("{reason}.{hint} Return one valid JSON object matching schema.")}));
@@ -1804,8 +1804,8 @@ impl Drive {
                 }
                 if kind == "click" && let (Some(cx), Some(cy)) = (a["x"].as_i64(), a["y"].as_i64()) {
                     let hits = recent_clicks.iter().filter(|(px, py)| (px - cx).abs() <= 14 && (py - cy).abs() <= 14).count();
-                    if hits >= 3 {
-                        last_note = Some(json!({"action":"repeat_hint","effect":format!("Clicked near ({cx},{cy}) {} times recently. Check red + and try a different control or double_click if needed.", hits + 1)}));
+                    if hits >= 2 {
+                        last_note = Some(json!({"action":"repeat_hint","effect":format!("Clicked near ({cx},{cy}) {} times recently. Check red + and pick a DIFFERENT visible control or offset.", hits + 1)}));
                     }
                     if recent_clicks.len() >= 10 { recent_clicks.pop_front(); }
                     recent_clicks.push_back((cx, cy));
@@ -1877,11 +1877,11 @@ impl Drive {
                     self.wait(if kind == "double_click" { 85 } else { 60 })?;
                     continue;
                 }
-                if matches!(kind.as_str(), "open"|"open_url"|"open_path"|"switch"|"drag"|"click"|"double_click")
+                if matches!(kind.as_str(), "open"|"open_url"|"open_path"|"switch"|"drag"|"click"|"double_click"|"move")
                     || (kind == "press" && v.eq_ignore_ascii_case("enter"))
                 {
                     if steps_iter.peek().is_none() {
-                        let ms = if kind.starts_with("open") { 180 } else if kind == "drag" { 120 } else { 85 };
+                        let ms = if kind == "press" { 220 } else if kind.starts_with("open") { 180 } else if kind == "move" { 150 } else if kind == "drag" { 120 } else { 85 };
                         transition = Some(Transition::new(window, hash, ms));
                         continue 'observe;
                     }

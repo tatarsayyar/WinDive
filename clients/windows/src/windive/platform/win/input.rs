@@ -494,7 +494,11 @@ impl WinInput {
 
     /// Explicit insertion: no simulated Return, Tab, clipboard or microphone.
     pub fn type_text(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
-        if !self.held.is_empty() || text.is_empty() || text.len() > 262144 || text.chars().any(char::is_control) {
+        if !self.held.is_empty()
+            || text.is_empty()
+            || text.len() > 262144
+            || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
             return Err("Нет безопасного ввода для этой фразы".into());
         }
         let before = monitor::user_input_count();

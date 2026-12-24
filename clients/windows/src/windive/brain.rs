@@ -551,15 +551,15 @@ fn pack(ui:&[Value],reading:bool)->String {
         rows.sort_by_key(|n| {
             let label=n["name"].as_str().unwrap_or_default().to_lowercase();
             if n["focus"]==true {0}
-            // Preserve the executor's menu priority when pruning the model view.
+            // Preserve the executor's menu & dialog-action priority when pruning the model view.
             else if n["role"]=="menuitem" || n["expanded"]==true {1}
-            else if n["selected"]==true || n["checked"]==true || matches!(n["role"].as_str(),Some("field"|"edit"|"combobox"|"radio"|"listitem")) || label.split_whitespace().any(|word|word=="search" || word.starts_with("поиск")) {2}
-            else if matches!(n["role"].as_str(),Some("button"|"checkbox"|"cell"|"row"|"link"|"tab")) {3}
+            else if n["selected"]==true || n["checked"]==true || matches!(n["role"].as_str(),Some("field"|"edit"|"button"|"combobox"|"radio")) || label.split_whitespace().any(|word|word=="search" || word.starts_with("поиск")) {2}
+            else if matches!(n["role"].as_str(),Some("checkbox"|"cell"|"row"|"link"|"tab"|"listitem")) {3}
             else {4}
         });
     }
     let mut seen = std::collections::HashSet::new();
-    let limit = if reading {96} else {30};
+    let limit = if reading {96} else {36};
     for n in rows {
         let id = n["id"].as_str().unwrap_or("");
         let role = n["role"].as_str().unwrap_or("");
@@ -616,7 +616,7 @@ fn open_menu_survives_crowded_toolbar() {
     ui.extend((0..40).map(|i|json!({"role":"button","name":format!("Option {i}")})));
     ui.push(json!({"role":"edit","focus":true,"name":"Title"}));
     let rows=compact(&ui);
-    assert_eq!(rows.lines().count(),30);
+    assert_eq!(rows.lines().count(),36);
     assert!(rows.lines().next().unwrap().contains("Title"));
     assert!(rows.contains("@9 menuitem Arrange"));
 }

@@ -524,7 +524,7 @@ impl BrowserFind {
 }
 
 impl Field {
-    fn focused(api: &IUIAutomation, pid: u32, _continuous: bool) -> Option<IUIAutomationElement> {
+    fn focused(api: &IUIAutomation, pid: u32, continuous: bool) -> Option<IUIAutomationElement> {
         use windows::Win32::UI::Accessibility::*;
         // One focused-element snapshot replaces six cross-process calls.
         // No element, name, text or Value is cached across verifications.
@@ -543,10 +543,19 @@ impl Field {
                     api.GetFocusedElementBuildCache(&cache)
                 } else { Err(e) }
             }).ok()?;
+            let offscreen = el.CachedIsOffscreen().ok()?.as_bool();
             if !same_owner(api,&el,pid,el.CachedProcessId().ok()? as u32) || !el.CachedHasKeyboardFocus().ok()?.as_bool()
                 || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool()
-                || el.CachedIsOffscreen().ok()?.as_bool(){return None;}
+                || (continuous && offscreen) {return None;}
             let kind=el.CachedControlType().ok()?;
+            // Modern web/canvas editors (MathQuill, Monaco, CodeMirror, Google Docs, xterm)
+            // intentionally focus a hidden 1x1/offscreen textarea inside the active window.
+            if offscreen {
+                let name = el.CurrentName().ok().map(|s| s.to_string()).unwrap_or_default();
+                if crate::drive::private_text(&name) || crate::drive::sensitive(&name) {
+                    return None;
+                }
+            }
 
             if !writable(&el,kind==UIA_EditControlTypeId || kind==UIA_DocumentControlTypeId) {
                 return None;
@@ -587,13 +596,14 @@ impl Field {
             let el=api.GetFocusedElement().ok()?;
             if !same_owner(api,&el,pid,el.CurrentProcessId().ok()? as u32)
                 || el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentIsEnabled().ok()?.as_bool()
-                || !el.CurrentHasKeyboardFocus().ok()?.as_bool() || el.CurrentIsOffscreen().ok()?.as_bool()
-                || ![UIA_PaneControlTypeId,UIA_GroupControlTypeId,UIA_CustomControlTypeId,UIA_TextControlTypeId]
+                || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || ![UIA_PaneControlTypeId,UIA_GroupControlTypeId,UIA_CustomControlTypeId,UIA_TextControlTypeId,
+                     UIA_DocumentControlTypeId,UIA_EditControlTypeId,UIA_DataItemControlTypeId,UIA_ListItemControlTypeId]
                     .contains(&el.CurrentControlType().ok()?)
                 || witness::read_only_selection(&el)
                 || el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .is_ok_and(|p|p.CurrentIsReadOnly().map_or(true,|v|v.as_bool())) {return None;}
-            let name=el.CurrentName().ok()?.to_string();
+            let name=el.CurrentName().ok().map(|s| s.to_string()).unwrap_or_default();
             (!crate::drive::private_text(&name) && !crate::drive::sensitive(&name)
                 && crate::scene::window()==hwnd).then_some(el)
         }

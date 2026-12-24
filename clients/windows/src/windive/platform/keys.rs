@@ -148,9 +148,31 @@ pub fn records(batch: &[E], [left, top, w, h]: [i32; 4]) -> Result<Vec<Record>, 
                 if text.is_empty() || text.contains('\0') || text.len() > 262144 {
                     return Err("Недопустимый текст".into());
                 }
+                let mut prev_cr = false;
                 for c in text.encode_utf16() {
+                    if c == b'\r' as u16 {
+                        ops.push(Record::Key(0x0D, true));
+                        ops.push(Record::Key(0x0D, false));
+                        prev_cr = true;
+                        continue;
+                    }
+                    if c == b'\n' as u16 {
+                        if !prev_cr {
+                            ops.push(Record::Key(0x0D, true));
+                            ops.push(Record::Key(0x0D, false));
+                        }
+                        prev_cr = false;
+                        continue;
+                    }
+                    if c == b'\t' as u16 {
+                        ops.push(Record::Key(0x09, true));
+                        ops.push(Record::Key(0x09, false));
+                        prev_cr = false;
+                        continue;
+                    }
+                    prev_cr = false;
                     ops.push(Record::Character(c, true));
-                    ops.push(Record::Character(c, false))
+                    ops.push(Record::Character(c, false));
                 }
             }
             E::KeyDown { key } | E::KeyUp { key } => {

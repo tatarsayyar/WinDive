@@ -495,8 +495,8 @@ impl Cascade {
     }
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
-        self.active = if i>0 && self.plans[i].spatial() && self.plans[0].fast()
-            && available(&self.plans[0].cfg.endpoint,&self.plans[0].cfg.model) {0} else {i};
+        self.active = if i > 0 && self.plans[0].fast()
+            && available(&self.plans[0].cfg.endpoint, &self.plans[0].cfg.model) { 0 } else { i };
         self.accepted(i);
     }
     pub fn accepted(&mut self, i: usize) {
