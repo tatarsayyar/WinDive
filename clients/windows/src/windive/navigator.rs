@@ -107,6 +107,7 @@ pub(super) fn drag_points(
                 y: a.1 as f64,
             }],
         )?;
+        std::thread::sleep(Duration::from_millis(12));
         if !owns(g, a) {
             return Err(CHANGED.into());
         }
@@ -114,7 +115,7 @@ pub(super) fn drag_points(
         send(input, &[E::MouseDown { button }])?;
         let began = Instant::now();
         for i in 1..=12 {
-            let due = began + Duration::from_millis(i as u64 * 11);
+            let due = began + Duration::from_millis(i as u64 * 12);
             if let Some(left) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(left);
             }
@@ -125,6 +126,7 @@ pub(super) fn drag_points(
             let y = (a.1 + (b.1 - a.1) * i / 12) as f64;
             send(input, &[E::MouseMove { x, y }])?;
         }
+        std::thread::sleep(Duration::from_millis(12));
         if !g.valid() {
             return Err(CHANGED.into());
         }

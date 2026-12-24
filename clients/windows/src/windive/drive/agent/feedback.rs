@@ -284,7 +284,17 @@ impl Before {
                 println!("delta={kind} changed={delta}");
             }
             let effect = if delta {
-                "Visible change detected.".to_owned()
+                if matches!(kind.as_str(), "click" | "double_click" | "drag") {
+                    format!(
+                        "Executed {kind} and visible change detected on screen. If this satisfied the user's goal, return done now; do not look for the pre-action state."
+                    )
+                } else {
+                    "Visible change detected.".to_owned()
+                }
+            } else if matches!(kind.as_str(), "click" | "double_click" | "right_click" | "drag") {
+                format!(
+                    "No visible change on screen after {kind}. Coordinates x,y,x2,y2 are normalized 0..1000 (use the 200/400/600/800 ruler on the image), NOT raw pixels."
+                )
             } else {
                 format!("No visible change on screen after {kind}.")
             };

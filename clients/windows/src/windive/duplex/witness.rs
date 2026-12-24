@@ -185,7 +185,7 @@ fn place(el: &IUIAutomationElement) -> Option<Place> {
         Some(Place::Caret(pos))
     }
 }
-// UIA performs the search inside the focused provider. No clipboard or field readback.
+// UIA performs the search inside the focused provider. No clipboard or logged readback.
 pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bool) -> Result<bool, ()> {
     let mut current=|| allowed() && crate::scene::window()==owner;
     if text.trim().is_empty() || !current() { return Ok(false); }
@@ -193,32 +193,81 @@ pub(crate) fn select_unique(owner:isize, text:&str, mut allowed:impl FnMut()->bo
     (|| -> Option<bool> {
         let pid=probe::owner_of(probe::hwnd(owner)).0;
         let field=Field::bind(pid,false)?;
-        let Field::Automation(_,el,_)=&field else {return None};
-        let p=pattern(el)?;
-        let needle=BSTR::from(text);
-        // SAFETY: all UIA calls stay in the executor apartment. Compare the
-        // first and last occurrence before making the only selection change.
-        unsafe {
-            let doc=p.DocumentRange().ok()?;
-            let first=doc.FindText(&needle,false,false).ok()?;
-            if first.CompareEndpoints(START,&first,END).ok()? >= 0 {return None;}
-            // Forward search past `first` works across all UIA TextPattern providers (including Word).
-            let tail=doc.Clone().ok()?;
-            tail.MoveEndpointByRange(START,&first,END).ok()?;
-            if tail.FindText(&needle,false,false).is_ok() || !field.current(pid) || !current() {return None;}
-            let same=|r:&IUIAutomationTextRange| {
-                first.CompareEndpoints(START,r,START).ok()==Some(0)
-                    && first.CompareEndpoints(END,r,END).ok()==Some(0)
-            };
-            attempted=true;
-            first.Select().ok()?;
-            let until=Instant::now()+Duration::from_millis(160);
-            loop {
-                if !field.current(pid) || !current() {return Some(false);}
-                if selection(&p).is_some_and(|r| same(&r)) {return Some(true);}
-                if Instant::now()>=until {return Some(false);}
-                std::thread::sleep(Duration::from_millis(12));
+        let uia_el = match &field {
+            Field::Automation(_, el, _) => Some(el.clone()),
+            Field::Native(h) => super::focus_api().and_then(|api| unsafe { api.ElementFromHandle(probe::hwnd(*h)).ok() }),
+        };
+        if let Some(el) = uia_el.as_ref()
+            && let Some(p) = pattern(el)
+        {
+            let needle=BSTR::from(text);
+            // SAFETY: all UIA calls stay in the executor apartment. Compare the
+            // first and last occurrence before making the only selection change.
+            unsafe {
+                let doc=p.DocumentRange().ok()?;
+                let first=doc.FindText(&needle,false,false).ok()?;
+                if first.CompareEndpoints(START,&first,END).ok()? >= 0 {return None;}
+                // Forward search past `first` works across all UIA TextPattern providers (including Word).
+                let tail=doc.Clone().ok()?;
+                tail.MoveEndpointByRange(START,&first,END).ok()?;
+                if tail.FindText(&needle,false,false).is_ok() || !field.current(pid) || !current() {return None;}
+                let same=|r:&IUIAutomationTextRange| {
+                    first.CompareEndpoints(START,r,START).ok()==Some(0)
+                        && first.CompareEndpoints(END,r,END).ok()==Some(0)
+                };
+                attempted=true;
+                first.Select().ok()?;
+                let until=Instant::now()+Duration::from_millis(160);
+                loop {
+                    if !field.current(pid) || !current() {return Some(false);}
+                    if selection(&p).is_some_and(|r| same(&r)) {return Some(true);}
+                    if Instant::now()>=until {return Some(false);}
+                    std::thread::sleep(Duration::from_millis(12));
+                }
             }
+        }
+        // Fallback for classic Win32 Edit controls (which lack UIA TextPattern).
+        // `Field::Native` is already verified non-password (`ES_PASSWORD == 0`, `unmasked`).
+        let Field::Native(h) = field else { return None };
+        if !unmasked(h) || !field.current(pid) || !current() { return None; }
+        let len = query(h, WM_GETTEXTLENGTH, 0, 0)?;
+        if len == 0 || len > 65536 { return None; }
+        let needle: Vec<u16> = text.encode_utf16().collect();
+        if needle.is_empty() || needle.len() > len { return None; }
+        let mut buf = vec![0u16; len + 1];
+        const WM_GETTEXT: u32 = 0x000D;
+        const EM_SETSEL: u32 = 0x00B1;
+        const EM_SCROLLCARET: u32 = 0x00B7;
+        let read = query(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+        let hay = &buf[..read.min(len)];
+        let mut found: Option<(usize, usize)> = None;
+        let mut i = 0;
+        while i + needle.len() <= hay.len() {
+            if &hay[i..i + needle.len()] == needle.as_slice() {
+                if found.is_some() {
+                    buf.fill(0);
+                    return None;
+                }
+                found = Some((i, i + needle.len()));
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        buf.fill(0);
+        let (start, end) = found?;
+        if !field.current(pid) || !current() { return None; }
+        attempted = true;
+        query(h, EM_SETSEL, start, end as isize)?;
+        let _ = query(h, EM_SCROLLCARET, 0, 0);
+        let until = Instant::now() + Duration::from_millis(120);
+        loop {
+            if !field.current(pid) || !current() { return Some(false); }
+            if let Some(r) = Range::native(h) && r.start == start && r.end == end {
+                return Some(true);
+            }
+            if Instant::now() >= until { return Some(false); }
+            std::thread::sleep(Duration::from_millis(10));
         }
     })().filter(|ok| *ok).map(Ok).unwrap_or(if attempted { Err(()) } else { Ok(false) })
 }

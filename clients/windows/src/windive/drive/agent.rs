@@ -262,18 +262,39 @@ fn new_view_shortcuts_have_stable_identity() {
 pub(super) fn guidance(task: &str) -> bool {
     let lower = task.trim().to_lowercase();
     let q = lower.trim_start_matches("компьютер").trim_start_matches([',', ' ']);
-    [
-        "покажи",
+    if [
+        "покажи, не нажимая",
+        "show me without clicking",
         "обведи",
         "подсвети",
         "укажи",
         "куда нажать",
         "где нажать",
-        "show me",
         "highlight",
     ]
     .iter()
     .any(|v| q.starts_with(v))
+    {
+        return true;
+    }
+    if (q.starts_with("покажи") || q.starts_with("show me"))
+        && super::window::registry::explicit(task).is_none()
+        && ![
+            "окно", "окошк", "передн", "панел", "трея", "трее", "свёрн", "сверн",
+            "window", "taskbar", "foreground", "to front",
+        ]
+        .iter()
+        .any(|w| q.contains(w))
+    {
+        let rest = q
+            .strip_prefix("покажи")
+            .or_else(|| q.strip_prefix("show me"))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(['.', '!', '?']);
+        return apps::alias(rest).is_none();
+    }
+    false
 }
 
 // Guidance has no input path. Keep only the first visible target and
@@ -570,6 +591,9 @@ fn confirmed_focus_and_annotation_coordinates() {
         assert_eq!(t.annotation(a).unwrap(), expected);
     }
     assert!(guidance("Компьютер, покажи, куда нажать"));
+    assert!(guidance("Покажи кнопку Сохранить"));
+    assert!(!guidance("Покажи на переднем плане окно Проводника Metki523 из панели задач."));
+    assert!(!guidance("Покажи ChatGPT"));
 }
 
 #[test]
@@ -1855,7 +1879,23 @@ impl Drive {
             if no_delta {
                 if self.trace && history.last().is_some_and(|a| a["action"]=="drag") {println!("stroke_qa=no_delta");}
                 cascade.unchanged();
-            } else if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
+            } else {
+                if history.last().is_some_and(|a| a["_ink_proved"]==true) {need_repair=false;}
+                if sampled
+                    && history.last().is_some_and(|a| {
+                        a["finish"] == true
+                            && matches!(a["action"].as_str(), Some("click" | "double_click" | "right_click" | "drag"))
+                    })
+                    && !transfer && !requested_write(&request) && !file_details && required_drags == 0
+                    && !guide_only && !history_readback && !browsing::visible_read(task, false) && !browsing::needs_readback(&request)
+                    && !require_navigation && guard.valid() && scene.current()
+                {
+                    let label = crate::i18n::bi("Done.", "Готово.");
+                    self.result = Some(label.into());
+                    emit(label.into());
+                    return Ok(());
+                }
+            }
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
@@ -1867,8 +1907,17 @@ impl Drive {
             let preview = if decision.is_some() { scene.scale(&frame,768).ok() } else { None };
             let ui=ax.map();
             let marks=ui.len()>=10 && std::env::var("WINDIVE_SET_OF_MARK").as_deref()==Ok("1");
+            let needs_grid = !original
+                && required_drags == 0
+                && (ui.len() < 5
+                    || (no_delta
+                        && history.last().is_some_and(|a| {
+                            matches!(a["action"].as_str(), Some("click" | "double_click" | "right_click" | "drag"))
+                        })));
             let jpeg=if !strokes.is_empty() { Vec::new() }else if marks && let Ok((copy,count))=scene.marked(&frame,limit,&ui){
                 if self.trace{println!("marks={count}");}
+                copy
+            }else if needs_grid && let Ok(copy)=scene.gridded(limit){
                 copy
             }else if original{frame.jpeg}else{scaled};
             let tools = if required_drags>0 && !guide_only {
@@ -2150,7 +2199,7 @@ impl Drive {
             if queued.is_none() && cascade.go_only() && !input.artwork {
                 // Only a witnessed navigation after confirmed page search
                 // earns the two calls needed to open and read the result.
-                if planner_requests >= if search_landed { 7 } else { 5 } {
+                if planner_requests >= if search_landed { 12 } else { 10 } {
                     return Err("Достигнут лимит запросов OpenCode Go для задачи. Проверьте результат и уточните следующий шаг.".into());
                 }
                 planner_requests += 1;
@@ -2301,10 +2350,10 @@ impl Drive {
                 let result=self.native_step(&registry,action,value,cfg,task)?;
                 if matches!(action,"focus_window"|"restore_window") {window_cycle.dispatched(window);}
                 if matches!(action,"browser_read"|"objects") {window_cycle.reset();tab_cycle.reset();}
-                let terminal=step["finish"]==true && matches!(action,"focus_window"|"maximize_window"|"minimize_window"|"restore_window")
+                let terminal=step["finish"]==true && matches!(action,"maximize_window"|"minimize_window"|"restore_window")
                     && !transfer && !requested_write(&request) && !file_details && required_drags==0
                     && !history_readback && !tabs && !browsing::needs_readback(&request)
-                    && (!require_navigation || matches!(action,"focus_window"|"restore_window") && !request.contains("://"));
+                    && (!require_navigation || action=="restore_window" && !request.contains("://"));
                 if matches!(action,"focus_window"|"restore_window") {
                     switched_to=Some(crate::scene::window());
                     feedback::note(&mut notes,"window_active","Focus verified only. Inspect the new screen. Finish if the entire request is satisfied, otherwise perform the remaining work here. Never repeat the switch.");
@@ -2584,6 +2633,11 @@ impl Drive {
                 if let Err(e)=ax.check_request(a,task) {
                     if e=="Нет такого элемента на текущем экране" || e=="Ввод доступен только для поля" {
                         feedback::note(&mut notes,"invalid_plan","No step sent. Invalid target. Check the new @id and role. To type into an already focused edit, use type without id.");
+                        cascade.rejected(slot);
+                        continue 'observe;
+                    }
+                    if e=="Неизвестное сочетание клавиш" {
+                        feedback::note(&mut notes,"invalid_plan","Unknown key name in press. Use single keys or modifier+key like ctrl+f, enter, escape, up/down/left/right. To enter text use type_text.");
                         cascade.rejected(slot);
                         continue 'observe;
                     }

@@ -1348,6 +1348,9 @@ fn normalize_object(obj: &Value) -> Result<Value, String> {
         }
         "click" | "double_click" | "right_click" | "move" => {
             point(&mut step, "x", "y")?;
+            if let Some(done) = obj.get("finish") {
+                step["finish"] = json!(done.as_bool().ok_or(INVALID_ACTION)?);
+            }
             value.clear();
         }
         "ax" => {
@@ -1368,6 +1371,9 @@ fn normalize_object(obj: &Value) -> Result<Value, String> {
             } else {
                 point(&mut step, "x", "y")?;
                 point(&mut step, "x2", "y2")?;
+            }
+            if let Some(done) = obj.get("finish") {
+                step["finish"] = json!(done.as_bool().ok_or(INVALID_ACTION)?);
             }
         }
         "open_url" | "open_path"

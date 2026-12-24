@@ -204,13 +204,32 @@ fn events(a: &Value, bounds: [f64; 4]) -> Result<Vec<E>, String> {
     match kind {
         "type" if !v.is_empty() && !v.contains('\0') => out.push(E::Unicode { text: v.into() }),
         "press" => {
-            let combo = v.to_ascii_lowercase();
+            let combo = v.trim().to_ascii_lowercase();
+            let sep = if combo.contains('+') {
+                '+'
+            } else if ["ctrl-", "control-", "alt-", "shift-", "win-", "windows-", "cmd-", "meta-"]
+                .iter()
+                .any(|p| combo.starts_with(p))
+            {
+                '-'
+            } else {
+                '+'
+            };
             let names = combo
-                .split('+')
+                .split(sep)
                 .map(|k| match k.trim() {
                     "delete" => "forwarddelete",
                     "control" => "ctrl",
-                    "windows" => "win",
+                    "windows" | "super" => "win",
+                    "arrowleft" => "left",
+                    "arrowright" => "right",
+                    "arrowup" => "up",
+                    "arrowdown" => "down",
+                    "page_up" | "page up" => "pageup",
+                    "page_down" | "page down" => "pagedown",
+                    "bksp" | "back" => "backspace",
+                    "ret" | "cr" => "enter",
+                    "spc" | "spacebar" => "space",
                     x => x,
                 })
                 .collect::<Vec<_>>();

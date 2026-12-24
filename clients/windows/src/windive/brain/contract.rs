@@ -27,8 +27,8 @@ pub(super) fn schema() -> &'static Value {
             object(json!({"action":{"type":"string","enum":["type_text"]},"text":string,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["type_text"]},"fact":{"type":"integer","minimum":1,"maximum":8},"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["ax"]},"id":string,"op":{"type":"string","enum":["activate","focus","toggle"]},"value":string})),
-            object(json!({"action":{"type":"string","enum":["click","double_click","right_click","move"]},"x":coord,"y":coord})),
-            object(json!({"action":{"type":"string","enum":["drag"]},"x":coord,"y":coord,"x2":coord,"y2":coord})),
+            object(json!({"action":{"type":"string","enum":["click","double_click","right_click","move"]},"x":coord,"y":coord,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["drag"]},"x":coord,"y":coord,"x2":coord,"y2":coord,"finish":{"type":"boolean"}})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"id":string,"shape":{"type":"string","enum":["arrow","ring","rect"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"shape":{"type":"string","enum":["arrow","ring"]},"value":string})),
             object(json!({"action":{"type":"string","enum":["highlight"]},"x":coord,"y":coord,"x2":coord,"y2":coord,"shape":{"type":"string","enum":["rect"]},"value":string}))
@@ -282,6 +282,61 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.insert("hwnd".into(), json!(id));
                 }
             }
+            Some("click" | "double_click" | "right_click" | "move" | "drag") => {
+                if a["action"] == "drag" {
+                    for (alias, target) in [
+                        ("x1", "x"),
+                        ("y1", "y"),
+                        ("start_x", "x"),
+                        ("start_y", "y"),
+                        ("end_x", "x2"),
+                        ("end_y", "y2"),
+                        ("from_x", "x"),
+                        ("from_y", "y"),
+                        ("to_x", "x2"),
+                        ("to_y", "y2"),
+                    ] {
+                        if !a.contains_key(target)
+                            && let Some(val) = a.remove(alias)
+                        {
+                            a.insert(target.into(), val);
+                        }
+                    }
+                    for (pair, kx, ky) in [("from", "x", "y"), ("start", "x", "y"), ("to", "x2", "y2"), ("end", "x2", "y2")] {
+                        if !a.contains_key(kx)
+                            && !a.contains_key(ky)
+                            && let Some(arr) = a.get(pair).and_then(Value::as_array)
+                            && arr.len() == 2
+                        {
+                            let (vx, vy) = (arr[0].clone(), arr[1].clone());
+                            a.remove(pair);
+                            a.insert(kx.into(), vx);
+                            a.insert(ky.into(), vy);
+                        }
+                    }
+                }
+                for key in ["x", "y", "x2", "y2"] {
+                    if let Some(v) = a.get(key) {
+                        let parsed = v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && (0.0..=1000.0).contains(n))
+                            .map(|n| n.round() as u64)
+                            .or_else(|| {
+                                v.as_str()
+                                    .and_then(|s| s.trim().parse::<f64>().ok())
+                                    .filter(|n| n.is_finite() && (0.0..=1000.0).contains(n))
+                                    .map(|n| n.round() as u64)
+                            });
+                        if let Some(n) = parsed {
+                            a.insert(key.into(), json!(n));
+                        }
+                    }
+                }
+                a.entry("finish").or_insert(json!(false));
+                if a.get("value").is_some_and(|v| v == "") {
+                    a.remove("value");
+                }
+            }
             Some("wait" | "press" | "scroll" | "smooth_scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
                 let value = a["value"].to_string();
                 a.insert("value".into(), json!(value));
@@ -320,6 +375,9 @@ fn compatibility_accepts_one_validated_channel_only() {
     assert!(arguments(&doc, false).is_err());
     assert!(canonical(r#"{"action":"type_text","value":"1","text":"2"}"#).is_err());
     assert!(canonical(r#"{"action":"click","x":-1,"y":1}"#).is_err());
+    assert!(canonical(r#"{"action":"drag","x1":120,"y1":220,"x2":500,"y2":220,"finish":true}"#).is_ok());
+    assert!(canonical(r#"{"action":"drag","from":[120,220],"to":[500,220]}"#).is_ok());
+    assert!(canonical(r#"{"action":"click","x":450.4,"y":120.6,"finish":true,"value":""}"#).is_ok());
     assert!(canonical(r#"{"action":"wait_for","value":"field"}"#).is_err());
 }
 
