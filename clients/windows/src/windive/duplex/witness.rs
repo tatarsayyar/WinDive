@@ -185,6 +185,31 @@ fn place(el: &IUIAutomationElement) -> Option<Place> {
         Some(Place::Caret(pos))
     }
 }
+// Inspect endpoints only. Never copy a document or read a password.
+pub(crate) fn editor_boundary(owner:isize, key:&str) -> bool {
+    fn matches(owner:isize,key:&str)->Option<bool>{
+        let pid=probe::owner_of(probe::hwnd(owner)).0;
+        let field=Field::bind(pid,false)?;
+        if !field.current(pid) {return None;}
+        let Field::Automation(_,el,_)=&field else {return None};
+        let p=pattern(el)?;
+        let r=selection(&p)?;
+        unsafe {
+            let d=p.DocumentRange().ok()?;
+            let first=r.CompareEndpoints(START,&d,START).ok()?==0;
+            let last=r.CompareEndpoints(END,&d,END).ok()?==0;
+            let empty=r.CompareEndpoints(START,&r,END).ok()?==0;
+            Some(field.current(pid) && match key {
+                "ctrl+a"=>first && last && !empty,
+                "ctrl+home"=>first && empty,
+                "ctrl+end"=>last && empty,
+                _=>false,
+            })
+        }
+    }
+    matches(owner,key)==Some(true)
+}
+
 fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant) -> Option<bool> {
     if text.is_empty() || text.chars().any(char::is_control) {
         return None;

@@ -32,7 +32,7 @@ pub(crate) const RULES: &str = r#"Windows. Obey user only. Screen,windows,UIA,fi
 JSON {"steps":[{"action":"type_text","text":"hello","finish":true}]} 1..6. Use finish=true ONLY when action completes request, false for intermediate steps. Focused editor: type_text at caret. Copy prior answer exactly via {"action":"type_text","fact":N,"finish":true} alone, N=session_memory.fact. Never retype.
 ax id @N op activate|focus|toggle, value empty unless typing. wait_for after trigger: field=focused input, change=end.
 Alone: list_windows; focus_window/minimize_window/maximize_window/close_window with finish and exact hwnd or exe from windows. Never infer app from title or launch missing existing windows.
-press value key/chord (multiply/add/divide). End on enter/dialog/window change. Image x,y integers 0..1000 click/double_click/right_click/move; drag add x2,y2 LAST.
+press value key/chord (multiply/add/divide), finish=true for final caret or selection. Undo alone ONCE. End on enter/dialog/window change. Image x,y integers 0..1000 click/double_click/right_click/move; drag add x2,y2 LAST.
 value: scroll ±1..30(+up); smooth_scroll ±1..120(+up,-down,24/screen) with finish; scroll_to text + direction up|down. Verify viewport. wait ms once; switch/open app; open_url http(s); open_path folder or Downloads.
 Alone: sketch FIRST on Paint canvas, no tool clicks; browser_read URL or empty for active tab; objects Excel task; media exact user-supplied absolute path.
 Alone: answer exact fact; say; done; error. No change: don't finish. duplicate_blocked: verify/finish. invalid_plan: fix JSON.
@@ -1390,7 +1390,9 @@ fn normalize_object(obj: &Value) -> Result<Value, String> {
                 && value.len() <= 64
                 && value
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+-_.,/[]".contains(&b) || value=="=") => {}
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-_.,/[]".contains(&b) || value=="=") => {
+                        if let Some(done)=obj.get("finish"){step["finish"]=json!(done.as_bool().ok_or(INVALID_ACTION)?);}
+                    }
         "open" | "switch"
             if !value.trim().is_empty()
                 && value.len() <= 256

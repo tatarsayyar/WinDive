@@ -2889,6 +2889,18 @@ impl Drive {
                         result=>result?,
                     },
                 }
+                if kind=="press" {
+                    let key=v.to_ascii_lowercase().replace("control+","ctrl+");
+                    // Do not let retries or fallback undo earlier user work.
+                    if matches!(key.as_str(),"ctrl+z"|"ctrl+y"|"ctrl+shift+z"|"alt+backspace") {
+                        return Err(crate::i18n::bi("Shortcut sent once. Check the document.", "Сочетание нажато один раз. Проверьте документ.").into());
+                    }
+                    if a["finish"]==true && !transfer && !requested_write(&request) && !file_details
+                        && steps.peek().is_none() && matches!(key.as_str(),"ctrl+home"|"ctrl+end"|"ctrl+a") {
+                        self.wait(65)?;
+                        if guard.valid() && crate::duplex::editor_boundary(window,&key) && guard.valid(){return Ok(());}
+                    }
+                }
                 if kind=="switch" {
                     if self.trace && crate::lab::MEASURE.get().is_some() {
                         live::confirm_switch(window)?;

@@ -18,8 +18,8 @@ pub(super) fn schema() -> &'static Value {
         let string=json!({"type":"string"});
         let coord=json!({"type":"integer","minimum":0,"maximum":1000});
         let step=json!({"anyOf":[
-            object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","press","answer","done","error","say","wait","wait_for","browser_read","media","objects"]},"value":string})),
-            object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll"]},"value":string,"finish":{"type":"boolean"}})),
+            object(json!({"action":{"type":"string","enum":["open","open_path","open_url","switch","answer","done","error","say","wait","wait_for","browser_read","media","objects"]},"value":string})),
+            object(json!({"action":{"type":"string","enum":["scroll","smooth_scroll","press"]},"value":string,"finish":{"type":"boolean"}})),
         object(json!({"action":{"type":"string","enum":["scroll_to"]},"value":string,"direction":{"type":"string","enum":["up","down"]}})),
             object(json!({"action":{"type":"string","enum":["list_windows","sketch"]}})),
             object(json!({"action":{"type":"string","enum":["focus_window","minimize_window","maximize_window","close_window"]},"hwnd":{"type":"integer"},"finish":{"type":"boolean"}})),
@@ -239,7 +239,7 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
     }
     for step in steps {
         let a = step.as_object_mut().ok_or("bad_field")?;
-        if matches!(a.get("action").and_then(Value::as_str),Some("scroll"|"smooth_scroll")) {
+        if matches!(a.get("action").and_then(Value::as_str),Some("scroll"|"smooth_scroll"|"press")) {
             a.entry("finish").or_insert(json!(false));
         }
         match a.get("action").and_then(Value::as_str) {

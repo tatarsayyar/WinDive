@@ -21,7 +21,7 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 mod witness;
-pub(super) use witness::TextWitness;
+pub(super) use witness::{TextWitness, editor_boundary};
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
 pub(super) const FIELD_UNAVAILABLE: &str = "Не удалось подтвердить доступ к редактору.";
