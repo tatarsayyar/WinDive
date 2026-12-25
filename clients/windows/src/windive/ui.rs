@@ -443,6 +443,7 @@ fn label(dc: HDC, mut r: RECT, text: &str, font: usize, fg: u32, format: DRAW_TE
 
 fn apply_theme(hwnd: HWND, light: bool) {
     LIGHT_MODE.set(light);
+    mark::apply(hwnd);
     let p = palette();
     THEME.with_borrow_mut(|t| t.set_palette(p));
     let dark_attr: i32 = if light { 0 } else { 1 };
@@ -2356,6 +2357,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // X cancels immediately and hides the strip in 0ms without blocking the UI thread.
             crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
             WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {mark::apply(hwnd); let _=tray::sync(hwnd);},
             hotkey::TOGGLE => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),

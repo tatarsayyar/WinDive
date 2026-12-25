@@ -63,6 +63,7 @@ fn geometry(hwnd: HWND) -> Option<(RECT, RECT)> {
     }
 }
 
+#[cfg(feature="desktop-lab")]
 fn overlaps(frame: RECT, area: RECT) -> bool {
     frame.left.max(area.left) < frame.right.min(area.right) && frame.top.max(area.top) < frame.bottom.min(area.bottom)
 }
@@ -93,6 +94,7 @@ fn keep_in_view(hwnd: HWND) {
 
 // Read-only: do not claim the mutex, send messages, open or modify any window.
 // Explorer may return an overflow anchor. This does not prove user pinning.
+#[cfg(feature="desktop-lab")]
 pub(crate) fn tray_status() -> serde_json::Value {
     use crate::platform::win::probe::{image_path, pid_of};
     let Ok(hwnd) = (unsafe { FindWindowW(w!("WinDiveLiveRust.Tray"), PCWSTR::null()) }) else {

@@ -198,13 +198,6 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
         crate::diagnostic::record("overlay", "THREAD_START");
     }
 }
-// Screen control names may contain user data. Use a closed set of verbs instead.
-pub fn target(owner: isize, _name: &str, bounds: BoxPx, focus: bool) {
-    let [l,t,r,b]=bounds;
-    let at=Mark::Ring(l.midpoint(r), t.midpoint(b));
-    show(owner, i18n::hint(if focus { Key::Focus } else { Key::Click }), Some(at));
-}
-
 // Actions never draw boxes or labels, even when the optional click cue is on.
 // Only a requested guide goes through answer() with a full target.
 fn action_mark(mark: Mark, quiet: bool) -> Option<Mark> {
@@ -248,15 +241,15 @@ impl Indicator {
         let mark = status.target?;
         let answer = status.kind == Kind::Answer;
         let label = if answer {
-            let here = i18n::bi("Right here", "Вот сюда");
+            let here = i18n::bi("Here", "Здесь");
             let text = &status.label;
             // No identifiers, links, addresses or private values in a target caption.
             if !text.is_empty() && text != i18n::hint(Key::Here)
                 && text.chars().all(|c| c.is_alphabetic() || " .,!?…«»–-".contains(c))
                 && !crate::drive::private_text(text)
             {
-                let short=text.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
-                format!("{here} · {}",short.chars().take(21).collect::<String>())
+                let short=text.split_whitespace().take(7).collect::<Vec<_>>().join(" ");
+                short.chars().take(44).collect()
             } else {here.to_owned()}
         } else {String::new()};
         Some(Self {
@@ -337,7 +330,7 @@ pub(super) fn controls(hwnd:HWND,state:u32) {
 fn control_action(x:i32,width:i32)->u32 {
     if !(0..width).contains(&x) { return 0; }
     let x=x*ribbon::WIDTH/width.max(1);
-    if x<ribbon::STOP-21 {crate::ui::RESTORE_MAIN}
+    if x<ribbon::STOP-21 || x>=300 {crate::ui::RESTORE_MAIN}
     else if x<(ribbon::STOP+ribbon::CLOSE)/2 {END_SESSION} else {POWER}
 }
 #[test]
@@ -408,9 +401,21 @@ unsafe extern "system" fn message_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     gesture_proc(h,msg,wp,lp,false)
 }
 
+thread_local! {
+    static HOVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn gesture_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM,ribbon:bool)->LRESULT{
     match msg {
         WM_NCHITTEST=>LRESULT(HTCLIENT as isize),
+        WM_MOUSEMOVE if ribbon => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            if !HOVER.get() {
+                let mut watch=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:h,dwHoverTime:0};
+                HOVER.set(unsafe{TrackMouseEvent(&mut watch)}.is_ok());
+            }
+            LRESULT(0)
+        }
+        windows::Win32::UI::Controls::WM_MOUSELEAVE if ribbon => {HOVER.set(false); LRESULT(0)}
         WM_SETCURSOR if !ribbon => unsafe {
             if let Ok(icon)=LoadCursorW(None,IDC_SIZEALL) {
                 SetCursor(Some(icon));
@@ -649,30 +654,6 @@ fn pair_position(work: RECT, pos: POINT, strip_width: i32, dpi: f32, caption: Op
     }
 }
 
-fn main_caption() -> Option<RECT> {
-    let owner = CONTROL_OWNER.load(Ordering::Acquire);
-    let hwnd = probe::hwnd(owner);
-    let mut client = POINT::default();
-    unsafe {
-        if owner == 0 || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
-            || !ClientToScreen(hwnd, &mut client).as_bool() { return None; }
-    }
-    let mut r = owner_rect(owner)?;
-    r.bottom = client.y;
-    Some(r)
-}
-
-// A wide message can extend past the strip into the window's close button.
-// Prefer a vertical offset so the message stays aligned with the controls.
-fn avoid_caption(work: RECT, p: POINT, w: i32, h: i32, title: RECT) -> POINT {
-    let overlaps = |q: POINT, r: RECT| q.x < r.right && q.x+w > r.left && q.y < r.bottom && q.y+h > r.top;
-    if !overlaps(p, title) { return p; }
-    [
-        POINT { y: title.bottom, ..p }, POINT { y: title.top-h, ..p },
-        POINT { x: title.left-w, ..p }, POINT { x: title.right, ..p },
-    ].into_iter().find(|&q| q == bounded(work,w,h,q)).unwrap_or(p)
-}
-
 fn anchor_path() -> Option<std::path::PathBuf> {
     let local=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     local.is_absolute().then(||local.join(r"WinDive\overlay-position-v1.json"))
@@ -744,6 +725,9 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut grab = Popup::message(w!("WinDive.MessageGrip"))?;
     let mut controls=Popup::create(w!("WinDive.SessionActions"),true);
     let mut rendered=0;
+    let mut changed=Instant::now();
+    let mut wing=0f32;
+    let mut hover=false;
     let mut meter = 0u8;
     let mut phase = 0f32;
     let mut sampled = Instant::now();
@@ -845,51 +829,62 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let pressed=PRESS.get().is_some();
         if (refresh_strip(state,rendered,pressed) || moved && state!=0)
             && let Some(panel)=controls.as_mut() {
+            if state!=rendered {
+                changed=Instant::now();
+                if state==0 { HOVER.set(false); }
+                wing=0.;
+                hover=false;
+            }
             rendered=state;
             meter=0;
             MIC_PEAK.store(0, Ordering::Relaxed);
             if state==0 {
                 panel.clear();
                 crate::platform::win::monitor::clear_dictation_panel();
-            } else if let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
+            } else if let Some(image)=Surface::floating(state,i18n::ui(),dpi,0,0.,wing,hover) {
                 let w=image.size.cx;
                 let pos=if let Some(point)=pinned {
-                    POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32}
+                    POINT{x:point.x-(40.*dpi).round() as i32,y:point.y-(RIBBON_INSET*dpi).round() as i32}
                 } else {
                     panel.frame.as_ref().map(|(pos,_)|*pos).unwrap_or_else(||
-                        auto_position(work,owner_rect(crate::scene::window()),w,image.size.cy,dpi))
+                        auto_position(work,owner_rect(crate::scene::window()),(80.*dpi).round() as i32,image.size.cy,dpi))
                 };
                 panel.replace(Some((pair_position(work,pos,w,dpi,None),image)));
             }
             last_frame=None;
         }
-        // Throttle layered bitmap redraws: redraw at most every 160ms and ONLY
-        // when the quantized mic level actually changes (eliminates 16 FPS DWM/CPU load).
-        if rendered==state && matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(160) {
-            sampled = Instant::now();
-            let raw = MIC_PEAK.swap(0, Ordering::Relaxed);
-            let level = (raw / 2).max(meter.saturating_sub(1));
-            if level != meter && let Some(panel) = controls.as_mut()
-                && let Some((_,dpi)) = display && let Some((_,image)) = panel.frame.as_mut()
-                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level * 2, phase)
-            {
-                phase = (phase + 0.5) % std::f32::consts::TAU;
-                *image = next;
-                panel.last = None;
-                meter = level;
+        let over=state!=0 && (HOVER.get() || pressed);
+        let show=state!=0 && (over || changed.elapsed()<Duration::from_millis(2400));
+        let target=if show {1.} else {0.};
+        let animate=wing!=target || hover!=over;
+        if rendered==state && state!=0 && (animate || sampled.elapsed()>=Duration::from_millis(160)) {
+            let dt=sampled.elapsed().as_secs_f32();
+            sampled=Instant::now();
+            let next=(wing+(target-wing).clamp(-dt*6.,dt*6.)).clamp(0.,1.);
+            let raw=MIC_PEAK.swap(0,Ordering::Relaxed);
+            let level=(raw/2).max(meter.saturating_sub(1));
+            if (animate || level!=meter) && let Some(panel)=controls.as_mut()
+                && let Some((_,image))=panel.frame.as_mut()
+                && let Some(frame)=Surface::floating(state,i18n::ui(),dpi,level*2,phase,next*next*(3.-2.*next),over) {
+                phase=(phase+0.5)%std::f32::consts::TAU;
+                *image=frame;
+                panel.last=None;
+                meter=level;
+                wing=next;
+                hover=over;
             }
         }
         let mut strip=None;
         if let Some(panel)=controls.as_mut() && let Some((origin,image))=panel.frame.as_mut() {
             let (w, h) = (image.size.cx, image.size.cy);
             if let Some(point)=pinned {
-                *origin=POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32};
+                *origin=POINT{x:point.x-(40.*dpi).round() as i32,y:point.y-(RIBBON_INSET*dpi).round() as i32};
             }
             *origin=pair_position(work,*origin,w,dpi,None);
             let origin=*origin;
             if panel.present(0,0,255).is_some() {
-                crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + w, origin.y + h);
-                VISIBLE_ANCHOR.set(POINT{x:origin.x+w/2,y:origin.y+(RIBBON_INSET*dpi).round() as i32});
+                crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + if wing>0. {w} else {(72.*dpi) as i32}, origin.y + h);
+                VISIBLE_ANCHOR.set(POINT{x:origin.x+(40.*dpi).round() as i32,y:origin.y+(RIBBON_INSET*dpi).round() as i32});
                 strip=Some((work,dpi,origin,w));
             }
         }
@@ -983,7 +978,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         // Wake IMMEDIATELY on any Win32 click/drag/thread message (0ms lag!),
         // and sleep cleanly with 0% CPU when nothing is animating.
         if !had_event {
-            let wait_ms = if PRESS.get().is_some() {
+            let wait_ms = if animate {16} else if PRESS.get().is_some() {
                 12
             } else if active.is_some() || indicator.is_some() {
                 33

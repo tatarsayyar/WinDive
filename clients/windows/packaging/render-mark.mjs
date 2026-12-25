@@ -10,9 +10,6 @@ const red = [250, 22, 34], black = [9, 9, 10], paper = [250, 250, 250];
 
 function pixel(x, y) {
   if ((x-80)**2 + (y-67)**2 <= 8.5**2) return 2;
-  const dx = Math.max(0, Math.abs(x - 50) - 25);
-  const dy = Math.max(0, Math.abs(y - 50) - 25);
-  if (dx * dx + dy * dy > 625) return -1;
   let inside = false;
   for (let i = 0, j = glyph.length - 1; i < glyph.length; j = i++) {
     const [a, b] = glyph[i], [c, d] = glyph[j];
@@ -44,13 +41,12 @@ function frame(size, fg, dot) {
       let ink = 0, spot = 0, cover = 0;
       for (let v = 0; v < samples; v++) for (let u = 0; u < samples; u++) {
         const color = pixel((x + (u + 0.5) / samples) * step, (y + (v + 0.5) / samples) * step);
-        if (color >= 0) cover++;
+        if (color > 0) cover++;
         if (color === 1) ink++;
         if (color === 2) spot++;
       }
-      const base = cover - ink - spot;
       for (let k = 0; k < 3; k++) {
-        rgba[offset++] = Math.round((paper[k] * base + fg[k] * ink + dot[k] * spot) / (cover || 1));
+        rgba[offset++] = Math.round((fg[k] * ink + dot[k] * spot) / (cover || 1));
       }
       rgba[offset++] = Math.round(255 * cover / (samples * samples));
     }
@@ -81,11 +77,10 @@ function render(fg, dot) {
   return Buffer.concat([header, ...images]);
 }
 const normal = render(black, red);
-const live = render(red, black);
+const live = render(paper, red);
 writeFileSync(dest('src/windive/windive.ico'),normal);
 writeFileSync(dest('src/windive/live.ico'),live);
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">\n' +
-  '  <rect width="100" height="100" rx="25" fill="#fafafa"/>\n' +
   '  <polygon points="' + glyph.join(' ') + '" fill="#09090a"/>\n' +
   '  <circle cx="80" cy="67" r="8.5" fill="#fa1622"/>\n</svg>\n';
 writeFileSync(dest('src/windive/mark.svg'),svg);

@@ -1,10 +1,10 @@
 // All geometry is logical pixels. The microphone, text and buttons share
 // a fixed strip. Only samples from the microphone advance the ribbon.
-use super::{Graphics, Path, Surface, PANEL_RADIUS, check, gp};
+use super::{Graphics, Path, Surface, check, gp};
 use crate::i18n::Lang;
 use std::f32::consts::TAU;
 
-pub(crate) const WIDTH: i32 = 312;
+pub(crate) const WIDTH: i32 = 344;
 pub(crate) const HEIGHT: i32 = 76;
 pub(crate) const STOP: i32 = 242;
 pub(crate) const CLOSE: i32 = 284;
@@ -37,10 +37,7 @@ impl Graphics {
     fn ribbon(&self, s: f32, level: f32, phase: f32) -> Option<()> {
         const N: usize = 100;
         let (x, y) = (40., 38.);
-        self.fill(&disc(x, y, 30., s)?, 0xff15080c)?;
-        for (r, c) in [(29., 0x35a7000d), (26., 0x26ff1325), (19., 0x60a90611)] {
-            self.fill(&disc(x, y, r, s)?, c)?;
-        }
+        self.fill(&disc(x,y,19.8,s)?,0xffe31733)?;
         // Sweep a pair of translucent ribbons around the same core. Their
         // changing width and crossings come from the polar curves, not a GIF.
         let mut points = [gp::PointF::default(); N + 1];
@@ -74,17 +71,20 @@ impl Graphics {
             };
             self.stroke(&path, color, 0.85 * s)?;
         }
-        self.fill(&disc(x, y, 17.5, s)?, 0xff240d12)?;
-        self.stroke(&disc(x, y, 17.5, s)?, 0xa4d32431, 0.8 * s)?;
         self.waveform(x, y, s, level, phase, 0xfffff6f4)
     }
 }
 
 impl Surface {
+    #[cfg(test)]
     pub(in crate::overlay) fn controls(state: u32, lang: Lang, s: f32) -> Option<Self> {
         Self::meter(state, lang, s, 0, 0.)
     }
+    #[cfg(any(test,feature="desktop-lab"))]
     pub(in crate::overlay) fn meter(state: u32, lang: Lang, s: f32, level: u8, phase: f32) -> Option<Self> {
+        Self::floating(state, lang, s, level, phase, 1., true)
+    }
+    pub(in crate::overlay) fn floating(state:u32, lang:Lang, s:f32, level:u8, phase:f32, reveal:f32, hover:bool) -> Option<Self> {
         let (en, ru) = match state {
             1 => ("Starting…", "Запуск…"),
             2 => ("Dictation", "Диктовка"),
@@ -100,32 +100,28 @@ impl Surface {
             (WIDTH as f32 * s).ceil() as i32,
             (HEIGHT as f32 * s).ceil() as i32,
             |g| {
-                let body = [8.*s,8.*s,(WIDTH as f32-16.)*s,(BODY_BOTTOM-8.)*s];
-                g.panel(body,PANEL_RADIUS*s,s,1.)?;
                 g.ribbon(s, f32::from(level) / 10., phase)?;
-                g.label(
-                    lang,
-                    label,
-                    gp::RectF {
-                        X: 76. * s,
-                        Y: 13. * s,
-                        Width: 140. * s,
-                        Height: 50. * s,
-                    },
-                    14. * s,
-                    255,
-                )?;
-                let (stop, close) = (STOP as f32, CLOSE as f32);
-                g.fill(&disc(stop, 38., 18., s)?, 0xff43151c)?;
-                g.stroke(&disc(stop, 38., 17.5, s)?, 0xc7f04550, s)?;
-                g.fill(
-                    &Path::rounded((stop - 6.) * s, 32. * s, 12. * s, 12. * s, 2.6 * s)?,
-                    0xffff4952,
-                )?;
-                g.fill(&disc(close, 38., 17., s)?, 0xff29292c)?;
-                g.stroke(&disc(close, 38., 17., s)?, 0x38ffffff, 0.8 * s)?;
-                for d in [-5., 5.] {
-                    g.line((close - 5., 38. - d), (close + 5., 38. + d), 0xfff6f5f6, 1.85, s)?;
+                if reveal<=0. {return Some(());}
+                let shift=10.*(1.-reveal);
+                let fade=|a:f32, rgb:u32| ((a*reveal) as u32)<<24 | rgb;
+                // Only the wing has a backing. A transparent hit bridge keeps hover
+                // active when the pointer crosses the gap between the two surfaces.
+                if hover {g.fill(&Path::rounded(40.*s,19.*s,50.*s,38.*s,s)?,0x01000000)?;}
+                let width=if hover {259.}else{148.};
+                let wing=Path::rounded((74.-shift)*s,17.*s,width*s,42.*s,21.*s)?;
+                g.fill(&wing,fade(225.,0x201f24))?;
+                g.stroke(&wing,fade(60.,0xffffff),0.8*s)?;
+                g.label(lang,label,gp::RectF{X:(80.-shift)*s,Y:17.*s,Width:136.*s,Height:42.*s},
+                    14.*s,(255.*reveal) as u32)?;
+                if hover {
+                    let (stop, close, plus)=(STOP as f32-shift,CLOSE as f32-shift,316.-shift);
+                    g.fill(&Path::rounded((stop-6.)*s,32.*s,12.*s,12.*s,2.*s)?,fade(255.,0xff3946))?;
+                    let ink=fade(255.,0xffffff);
+                    for d in [-5.,5.] {
+                        g.line((close-5.,38.-d),(close+5.,38.+d),ink,1.8,s)?;
+                    }
+                    g.line((plus-6.,38.),(plus+6.,38.),ink,1.8,s)?;
+                    g.line((plus,32.),(plus,44.),ink,1.8,s)?;
                 }
                 Some(())
             },

@@ -89,7 +89,7 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
                 if is_ru {0xff464a56} else {0xffe7e9ef})?;
             let center_frame=|frame:&Surface,y:f32|blit(frame,center-frame.size.cx/2,px(y));
             for (i,state) in [2,3,8,7].into_iter().enumerate() {
-                let frame=Surface::meter(state,lang,s,6,0.35)?;
+                let frame=Surface::floating(state,lang,s,6,0.35,if i==0 {0.}else{1.},i>=2)?;
                 center_frame(&frame,56.+74.*i as f32)?;
             }
             let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,"",0.);

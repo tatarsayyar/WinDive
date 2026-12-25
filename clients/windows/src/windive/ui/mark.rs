@@ -16,8 +16,8 @@ struct Set {
     header: Icon,
 }
 struct Pair {
-    normal: Set,
-    live: Set,
+    dark_ink: Set,
+    light_ink: Set,
 }
 
 thread_local! {
@@ -50,8 +50,8 @@ impl Set {
 
 pub(super) fn reload(hwnd: HWND) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    if let (Ok(normal), Ok(live)) = (Set::new(1, dpi), Set::new(2, dpi)) {
-        let old = HANDLES.replace(Some(Pair { normal, live }));
+    if let (Ok(dark_ink), Ok(light_ink)) = (Set::new(1, dpi), Set::new(2, dpi)) {
+        let old = HANDLES.replace(Some(Pair { dark_ink, light_ink }));
         apply(hwnd);
         drop(old);
     }
@@ -59,15 +59,12 @@ pub(super) fn reload(hwnd: HWND) {
 pub(super) fn apply(hwnd: HWND) {
     let icons = HANDLES.with_borrow(|p| {
         p.as_ref().map(|pair| {
-            let set = if MODE.get() == Mode::Live {
-                &pair.live
-            } else {
-                &pair.normal
-            };
-            (set.small.0, set.large.0)
+            let set = if LIGHT_MODE.get() { &pair.dark_ink } else { &pair.light_ink };
+            let tray = if shell_light() { &pair.dark_ink } else { &pair.light_ink };
+            (set.small.0, set.large.0, tray.small.0)
         })
     });
-    if let Some((small, large)) = icons {
+    if let Some((small, large, tray_icon)) = icons {
         unsafe {
             SendMessageW(
                 hwnd,
@@ -82,20 +79,32 @@ pub(super) fn apply(hwnd: HWND) {
                 Some(LPARAM(large.0 as isize)),
             );
         }
-        tray::set_icon(small);
+        tray::set_icon(tray_icon);
     }
 }
 pub(super) fn header() -> Option<HICON> {
     HANDLES.with_borrow(|p| {
         p.as_ref().map(|pair| {
-            if MODE.get() == Mode::Live {
-                pair.live.header.0
+            if !LIGHT_MODE.get() {
+                pair.light_ink.header.0
             } else {
-                pair.normal.header.0
+                pair.dark_ink.header.0
             }
         })
     })
 }
 pub(super) fn release() {
     HANDLES.replace(None);
+}
+
+fn shell_light() -> bool {
+    use windows::Win32::System::Registry::*;
+    let mut value = 0u32;
+    let mut size = 4;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"), RRF_RT_REG_DWORD, None,
+            Some((&raw mut value).cast()), Some(&mut size)).is_ok() && value != 0
+    }
 }
