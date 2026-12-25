@@ -19,9 +19,6 @@ impl Browser {
     pub(in crate::drive) fn confirmed(&self) -> usize {
         self.1.len()
     }
-    pub(in crate::drive) fn previous_answer(&self) -> Option<&str> {
-        self.1.back().map(String::as_str)
-    }
     pub(in crate::drive) fn active(&self) -> bool {
         self.0
             .as_ref()

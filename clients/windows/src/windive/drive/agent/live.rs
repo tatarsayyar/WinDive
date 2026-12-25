@@ -450,6 +450,7 @@ impl Session {
         }
     }
 }
+#[cfg(feature="desktop-lab")]
 pub(crate) fn probe(cfg: &Settings) -> ResultOf<()> {
     let session = Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}"))?;
     drop(session);

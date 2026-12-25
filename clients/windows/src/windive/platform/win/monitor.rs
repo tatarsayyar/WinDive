@@ -117,6 +117,7 @@ fn escape() {
         ESC_COUNT.store(1, SeqCst);
     }
 }
+#[cfg(any(test,feature="desktop-lab"))]
 pub fn exercise_escape() {
     on_key(27, true);
     on_key(27, false);

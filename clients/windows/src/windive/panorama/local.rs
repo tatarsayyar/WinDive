@@ -130,12 +130,7 @@ impl Selection {
             device,
         })))
     }
-    pub fn description(self) -> String {
-        match self.0 {
-            None => "Автовыбор экрана по активному окну".into(),
-            Some(pin) => format!("Выбран экран {}. Управление в пределах активного окна.", pin.id),
-        }
-    }
+
     pub fn number(self) -> Result<u32, String> {
         match self.0 {
             None => Ok(0),

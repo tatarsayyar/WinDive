@@ -476,7 +476,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "windive"
-version = "5.2.28"
+version = "5.2.29"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",

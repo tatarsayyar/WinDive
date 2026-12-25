@@ -62,6 +62,7 @@ impl OwnedBrowser {
         }
         Ok(owned)
     }
+#[cfg(feature="desktop-lab")]
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }

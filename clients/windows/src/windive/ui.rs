@@ -1822,13 +1822,13 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     let mut cfg = settings(hwnd);
     crate::diagnostic::reset();
     let use_route=next.controls_desktop() && !matches!(task.as_str(),"::conversation"|"::dictate");
-    if use_route {
+    if use_route && (crate::settings::audio().agent_mode==0 || task=="::fast-live") {
         cfg=match modes::config(&cfg) {
             Ok(v)=>v,
             Err(e)=>{status(hwnd,&e,true);return;}
         };
     }
-    let local_only=local_only || use_route && (modes::offline() || next==Mode::Live && !crate::drive::ai_configured(&cfg));
+    let local_only=local_only || use_route && (modes::offline() || crate::settings::audio().agent_mode==0 && next==Mode::Live && !crate::drive::ai_configured(&cfg));
     if task == "::fast-live" && local_only {
         let hint = bi("Add a model API key to start Fast Live.", "Для быстрого разговора нужен ключ модели в настройках.");
         status(hwnd,hint,true);
@@ -2351,6 +2351,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     command(hwnd, id);
                 }
             }
+            n if n==WM_APP+92 => status(hwnd,if wp.0==1 {bi("Connected. Reopen your chat.","Подключено. Откройте чат заново.")} else {bi("Check the agent CLI.","Проверьте установку агента.")},wp.0==0),
             SETTING_REQUEST => receive_setting(hwnd),
             crate::overlay::END_SESSION if MODE.get()==Mode::Live && DICTATING.get()=>toggle_dictation(hwnd),
             crate::overlay::END_SESSION if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
@@ -2642,6 +2643,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         tips::attach(hwnd);
         if !isolated {
             hotkey::install(hwnd);
+            crate::agent_bridge::listen();
             let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
         }
         // Keep cold start instant and idle RAM minimal (~2–15 MiB): run only

@@ -134,6 +134,7 @@ impl Playback {
         self.started.map(|at| at.checked_duration_since(reference).ok_or(FAILED))
     }
 
+#[cfg(any(test,feature="desktop-lab"))]
     fn result(self, ticket: u64, reference: Instant) -> Option<Result<(Duration, Duration), String>> {
         if self.ticket != ticket {
             return Some(Err(STOPPED.into()));
@@ -188,6 +189,7 @@ fn unfinished_stream_does_not_report_audio_failure() {
 
 /// Diagnostic path only. The live executor waits for the matching stream to
 /// consume PCM data, never for playback completion.
+#[cfg(any(test,feature="desktop-lab"))]
 pub fn playback_after(end: Instant, timeout: Duration) -> Result<(Duration, Duration), String> {
     let ticket = REQUESTED.get().ok_or(FAILED)?;
     let since = Instant::now();

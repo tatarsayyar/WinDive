@@ -30,6 +30,7 @@ mod runtime_tmp;
 mod livecheck;
 mod navigator;
 mod overlay;
+mod agent_bridge;
 mod panorama;
 mod scene;
 mod settings;
@@ -55,7 +56,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.28";
+const VERSION: &str = "5.2.29";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -966,6 +967,7 @@ const STORE: bool = cfg!(feature = "microsoft-store");
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len()==1 && args[0]=="--mcp" { return agent_bridge::serve(); }
     if !args.is_empty() {
         runtime_tmp::sweep();
         if args.len() == 1 && args[0] == "--distribution" {

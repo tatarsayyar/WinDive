@@ -214,7 +214,8 @@ pub(super) fn labels(hwnd: HWND) {
             })
             .unwrap_or_else(|| "—".to_owned())
     };
-    let route_text = format!("{} · {live}  ▾", bi("Conversation", "Разговор"));
+    let name=["API","Antigravity","Codex","Inbox"][settings::audio().agent_mode as usize];
+    let route_text = format!("{} · {name} / {live} ▾",bi("Agent","Агент"));
     if text(child(hwnd, ROUTES)) != route_text {
         set(child(hwnd, ROUTES), &route_text);
     }
@@ -254,6 +255,13 @@ pub(super) fn conversation(hwnd: HWND) {
     let item = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let start = wide(bi("Start live conversation", "Начать живой разговор"));
+        let current=settings::audio().agent_mode as usize;
+        for (i,label) in [bi("Fast API","Быстрый API"),"Antigravity","Codex",bi("Chat inbox","Передача в чат · inbox"),
+            bi("Connect Antigravity…","Подключить Antigravity…"),bi("Connect Codex…","Подключить Codex…")].into_iter().enumerate(){
+            let flags=if i==current{MF_STRING|MF_CHECKED}else{MF_STRING};
+            let _=AppendMenuW(menu,flags,10+i,PCWSTR(wide(label).as_ptr()));
+        }
+        let _=AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(start.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         for (i, (name, url)) in [("Google Gemini", GOOGLE), ("OpenAI Realtime", OPENAI)]
@@ -276,6 +284,21 @@ pub(super) fn conversation(hwnd: HWND) {
     let route = match item {
         1 => Gemini, 2 => OpenAi, 3 => Fast,
         4 => return command(hwnd, CONVERSE),
+        10..=13=>{
+            let mut prefs=settings::audio();
+            prefs.agent_mode=(item-10) as u8;
+            if let Err(e)=settings::save_audio(&prefs){return status(hwnd,&e,true);}
+            set(child(hwnd,ROUTES),&format!("{} · {} ▾",bi("Agent","Агент"),["API","Antigravity","Codex","Inbox"][prefs.agent_mode as usize]));
+            return status(hwnd,bi("Agent selected","Способ управления сохранён"),false);
+        }
+        14|15=>{
+            let target=hwnd.0 as isize;
+            std::thread::spawn(move||{
+                let ok=crate::agent_bridge::register((item-13) as u8).is_ok();
+                let _=unsafe{PostMessageW(Some(HWND(target as *mut _)),WM_APP+92,WPARAM(ok as usize),LPARAM(0))};
+            });
+            return status(hwnd,bi("Connecting…","Подключаю…"),false);
+        }
         _ => return,
     };
     apply_ui_setting(hwnd, Setting::Conversation(route));

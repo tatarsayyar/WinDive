@@ -54,6 +54,7 @@ pub(super) fn recognize(raw: &str, require_name: bool, typing: bool) -> Option<S
 
 // In text-only mode even "Компьютер, открой почту" is prose.
 // Explicit mode selections are handled before prose is committed.
+#[cfg(any(test,feature="desktop-lab"))]
 pub(super) fn dictated(raw: &str) -> Option<Speech> {
     let text = raw.trim();
     if text.is_empty() || raw.chars().any(char::is_control) {
@@ -151,6 +152,13 @@ pub(crate) fn clear_focus_cache() {
     let _=FOCUS_API.try_with(|cell| drop(cell.take()));
 }
 
+pub(crate) fn bridge_safe(owner:isize)->bool {
+    let pid=probe::pid_of(probe::hwnd(owner));
+    if owner==0 || pid==0 || pid==std::process::id() || native_edit(pid).is_err(){return false;}
+    (unsafe{focus_api().and_then(|a|a.GetFocusedElement().ok())
+        .is_some_and(|el|el.CurrentIsPassword().is_ok_and(|p|!p.as_bool()))})
+        && crate::scene::window()==owner
+}
 fn focus_api() -> Option<IUIAutomation> {
     FOCUS_API.with(|cell| {
         if let Some(api)=cell.borrow().as_ref() { return Some(api.clone()); }
@@ -260,6 +268,7 @@ fn browser_witness_requires_an_exact_label(){
 }
 
 // QA only. Compare the proposed literal inside UIA, never retrieve field contents.
+#[cfg(any(test,feature="desktop-lab"))]
 pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
     let Some(edit) = focused_edit(window) else {return false};
     let name = edit.name.to_lowercase();
@@ -414,70 +423,6 @@ enum Field {
     Automation(IUIAutomation, IUIAutomationElement, bool),
     Window((isize, Option<IUIAutomation>)),
 }
-fn in_browser_document(api:&IUIAutomation, el:&IUIAutomationElement) -> bool {
-    use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
-    unsafe {
-        let Ok(walker)=api.RawViewWalker() else {return false;};
-        let mut current=el.clone();
-        for _ in 0..18 {
-            let Ok(parent)=walker.GetParentElement(&current) else {break;};
-            if parent.CurrentControlType().ok()==Some(UIA_DocumentControlTypeId) {return true;}
-            current=parent;
-        }
-    }
-    false
-}
-
-pub(crate) fn invoke_page_search(owner:isize, valid:impl Fn()->bool) -> Result<bool,String> {
-    use windows::Win32::UI::Accessibility::*;
-    let Some(api)=focus_api() else {return Ok(false);};
-    unsafe {
-        let root=api.ElementFromHandle(probe::hwnd(owner)).map_err(|_|"Нет дерева браузера")?;
-        for label in ["открыть поиск","open search","поиск по сайту","search site"] {
-            let condition=api.CreatePropertyCondition(UIA_NamePropertyId,&windows::Win32::System::Variant::VARIANT::from(label))
-                .map_err(|_|"Не удалось найти кнопку поиска")?;
-            // Responsive headers often expose an offscreen mobile control
-            // before the desktop one, both with the same accessible name.
-            let Ok(buttons)=root.FindAll(TreeScope_Descendants,&condition) else {continue;};
-            let mut visible = None;
-            for index in 0..buttons.Length().unwrap_or(0).min(16) {
-                let Ok(button)=buttons.GetElement(index) else {continue;};
-                if button.CurrentControlType().ok()!=Some(UIA_ButtonControlTypeId)
-                    || !button.CurrentIsEnabled().is_ok_and(|v|v.as_bool())
-                    || !button.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool())
-                    || !in_browser_document(&api,&button) {continue;}
-                let Ok(invoke)=button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {continue;};
-                if visible.is_some() {return Ok(false);}
-                visible=Some(invoke);
-            }
-            if let Some(invoke)=visible {
-                if !valid() || crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
-                invoke.Invoke().map_err(|_| "Сайт не открыл поиск")?;
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-pub(crate) struct PageSearchEdit(Field);
-impl PageSearchEdit {
-    pub(crate) fn bind(owner:isize) -> Option<Self> {
-        let pid=probe::owner_of(probe::hwnd(owner)).0;
-        let field=Field::bind(pid,false)?;
-        if let Field::Automation(api,el,_)=&field
-            && in_browser_document(api,el) && field.equals("") && field.current(pid)
-            && crate::scene::window()==owner {
-            return Some(Self(field));
-        }
-        None
-    }
-    pub(crate) fn current(&self,owner:isize)->bool {
-        crate::scene::window()==owner && self.0.current(probe::owner_of(probe::hwnd(owner)).0)
-    }
-    pub(crate) fn equals(&self,text:&str)->bool {self.0.equals(text)}
-}
-
 pub(crate) struct BrowserFind(Field);
 impl BrowserFind {
     pub(crate) fn focused(owner:isize) -> Option<Self> {
@@ -1026,61 +971,4 @@ fn clipboard_fallback_preserves_phrases_across_suspend_and_clears_on_cancel() {
     assert!(session.clipboard.active());
     session.cancel();
     assert!(!session.clipboard.active());
-}
-
-// Foreground activation can precede WM_SETFOCUS. Unknown is not non-empty.
-pub(crate) fn empty_destination(owner:isize)->Option<bool>{
-    let pid=probe::pid_of(probe::hwnd(owner));
-    let f=Field::bind(pid,true)?;
-    if !f.current(pid) || crate::scene::window()!=owner{return None}
-    let empty=match &f{
-        Field::Native(h)=>unsafe{
-            use windows::Win32::UI::WindowsAndMessaging::*;
-            let mut len=usize::MAX;
-            if SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXTLENGTH,Default::default(),Default::default(),SMTO_ABORTIFHUNG,200,Some(&mut len)).0==0{return None}
-            len==0
-        },
-        _=>f.equals(""),
-    };
-    (f.current(pid) && crate::scene::window()==owner).then_some(empty)
-}
-
-// A receipt identifies both a focused field and the exact value WinDive put
-// there. It confers no authority over a different control or a later manual edit.
-pub(crate) struct Receipt {
-    field: Field, owner: isize, pid: u32, birth:u64, value:String
-}
-impl Receipt {
-    pub fn confirm(owner:isize,value:&str)->Option<Self>{
-        let pid=probe::pid_of(probe::hwnd(owner));
-        let receipt=Self{field:Field::bind(pid,true)?,owner,pid,birth:probe::start_time(pid)?,value:value.into()};
-        receipt.unchanged(owner).then_some(receipt)
-    }
-    pub fn unchanged(&self,owner:isize)->bool{
-        if self.owner!=owner||crate::scene::window()!=owner||probe::start_time(self.pid)!=Some(self.birth)||!self.field.current(self.pid){return false;}
-        let ok=match &self.field{
-            Field::Native(h)=>unsafe{
-                use windows::Win32::{Foundation::{LPARAM,WPARAM},UI::WindowsAndMessaging::*};
-                let mut chars=[0u16;1024];let mut len=0;
-                SendMessageTimeoutW(probe::hwnd(*h),WM_GETTEXT,WPARAM(chars.len()),LPARAM(chars.as_mut_ptr() as isize),SMTO_ABORTIFHUNG,180,Some(&mut len)).0!=0
-                    && len<chars.len()-1 && self.value.encode_utf16().eq(chars[..len].iter().copied())
-            },
-            f=>f.equals(&self.value)
-        };
-        ok && self.field.current(self.pid) && crate::scene::window()==owner
-    }
-}
-
-pub(crate) fn unique_label(owner:isize,name:&str)->bool{
-    use windows::Win32::{System::Variant::VARIANT,UI::Accessibility::{TreeScope_Descendants,UIA_NamePropertyId,UIA_TextControlTypeId}};
-    let Some(api)=focus_api() else{return false};
-    // No ValuePattern or arbitrary document dumps. Only compare this name.
-    unsafe{
-        let Ok(root)=api.ElementFromHandle(probe::hwnd(owner)) else{return false};
-        let Ok(test)=api.CreatePropertyCondition(UIA_NamePropertyId,&VARIANT::from(name)) else{return false};
-        let Ok(found)=root.FindAll(TreeScope_Descendants,&test) else{return false};
-        found.Length()==Ok(1) && found.GetElement(0).is_ok_and(|n|
-            n.CurrentControlType().ok()==Some(UIA_TextControlTypeId)
-            && n.CurrentIsPassword().is_ok_and(|v|!v.as_bool()) && n.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool()))
-    }
 }

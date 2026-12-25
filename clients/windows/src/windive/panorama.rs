@@ -27,9 +27,6 @@ fn with_jpeg<T>(f: impl FnOnce(&Jpeg) -> Result<T, String>) -> Result<T, String>
         f(slot.as_ref().ok_or(CHANGED)?)
     })
 }
-fn model_jpeg(image: &Bgra, limit: u32) -> Result<Vec<u8>, String> {
-    encode_planner(image, limit, false)
-}
 fn encode_planner(image: &Bgra, limit: u32, fine: bool) -> Result<Vec<u8>, String> {
     // Explicit, isolated A/B runs can compare encoding quality at the same resolution.
     let quality = crate::lab::MEASURE.get().and_then(|_| std::env::var("WINDIVE_MEASURE_JPEG").ok());
@@ -297,6 +294,7 @@ fn grab(cap: &mut WinCapture, display: u32, bounds: [f64; 4]) -> Result<Frame, S
     cap.grab(display,bounds)
 }
 impl Scene {
+#[cfg(feature="desktop-lab")]
     pub fn capture(cap: &mut WinCapture, requested: u32) -> Result<(Self, Frame), String> {
         Self::capture_mode(cap,requested,false)
     }
@@ -401,25 +399,22 @@ impl Scene {
     fn pixels(&self) -> Result<&[u8],String> {
         cached_pixels(&self.initial_pixels,||decode(&self.reference))
     }
-    // Sample only the active client region; geometry never leaves this process.
-    pub(crate) fn lightness(&self) -> Option<impl Fn(i32,i32)->u8 + '_> {
-        let (p,n)=self.channels().ok()?;
-        let [l,t,w,h]=self.bounds;
-        let [x,y,r,b]=self.owner.rect;
-        let stride=self.reference.width as usize;
-        let height=self.reference.height as usize;
-        Some(move |u,v| {
-            if u<x || v<y || u>=r || v>=b || f64::from(u)<l || f64::from(v)<t {return 0;}
-            let i=((f64::from(u)-l)*stride as f64/w) as usize;
-            let j=((f64::from(v)-t)*height as f64/h) as usize;
-            if i>=stride || j>=height {return 0;}
-            let at=(j*stride+i)*n;
-            ((p[at] as u16+2*p[at+1] as u16+p[at+2] as u16)/4) as u8
-        })
-    }
     fn channels(&self) -> Result<(&[u8], usize), String> {
         if let Some(raw) = &self.raw { return Ok((&raw.pixels.data, 4)); }
         Ok((self.pixels()?, 3))
+    }
+    pub(crate) fn bridge_image(&self,grid:bool)->Result<Vec<u8>,String>{
+        let mut image=self.reduced(32768)?;
+        if grid{
+            let b=std::sync::Arc::make_mut(&mut image);
+            let w=b.width as usize;
+            for (i,p) in b.data.chunks_exact_mut(4).enumerate(){
+                if i%w%100==0 || i/w%100==0 {
+                    for c in &mut p[..3] {*c=(*c/2)+105;}
+                }
+            }
+        }
+        with_jpeg(|j|j.encode(&image))
     }
     fn reduced(&self, limit:u32)->Result<std::sync::Arc<Bgra>,String> {
         if let Some(raw) = &self.raw {
@@ -487,26 +482,6 @@ impl Scene {
         }
         Ok(out)
     }
-    pub(crate) fn layout_hash(&mut self) -> Result<u128, String> {
-        let (raw, bytes) = self.channels()?;
-        let stride = self.reference.width as usize;
-        let [x,y,w,h] = self.region;
-        let mut rows = [[0i32;17];8];
-        for dy in (0..h).step_by((h/128).max(1)) {
-            for dx in (0..w).step_by((w/272).max(1)) {
-                let pos = bytes*((y+dy)*stride+x+dx);
-                let p = raw.get(pos..pos+3).ok_or(CHANGED)?;
-                rows[dy*8/h][dx*17/w] += i32::from(p[0])+i32::from(p[1])+i32::from(p[2]);
-            }
-        }
-        let mut bits = 0u128;
-        for row in rows {
-            for pair in row.windows(2) {
-                bits = (bits<<1) | u128::from(pair[1]-pair[0]>384);
-            }
-        }
-        Ok(bits)
-    }
     fn check_point(&mut self, cap: &mut WinCapture, x: usize, y: usize) -> Result<(), String> {
         if self.signal.is_some() {
             let now = cap.monitor_pixels(self.display)?;
@@ -568,28 +543,5 @@ impl Scene {
             return Err("Активное окно на другом экране. Выберите нужное окно.".into());
         }
         Ok(())
-    }
-}
-
-/// A 1:1 view on the exact captured grid. Never include pixels outside the owner.
-impl Scene {
-    pub(crate) fn detail(&self, [l,t,r,b]:[i32;4])->Result<Vec<u8>,String>{
-        if !(0<=l && l<r && r<=1000 && 0<=t && t<b && b<=1000){return Err(CHANGED.into())}
-        let raw=self.raw.as_ref().ok_or(CHANGED)?;
-        let [ox,oy,w,h]=self.region;
-        let (x,y)=(ox+w*l as usize/1000,oy+h*t as usize/1000);
-        let (x2,y2)=(ox+w*r as usize/1000,oy+h*b as usize/1000);
-        let [left,top,right,bottom]=raw.clip;
-        if x>=x2 || y>=y2 || x2-x>1536 || y2-y>1536{return Err(CHANGED.into())}
-        let mut dst=Bgra::black((x2-x) as u32,(y2-y) as u32);
-        let (start,end)=(left.max(x),right.min(x2));
-        if start>=end{return Err(CHANGED.into())}
-        for row in y.max(top)..y2.min(bottom) {
-            let src=(row*raw.pixels.width as usize+start)*4;
-            let at=((row-y)*(x2-x)+start-x)*4;
-            let n=(end-start)*4;
-            dst.data[at..at+n].copy_from_slice(raw.pixels.data.get(src..src+n).ok_or(CHANGED)?);
-        }
-        with_jpeg(|jpeg|jpeg.encode_quality(&dst,0.90))
     }
 }

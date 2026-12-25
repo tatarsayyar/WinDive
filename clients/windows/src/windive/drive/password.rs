@@ -1,21 +1,19 @@
-//! Explicit, local password entry. No screen capture, clipboard, UIA value read or submit.
+//! Local password focus only. No screen capture, clipboard, UIA value read or submit.
 use super::*;
 use windows::{
     Win32::{
         System::{Com::*, Variant::VARIANT},
         UI::Accessibility::*,
     },
-    core::BSTR,
 };
 
-pub(super) enum Request<'a> {
+pub(super) enum Request {
     Focus,
-    Fill(&'a str),
     Suggestions,
     Invalid,
 }
 
-pub(super) fn request(task: &str) -> Option<Request<'_>> {
+pub(super) fn request(task: &str) -> Option<Request> {
     let text = task.trim();
     let lower = text.to_lowercase();
     let command = lower.trim_end_matches(['.', '!', '?']);
@@ -49,22 +47,18 @@ pub(super) fn request(task: &str) -> Option<Request<'_>> {
             && (rest.is_empty() || rest.starts_with([' ', ':']))
         {
             let value = text.get(prefix.len()..)?.trim_start_matches(':').trim_start();
-            return Some(if value.is_empty() { Request::Focus } else { Request::Fill(value) });
+            return Some(if value.is_empty() { Request::Focus } else { Request::Invalid });
         }
     }
     None
 }
 
 impl Drive {
-    pub(super) fn password(&mut self, request: Request<'_>) -> Result<(), String> {
+    pub(super) fn password(&mut self, request: Request) -> Result<(), String> {
         const PICK: &str = "Выберите одно защищённое поле пароля в активном окне.";
         const FAIL: &str = "Проверьте поле пароля и повторите команду.";
         if matches!(request, Request::Invalid) {
             return Err("Скажите «покажи автозаполнение» без дополнительных слов.".into());
-        }
-        if let Request::Fill(value) = request
-            && (value.len() > 1024 || value.chars().any(char::is_control)) {
-            return Err(FAIL.into());
         }
         self.check(true)?;
         // SAFETY: all automation elements stay on this worker's COM apartment.
@@ -137,27 +131,7 @@ impl Drive {
                         self.result = Some("Подсказки запрошены у браузера.".into());
                         return Ok(());
                     }
-                    if let Request::Fill(value) = request {
-                        let pattern: IUIAutomationValuePattern =
-                            focused.GetCurrentPatternAs(UIA_ValuePatternId).map_err(|_| FAIL)?;
-                        self.check(true)?;
-                        if h != GetForegroundWindow()
-                            || self.physical != crate::platform::win::monitor::user_input_count()
-                            || !focused.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
-                        {
-                            return Err(FAIL.into());
-                        }
-                        pattern.SetValue(&BSTR::from(value)).map_err(|_| FAIL)?;
-                        self.sent_text = true;
-                    }
-                    self.result = Some(
-                        if matches!(request, Request::Focus) {
-                            "Поле пароля выбрано."
-                        } else {
-                            "Пароль введён локально."
-                        }
-                        .into(),
-                    );
+                    self.result = Some("Поле пароля выбрано.".into());
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(10));

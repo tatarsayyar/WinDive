@@ -187,6 +187,7 @@ fn encode_image(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(test,feature="desktop-lab"))]
 fn payload(ep: &Endpoint<'_>, model: &str, level: &str, instruction: &str, prompt: &str, jpeg: &[u8]) -> Value {
     payload_encoded(ep,model,level,instruction,prompt,&encode_image(jpeg))
 }
@@ -253,6 +254,7 @@ fn usage(stats: &Value) -> String {
         field("/completion_tokens_details/reasoning_tokens", "/output_tokens_details/reasoning_tokens"))
 }
 
+#[cfg(any(test,feature="desktop-lab"))]
 fn extract(response: &[u8], responses: bool) -> Result<String, String> { extract_meter(response,responses,None,false) }
 fn extract_meter(response:&[u8], responses:bool, meter:Option<&mut meter::Meter<'_>>,tools:bool) -> Result<String,String>{
     let doc: Value = serde_json::from_slice(response).map_err(|_| BAD_REPLY)?;
@@ -415,6 +417,7 @@ fn query_content(
 }
 
 /// Read-only diagnostic. No vision payload, window title, or executable path.
+#[cfg(feature="desktop-lab")]
 pub(crate) fn identify(cfg:&super::Settings, image:&str)->Result<String,String> {
     if !image.ends_with(".exe") || image.len()>48 ||
         !image.bytes().all(|c|c.is_ascii_alphanumeric()||b"._-".contains(&c)) {return Err(BAD_REPLY.into());}
@@ -464,6 +467,7 @@ pub fn probe(endpoint: &str, key: &str, model: &str, jpeg: &[u8]) -> Result<Stri
     Ok(result)
 }
 
+#[cfg(test)]
 fn read_policy(state: &Value) -> &'static str {
     if state["uia_only"]==true {
         "Quote exact visible UIA text only. No scroll."
@@ -2459,9 +2463,6 @@ fn verified_batch_never_drops_an_unmet_precondition(){
 
 // Separate accounting for passive jobs. A model can return data only.
 // Unlike screen control this never constructs a plan or dispatches actions.
-pub(crate) fn research(cfg:&super::Settings,prompt:&str)->Result<String,String>{
-    auxiliary(cfg,prompt,None,&AtomicBool::new(false),false)
-}
 pub(crate) fn media_plan(cfg:&super::Settings,prompt:&str,jpeg:Option<&[u8]>,stop:&AtomicBool)->Result<String,String>{
     auxiliary(cfg,prompt,jpeg,stop,true)
 }

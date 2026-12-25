@@ -299,39 +299,6 @@ pub(crate) fn selection_state(owner:isize) -> Option<&'static str> {
     (field.current(pid) && addressed::valid_focus(focus,addressed::focus())).then_some(state)
 }
 
-// Inspect endpoints only. Never copy a document or read a password.
-pub(crate) fn editor_boundary(owner:isize, key:&str) -> bool {
-    fn matches(owner:isize,key:&str)->Option<bool>{
-        let pid=probe::owner_of(probe::hwnd(owner)).0;
-        let field=Field::bind(pid,false)?;
-        if !field.current(pid) {return None;}
-        let Field::Automation(_,el,_)=&field else {return None};
-        let p=pattern(el)?;
-        let r=selection(&p)?;
-        unsafe {
-            let d=p.DocumentRange().ok()?;
-            let first=r.CompareEndpoints(START,&d,START).ok()?==0;
-            let mut last=r.CompareEndpoints(END,&d,END).ok()?==0;
-            // Rich editors like Word keep an immutable trailing paragraph break (\r) at DocumentRange::END.
-            if !last && key=="ctrl+end" && let Ok(tail)=d.Clone()
-                && tail.MoveEndpointByRange(START,&d,END).is_ok()
-                && tail.MoveEndpointByUnit(START,TextUnit_Character,-1).ok()==Some(-1)
-                && tail.GetText(2).ok().is_some_and(|s| matches!(s.to_string().as_str(),"\r"|"\n"))
-            {
-                last=r.CompareEndpoints(END,&tail,START).ok()==Some(0);
-            }
-            let empty=r.CompareEndpoints(START,&r,END).ok()?==0;
-            Some(field.current(pid) && match key {
-                "ctrl+a"=>first && last && !empty,
-                "ctrl+home"=>first && empty,
-                "ctrl+end"=>last && empty,
-                _=>false,
-            })
-        }
-    }
-    matches(owner,key)==Some(true)
-}
-
 fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant) -> Option<bool> {
     if text.is_empty() || text.chars().any(char::is_control) {
         return None;

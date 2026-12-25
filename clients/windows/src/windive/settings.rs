@@ -147,6 +147,7 @@ pub(crate) struct AudioPrefs {
     /// 0 = ask "Управление или диктовка?", 1 = direct dictation (default), 2 = direct commands.
     pub hotkey_mode: u8,
     pub custom_key: u16,
+    pub agent_mode: u8,
     pub hotkey_mode_set: bool,
     pub control_word: String,
     pub mic: String,
@@ -158,6 +159,7 @@ impl Default for AudioPrefs {
             spoken: false,
             hints: false,
             fast_live: false,
+            agent_mode: 0,
             custom_key: 0,
             hotkey_mode: 1,
             hotkey_mode_set: false,
@@ -215,6 +217,7 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
+        agent_mode: parsed["agent_mode"].as_u64().filter(|v|*v<=3).unwrap_or(0) as u8,
         custom_key: parsed["custom_key"].as_u64().and_then(|v| u16::try_from(v).ok()).unwrap_or_default(),
         hotkey_mode,
         hotkey_mode_set: explicit,
@@ -248,6 +251,7 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "mic": p.mic,
         "hints": p.hints,
         "fast_live": p.fast_live,
+        "agent_mode":p.agent_mode,
         "custom_key": p.custom_key,
         "hotkey_mode": p.hotkey_mode,
         "hotkey_mode_set": p.hotkey_mode_set,
@@ -607,9 +611,6 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     }
     // Model availability is decided by the configured endpoint, not a build date.
     Ok(())
-}
-pub fn save(s: &Settings) -> Result<(), String> {
-    save_at(&local()?, s)
 }
 fn check_cloud_key(root: &Path, s: &Settings, required: bool) -> Result<(), String> {
     if s.provider != Provider::Api || !s.endpoint.starts_with("https://") || !s.key.is_empty() {

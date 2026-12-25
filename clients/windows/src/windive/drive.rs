@@ -8,6 +8,7 @@ pub(crate) mod session;
 mod window;
 mod draft;
 mod password;
+pub(crate) mod bridge;
 pub(crate) use session::{private_display, private_text};
 
 pub(crate) fn ai_configured(cfg: &Settings) -> bool { validate_planner(cfg).is_ok() }
@@ -708,6 +709,13 @@ impl Drive {
         }
         // Minimize only our own UI, then bind input to the newly verified foreground.
         self.leave_window()?;
+        let route=settings::audio().agent_mode;
+        if route!=0 && password.is_none() && !own_command(task) {
+            let result=crate::agent_bridge::route(self,route,task)?;
+            self.result=Some(result.clone());
+            emit(result);
+            return Ok(());
+        }
         // A quoted step in a guidance request is data, never a local gesture.
         if guidance_only(task) {
             return self.run_agent(cfg, task, emit);

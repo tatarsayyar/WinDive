@@ -1,5 +1,7 @@
 //! Local, deterministic Russian commands. Unknown selectors never fall through to a cloud click.
+#[cfg(feature="desktop-lab")]
 use crate::platform::uia::control;
+#[cfg(feature="desktop-lab")]
 use crate::platform::win::ax::{DataRole, LiveControl};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
@@ -200,6 +202,7 @@ pub fn parse(s: &str) -> Option<Intent> {
 }
 // Resolve a spoken role before ranking names. An exact match on the wrong
 // kind of control must never outrank the requested link, row or field.
+#[cfg(feature="desktop-lab")]
 fn target_name<'a>(n: &LiveControl, query: &'a str) -> Option<&'a str> {
     use control::*;
     let Some((role, name)) = query.split_once(' ') else {
@@ -228,6 +231,7 @@ fn target_name<'a>(n: &LiveControl, query: &'a str) -> Option<&'a str> {
     };
     ok.then_some(name)
 }
+#[cfg(feature="desktop-lab")]
 pub fn score(n: &LiveControl, query: &str) -> u8 {
     if !n.enabled || n.data_role == DataRole::Wrapper {
         return 0;
@@ -296,9 +300,11 @@ pub fn score(n: &LiveControl, query: &str) -> u8 {
     }
     0
 }
+#[cfg(feature="desktop-lab")]
 pub fn matches(nodes: &[LiveControl], q: &str, field: bool) -> Vec<LiveControl> {
     filtered(nodes, q, field, false)
 }
+#[cfg(feature="desktop-lab")]
 pub fn filtered(nodes: &[LiveControl], q: &str, field: bool, toggle: bool) -> Vec<LiveControl> {
     let mut best = 1u8;
     let mut out = Vec::new();

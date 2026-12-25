@@ -2,7 +2,9 @@ use super::{Apartment, Settings, brain, drive, load, settings, sha256, update};
 use crate::platform::{backend::Input, plan::PlannedEvent as E};
 use crate::platform::{frame::Bgra, win::jpeg::Jpeg};
 use serde_json::{Value, json};
-use std::{ffi::OsString, path::Path, time::Instant};
+use std::{ffi::OsString, time::Instant};
+#[cfg(test)]
+use std::path::Path;
 
 pub(crate) fn fixture() -> Result<Vec<u8>, String> {
     let mut img = Bgra::black(512, 164);
@@ -124,7 +126,7 @@ pub(super) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync:
 pub(super) type Trial<'a> = &'a std::convert::Infallible;
 pub(crate) const fn baseline()->bool { false }
 pub(crate) const fn bound_pid()->Option<u32>{None}
-pub(super) static SPLIT: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
 pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> {
     let path = Path::new(&cfg.speech);
     if !super::speech_setup::selected(path) {
