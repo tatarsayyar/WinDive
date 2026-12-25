@@ -415,4 +415,15 @@ header .small{padding:9px}
 @media(max-width:860px){
   .access-grid,.pay-steps,.pay-alt{grid-template-columns:1fr}
   .access-card,.compare-wrap{padding:18px}
+  .compare-wrap{overflow-x:visible}
+  .compare-tbl,.compare-tbl tbody,.compare-tbl tr,.compare-tbl td{display:block;width:100%;min-width:0}
+  .compare-tbl thead{display:none}
+  .compare-tbl tr{padding:14px 0;border-bottom:1px solid #24242e}
+  .compare-tbl tr:last-child{border-bottom:0;padding-bottom:0}
+  .compare-tbl td{padding:0;border:0}
+  .compare-tbl td:first-child{font-size:15px;margin-bottom:8px;color:#fff}
+  .compare-tbl td[data-label]{margin-top:8px;padding:10px 12px;border-radius:10px;background:#14141b;border:1px solid #262630}
+  .compare-tbl td.win[data-label]{border-color:#ff2b3a55;background:#1a1014}
+  .compare-tbl td[data-label]::before{content:attr(data-label);display:block;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#9d9daa;margin-bottom:4px}
+  .compare-tbl td.win[data-label]::before{color:#ff5a69}
 }
