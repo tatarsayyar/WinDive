@@ -132,7 +132,7 @@ impl TtsVoice {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct AudioPrefs {
     pub spoken: bool,
     pub hints: bool,
@@ -141,12 +141,25 @@ pub(crate) struct AudioPrefs {
     pub tts_voice: TtsVoice,
 }
 
+static AUDIO_CACHE: std::sync::Mutex<Option<(PathBuf, AudioPrefs)>> = std::sync::Mutex::new(None);
+
 pub(crate) fn audio() -> AudioPrefs {
-    let parsed = local().ok()
-        .and_then(|root| fs::read(root.join(r"WinDive\audio-v1.json")).ok())
+    let Ok(root) = local() else { return AudioPrefs::default(); };
+    if let Ok(guard) = AUDIO_CACHE.lock()
+        && let Some((cached_root, prefs)) = guard.as_ref()
+        && cached_root == &root
+    {
+        return prefs.clone();
+    }
+    let parsed = fs::read(root.join(r"WinDive\audio-v1.json"))
+        .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .unwrap_or_default();
-    audio_from_json(&parsed)
+    let prefs = audio_from_json(&parsed);
+    if let Ok(mut guard) = AUDIO_CACHE.lock() {
+        *guard = Some((root, prefs.clone()));
+    }
+    prefs
 }
 
 fn audio_from_json(parsed: &Value) -> AudioPrefs {
@@ -167,8 +180,12 @@ pub(crate) fn quiet() -> bool {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
+    let root = local()?;
     let bytes = audio_json(p).to_string().into_bytes();
-    write_bytes(&local()?.join(r"WinDive\audio-v1.json"), bytes)?;
+    write_bytes(&root.join(r"WinDive\audio-v1.json"), bytes)?;
+    if let Ok(mut guard) = AUDIO_CACHE.lock() {
+        *guard = Some((root, p.clone()));
+    }
     QUIET.get_or_init(Default::default).store(!p.hints, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }

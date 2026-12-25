@@ -1,8 +1,20 @@
 //! A modifier-only chord cannot be registered with RegisterHotKey. Track it
 //! on the window thread and post only on full release.
 use super::*;
-use std::{fs, io, path::PathBuf};
-use windows::Win32::Foundation::HINSTANCE;
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use windows::Win32::{
+    Foundation::HINSTANCE,
+    System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
+};
 
 pub(super) const TOGGLE: u32 = WM_APP + 53;
 pub(super) const ALT_ID: i32 = 0x5745;
@@ -95,10 +107,27 @@ impl Chord {
     }
 }
 
+struct HookThread {
+    id: u32,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        if unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_OWNER: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
     static ACTIVE: Cell<Choice> = const { Cell::new(Choice::Off) };
     static OWNER: Cell<HWND> = Cell::new(HWND::default());
-    static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static HOOK: RefCell<Option<HookThread>> = const { RefCell::new(None) };
     static CHORD: Cell<Chord> = Cell::new(Chord::default());
 }
 
@@ -130,7 +159,7 @@ fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bo
 }
 
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.get() == Choice::CtrlWin {
+    if code == HC_ACTION as i32 && HOOK_ACTIVE.load(Ordering::Acquire) {
         // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let mut chord = CHORD.get();
@@ -149,7 +178,10 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             #[cfg(feature="desktop-lab")]
             super::coach::toggle();
         } else if fire {
-            let _ = unsafe { PostMessageW(Some(OWNER.get()), TOGGLE, WPARAM(0), LPARAM(0)) };
+            let owner = HOOK_OWNER.load(Ordering::Acquire);
+            if owner != 0 {
+                let _ = unsafe { PostMessageW(Some(HWND(owner as *mut _)), TOGGLE, WPARAM(0), LPARAM(0)) };
+            }
         }
         if replaced {
             return LRESULT(1);
@@ -200,13 +232,48 @@ fn save_choice(choice: Choice) -> io::Result<()> {
     result
 }
 
+fn start_hook_thread() -> Result<HookThread, &'static str> {
+    let err = bi(
+        "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
+        "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
+    );
+    let (tx, rx) = mpsc::sync_channel(0);
+    let worker = thread::Builder::new()
+        .name("WinDive-Hotkey".into())
+        .spawn(move || unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+            let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0) else {
+                return;
+            };
+            struct HookGuard(HHOOK);
+            impl Drop for HookGuard {
+                fn drop(&mut self) {
+                    unsafe { let _ = UnhookWindowsHookEx(self.0); }
+                }
+            }
+            let _guard = HookGuard(hook);
+            let mut m = MSG::default();
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+            if tx.send(GetCurrentThreadId()).is_err() {
+                return;
+            }
+            while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        })
+        .map_err(|_| err)?;
+    let id = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| err)?;
+    Ok(HookThread { id, worker: Some(worker) })
+}
+
 fn detach(hwnd: HWND, choice: Choice) {
     unsafe {
         match choice {
             Choice::CtrlWin => {
-                if let Some(hook) = HOOK.take() {
-                    let _ = UnhookWindowsHookEx(hook);
-                }
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                HOOK.with_borrow_mut(|slot| { slot.take(); });
             }
             Choice::CtrlAltD => {
                 let _ = UnregisterHotKey(Some(hwnd), ALT_ID);
@@ -222,19 +289,21 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
     if next == old && persist {
         return save_choice(next).map_err(|_| save_error());
     }
+    HOOK_OWNER.store(hwnd.0 as isize, Ordering::Release);
     // Keep the old binding if the other application already owns Ctrl+Alt+D
     // or the selected preference cannot be committed.
     unsafe {
         match next {
             Choice::CtrlWin => {
-                let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map_err(|_| {
-                    bi(
-                        "Cannot enable Ctrl+Win. Try Ctrl+Alt+D.",
-                        "Не удалось включить Ctrl+Win. Выберите Ctrl+Alt+D.",
-                    )
-                })?;
-                HOOK.set(Some(hook));
+                HOOK_ACTIVE.store(true, Ordering::Release);
+                let ht = match start_hook_thread() {
+                    Ok(ht) => ht,
+                    Err(e) => {
+                        HOOK_ACTIVE.store(old == Choice::CtrlWin, Ordering::Release);
+                        return Err(e);
+                    }
+                };
+                HOOK.with_borrow_mut(|slot| { *slot = Some(ht); });
             }
             Choice::CtrlAltD => {
                 RegisterHotKey(Some(hwnd), ALT_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_D.0.into()).map_err(
@@ -253,8 +322,11 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
         detach(hwnd, next);
         return Err(save_error());
     }
-    detach(hwnd, old);
+    if old != next {
+        detach(hwnd, old);
+    }
     ACTIVE.set(next);
+    HOOK_ACTIVE.store(next == Choice::CtrlWin, Ordering::Release);
     crate::platform::win::monitor::dictation_alt_shortcut(next == Choice::CtrlAltD);
     Ok(())
 }
@@ -323,6 +395,7 @@ pub(super) fn remove(hwnd: HWND) {
     if OWNER.get() == hwnd {
         detach(hwnd, ACTIVE.replace(Choice::Off));
         OWNER.set(HWND::default());
+        HOOK_OWNER.store(0, Ordering::Release);
     }
 }
 
@@ -535,7 +608,7 @@ mod tests {
             None, WINDOW_STYLE::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
         install(window);
         assert_eq!(shortcut(), Some("Ctrl+Win"));
-        assert!(HOOK.get().is_some());
+        assert!(HOOK.with_borrow(Option::is_some));
         remove(window);
         unsafe { DestroyWindow(window).unwrap(); }
         assert_eq!(fs::read(&path).unwrap(), [1]);

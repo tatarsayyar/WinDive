@@ -605,11 +605,30 @@ fn displayed(message: &str) -> std::borrow::Cow<'_, str> {
 mod gallery;
 
 fn paint(hwnd: HWND) {
-    // SAFETY: paired BeginPaint/EndPaint during WM_PAINT only.
+    // SAFETY: paired BeginPaint/EndPaint during WM_PAINT only; double-buffered
+    // via a compatible memory DC to prevent flicker on move/redraw.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        paint_surface(dc, &ps.rcPaint);
+        let mut client = RECT::default();
+        let w = if GetClientRect(hwnd, &mut client).is_ok() { client.right - client.left } else { 0 };
+        let h = if w > 0 { client.bottom - client.top } else { 0 };
+        let mem = if w > 0 && h > 0 { CreateCompatibleDC(Some(dc)) } else { HDC::default() };
+        let bmp = if !mem.is_invalid() { CreateCompatibleBitmap(dc, w, h) } else { HBITMAP::default() };
+        if !mem.is_invalid() && !bmp.is_invalid() {
+            let old = SelectObject(mem, bmp.into());
+            paint_surface(mem, &ps.rcPaint);
+            let dw = (ps.rcPaint.right - ps.rcPaint.left).max(0);
+            let dh = (ps.rcPaint.bottom - ps.rcPaint.top).max(0);
+            let _ = BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, dw, dh, Some(mem), ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            let _ = SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+        } else {
+            if !bmp.is_invalid() { let _ = DeleteObject(bmp.into()); }
+            if !mem.is_invalid() { let _ = DeleteDC(mem); }
+            paint_surface(dc, &ps.rcPaint);
+        }
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -1164,6 +1183,7 @@ fn render_page(hwnd: HWND, prefs: bool) {
     );
     set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
     unsafe {
+        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None);
         for &(id, _, _) in CONTROLS {
             let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
         }
@@ -1181,6 +1201,7 @@ fn render_page(hwnd: HWND, prefs: bool) {
                 TASK
             },
         )));
+        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
@@ -2549,16 +2570,18 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         create_controls(hwnd)?;
         label_accessible_controls(hwnd);
         SETTINGS_OWNER.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
-        setup::refresh_devices();
         tips::attach(hwnd);
         if !isolated {
             hotkey::install(hwnd);
             let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
         }
-        // Building the Start menu index can take longer than launching Notepad.
-        // Populate the existing OnceLock outside the voice/action threads using STA.
+        // Keep cold start instant: run Start menu indexing and Installed Apps
+        // registry refresh off the UI thread.
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(|| {
             super::apps::init();
+            if !crate::STORE {
+                let _ = crate::install::apps::refresh();
+            }
         });
         fill(hwnd, &cfg);
         // Probe availability without taking the shortcut away while idle.
@@ -2572,9 +2595,6 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         tray::prepare(hwnd, wc.hIcon);
         let _ = SetTimer(Some(hwnd), 2, 5000, None);
         setup::home(hwnd);
-        if !crate::STORE && let Err(e) = crate::install::apps::refresh() {
-            status(hwnd, &e, true);
-        }
         if let Some(warning) = crate::settings::profile_warning() {
             status(hwnd, warning, true);
         }
@@ -2588,6 +2608,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             hwnd,
             TASK,
         )));
+        setup::refresh_devices();
         let mut msg = MSG::default();
         loop {
             match GetMessageW(&mut msg, None, 0, 0).0 {

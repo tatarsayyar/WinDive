@@ -291,14 +291,18 @@ pub(super) fn home(hwnd: HWND) {
     status(hwnd, state, false);
 }
 pub(super) fn labels(hwnd: HWND) {
-    let path = text(child(hwnd, SPEECH));
-    let speech = Path::new(&path);
-    let selected = giga_present(speech);
-    GIGA_SELECTED.set(selected);
-    SPEECH_READY.set(selected || is_pack(speech));
-    KNOWN_GIGA.replace(if selected { Some(speech.to_owned()) } else { find_giga() });
-    refresh_asr();
-    refresh_voice();
+    static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let need_scan = SETUP.get() || !INIT.swap(true, std::sync::atomic::Ordering::AcqRel);
+    if need_scan {
+        let path = text(child(hwnd, SPEECH));
+        let speech = Path::new(&path);
+        let selected = giga_present(speech);
+        GIGA_SELECTED.set(selected);
+        SPEECH_READY.set(selected || is_pack(speech));
+        KNOWN_GIGA.replace(if selected { Some(speech.to_owned()) } else { find_giga() });
+        refresh_asr();
+        refresh_voice();
+    }
     set(
         child(hwnd, INSTALL),
         if crate::STORE {

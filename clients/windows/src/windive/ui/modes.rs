@@ -19,7 +19,15 @@ const TABS: [(i32, &str, &str); 4] = [
 const CUSTOM: i32 = 0;
 const LOCAL: i32 = 4;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
-thread_local! { static TAB_ID:Cell<i32>=const{Cell::new(0)}; }
+thread_local! {
+    static TAB_ID: Cell<i32> = const { Cell::new(0) };
+    static KEYS_CACHE: RefCell<Option<Vec<(i32, bool)>>> = const { RefCell::new(None) };
+    static LIVE_CACHE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+pub(super) fn invalidate_cache() {
+    KEYS_CACHE.with_borrow_mut(|c| *c = None);
+    LIVE_CACHE.with_borrow_mut(|c| *c = None);
+}
 pub(super) fn restore() {
     // Profiles 1..3 were written by the old route picker. Their provider
     // is still resolved once on load, never rewritten merely by opening UI.
@@ -145,28 +153,47 @@ pub(super) fn labels(hwnd: HWND) {
     );
     let cfg = settings(hwnd);
     TAB_ID.set(0);
+    let saved_map = KEYS_CACHE.with_borrow_mut(|cache| {
+        cache.get_or_insert_with(|| {
+            TABS.iter()
+                .map(|&(id, url, _)| (id, !settings::for_endpoint(url).key.is_empty()))
+                .collect()
+        }).clone()
+    });
     for (id, url, name) in TABS {
         if cfg.endpoint == url {
             TAB_ID.set(id);
         }
-        let saved = !settings::for_endpoint(url).key.is_empty();
-        set(child(hwnd, id), &format!("{name}{}", if saved { " ✓" } else { "" }));
+        let saved = saved_map.iter().any(|&(k, v)| k == id && v);
+        let label = format!("{name}{}", if saved { " ✓" } else { "" });
+        if text(child(hwnd, id)) != label {
+            set(child(hwnd, id), &label);
+        }
     }
-    let live = if settings::audio().fast_live { bi("Fast cascade", "Быстрый каскад") } else { Routes::load(&cfg)
-        .map(|r| {
-            if r.live.protocol == "google-live" {
-                "Gemini"
-            } else {
-                "OpenAI"
-            }
+    let live = if settings::audio().fast_live {
+        bi("Fast cascade", "Быстрый каскад").to_owned()
+    } else {
+        LIVE_CACHE.with_borrow_mut(|cache| {
+            cache.get_or_insert_with(|| {
+                Routes::load(&cfg)
+                    .map(|r| {
+                        if r.live.protocol == "google-live" {
+                            "Gemini".to_owned()
+                        } else {
+                            "OpenAI".to_owned()
+                        }
+                    })
+                    .unwrap_or_else(|_| "—".to_owned())
+            }).clone()
         })
-        .unwrap_or("—") };
-    set(
-        child(hwnd, ROUTES),
-        &format!("{} · {live}  ▾", bi("Conversation", "Разговор")),
-    );
+    };
+    let route_text = format!("{} · {live}  ▾", bi("Conversation", "Разговор"));
+    if text(child(hwnd, ROUTES)) != route_text {
+        set(child(hwnd, ROUTES), &route_text);
+    }
 }
 pub(super) fn saved(_hwnd: HWND) -> Result<(), String> {
+    invalidate_cache();
     if !offline() && selected_mode() != CUSTOM {
         settings::save_ui_route(0)?;
         CURRENT.store(0, Ordering::Release);

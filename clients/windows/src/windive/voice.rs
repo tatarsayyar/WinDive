@@ -491,7 +491,15 @@ fn submit(request: Request) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("WinDive-Speech".into())
-        .spawn(move || owner(rx))
+        .spawn(move || {
+            // Keep ONNX streaming inference below normal priority so Windows DWM,
+            // scrolling, and window dragging never stutter during voice sessions.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            owner(rx)
+        })
         .map_err(|_| NO_WORKER)?;
     tx.send(request).map_err(|_| NO_WORKER)?;
     *sender = Some(tx);
