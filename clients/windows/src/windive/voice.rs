@@ -60,16 +60,18 @@ fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
-// An undecided endpoint may extend VAD by at most 80 ms. A positive
-// endpoint still releases on the existing pause guard.
+// An undecided endpoint may extend VAD by at most 80 ms for commands, or 280 ms
+// for natural mid-sentence dictation pauses (up to 760 ms total when EOU says mid-clause).
 const EOU_TAIL_FRAMES: u32 = 4;
+const DICTATION_EOU_TAIL: u32 = 8;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
-const DRAIN_QUIET: u32 = 10;
-const DICTATION_END: u32 = 18;
+const DRAIN_QUIET: u32 = 11; // 220 ms before speculative tail decode
+const DICTATION_END: u32 = 22; // 440 ms natural end-of-phrase pause in dictation (600 ms with mid-clause EOU)
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
     assert!(DRAIN_QUIET * 20 >= 200);
-    assert!(DICTATION_END > 17 && DICTATION_END * 20 <= 380);
+    assert!(DICTATION_END >= 20 && DICTATION_END * 20 <= 520);
+    assert!(DICTATION_EOU_TAIL >= EOU_TAIL_FRAMES);
 }
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
@@ -175,14 +177,14 @@ impl VoiceActivity for AdaptiveVad {
             return level > (self.noise * 3.0).max(850.0) && rate < 0.28;
         }
         let threshold = if active {
-            (self.noise * 1.65).clamp(75., 1400.)
+            (self.noise * 1.55).clamp(60., 1400.)
         } else {
             (self.noise * 2.45).clamp(145., 1800.)
         };
-        let above = level > threshold.max(self.noise * if active { 1.18 } else { 1.40 });
-        // Reject broadband hiss / mic clicks on onset (high zero-crossing rate).
-        // Once active, allow fricatives ("с", "ш") to continue normally.
-        if !active && rate >= 0.30 {
+        let above = level > threshold.max(self.noise * if active { 1.15 } else { 1.40 });
+        // Reject broadband white hiss (ZCR ~0.50) on onset while letting Russian
+        // fricatives ("с", "ш", "ч" at ~0.30-0.37) trigger cleanly.
+        if !active && rate >= 0.38 {
             return false;
         }
         above
@@ -357,7 +359,8 @@ impl<V: VoiceActivity> Gate<V> {
         // EOU is advisory within a bounded silence window. A missing or
         // invalid model retains the established VAD behavior.
         let endpoint = (self.voiced >= 2).then(||decoder.phrase_ended(frame)).flatten();
-        let silence_limit = end_frames + if endpoint == Some(false) { EOU_TAIL_FRAMES } else { 0 };
+        let extra = if decoder.dictation { DICTATION_EOU_TAIL } else { EOU_TAIL_FRAMES };
+        let silence_limit = end_frames + if endpoint == Some(false) { extra } else { 0 };
         if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
@@ -367,7 +370,13 @@ impl<V: VoiceActivity> Gate<V> {
         let short_reply = voiced_frames <= 60 && self.tonal >= 2 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         let quiet_ms = self.quiet.saturating_mul(20);
-        self.pre.clear();
+        // Preserve the last 160 ms (8 frames) of deferred trailing audio so a
+        // soft opening consonant ("ч", "ш", "с") spoken right after a pause is
+        // never clipped at the start of the next phrase.
+        let retain = if decoder.dictation { 8 } else { 0 };
+        while self.pre.len() > retain {
+            self.pre.pop_front();
+        }
         self.voiced = 0;
         self.tonal = 0;
         self.utt_peak = 0.0;
@@ -648,6 +657,49 @@ fn synthesized_named_stops() {
 
 #[cfg(feature = "desktop-lab")]
 #[test]
+#[ignore = "regression test for ORT streaming speed and natural 420ms mid-sentence pauses"]
+fn bench_asr_speed_and_pauses() {
+    let _apt = crate::Apartment::new().unwrap();
+    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
+    let speaker = crate::giga::edge::Edge::new().unwrap();
+    let clauses = [
+        "Давай",
+        "проверим",
+        "что мы можем с этим сделать",
+        "чтобы ускорить и улучшить качество.",
+    ];
+    let mut pcm_paused = Vec::new();
+    for (idx, part) in clauses.iter().enumerate() {
+        if idx > 0 { pcm_paused.extend(std::iter::repeat_n(0i16, FRAME * 21)); } // 420ms natural pause
+        pcm_paused.extend(speaker.render(part).unwrap());
+    }
+    let t0 = Instant::now();
+    let mut g = prepared(&pack, true).unwrap();
+    let load_ms = t0.elapsed().as_millis();
+    g.dictation = true;
+    g.reset();
+    let mut gate = Gate::new(true);
+    gate.hotkey = true;
+    let base = Instant::now();
+    let mut got = Vec::new();
+    let pad = vec![0i16; FRAME * 40];
+    let t1 = Instant::now();
+    for (i, chunk) in pad.chunks(FRAME).chain(pcm_paused.chunks(FRAME)).chain(pad.chunks(FRAME)).enumerate() {
+        let mut b = [0i16; FRAME];
+        b[..chunk.len()].copy_from_slice(chunk);
+        if let Some((t, _)) = gate.feed(&mut g, &b, base + Duration::from_millis(20 * i as u64)).unwrap() {
+            got.push(t);
+        }
+    }
+    let decode_ms = t1.elapsed().as_millis();
+    let joined = got.join(" ").to_lowercase();
+    println!("load_ms={load_ms} decode_ms={decode_ms} segments={} PAUSED_420MS -> {got:?}", got.len());
+    assert!(got.len() <= 2, "over-split natural 420ms pauses into {} chunks: {got:?}", got.len());
+    assert!(joined.contains("чтобы") && joined.contains("ускорить"), "clipped phrase: {got:?}");
+}
+
+#[cfg(feature = "desktop-lab")]
+#[test]
 #[ignore = "diagnostic probe for GigaAM RNN-T hallucinations and pauses"]
 fn probe_rnnt_hallucinations() {
     let _apt = crate::Apartment::new().unwrap();
@@ -784,7 +836,7 @@ fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate
     gate.hotkey = dictate;
     let reset_ms = switch.elapsed().as_millis();
     let mut got = Vec::new();
-    let silence = [0i16; FRAME * 24];
+    let silence = [0i16; FRAME * 34];
     for (i, chunk) in silence.chunks(FRAME).chain(pcm.chunks(FRAME)).chain(silence.chunks(FRAME)).enumerate() {
         let mut block = [0i16; FRAME];
         block[..chunk.len()].copy_from_slice(chunk);
@@ -817,18 +869,23 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let enhanced = req.pack.join("dictation").is_dir();
         if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
             cached = None;
-            // Load 900 MB weights at NORMAL priority for fastest cold start, then
-            // drop back to BELOW_NORMAL for smooth desktop streaming afterwards.
+            // Background warm-up stays BELOW_NORMAL when idle so app startup stays snappy;
+            // active user listening/loading runs at NORMAL so background apps never preempt ASR.
+            let prio = if matches!(req.job, Job::Warm) {
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            } else {
+                windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            };
             unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                let _ = SetThreadPriority(GetCurrentThread(), prio);
             }
             #[cfg(any(feature = "desktop-lab", test))]
             let loading = Instant::now();
             let loaded = prepared(&req.pack, enhanced);
             unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             }
             #[cfg(any(feature = "desktop-lab", test))]
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {

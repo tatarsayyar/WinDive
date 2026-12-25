@@ -280,8 +280,8 @@ impl Capture {
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
-            // 200 ms shared-mode buffer absorbs RDP virtual-channel jitter without drops.
-            const BUFFER_100NS: i64 = 2_000_000;
+            // 400 ms shared-mode buffer absorbs laptop driver, Bluetooth, and RDP jitter without drops.
+            const BUFFER_100NS: i64 = 4_000_000;
             const AUTO_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -401,9 +401,9 @@ impl Capture {
                 self.reader
                     .ReleaseBuffer(frames)
                     .map_err(|e| wasapi_err("release", e))?;
-                // Cap backlog to 1 second so a sudden RDP burst cannot cause multi-second latency.
-                if self.pending.len() > FRAME * 50 {
-                    let drop_n = self.pending.len() - FRAME * 10;
+                // Cap backlog to 2 seconds so a driver burst cannot cause multi-second latency or chop words.
+                if self.pending.len() > FRAME * 100 {
+                    let drop_n = self.pending.len() - FRAME * 20;
                     self.pending.drain(..drop_n);
                 }
             }
