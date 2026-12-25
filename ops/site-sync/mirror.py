@@ -32,7 +32,7 @@ SITE_REVISIONS = {
     "v2.0.3": "249f19a523f97b5254048673f7614ff1a04624e9",
     "v2.0.6": "07633b2183322980186962e08c47050402397ee7",
     "v3.0.0": "cc7d26c3b2bd8bf1e6a58aae09b1cba53b8be80b",
-    "v5.2.15": "8e08b723bb7e527ba63574d514f7a64f1c111487",
+    "v5.2.15": "8bd4caca4c17be1f3e5a419eaaaeb5b79cb21d56",
 }
 TAG = r"v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})"
 PAGES = ("index.html", "ru/index.html", "en/index.html")
