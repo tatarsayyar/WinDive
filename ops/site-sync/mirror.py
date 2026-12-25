@@ -106,9 +106,18 @@ def release_info():
         check(item["state"] == "uploaded" and 0 < item["size"] <= limit, "invalid asset")
         assets[name] = (item["id"], item["size"], item.get("digest"))
     body = info.get("body") or ""
-    revision = sha(json.dumps([tag, assets, body, sha(Path(__file__).read_bytes())],
+    revision = sha(json.dumps([tag, assets, body, main_head_sha(), sha(Path(__file__).read_bytes())],
                               sort_keys=True).encode())[:16]
     return tag, assets, body, revision
+
+
+def main_head_sha():
+    try:
+        ref = json.loads(get("https://api.github.com/repos/" + REPO + "/git/ref/heads/main", 65536))
+        sha_hex = ref.get("object", {}).get("sha", "")
+        return sha_hex if re.fullmatch(r"[0-9a-f]{40}", sha_hex) else ""
+    except Exception:
+        return ""
 
 
 def download(tag, assets, name):
@@ -311,11 +320,23 @@ def publish_current():
     sums = download(tag, assets, "SHA256SUMS.txt")
     exe = download(tag, assets, "WinDive.exe")
     authenticate(tag, exe, feed, sums, PUB.read_bytes())
-    ref = SITE_REVISIONS.get(tag, "refs/tags/"+tag)
-    source = get(f"https://codeload.github.com/{REPO}/zip/{ref}", 48*MIB)
+    main_sha = main_head_sha()
+    refs = [SITE_REVISIONS[tag]] if tag in SITE_REVISIONS else ([main_sha, "refs/tags/"+tag] if main_sha else ["refs/tags/"+tag])
     with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
         stage = Path(tmp)
-        render(stage, tag, len(exe), rev, body, source)
+        last_err = None
+        for ref in refs:
+            try:
+                source = get(f"https://codeload.github.com/{REPO}/zip/{ref}", 48*MIB)
+                render(stage, tag, len(exe), rev, body, source)
+                last_err = None
+                break
+            except Exception as err:
+                last_err = err
+                for child in list(stage.iterdir()):
+                    shutil.rmtree(child) if child.is_dir() else child.unlink()
+        if last_err is not None:
+            raise last_err
         put(stage, f"downloads/{tag}/WinDive.exe", exe)
         os.link(stage / "downloads" / tag / "WinDive.exe", stage / "downloads/WinDive.exe")
         if previous and tag != old_tag:

@@ -1,0 +1,71 @@
+name: Sync GitHub showcase on release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable tag (e.g. v5.2.17)
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: sync-showcase
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - name: Sync README, docs metadata, and main branch (zero compile)
+        run: |
+          set -euo pipefail
+          git config user.name "tatarsayyar"
+          git config user.email "270239738+tatarsayyar@users.noreply.github.com"
+          python3 ops/site-sync/sync_showcase.py --tag "$RELEASE_TAG" --token "$GH_TOKEN"
+          if ! git diff --quiet -- README.md docs/; then
+            git add README.md docs/
+            git commit -m "docs: auto-sync showcase metadata for $RELEASE_TAG [skip ci]"
+          fi
+          git push origin HEAD:refs/heads/main
+      - name: Prune obsolete pre-release workflow runs
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "WinDive-sync/1"}
+          def api(path, method="GET"):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}", headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  body = r.read()
+                  return json.loads(body) if body else None
+          rel = api(f"releases/tags/{tag}")
+          # Keep runs from 10 minutes before the release onward
+          cutoff = rel.get("published_at", "")
+          if not cutoff:
+              raise SystemExit(0)
+          from datetime import datetime, timedelta, timezone
+          cut_dt = datetime.fromisoformat(cutoff.replace("Z", "+00:00")) - timedelta(minutes=10)
+          runs = api("actions/runs?per_page=50").get("workflow_runs", [])
+          deleted = 0
+          for run in runs:
+              created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+              if created < cut_dt and run["status"] == "completed":
+                  try:
+                      api(f"actions/runs/{run['id']}", method="DELETE")
+                      deleted += 1
+                  except Exception:
+                      pass
+          print(f"Pruned {deleted} obsolete workflow runs older than {cut_dt.isoformat()}")
+          PY
