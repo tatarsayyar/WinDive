@@ -25,12 +25,14 @@ enum Choice {
     CtrlWin = 1,
     CtrlAltD = 2,
     Off = 3,
+    Custom = 4,
 }
 impl Choice {
     fn decode(value: u8) -> Self {
         match value {
             1 => Self::CtrlWin,
             2 => Self::CtrlAltD,
+            4 => Self::Custom,
             _ => Self::Off,
         }
     }
@@ -38,6 +40,7 @@ impl Choice {
         match self {
             Self::CtrlWin => "Ctrl+Win",
             Self::CtrlAltD => "Ctrl+Alt+D",
+            Self::Custom => bi("Custom","Своя клавиша"),
             Self::Off => bi("Off", "Выкл."),
         }
     }
@@ -158,6 +161,188 @@ fn replace_win_up(win: VIRTUAL_KEY, mut send: impl FnMut(&[INPUT]) -> u32) -> bo
     sent == batch.len() as u32
 }
 
+// Packed as VK in the low byte, MOD_* in the high byte. Never store a sequence.
+static BINDING: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static RECORD: AtomicIsize = AtomicIsize::new(0);
+const KEY_READY: u32 = WM_APP + 81;
+
+fn modifier(k: u16) -> u16 {
+    match k {
+        164|165|18 => 1, 162|163|17 => 2, 160|161|16 => 4, 91|92 => 8, _ => 0
+    }
+}
+
+fn allowed(code: u16) -> bool {
+    let (k,m) = (code & 255,code >> 8);
+    if k==0 {return m<=15 && m.count_ones()>=2;}
+    if m > 15 || matches!(k,0..=7|27|231|255) { return false; }
+    if modifier(k) != 0 { return m == 0 && matches!(k,163|165); }
+    m != 0 || matches!(k,19|20|45|112..=135|145)
+}
+
+fn key_name(code:u16) -> String {
+    let k = code & 255;
+    let mut out = String::new();
+    for (bit,name) in [(2,"Ctrl+"),(1,"Alt+"),(4,"Shift+"),(8,"Win+")] {
+        if (code >> 8) & bit != 0 {out.push_str(name);}
+    }
+    if k==0 {out.pop(); return out;}
+    let name = match k {
+        163=>"RCtrl".into(),165=>"RAlt".into(),45=>"Insert".into(),19=>"Pause".into(),
+        20=>"CapsLock".into(),145=>"ScrollLock".into(),32=>"Space".into(),
+        112..=135=>format!("F{}",k-111),48..=57|65..=90=>(k as u8 as char).to_string(),
+        _=>unsafe {
+            let scan=MapVirtualKeyW(k as u32,MAPVK_VK_TO_VSC_EX);
+            let mut buf=[0u16;48];
+            let len=GetKeyNameTextW((((scan & 255)<<16) | if scan>255 {1<<24}else{0}) as i32,&mut buf);
+            if len>0 { String::from_utf16_lossy(&buf[..len as usize]) } else {format!("VK {k:02X}")}
+        }
+    };
+    out.push_str(&name);
+    out
+}
+
+#[derive(Default,Clone,Copy)]
+struct Custom { mods:u16, pending:u16, blocked:bool, swallowed:bool }
+thread_local! {
+    static CUSTOM: Cell<Custom> = Cell::new(Custom::default());
+    static WORD: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+impl Custom {
+    fn update(&mut self,k:u16,down:bool,binding:u16) -> (bool,u16) {
+        let bit=modifier(k);
+        let recording=binding==0;
+        let candidate=k | (self.mods<<8);
+        let mut result=0;
+        let mut eat=false;
+        if down {
+            if bit!=0 {
+                if self.mods & bit == 0 {
+                    if self.pending!=0 {self.blocked=true;}
+                    if self.mods==0 && matches!(k,163|165) && (recording || binding==k) {
+                        self.pending=k;
+                    }
+                    self.mods|=bit;
+                    if self.mods.count_ones()>1 && (recording || binding==self.mods<<8) {
+                        self.pending=self.mods<<8;
+                        self.blocked=false;
+                    }
+                }
+            } else if self.pending & 255 == k {
+                eat=self.swallowed;
+            } else {
+                if self.pending!=0 { self.blocked=true; }
+                if recording || (binding==candidate && allowed(candidate) && !self.blocked) {
+                    self.pending=candidate;
+                    self.blocked=false;
+                    self.swallowed=true;
+                    eat=true;
+                }
+            }
+        } else {
+            self.mods&=!bit;
+            if self.pending & 255 == k || (bit!=0 && self.pending!=0 && self.pending & 255 == 0 && self.mods==0) {
+                eat=self.swallowed;
+                if !self.blocked {result=self.pending;}
+                self.pending=0;
+                self.swallowed=false;
+            }
+            if self.mods==0 {self.blocked=false;}
+        }
+        (eat,result)
+    }
+}
+
+unsafe extern "system" fn editor(h:HWND,m:u32,w:WPARAM,l:LPARAM)->isize {
+    unsafe {
+        match m {
+            WM_INITDIALOG => {
+                set(child(h,2),bi("Cancel","Отмена"));
+                if l.0==1 {
+                    set(child(h,10),bi("Press a key or shortcut. Esc cancels.","Нажмите клавишу или сочетание. Esc — отмена."));
+                    let _=EnableWindow(child(h,1),false);
+                    let _=EnableWindow(child(h,11),false);
+                    RECORD.store(h.0 as isize,Ordering::Release);
+                } else {
+                    set(child(h,10),bi("Control word or phrase","Кодовое слово или фраза"));
+                    set(child(h,11),crate::settings::audio().control_word_display());
+                }
+                1
+            }
+            KEY_READY => {
+                let key=w.0 as u16;
+                if key & 255==27 {let _=EndDialog(h,0);}
+                else if allowed(key) {
+                    set(child(h,11),&key_name(key));
+                    let _=EnableWindow(child(h,1),true);
+                } else {
+                    set(child(h,11),bi("Use a modifier","Добавьте модификатор"));
+                    let _=EnableWindow(child(h,1),false);
+                }
+                let _=SetWindowLongPtrW(h,GWLP_USERDATA,key as isize);
+                1
+            }
+            WM_COMMAND if w.0 & 65535 == 1 => {
+                let key=GetWindowLongPtrW(h,GWLP_USERDATA) as u16;
+                if RECORD.load(Ordering::Acquire)!=0 {
+                    if allowed(key) {let _=EndDialog(h,key as isize);}
+                } else {
+                    let word=text(child(h,11));
+                    if crate::settings::valid_word(word.trim()){
+                        WORD.replace(word);
+                        let _=EndDialog(h,1);
+                    } else {set(child(h,10),bi("Use 3 to 48 letters or digits","Введите от 3 до 48 букв или цифр"));}
+                }
+                1
+            }
+            WM_ACTIVATE if w.0 & 65535 == 0 && RECORD.load(Ordering::Acquire)!=0 => {
+                RECORD.store(0,Ordering::Release);
+                let _=EndDialog(h,0);
+                1
+            }
+            WM_CLOSE|WM_COMMAND if m==WM_CLOSE || w.0 & 65535==2 => {let _=EndDialog(h,0);1}
+            _=>0
+        }
+    }
+}
+
+fn edit(hwnd:HWND,keys:bool) {
+    let old=ACTIVE.get();
+    if keys {
+        detach(hwnd,old);
+        ACTIVE.set(Choice::Off);
+        if let Err(e)=apply(hwnd,Choice::CtrlWin,false){
+            let _=apply(hwnd,old,false);
+            return status(hwnd,e,true);
+        }
+    }
+    let value=unsafe {
+        DialogBoxParamW(GetModuleHandleW(None).ok().map(|m|HINSTANCE(m.0)),PCWSTR(301 as *const u16),Some(hwnd),Some(editor),LPARAM(keys as isize))
+    };
+    RECORD.store(0,Ordering::Release);
+    if !keys {
+        if value==1 {apply_ui_setting(hwnd,Setting::ControlWord(WORD.take()));}
+        return;
+    }
+    detach(hwnd,Choice::CtrlWin);
+    ACTIVE.set(Choice::Off);
+    if value==0xa00 {return show_setting_result(hwnd,save_setting(hwnd,Choice::CtrlWin));}
+    if value>0 && allowed(value as u16) {
+        let mut p=crate::settings::audio();
+        let before=p.custom_key;
+        p.custom_key=value as u16;
+        if crate::settings::save_audio(&p).is_ok() {
+            let result=save_setting(hwnd,Choice::Custom);
+            if result.is_ok(){return show_setting_result(hwnd,result);}
+            p.custom_key=before;
+            let _=crate::settings::save_audio(&p);
+        }
+        status(hwnd,save_error(),true);
+    }
+    if let Err(e)=apply(hwnd,old,false){status(hwnd,e,true);}
+}
+
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && HOOK_ACTIVE.load(Ordering::Acquire) {
         // SAFETY: HC_ACTION for WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT.
@@ -167,7 +352,22 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if super::coaching() && event.flags.contains(LLKHF_INJECTED) {
             return unsafe { CallNextHookEx(None, code, wp, lp) };
         }
-        let (fire, mask) = chord.transition(event.vkCode, down, event.dwExtraInfo);
+        let dialog=RECORD.load(Ordering::Acquire);
+        let binding=BINDING.load(Ordering::Acquire);
+        let (fire,mask)=if dialog!=0 || binding!=0 {
+            if event.dwExtraInfo==crate::platform::keys::EXTRA_INFO || event.flags.contains(LLKHF_INJECTED) {
+                return unsafe {CallNextHookEx(None,code,wp,lp)};
+            }
+            let mut state=CUSTOM.get();
+            let (eat,key)=state.update(event.vkCode as u16,down,binding);
+            CUSTOM.set(state);
+            if key!=0 {
+                let (dest,msg)=if dialog!=0 {(dialog,KEY_READY)}else{(HOOK_OWNER.load(Ordering::Acquire),TOGGLE)};
+                let _=unsafe{PostMessageW(Some(HWND(dest as *mut _)),msg,WPARAM(key as usize),LPARAM(0))};
+            }
+            if eat {return LRESULT(1);}
+            (false,None)
+        }else{chord.transition(event.vkCode, down, event.dwExtraInfo)};
         CHORD.set(chord);
         // Publish state before SendInput can re-enter this hook. On failure
         // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
@@ -199,7 +399,7 @@ fn profile() -> io::Result<PathBuf> {
 }
 
 fn decode_choice(bytes: &[u8]) -> io::Result<(Choice, bool)> {
-    if let [code @ 1..=3] = bytes { return Ok((Choice::decode(*code), false)); }
+    if let [code @ 1..=4] = bytes { return Ok((Choice::decode(*code), false)); }
     let label = std::str::from_utf8(bytes).unwrap_or_default().trim_start_matches('\u{feff}').trim();
     let choice = [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off].into_iter()
         .find(|key| key.label().eq_ignore_ascii_case(label))
@@ -271,7 +471,7 @@ fn start_hook_thread() -> Result<HookThread, &'static str> {
 fn detach(hwnd: HWND, choice: Choice) {
     unsafe {
         match choice {
-            Choice::CtrlWin => {
+            Choice::CtrlWin | Choice::Custom => {
                 HOOK_ACTIVE.store(false, Ordering::Release);
                 HOOK.with_borrow_mut(|slot| { slot.take(); });
             }
@@ -292,9 +492,16 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
     HOOK_OWNER.store(hwnd.0 as isize, Ordering::Release);
     // Keep the old binding if the other application already owns Ctrl+Alt+D
     // or the selected preference cannot be committed.
+    let binding=if next==Choice::Custom {
+        let k=crate::settings::audio().custom_key;
+        if !allowed(k){return Err(save_error());}
+        k
+    } else {0};
+    let shared=matches!(old,Choice::CtrlWin|Choice::Custom) && matches!(next,Choice::CtrlWin|Choice::Custom);
     unsafe {
         match next {
-            Choice::CtrlWin => {
+            _ if shared => {},
+            Choice::CtrlWin | Choice::Custom => {
                 HOOK_ACTIVE.store(true, Ordering::Release);
                 let ht = match start_hook_thread() {
                     Ok(ht) => ht,
@@ -319,14 +526,15 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
         }
     }
     if persist && save_choice(next).is_err() {
-        detach(hwnd, next);
+        if !shared {detach(hwnd, next);}
         return Err(save_error());
     }
-    if old != next {
+    if old != next && !shared {
         detach(hwnd, old);
     }
+    BINDING.store(binding,Ordering::Release);
     ACTIVE.set(next);
-    HOOK_ACTIVE.store(next == Choice::CtrlWin, Ordering::Release);
+    HOOK_ACTIVE.store(matches!(next, Choice::CtrlWin|Choice::Custom), Ordering::Release);
     crate::platform::win::monitor::dictation_alt_shortcut(next == Choice::CtrlAltD);
     Ok(())
 }
@@ -335,10 +543,11 @@ fn save_error() -> &'static str {
     bi("Cannot save the shortcut.", "Не удалось сохранить сочетание клавиш.")
 }
 
-pub(super) fn shortcut() -> Option<&'static str> {
+pub(super) fn shortcut() -> Option<String> {
     match ACTIVE.get() {
         Choice::Off => None,
-        key => Some(key.label()),
+        Choice::Custom=>Some(key_name(BINDING.load(Ordering::Acquire))),
+        key => Some(key.label().into()),
     }
 }
 
@@ -349,9 +558,9 @@ pub(super) fn hint() -> String {
             "Говорите. Для завершения скажите «Стоп диктовка» или нажмите квадрат.",
         )
         .into(),
-        key => format!(
+        _ => format!(
             "{}  ·  {}",
-            key.label(),
+            shortcut().unwrap_or_default(),
             bi(
                 "Press again or say «Стоп диктовка» to finish.",
                 "Для завершения нажмите ещё раз или скажите «Стоп диктовка»."
@@ -364,6 +573,7 @@ pub(super) fn caption() -> String {
     bi("Sound and shortcuts ▾", "Звук и клавиши ▾").to_owned()
 }
 
+#[cfg(feature="desktop-lab")]
 pub(super) fn coach_hook() -> Result<(), &'static str> {
     apply(HWND::default(), Choice::CtrlWin, false)
 }
@@ -423,7 +633,7 @@ pub(super) fn choose(hwnd: HWND) {
         }
         item(12, false, bi("Microphone privacy…", "Доступ к микрофону…"));
         divider();
-        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Shortcut action (Ctrl+Win)", "Действие по Ctrl+Win")).as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Shortcut action", "Действие клавиши")).as_ptr()));
         let cw = pref.control_word_display().to_owned();
         let dictate_lbl = format!(
             "{} («{cw}» → {})",
@@ -437,9 +647,9 @@ pub(super) fn choose(hwnd: HWND) {
         let cw_hdr = format!("{}: «{cw}»", bi("Control wake word", "Кодовое слово управления"));
         let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(&cw_hdr).as_ptr()));
         item(30, cw.eq_ignore_ascii_case(crate::settings::DEFAULT_CONTROL_WORD) || cw.to_lowercase() == "ракомакафо",
-            bi("«Ракомакафо» (default easter egg)", "«Ракомакафо» (по умолчанию)"));
+            bi("«Ракомакафо» (default easter egg)", "Сбросить на «Ракомакафо»"));
         item(31, cw.to_lowercase() == "управление", bi("«Управление»", "«Управление»"));
-        item(32, false, bi("Set custom word from command box…", "Взять своё слово из поля команды…"));
+        item(32, false, bi("Edit control word…", "Изменить кодовое слово…"));
         divider();
         let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Voice shortcut", "Горячая клавиша")).as_ptr()));
         for item in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
@@ -450,6 +660,8 @@ pub(super) fn choose(hwnd: HWND) {
             };
             let _ = AppendMenuW(menu, flags, item as usize, PCWSTR(wide(item.label()).as_ptr()));
         }
+        if allowed(pref.custom_key) {item(4,ACTIVE.get()==Choice::Custom,&key_name(pref.custom_key));}
+        item(33,false,bi("Record shortcut…","Задать свою клавишу…"));
         let mut rect = RECT::default();
         let _ = GetWindowRect(child(hwnd, PREF_MODE), &mut rect);
         let result = TrackPopupMenu(
@@ -466,6 +678,7 @@ pub(super) fn choose(hwnd: HWND) {
         if result == 0 {
             return;
         }
+        if result == 33 {return edit(hwnd,true);}
         if result == 12 { return setup::privacy(hwnd); }
         if matches!(result, 20..=22) {
             let mut next_pref = crate::settings::audio();
@@ -480,6 +693,7 @@ pub(super) fn choose(hwnd: HWND) {
                 2 => bi("Ctrl+Win starts voice control.", "Ctrl+Win сразу включает управление.").to_owned(),
                 _ => bi("Ctrl+Win asks: Control or dictation?", "Ctrl+Win спрашивает: Управление или диктовка?").to_owned(),
             };
+            let msg=msg.replace("Ctrl+Win",&shortcut().unwrap_or_default());
             let _ = crate::settings_cmd::confirm(&msg, next_pref.spoken);
             return status(hwnd, &msg, false);
         }
@@ -487,22 +701,7 @@ pub(super) fn choose(hwnd: HWND) {
             let word = match result {
                 30 => crate::settings::DEFAULT_CONTROL_WORD.to_owned(),
                 31 => "Управление".to_owned(),
-                _ => {
-                    let typed = text(child(hwnd, TASK)).trim().to_owned();
-                    if typed.chars().count() < 3 || typed.len() > 48 {
-                        page(hwnd, false);
-                        unsafe { let _ = SetFocus(Some(child(hwnd, TASK))); }
-                        return status(
-                            hwnd,
-                            bi(
-                                "Type your wake word in the command box (or say «Кодовое слово …»), then pick this item.",
-                                "Введите своё кодовое слово в поле команды (или скажите «Кодовое слово …») и выберите этот пункт снова.",
-                            ),
-                            false,
-                        );
-                    }
-                    typed
-                }
+                _ => return edit(hwnd,false),
             };
             return apply_ui_setting(hwnd, Setting::ControlWord(word));
         }
@@ -546,6 +745,16 @@ fn save_setting(hwnd: HWND, choice: Choice) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_bindings_are_exact_and_release_once() {
+        for k in [27,0x41,0x35,0x21b,0x4041] { assert!(!allowed(k)); }
+        for k in [112,135,163,165,145,19,45,20,0x120,0x644,0x85a] { assert!(allowed(k)); }
+        let mut s=Custom::default();
+        for k in [162,160,68,68] {assert_eq!(s.update(k,true,0x644).1,0);}
+        assert_eq!(s.update(68,false,0x644),(true,0x644));
+        assert_eq!(s.update(68,false,0x644),(false,0));
+    }
 
     #[test]
     fn only_the_matching_win_up_is_replaced_in_every_order() {
@@ -650,7 +859,7 @@ mod tests {
             (Choice::CtrlAltD, Some("Ctrl+Alt+D")),
         ] {
             ACTIVE.set(choice);
-            assert_eq!(shortcut(), expected);
+            assert_eq!(shortcut().as_deref(), expected);
         }
         ACTIVE.set(saved);
     }
@@ -664,7 +873,7 @@ mod tests {
         let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), windows::core::w!("STATIC"),
             None, WINDOW_STYLE::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
         install(window);
-        assert_eq!(shortcut(), Some("Ctrl+Win"));
+        assert_eq!(shortcut().as_deref(), Some("Ctrl+Win"));
         assert!(HOOK.with_borrow(Option::is_some));
         remove(window);
         unsafe { DestroyWindow(window).unwrap(); }

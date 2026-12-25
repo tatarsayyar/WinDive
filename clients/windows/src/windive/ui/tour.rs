@@ -32,14 +32,14 @@ fn lesson(index: usize) -> Lesson {
     let (title, body, tip, narration) = match index {
         0 => (
             bi("Choose a mode", "Как выбрать режим"),
-            match hotkey::shortcut() {
+            match hotkey::shortcut().as_deref() {
                 Some("Ctrl+Win") => bi(
                     "Ctrl+Win starts dictation. Press again to finish. Choose Voice control for a series of commands.",
                     "Ctrl+Win сразу включает диктовку. Нажмите ещё раз для завершения. Для нескольких команд подряд выберите «Управлять голосом».",
                 ),
                 Some(_) => bi(
-                    "Ctrl+Alt+D starts dictation. Press again to finish. Choose Voice control for a series of commands.",
-                    "Ctrl+Alt+D сразу включает диктовку. Нажмите ещё раз для завершения. Для нескольких команд подряд выберите «Управлять голосом».",
+                    "Hotkey starts dictation. Press again to finish. Choose Voice control for a series of commands.",
+                    "Выбранная клавиша сразу включает диктовку. Нажмите ещё раз для завершения. Для нескольких команд подряд выберите «Управлять голосом».",
                 ),
                 None => bi(
                     "Choose Voice control or Dictate text. To enable Ctrl+Win, go to Settings → Sound and shortcuts.",
@@ -57,9 +57,9 @@ fn lesson(index: usize) -> Lesson {
                     "Для диктовки скачайте GigaAM в разделе «Распознавание речи». В уроке микрофон выключен.",
                 )
             },
-            match hotkey::shortcut() {
+            match hotkey::shortcut().as_deref() {
                 Some("Ctrl+Win") => "Нажмите контрол и вин для диктовки. На главном экране доступно управление. В настройках можно начать живой разговор.",
-                Some(_) => "Нажмите контрол, альт и ди для диктовки. На главном экране доступно управление. В настройках можно начать живой разговор.",
+                Some(_) => "Нажмите выбранную клавишу для диктовки. На главном экране доступно управление. В настройках можно начать живой разговор.",
                 None => "Выберите на главном экране управление или диктовку. В настройках можно включить сочетание клавиш и начать живой разговор.",
             },
         ),

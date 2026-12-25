@@ -496,6 +496,7 @@ impl Drive {
         }
         Ok(())
     }
+    #[cfg(any(test, feature="desktop-lab"))]
     pub(super) fn active_calculator() -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
         let pid = crate::platform::win::probe::owner_of(hwnd).0;

@@ -132,6 +132,11 @@ impl TtsVoice {
     }
 }
 
+pub(crate) fn valid_word(s: &str) -> bool {
+    s.chars().count() <= 48 && s.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+        && s.chars().all(|c| c.is_alphanumeric() || " -’'".contains(c))
+}
+
 pub(crate) const DEFAULT_CONTROL_WORD: &str = "Ракомакафо";
 
 #[derive(Clone)]
@@ -141,6 +146,7 @@ pub(crate) struct AudioPrefs {
     pub fast_live: bool,
     /// 0 = ask "Управление или диктовка?", 1 = direct dictation (default), 2 = direct commands.
     pub hotkey_mode: u8,
+    pub custom_key: u16,
     pub hotkey_mode_set: bool,
     pub control_word: String,
     pub mic: String,
@@ -152,6 +158,7 @@ impl Default for AudioPrefs {
             spoken: false,
             hints: false,
             fast_live: false,
+            custom_key: 0,
             hotkey_mode: 1,
             hotkey_mode_set: false,
             control_word: DEFAULT_CONTROL_WORD.to_owned(),
@@ -201,13 +208,14 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
     let control_word = parsed["control_word"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 48)
+        .filter(|s| valid_word(s))
         .unwrap_or(DEFAULT_CONTROL_WORD)
         .to_owned();
     AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
+        custom_key: parsed["custom_key"].as_u64().and_then(|v| u16::try_from(v).ok()).unwrap_or_default(),
         hotkey_mode,
         hotkey_mode_set: explicit,
         control_word,
@@ -240,6 +248,7 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "mic": p.mic,
         "hints": p.hints,
         "fast_live": p.fast_live,
+        "custom_key": p.custom_key,
         "hotkey_mode": p.hotkey_mode,
         "hotkey_mode_set": p.hotkey_mode_set,
         "control_word": p.control_word_display(),
@@ -247,6 +256,15 @@ fn audio_json(p: &AudioPrefs) -> Value {
     })
 }
 
+#[test]
+fn custom_audio_round_trip() {
+    let mut p=AudioPrefs::default();
+    p.control_word="Серебряная летающая тарелочка".into();
+    p.custom_key=0x644;
+    let q=audio_from_json(&audio_json(&p));
+    assert_eq!(q.custom_key,p.custom_key);
+    assert_eq!(q.control_word,p.control_word);
+}
 #[test]
 fn audio_prefs_migrate_without_resetting_other_values() {
     let old = json!({"hints":true,"spoken":true,"fast_live":true,"mic":"test endpoint"});

@@ -129,6 +129,10 @@ fn compact_word(s: &str) -> String {
         .collect()
 }
 
+#[test]
+fn custom_word_spacing_and_accent() {
+    assert_eq!(compact_word("Ёлка, лети!"),compact_word("елкалети"));
+}
 fn matches_control_word(raw_mode: &str) -> bool {
     let spoken = compact_word(raw_mode);
     if spoken.is_empty() {

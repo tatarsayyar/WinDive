@@ -382,6 +382,7 @@ pub(crate) fn is_browser_exe(image: &str) -> bool {
     let name = image.rsplit(['/', '\\']).next().unwrap_or_default();
     APPS.iter().any(|a| a.browser && a.exe.eq_ignore_ascii_case(name))
 }
+#[cfg(any(test, feature="desktop-lab"))]
 pub(crate) fn is_calc_exe(image: &str) -> bool {
     alias(image.rsplit(['/', '\\']).next().unwrap_or_default()) == Some("calc.exe")
 }

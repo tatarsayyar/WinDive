@@ -167,8 +167,7 @@ pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
         }
         ControlWord(word) => {
             let trimmed = word.trim();
-            let count = trimmed.chars().count();
-            if !(3..=48).contains(&count) {
+            if !crate::settings::valid_word(trimmed) {
                 return Some(Err(bi("Control word must be 3–48 characters.", "Кодовое слово должно быть от 3 до 48 символов.").into()));
             }
             prefs.control_word = trimmed.to_owned();

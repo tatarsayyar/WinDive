@@ -440,6 +440,7 @@ pub(super) fn track_for_check(done: &AtomicBool) {
     capture::track_owners(done)
 }
 impl Origin {
+    #[cfg(any(test, feature="desktop-lab"))]
     pub(super) fn current_for_check() -> Self {
         Self {
             hotkey: false,
@@ -552,6 +553,7 @@ struct Request {
     job: Job,
 }
 enum Job {
+    #[cfg(feature="desktop-lab")]
     Warm,
     Listen(Listening),
     Segment {
@@ -564,6 +566,7 @@ enum Job {
 impl Job {
     fn cancelled(&self) -> bool {
         match self {
+            #[cfg(feature="desktop-lab")]
             Self::Warm => false,
             Self::Listen(l) => l.cancel.load(Ordering::Acquire),
             Self::Segment { cancel, .. } => cancel.load(Ordering::Acquire),
@@ -903,6 +906,9 @@ fn owner(rx: mpsc::Receiver<Request>) {
             cached = None;
             // Background warm-up stays BELOW_NORMAL when idle so app startup stays snappy;
             // active user listening/loading runs at NORMAL so background apps never preempt ASR.
+            #[cfg(not(feature="desktop-lab"))]
+            let prio = windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+            #[cfg(feature="desktop-lab")]
             let prio = if matches!(req.job, Job::Warm) {
                 windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
             } else {
@@ -929,6 +935,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                     match req.job {
                         Job::Listen(l) => { let _ = l.events.send(Err(error)); }
                         Job::Segment { reply, .. } => { let _ = reply.send(Err(error)); }
+                        #[cfg(feature="desktop-lab")]
                         Job::Warm => {}
                     }
                     continue;
@@ -941,6 +948,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let Some((_, _, weights)) = cached.as_mut() else { continue };
         let decoder = weights.as_mut();
         let live = match req.job {
+            #[cfg(feature="desktop-lab")]
             Job::Warm => continue,
             Job::Segment { pcm, cancel, reply } => {
                 decoder.dictation = true;
@@ -1013,6 +1021,7 @@ fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
     )
 }
 
+#[cfg(feature="desktop-lab")]
 pub fn warm(pack: &Path) {
     if pack.join("network/streaming.json").is_file() {
         let _ = submit(Request {
