@@ -21,6 +21,7 @@ fn valid_file(f: &Value, name: &str) -> bool {
 }
 
 const SIGNATURE: &str = "Подпись реестра GigaAM недействительна.";
+#[derive(Clone)]
 pub(crate) struct Registry {
     pub data: Value,
     pub envelope: Vec<u8>,
@@ -281,7 +282,8 @@ impl Registry {
         Ok((field(f, "sha256")?, f["size"].as_u64().ok_or(INVALID)?))
     }
     pub(crate) fn bundled() -> R<Self> {
-        Self::parse(BUNDLED)
+        static CACHE: std::sync::OnceLock<R<Registry>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::parse(BUNDLED)).clone()
     }
     // The installer's offline fallback is safe to install, but is not proof
     // that the local package is the latest one published.
@@ -305,16 +307,40 @@ impl Registry {
         Self::online(stop)?.map_or_else(Self::bundled, Ok)
     }
     pub fn installed(path: &Path) -> R<Self> {
+        let manifest = path.join("manifest.json");
+        let meta_key = std::fs::metadata(&manifest)
+            .ok()
+            .and_then(|m| Some((manifest.clone(), m.len(), m.modified().ok()?)));
+        static INSTALLED_CACHE: std::sync::Mutex<Option<((std::path::PathBuf, u64, SystemTime), Registry)>> =
+            std::sync::Mutex::new(None);
+        if let Some(ref key) = meta_key
+            && let Ok(g) = INSTALLED_CACHE.lock()
+            && let Some((cached_key, reg)) = g.as_ref()
+            && cached_key == key
+        {
+            return Ok(reg.clone());
+        }
         let mut buf = Vec::new();
         std::fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
-            .open(path.join("manifest.json"))
+            .open(&manifest)
             .map_err(|_| INVALID)?
             .take((LIMIT + 1) as u64)
             .read_to_end(&mut buf)
             .map_err(|_| INVALID)?;
-        let mut base = Self::parse(BUNDLED)?;
+        let mut base = Self::bundled()?;
+        let store = |reg: &Registry| {
+            if let Some(ref key) = meta_key
+                && let Ok(mut g) = INSTALLED_CACHE.lock()
+            {
+                *g = Some((key.clone(), reg.clone()));
+            }
+        };
+        if buf == BUNDLED {
+            store(&base);
+            return Ok(base);
+        }
         let digest = crate::sha256(&buf)?;
         if base.data["legacy"]
             .as_array()
@@ -323,6 +349,7 @@ impl Registry {
             .any(|s| s.as_str().is_some_and(|v| v.eq_ignore_ascii_case(&digest)))
         {
             base.legacy = true;
+            store(&base);
             return Ok(base);
         }
         let signed = Self::parse(&buf)?;
@@ -334,6 +361,7 @@ impl Registry {
         {
             return Err(INVALID.into());
         }
+        store(&signed);
         Ok(signed)
     }
 }

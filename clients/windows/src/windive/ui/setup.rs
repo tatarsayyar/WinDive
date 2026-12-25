@@ -2,12 +2,20 @@
 use super::*;
 use crate::speech_setup::ModelState;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+static MIC: AtomicBool = AtomicBool::new(false);
+static BROWSER: AtomicU8 = AtomicU8::new(0); // 0=None, 1=Chrome, 2=Edge
+fn browser_name() -> Option<&'static str> {
+    match BROWSER.load(Ordering::Acquire) {
+        1 => Some("Chrome"),
+        2 => Some("Edge"),
+        _ => None,
+    }
+}
 
 thread_local! {
-    static MIC: Cell<bool> = const { Cell::new(false) };
-    static BROWSER: Cell<Option<&'static str>> = const { Cell::new(None) };
     static INSTALLED: bool = super::super::install::installed_here();
     static FROM_PREFS: Cell<bool> = const {Cell::new(false)};
     static RESTART: Cell<bool> = const { Cell::new(false) };
@@ -181,9 +189,24 @@ pub(super) fn model_tick(hwnd: HWND) {
 }
 pub(super) fn refresh_devices() {
     if cfg!(test) { return; }
-    let mic = crate::settings::audio().mic;
-    MIC.set(crate::voice::microphones().iter().any(|(id,_)| mic.is_empty() || *id == mic));
-    BROWSER.set(crate::drive::browser_path().map(|p| if p.ends_with("msedge.exe") { "Edge" } else { "Chrome" }));
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) { return; }
+    let _ = std::thread::Builder::new().name("WinDive-Devices".into()).spawn(|| {
+        struct Done;
+        impl Drop for Done { fn drop(&mut self) { RUNNING.store(false, Ordering::Release); } }
+        let _done = Done;
+        let mic = crate::settings::audio().mic;
+        MIC.store(
+            crate::voice::microphones().iter().any(|(id, _)| mic.is_empty() || *id == mic),
+            Ordering::Release,
+        );
+        let br = match crate::drive::browser_path() {
+            Some(p) if p.ends_with("msedge.exe") => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        BROWSER.store(br, Ordering::Release);
+    });
 }
 
 pub(super) fn store_updates(hwnd: HWND) {
@@ -482,8 +505,8 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         &format!("GigaAM {}   GigaEdge {}   {} {}   {} {}   {} {}",
             ready(speech_ready() && !matches!(ASR_STATE.get(), ModelState::Repair | ModelState::Invalid)),
             ready(matches!(TTS_STATE.get(), ModelState::Installed | ModelState::Current)),
-            bi("AI","ИИ"), ready(CLOUD.get()), BROWSER.get().unwrap_or(bi("Browser","Браузер")),
-            ready(BROWSER.get().is_some()), bi("Mic","Микрофон"), ready(MIC.get())),
+            bi("AI","ИИ"), ready(CLOUD.get()), browser_name().unwrap_or(bi("Browser","Браузер")),
+            ready(browser_name().is_some()), bi("Mic","Микрофон"), ready(MIC.load(Ordering::Acquire))),
         0,
         p.muted,
     );

@@ -1140,6 +1140,7 @@ fn apply_setting(hwnd: HWND, action: Setting) -> Result<String, String> {
 // Unsaved edits live only in this window, keyed by the exact endpoint.
 thread_local! {
     static DRAFTS: RefCell<std::collections::HashMap<String,(String,String)>> = RefCell::default();
+    static LAST_CFG: RefCell<Option<Settings>> = const { RefCell::new(None) };
 }
 fn remember_provider(hwnd: HWND) {
     let cfg = settings(hwnd);
@@ -1157,6 +1158,7 @@ fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
         unsafe { let _ = SetFocus(Some(child(hwnd, if cfg.key.is_empty() { KEY } else { MODEL }))); }
         scrub(&error, &cfg.key)
     })?;
+    LAST_CFG.replace(Some(cfg.clone()));
     let saved = load();
     if saved.endpoint != cfg.endpoint || saved.key != cfg.key || saved.model != cfg.model {
         return Err(bi("Could not verify the saved connection.", "Не удалось подтвердить сохранение подключения.").into());
@@ -1288,7 +1290,10 @@ fn fill(hwnd: HWND, cfg: &Settings) {
         (MODEL, &cfg.model),
         (SPEECH, &cfg.speech),
     ] {
-        set(child(hwnd, id), value);
+        let h = child(hwnd, id);
+        if text(h) != value.as_str() {
+            set(h, value);
+        }
     }
     refresh_provider(hwnd);
 }
@@ -1300,7 +1305,11 @@ fn refresh_provider(hwnd: HWND) {
         .find(|(_, url)| *url == endpoint)
         .map(|x| x.0)
         .unwrap_or_else(|| bi("Custom server", "Свой сервер").into());
-    set(child(hwnd, CHOOSE), &format!("{}    ▾", name));
+    let label = format!("{}    ▾", name);
+    let h = child(hwnd, CHOOSE);
+    if text(h) != label {
+        set(h, &label);
+    }
 }
 const RESTART_ITEM: usize = 8;
 
@@ -2209,7 +2218,8 @@ fn command(hwnd: HWND, id: i32) {
             let prefs = !PREFS.get();
             if !prefs {
                 remember_provider(hwnd);
-                fill(hwnd, &load());
+                let saved = LAST_CFG.with_borrow(Clone::clone).unwrap_or_else(load);
+                fill(hwnd, &saved);
             } else {
                 let url = text(child(hwnd, ENDPOINT));
                 if let Some((key,model)) = DRAFTS.with_borrow_mut(|d| d.remove(&url)) {
@@ -2563,6 +2573,7 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             None,
         )?;
         let cfg = load();
+        LAST_CFG.replace(Some(cfg.clone()));
         i18n::select(cfg.ui_lang, cfg.lang);
         modes::restore();
         if !modes::offline() && let Ok(route)=modes::config(&cfg) {crate::brain::warm_start(&route);}
@@ -2575,9 +2586,12 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             hotkey::install(hwnd);
             let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
         }
-        // Keep cold start instant: run Start menu indexing and Installed Apps
-        // registry refresh off the UI thread.
-        let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(|| {
+        // Keep cold start instant: run temp sweep, Start menu indexing,
+        // Installed Apps refresh, and DPAPI provider-tab prewarm off the UI thread.
+        let warm_cfg = cfg.clone();
+        let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(move || {
+            crate::runtime_tmp::sweep();
+            modes::prewarm(&warm_cfg);
             super::apps::init();
             if !crate::STORE {
                 let _ = crate::install::apps::refresh();

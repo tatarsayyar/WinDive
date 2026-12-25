@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.16";
+const VERSION: &str = "5.2.17";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -860,9 +860,9 @@ pub fn work(
 const STORE: bool = cfg!(feature = "microsoft-store");
 
 fn main() {
-    runtime_tmp::sweep();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
+        runtime_tmp::sweep();
         if args.len() == 1 && args[0] == "--distribution" {
             println!("{}", if STORE { "microsoft-store" } else { "portable" });
             return;

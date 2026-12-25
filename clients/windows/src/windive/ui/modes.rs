@@ -19,14 +19,24 @@ const TABS: [(i32, &str, &str); 4] = [
 const CUSTOM: i32 = 0;
 const LOCAL: i32 = 4;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
+static KEYS_CACHE: std::sync::Mutex<Option<Vec<(i32, bool)>>> = std::sync::Mutex::new(None);
+static LIVE_CACHE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 thread_local! {
     static TAB_ID: Cell<i32> = const { Cell::new(0) };
-    static KEYS_CACHE: RefCell<Option<Vec<(i32, bool)>>> = const { RefCell::new(None) };
-    static LIVE_CACHE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 pub(super) fn invalidate_cache() {
-    KEYS_CACHE.with_borrow_mut(|c| *c = None);
-    LIVE_CACHE.with_borrow_mut(|c| *c = None);
+    if let Ok(mut g) = KEYS_CACHE.lock() { *g = None; }
+    if let Ok(mut g) = LIVE_CACHE.lock() { *g = None; }
+}
+pub(super) fn prewarm(cfg: &crate::Settings) {
+    let keys: Vec<(i32, bool)> = TABS.iter()
+        .map(|&(id, url, _)| (id, !settings::for_endpoint(url).key.is_empty()))
+        .collect();
+    if let Ok(mut g) = KEYS_CACHE.lock() { *g = Some(keys); }
+    let live = Routes::load(cfg)
+        .map(|r| if r.live.protocol == "google-live" { "Gemini".to_owned() } else { "OpenAI".to_owned() })
+        .unwrap_or_else(|_| "—".to_owned());
+    if let Ok(mut g) = LIVE_CACHE.lock() { *g = Some(live); }
 }
 pub(super) fn restore() {
     // Profiles 1..3 were written by the old route picker. Their provider
@@ -151,15 +161,25 @@ pub(super) fn labels(hwnd: HWND) {
             bi("AI enabled", "ИИ разрешён")
         },
     );
+    if !PREFS.get() {
+        return;
+    }
     let cfg = settings(hwnd);
     TAB_ID.set(0);
-    let saved_map = KEYS_CACHE.with_borrow_mut(|cache| {
-        cache.get_or_insert_with(|| {
-            TABS.iter()
-                .map(|&(id, url, _)| (id, !settings::for_endpoint(url).key.is_empty()))
-                .collect()
-        }).clone()
-    });
+    let saved_map = KEYS_CACHE
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            Some(
+                g.get_or_insert_with(|| {
+                    TABS.iter()
+                        .map(|&(id, url, _)| (id, !settings::for_endpoint(url).key.is_empty()))
+                        .collect()
+                })
+                .clone(),
+            )
+        })
+        .unwrap_or_default();
     for (id, url, name) in TABS {
         if cfg.endpoint == url {
             TAB_ID.set(id);
@@ -173,19 +193,26 @@ pub(super) fn labels(hwnd: HWND) {
     let live = if settings::audio().fast_live {
         bi("Fast cascade", "Быстрый каскад").to_owned()
     } else {
-        LIVE_CACHE.with_borrow_mut(|cache| {
-            cache.get_or_insert_with(|| {
-                Routes::load(&cfg)
-                    .map(|r| {
-                        if r.live.protocol == "google-live" {
-                            "Gemini".to_owned()
-                        } else {
-                            "OpenAI".to_owned()
-                        }
+        LIVE_CACHE
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                Some(
+                    g.get_or_insert_with(|| {
+                        Routes::load(&cfg)
+                            .map(|r| {
+                                if r.live.protocol == "google-live" {
+                                    "Gemini".to_owned()
+                                } else {
+                                    "OpenAI".to_owned()
+                                }
+                            })
+                            .unwrap_or_else(|_| "—".to_owned())
                     })
-                    .unwrap_or_else(|_| "—".to_owned())
-            }).clone()
-        })
+                    .clone(),
+                )
+            })
+            .unwrap_or_else(|| "—".to_owned())
     };
     let route_text = format!("{} · {live}  ▾", bi("Conversation", "Разговор"));
     if text(child(hwnd, ROUTES)) != route_text {
