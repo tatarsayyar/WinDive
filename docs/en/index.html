@@ -77,7 +77,7 @@
 <button id="spot-home-6" type="button" aria-label="Dictate a message" title="Dictate a message" data-place="dictate"></button>
 <button id="spot-home-7" type="button" aria-label="Try a typed command" title="Try a typed command" data-place="text"></button>
 <button id="spot-home-8" type="button" aria-label="Try a typed command" title="Try a typed command" data-place="text"></button>
-<button id="spot-home-9" type="button" aria-label="Ask about your screen" title="Ask about your screen" data-place="talk"></button>
+<button id="spot-home-9" type="button" aria-label="Highlights the matching control on screen without clicking" title="Highlights the matching control on screen without clicking" data-place="talk"></button>
 <button id="spot-home-10" type="button" aria-label="Check for a new WinDive version. Progress appears at the bottom." title="Check for a new WinDive version. Progress appears at the bottom." data-place="update"></button>
 </div>
 <div class="shot" hidden data-view="setup">
@@ -151,26 +151,26 @@
 <small>Step 8 / 13</small>
 <h3>Sound and shortcuts</h3>
 <p>Open <b>Settings → Sound and shortcuts</b>. Use the system microphone or pick a device. Install GigaEdge and check Spoken replies to hear responses.</p><p>If Windows blocks recording, choose Microphone privacy. You can also change Ctrl + Win to Ctrl + Alt + D in this menu.</p></article>
-<article id="guide-api" data-screen="settings" data-lit="3 4 5 6">
+<article id="guide-api" data-screen="settings" data-lit="3 4 5 6 7">
 <small>Step 9 / 13</small>
 <h3>Get an API key</h3>
-<p>An API key is a private code that lets WinDive use a cloud service. Pick <b>one</b> provider below, sign in, open API Keys, create a key and copy it.</p><p>For live conversation choose Google or OpenAI. Check API pricing and spending limits. Paste your key only in the WinDive app.</p><div class="resources"><a target="_blank" rel="noopener noreferrer" href="https://aistudio.google.com/apikey">Google AI Studio ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://platform.openai.com/api-keys">OpenAI ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://opencode.ai/console">OpenCode Go ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://routerai.ru/settings/keys">RouterAI ↗</a></div></article>
-<article id="guide-key" data-screen="settings" data-lit="10">
+<p>An API key lets WinDive call a cloud AI model. WinDive natively supports <b>OpenCode Go</b> (<b>DeepSeek V4.1 Flash</b>, <b>Kimi K3.1 Pro</b>, <b>GLM 5.3 Flash</b>), <b>RouterAI</b> (Russian bank cards / SBP), <b>DeepSeek</b>, <b>OpenRouter</b>, <b>Google Gemini</b>, <b>OpenAI</b> and local <b>LM Studio</b>.</p><p>Users in Russia can pay for <b>RouterAI</b>, <b>OpenCode Go</b>, <b>DeepSeek</b>, <b>Kimi</b> and <b>OpenRouter</b> directly via popular Russian retail bank apps. Paste keys only inside WinDive — they are encrypted locally with Windows DPAPI.</p><div class="resources"><a target="_blank" rel="noopener noreferrer" href="https://opencode.ai/console">OpenCode Go ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://routerai.ru/settings/keys">RouterAI ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://platform.deepseek.com/api_keys">DeepSeek ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://openrouter.ai/keys">OpenRouter ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://aistudio.google.com/apikey">Google AI Studio ↗</a> <a target="_blank" rel="noopener noreferrer" href="https://platform.openai.com/api-keys">OpenAI ↗</a></div></article>
+<article id="guide-key" data-screen="settings" data-lit="7 9 10">
 <small>Step 10 / 13</small>
-<h3>Connect your provider</h3>
-<p>From the main window, open <b>Settings</b>. Select the same provider that issued your key. Keep its preset API address and paste the code into <b>API key</b>.</p><p>Check that the button reads AI enabled. If it says Offline only, click it. Each provider has its own saved key.</p></article>
-<article id="guide-model" data-screen="settings" data-lit="12 18 20">
+<h3>Where to paste your API key</h3>
+<p>From the main window, open <b>Settings</b>. Click a top provider tab (<b>OpenCode Go</b>, <b>Google</b>, <b>OpenAI</b>, <b>RouterAI</b>) or open the preset menu below for <b>DeepSeek</b>, <b>OpenRouter</b> or <b>LM Studio</b>.</p><p>The <b>API address</b> fills automatically — paste your code into <b>API key</b>. Each provider has its own DPAPI-encrypted profile. Ensure the bottom toggle reads AI enabled.</p></article>
+<article id="guide-model" data-screen="settings" data-lit="11 12 18 20">
 <small>Step 11 / 13</small>
-<h3>Test the connection</h3>
-<p>Click <b>Browse models</b> and choose a model that accepts images. Click <b>Test model</b>. When the check succeeds, click <b>Save</b>.</p><p>Read the status at the bottom. If it fails, check the provider tab, model access and API balance. A chat subscription may not include API usage.</p></article>
+<h3>Model and connection test</h3>
+<p>Preset providers pick a vision model <b>automatically</b> (such as DeepSeek V4.1 Flash or Kimi K3.1 Pro). To pick another model manually, click <b>Browse models</b>.</p><p>Click <b>Test model</b>, confirm the status at the bottom, then click <b>Save</b>.</p></article>
 <article id="guide-live" data-screen="settings" data-lit="8">
 <small>Step 12 / 13</small>
 <h3>Set up live conversation</h3>
 <p>Open the <b>Conversation</b> menu and choose Google Gemini or OpenAI Realtime. Save a key with realtime access under its matching provider tab.</p><p>The conversation provider is separate from the screen control model. OpenCode Go and RouterAI are for commands, not this menu.</p></article>
 <article id="guide-talk" data-screen="home" data-lit="9">
 <small>Step 13 / 13</small>
-<h3>Ask about your screen</h3>
-<p>Close private windows. Select <b>Live WS conversation</b> and ask <q>Where is search? Show me without clicking.</q> Your voice and screen are shared with your provider.</p><p>Say “Stop” or use the shortcut shown in WinDive. To look for a newer version, choose Check for updates.</p></article></div>
+<h3>Screen guidance without clicking</h3>
+<p>Close private windows. Type what you are looking for in the input field and click <b>Show without clicking</b> — WinDive locates the control on screen and highlights it safely without pressing it.</p><p>Press <kbd>Esc</kbd> twice to stop any task. Use Check for updates on the right for signed updates.</p></article></div>
 <div class="tour-actions" hidden>
 <button type="button" data-back>Back</button>
 <button type="button" data-next data-end="Restart" data-more="Next"><span>Next</span> <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
@@ -206,11 +206,12 @@
 <details id="release" class="release-help"><summary>What's new · 5.2.17<span aria-hidden="true"></span></summary><p>Closing (×) or minimizing (_) hides WinDive cleanly to the system tray while keeping voice and hotkeys active. Quit completely via the tray menu or Ctrl + Q.</p><p>Universal 5.2 core with zero app-specific hardcode: smooth freehand curves on any canvas with guaranteed button release, single-letter hotkeys on non-English layouts without changing system language, cross-window workflows and multiline typing in code and formula editors.</p><p>Verified offline Russian voice loop (GigaAM v4 + GigaEdge TTS on ONNX) and restored signed GitHub auto-update feed.</p><a href="https://github.com/tatarsayyar/WinDive/releases/tag/v5.2.17" rel="noopener noreferrer" target="_blank">Open release on GitHub ↗</a></details>
 <div class="steps"><article><div>01</div><h3>Run WinDive.exe</h3><p>Download the file here or on GitHub. Open it in Downloads. For a permanent install, choose Setup and tray → Install in Program Files.</p></article>
 <article><div>02</div><h3>Try Russian dictation</h3><p>Download GigaAM v4 under Speech recognition. Focus a text field and press Ctrl + Win. Dictate after confirmation. Say “Стоп диктовка” to finish.</p></article>
-<article><div>03</div><h3>Connect an AI model</h3><p>In Settings, select a provider, paste its API key and test the model. For live speech, pick Gemini or OpenAI under Conversation.</p></article></div>
+<article><div>03</div><h3>Connect AI in 30 seconds</h3><p>Open Settings → pick <b>OpenCode Go</b> (DeepSeek, Kimi K3.1, GLM 5.3), <b>RouterAI</b>, <b>DeepSeek</b>, <b>OpenRouter</b>, Google or OpenAI → paste your API key → Test model → Save.</p></article></div>
 <a class="text-link" href="https://github.com/tatarsayyar/WinDive/blob/main/clients/windows/PORTABLE.en.md">Read the full guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a></section>
 <section class="wrap section faq" id="faq"><h2>Questions</h2><div><details><summary>What is free and what works offline?<span></span></summary><p>WinDive is free and open source. After you download GigaAM v4, Russian dictation and basic Russian voice commands work offline. Optional GigaEdge TTS provides local Russian audio replies. Cloud providers charge according to their own plans.</p></details>
 <details><summary>What powers WinDive?<span></span></summary><p>WinDive is built in Rust with zero app-specific hardcode. Using Windows UI Automation and screen vision, it works across desktop windows, code/formula editors and freehand canvases, with reliable single-letter hotkeys even on non-English layouts. GigaAM v4 and GigaEdge TTS run locally through ONNX Runtime.</p></details>
 <details><summary>What does the cloud model receive?<span></span></summary><p>For AI tasks, WinDive may send your request, a screenshot and interface labels to your provider. Live WS also sends microphone audio. Close any windows containing private data first.</p></details>
+<details><summary>Where are my API keys stored?<span></span></summary><p>Keys stay strictly on your PC, encrypted via Windows DPAPI for your Windows user account. Each provider has its own isolated profile; your key is only sent to the endpoint you selected and never written to logs.</p></details>
 <details><summary>How do I stop an action?<span></span></summary><p>Press Esc twice. To stop listening, use Ctrl + Shift + Space or the backup shortcut shown in WinDive. Closing (×) or minimizing (_) hides the window to the system tray while keeping voice active. Press Ctrl + Q in WinDive or use the tray menu to quit.</p></details>
 <details><summary>How do I update?<span></span></summary><p>Check for updates in the system tray menu. WinDive verifies the manifest signature and file checksum. To replace a portable copy manually, quit the app first. The EXE has no Windows Authenticode signature.</p></details></div></section>
 <section class="wrap end"><h2>Try WinDive<em>.</em></h2><a class="cta" download="WinDive.exe" href="https://windive.sayyar.space/downloads/v5.2.17/WinDive.exe"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5 M4 16v4h16v-4"/></svg>Download<span>WinDive</span></a><div class="mirror">WinDive 5.2.17 · 6.9 MB <a href="https://github.com/tatarsayyar/WinDive/releases/latest">Download from GitHub ↗</a></div></section>

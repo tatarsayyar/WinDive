@@ -47,15 +47,28 @@ SHA-256 (`WinDive.exe`): `9BEBD3B600AB5D998324019314D57633D980DDB275A093580F30D3
 
 Если не хватает VCRUNTIME140.dll или MSVCP140.dll, установите [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) с сайта [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) и перезапустите WinDive.
 
-## Как добавить ключ API
+## Как подключить ИИ за 30 секунд
 
-Ключ API — секретный код, по которому сервис узнаёт ваше приложение и учитывает расходы. Для локальной диктовки он не нужен.
+![Куда вставить ключ API в настройках WinDive](github/ru-api-guide.png)
 
-1. Выберите один сервис. В его кабинете откройте **API Keys**, создайте ключ и скопируйте его. Проверьте тариф и лимиты.
-2. В **Настройках** выберите вкладку этого сервиса. Оставьте предложенный адрес API. Вставьте код в **Ключ API**. Не отправляйте его в чаты или GitHub.
-3. Нажмите **Найти и выбрать**. Выберите модель с поддержкой изображений → **Проверить модель** → **Сохранить**. Убедитесь, что указано **ИИ разрешён**.
+Для офлайн-диктовки (`GigaAM v4`) и озвучки (`GigaEdge TTS`) **ключ не нужен**. Для умного управления любыми окнами и сайтами выберите один из встроенных сервисов — WinDive нативно принимает их API-ключи и шифрует каждый локально через **Windows DPAPI** (раздельно по сервисам, без отправки куда-либо кроме выбранного провайдера).
 
-[Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [Показать на экране](https://windive.sayyar.space/ru/#guide-api)
+> **Для пользователей из России:** **RouterAI** принимает карты РФ и СБП напрямую, а подписки и API **OpenCode Go** (включает **DeepSeek V4.1 Flash**, **Kimi K3.1 Pro**, **GLM 5.3 Flash**), **DeepSeek**, **Kimi** и **OpenRouter** сегодня уже можно оплачивать напрямую из приложений самых популярных розничных банков РФ.
+
+| Сервис | Встроенные модели / особенности | Где взять ключ |
+| --- | --- | --- |
+| **RouterAI** | `deepseek/deepseek-v4.1-flash-1214` (по умолчанию), Decision 2 | [Кабинет RouterAI ↗](https://routerai.ru/settings/keys) · Карты РФ / СБП |
+| **OpenCode Go** | `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`, `gpt-6-luna` | [Кабинет OpenCode Go ↗](https://opencode.ai/console) · Единая подписка Go |
+| **DeepSeek** | Прямой API (`api.deepseek.com/v1`) | [DeepSeek API Keys ↗](https://platform.deepseek.com/api_keys) |
+| **OpenRouter** | Единый шлюз к сотням моделей (`openrouter.ai/api/v1`) | [OpenRouter Keys ↗](https://openrouter.ai/keys) |
+| **Google Gemini** | `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-live` | [Google AI Studio ↗](https://aistudio.google.com/apikey) · Поддерживает Live-разговор |
+| **OpenAI** | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-realtime` | [OpenAI API Keys ↗](https://platform.openai.com/api-keys) · Поддерживает Live-разговор |
+| **LM Studio** | Локальные модели (`127.0.0.1:1234/v1`) | Полностью офлайн на вашем ПК |
+
+1. На главном экране WinDive нажмите **«Настройки»**.
+2. Выберите вкладку сервиса сверху (**OpenCode Go**, **Google**, **OpenAI**, **RouterAI**) или раскройте список пресетов ниже (**RouterAI · routerai.ru**, **DeepSeek**, **OpenRouter**, **LM Studio**).
+3. Поле **«Адрес API»** заполнится само — вставьте ключ в **«Ключ API»**.
+4. Модель для основных сервисов подбирается автоматически (при желании выберите другую через **«Найти и выбрать»**). Нажмите **«Проверить модель» → «Сохранить»** и убедитесь, что включено **«ИИ разрешён»**. · [Пошагово на сайте ↗](https://windive.sayyar.space/ru/#guide-api)
 
 <details>
 <summary>Открыть снимки главного окна, установки и настроек</summary>

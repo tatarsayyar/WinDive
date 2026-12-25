@@ -49,15 +49,25 @@ Download these optional packs inside WinDive. The links below are model descript
 
 If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) from [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) and reopen WinDive.
 
-## Connect an API key
+## Connect an API key in 30 seconds
 
-An API key is a private code a provider uses to grant access and track usage. Offline dictation needs no key.
+![Where to paste your API key in WinDive Settings](docs/github/en-api-guide.png)
 
-1. Choose one provider below. Open **API Keys** in its console, create a key and copy it. Check usage limits and pricing.
-2. In **Settings**, pick the matching provider tab. Keep its preset address and paste into **API key**. Keep your key out of chats and GitHub.
-3. Click **Browse models**, choose a vision model, then **Test model → Save**. Check that **AI enabled** is displayed.
+Offline Russian dictation (`GigaAM v4`) and spoken replies (`GigaEdge TTS`) need **no API key**. For AI desktop control across any window, pick one provider below — WinDive accepts all of them natively and stores every key locally encrypted via **Windows DPAPI** (isolated per provider, never logged).
 
-[Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [Show the steps](https://windive.sayyar.space/en/#guide-api)
+| Provider | Built-in Models / Highlights | Notes & Keys |
+| --- | --- | --- |
+| **OpenCode Go** | `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`, `gpt-6-luna` | [OpenCode Go Console ↗](https://opencode.ai/console) · Direct payment supported from major Russian retail bank apps |
+| **RouterAI** | `deepseek/deepseek-v4.1-flash-1214` (default), Decision 2 | [RouterAI Keys ↗](https://routerai.ru/settings/keys) · Russian bank cards & SBP |
+| **DeepSeek** | Direct DeepSeek API (`api.deepseek.com/v1`) | [DeepSeek API Keys ↗](https://platform.deepseek.com/api_keys) · Direct payment available from major Russian bank apps |
+| **OpenRouter** | Multi-model aggregator (`openrouter.ai/api/v1`) | [OpenRouter Keys ↗](https://openrouter.ai/keys) · Direct payment available from major Russian bank apps |
+| **Google Gemini** | `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-live` | [Google AI Studio ↗](https://aistudio.google.com/apikey) · Supports Live conversation |
+| **OpenAI** | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-realtime` | [OpenAI API Keys ↗](https://platform.openai.com/api-keys) · Supports Live conversation |
+| **LM Studio** | Local OpenAI-compatible models (`127.0.0.1:1234/v1`) | 100% local, zero cloud traffic |
+
+1. Open **Settings** in WinDive and select your provider tab at the top (or choose it from the preset dropdown below).
+2. Keep the pre-filled **API address** and paste your code into **API key**.
+3. Preset providers select a vision model automatically (or click **Browse models**). Click **Test model → Save** and make sure **AI enabled** is active. · [Interactive walkthrough ↗](https://windive.sayyar.space/en/#guide-api)
 
 <details>
 <summary>View the home, setup and settings screens</summary>

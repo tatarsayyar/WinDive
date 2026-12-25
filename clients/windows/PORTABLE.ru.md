@@ -33,13 +33,15 @@
 
 ## Как добавить ключ API
 
-Ключ API — секретный код, по которому сервис узнаёт ваше приложение и учитывает расходы. Для локальной диктовки он не нужен.
+Ключ API — личный код доступа к облачному ИИ. Для локальной диктовки (`GigaAM v4`) и озвучки (`GigaEdge TTS`) он не нужен.
 
-1. Выберите один сервис. В его кабинете откройте **API Keys**, создайте ключ и скопируйте его. Проверьте тариф и лимиты.
-2. В **Настройках** выберите вкладку этого сервиса. Оставьте предложенный адрес API. Вставьте код в **Ключ API**. Не отправляйте его в чаты или GitHub.
-3. Нажмите **Найти и выбрать**. Выберите модель с поддержкой изображений → **Проверить модель** → **Сохранить**. Убедитесь, что указано **ИИ разрешён**.
+> **Для пользователей из России:** **RouterAI** принимает карты РФ и СБП напрямую, а подписки и API **OpenCode Go** (включает **DeepSeek V4.1 Flash**, **Kimi K3.1 Pro**, **GLM 5.3 Flash**), **DeepSeek**, **Kimi** и **OpenRouter** уже можно оплатить напрямую из приложений популярных розничных банков РФ. WinDive нативно принимает все эти ключи и шифрует каждый локально через **Windows DPAPI**.
 
-[Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [Показать на экране](https://windive.sayyar.space/ru/#guide-api)
+1. Выберите один сервис: **RouterAI**, **OpenCode Go**, **DeepSeek**, **OpenRouter**, **Google AI Studio**, **OpenAI** или локальный **LM Studio**. Создайте API-ключ в его кабинете и скопируйте его.
+2. В **Настройках** выберите вкладку сервиса сверху (**OpenCode Go**, **Google**, **OpenAI**, **RouterAI**) или раскройте список пресетов ниже (**DeepSeek**, **OpenRouter**, **LM Studio**). Оставьте заполненный **Адрес API** и вставьте код в **Ключ API**. Не отправляйте ключ в чаты или GitHub.
+3. Для основных сервисов модель подбирается автоматически (при желании выберите другую через **Найти и выбрать**). Нажмите **Проверить модель** → **Сохранить** и убедитесь, что включено **ИИ разрешён**.
+
+[RouterAI](https://routerai.ru/settings/keys) · [OpenCode Go](https://opencode.ai/console) · [DeepSeek](https://platform.deepseek.com/api_keys) · [OpenRouter](https://openrouter.ai/keys) · [Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [Показать на экране](https://windive.sayyar.space/ru/#guide-api)
 
 ## Язык и живой разговор
 

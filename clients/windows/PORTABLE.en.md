@@ -33,13 +33,15 @@ If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C
 
 ## Connect an API key
 
-An API key is a private code a provider uses to grant access and track usage. Offline dictation needs no key.
+An API key lets WinDive call a cloud AI model. Offline dictation (`GigaAM v4`) and spoken replies (`GigaEdge TTS`) need no key.
 
-1. Choose one provider below. Open **API Keys** in its console, create a key and copy it. Check usage limits and pricing.
-2. In **Settings**, pick the matching provider tab. Keep its preset address and paste into **API key**. Keep your key out of chats and GitHub.
-3. Click **Browse models**, choose a vision model, then **Test model → Save**. Check that **AI enabled** is displayed.
+WinDive natively accepts **OpenCode Go** (`deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`), **RouterAI** (Russian bank cards / SBP), **DeepSeek**, **OpenRouter**, **Google Gemini**, **OpenAI**, and local **LM Studio** keys. Users in Russia can pay for OpenCode Go, DeepSeek, Kimi, and OpenRouter directly via major Russian retail bank apps. Every key is encrypted locally with **Windows DPAPI** separately per provider.
 
-[Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [Show the steps](https://windive.sayyar.space/en/#guide-api)
+1. Choose one provider below, open **API Keys** in its console, create a key and copy it.
+2. In **Settings**, click a top provider tab (**OpenCode Go**, **Google**, **OpenAI**, **RouterAI**) or open the preset dropdown below (**DeepSeek**, **OpenRouter**, **LM Studio**). Keep the preset **API address** and paste your code into **API key**.
+3. Preset providers select a vision model automatically (or click **Browse models**). Click **Test model → Save** and confirm **AI enabled** is active.
+
+[OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys) · [DeepSeek](https://platform.deepseek.com/api_keys) · [OpenRouter](https://openrouter.ai/keys) · [Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [Show the steps](https://windive.sayyar.space/en/#guide-api)
 
 ## Language and live conversation
 
