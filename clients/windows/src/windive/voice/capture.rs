@@ -235,13 +235,26 @@ fn convert_to_24k_mono(
     }
     let out_len = ((frames as u64 * RATE as u64) / rate as u64).max(1) as usize;
     let step = rate as f64 / RATE as f64;
-    for i in 0..out_len {
-        let pos = i as f64 * step;
-        let idx = (pos as usize).min(scratch.len().saturating_sub(1));
-        let next = (idx + 1).min(scratch.len().saturating_sub(1));
-        let frac = (pos - idx as f64) as f32;
-        let v = scratch[idx] as f32 * (1.0 - frac) + scratch[next] as f32 * frac;
-        out.push_back(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+    if step >= 1.5 {
+        // Area-averaged downsampling (e.g. 48 kHz -> 24 kHz) suppresses aliasing of
+        // ultrasonic mic hiss into speech frequencies.
+        let n = scratch.len();
+        for i in 0..out_len {
+            let a = (i as f64 * step).floor() as usize;
+            let b = (((i + 1) as f64 * step).ceil() as usize).clamp(a + 1, n);
+            let sum: i64 = scratch[a.min(n - 1)..b].iter().map(|&s| i64::from(s)).sum();
+            let count = (b - a.min(n - 1)).max(1) as i64;
+            out.push_back((sum / count).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+        }
+    } else {
+        for i in 0..out_len {
+            let pos = i as f64 * step;
+            let idx = (pos as usize).min(scratch.len().saturating_sub(1));
+            let next = (idx + 1).min(scratch.len().saturating_sub(1));
+            let frac = (pos - idx as f64) as f32;
+            let v = scratch[idx] as f32 * (1.0 - frac) + scratch[next] as f32 * frac;
+            out.push_back(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+        }
     }
 }
 
@@ -440,16 +453,6 @@ impl Drop for Capture {
 // capture_loop drops its previous endpoint before opening a new one. The
 // UI and session watcher never own a COM object from the PCM worker.
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
-}
-fn session(pid: u32) -> Option<u32> {
-    let mut id = 0;
-    // SAFETY: a writable u32 is supplied.
-    (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0).then_some(id)
-}
-
 #[link(name = "wtsapi32")]
 unsafe extern "system" {
     fn WTSQuerySessionInformationW(server: isize, session: u32, info: i32, data: *mut *mut u16, bytes: *mut u32)
@@ -510,258 +513,14 @@ impl Connection {
         self.disconnected
     }
 }
-// Check process lifetime around the path and session queries on
-// every observation; neither an executable basename nor a cached PID suffices.
-fn system_mstsc() -> Option<String> {
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buf = [0u16; 1024];
-    // Get the trusted native system directory, independent of PATH and SystemRoot.
-    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
-    }
-    Some(format!(r"{}\mstsc.exe", String::from_utf16(&buf[..n]).ok()?))
-}
-
-fn verified_recorder(
-    expected: Option<&str>,
-    actual: Option<&str>,
-    own: u32,
-    owner: Option<u32>,
-    before: Option<u64>,
-    after: Option<u64>,
-) -> bool {
-    owner == Some(own)
-        && before.is_some_and(|t| t != 0)
-        && before == after
-        && expected.zip(actual).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-struct Monitor {
-    devices: IMMDeviceEnumerator,
-    managers: Vec<IAudioSessionManager2>,
-    managers_at: Option<Instant>,
-    own: u32,
-    expected_rdp: Option<String>,
-    rdp_shared: bool,
-    inventory_complete: bool,
-    warm_hosts: std::collections::HashMap<u32, u64>,
-    initial: Option<Instant>,
-    _com: ComGuard,
-}
-impl Monitor {
-    fn new(started: Instant) -> Option<Self> {
-        let com = ComGuard::enter_mta().ok()?;
-        // SAFETY: dedicated watcher thread owns the COM apartment and cached session managers.
-        unsafe {
-            Some(Self {
-                devices: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?,
-                managers: Vec::new(),
-                managers_at: None,
-                own: session(std::process::id())?,
-                expected_rdp: (!session_rdp()).then(system_mstsc).flatten(),
-                rdp_shared: false,
-                inventory_complete: false,
-                warm_hosts: Default::default(),
-                initial: Some(started),
-                _com: com,
-            })
-        }
-    }
-    fn refresh_managers(&mut self) -> bool {
-        self.managers.clear();
-        // SAFETY: read-only endpoint enumeration and IAudioSessionManager2 activation.
-        unsafe {
-            let Ok(devices) = self.devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
-                return false;
-            };
-            let Ok(count) = devices.GetCount() else {
-                return false;
-            };
-            // A complete empty inventory is valid for offline WAV replay.
-            // Live capture independently requires a Windows input endpoint.
-            for i in 0..count {
-                if let Ok(item) = devices.Item(i)
-                    && let Ok(mgr) = item.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                {
-                    self.managers.push(mgr);
-                }
-            }
-            self.inventory_complete = self.managers.len() == count as usize;
-        }
-        self.managers_at = Some(Instant::now());
-        !self.managers.is_empty() || self.inventory_complete
-    }
-    fn busy(&mut self) -> Option<bool> {
-        let stale = self.managers_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-        if (self.managers.is_empty() || stale) && !self.refresh_managers() {
-            super::super::dictation::observe(false);
-            return None;
-        }
-        // Do not consume the single inventory on an unavailable endpoint.
-        // A late COM startup must never turn a new recorder into a warm host.
-        let initial = self
-            .initial
-            .take()
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-        let mut unknown = false;
-        let mut busy = false;
-        let mut rdp_shared = false;
-        let mut complete = self.inventory_complete;
-        let mut failed_mgr = false;
-        // SAFETY: cached IAudioSessionManager2 proxies live exclusively on this thread.
-        unsafe {
-            for mgr in &self.managers {
-                let result = (|| {
-                    let sessions = mgr.GetSessionEnumerator().ok()?;
-                    for j in 0..sessions.GetCount().ok()? {
-                        let item = sessions.GetSession(j).ok()?;
-                        if item.GetState().ok()? != AudioSessionStateActive {
-                            continue;
-                        }
-                        let id = item.cast::<IAudioSessionControl2>().ok()?.GetProcessId().ok()?;
-                        // Ignore our own session and PID 0 (Windows System Sounds / idle session),
-                        // which previously caused false `unknown` polls and deadlocked Pause.
-                        if id == std::process::id() || id == 0 {
-                            continue;
-                        }
-                        if let Some(owner) = session(id) {
-                            if owner == self.own {
-                                // Never short-circuit the initial scan on another owner.
-                                use crate::platform::win::probe::{image_path, start_time};
-                                let created = start_time(id);
-                                if !initial && self.warm_hosts.get(&id).is_some_and(|&t| created == Some(t)) {
-                                    continue;
-                                }
-                                let path = image_path(id);
-                                let host = initial && path.as_deref().is_some_and(is_host);
-                                if !foreign_owner(&mut self.warm_hosts, id, created, host) {
-                                    continue;
-                                }
-                                let observed_owner = session(id);
-                                let after = start_time(id);
-                                complete &= path.is_some()
-                                    && created.is_some()
-                                    && created == after
-                                    && observed_owner == Some(self.own);
-                                // A local RDP client can already be forwarding this input.
-                                // Keep scanning: another capture owner must still pause us.
-                                let rdp = verified_recorder(
-                                    self.expected_rdp.as_deref(),
-                                    path.as_deref(),
-                                    self.own,
-                                    observed_owner,
-                                    created,
-                                    after,
-                                );
-                                rdp_shared |= rdp;
-                                busy |= !rdp;
-                            }
-                        } else {
-                            unknown = true;
-                        }
-                    }
-                    Some(())
-                })();
-                if result.is_none() {
-                    unknown = true;
-                    failed_mgr = true;
-                }
-            }
-        }
-        if failed_mgr {
-            // Endpoint probably re-enumerated (e.g. RDP reconnect); refresh on next poll.
-            self.managers.clear();
-            self.managers_at = None;
-        }
-        if rdp_shared != self.rdp_shared {
-            self.rdp_shared = rdp_shared;
-            super::super::health(format_args!("rdp_shared={}", u8::from(rdp_shared)));
-        }
-        super::super::dictation::observe(complete && !unknown && !busy);
-        if busy { Some(true) } else { (!unknown).then_some(false) }
-    }
-}
-// Exercise the same ownership checks during real-time WAV replay. The observer
-// enumerates active sessions, never creates a capture client or acquires PCM.
+// Keep the dictation lease fresh during real-time WAV replay in offline tests.
 #[cfg(any(feature = "desktop-lab", test))]
 pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
-    let Some(mut monitor) = Monitor::new(Instant::now()) else {
-        return;
-    };
     while !done.load(std::sync::atomic::Ordering::Acquire) {
-        let _ = monitor.busy();
+        super::super::dictation::observe(true);
         std::thread::sleep(Duration::from_millis(55));
     }
 }
-fn foreign_owner(
-    warm: &mut std::collections::HashMap<u32, u64>,
-    pid: u32,
-    created: Option<u64>,
-    initial_host: bool,
-) -> bool {
-    let Some(identity) = created else { return true };
-    if initial_host {
-        warm.entry(pid).or_insert(identity);
-    }
-    warm.get(&pid) != Some(&identity)
-}
-fn is_host(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(r"\windowspowershell\v1.0\powershell.exe") || lower.ends_with(r"\pwsh.exe")
-}
-// Once recording has actually started, require two clean polls before reclaiming
-// the microphone. An inconclusive poll cannot release a known recording client.
-#[derive(Default)]
-struct Handoff {
-    launching_until: Option<Instant>,
-    recording: bool,
-    idle_once: bool,
-}
-impl Handoff {
-    fn starting(started: Instant) -> Self {
-        Self {
-            launching_until: Some(started),
-            ..Self::default()
-        }
-    }
-
-    fn observe(&mut self, busy: Option<bool>, poll_started: Instant) {
-        // Never open on an idle scan that started before the grace period
-        // ended, even if COM returned after the deadline.
-        if busy == Some(false) && self.launching_until.is_some_and(|until| poll_started >= until) {
-            self.launching_until = None;
-        }
-        match busy {
-            Some(true) => {
-                self.recording = true;
-                self.launching_until = None;
-                self.idle_once = false;
-            }
-            Some(false) if self.recording && self.idle_once => {
-                self.recording = false;
-                self.idle_once = false;
-            }
-            Some(false) if self.recording => self.idle_once = true,
-            _ => self.idle_once = false,
-        }
-    }
-    fn paused(&mut self, now: Instant) -> bool {
-        // If the endpoint inventory is unavailable, do not deadlock startup.
-        // A confirmed recorder still requires two distinct clean observations.
-        if self
-            .launching_until
-            .is_some_and(|until| now.saturating_duration_since(until) >= Duration::from_millis(450))
-        {
-            self.launching_until = None;
-        }
-        self.recording || self.launching_until.is_some()
-    }
-}
-
-// 0 = idle (no foreign recorder), 1 = busy (another recorder active), 2 = unknown/pending
-const WATCH_IDLE: u8 = 0;
-const WATCH_BUSY: u8 = 1;
-const WATCH_UNKNOWN: u8 = 2;
 
 pub(super) fn run(
     stop: &AtomicBool,
@@ -797,105 +556,34 @@ pub(super) fn run_draining(
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
     delivery: &Arc<()>,
 ) -> Result<(), String> {
-    let started = Instant::now();
-    // Publish the sequence and observation together. A single idle observation
-    // must not count twice when reclaiming the microphone.
-    let watch_sample = Arc::new(AtomicU64::new(u64::from(WATCH_UNKNOWN)));
-    let watch_fast = Arc::new(AtomicBool::new(false));
-    let watch_done = Arc::new(AtomicBool::new(false));
     let remote = session_rdp();
-
-    // Run COM audio-session monitoring off the PCM capture thread so AudioSrv
-    // latency can never starve WASAPI reads or stall RDP AUDIO_INPUT.
-    thread::scope(|scope| {
-        let w_sample = watch_sample.clone();
-        let w_fast = watch_fast.clone();
-        let w_done = watch_done.clone();
-        let watcher = scope.spawn(move || {
-            let mut monitor = Monitor::new(started);
-
-            while !stop.load(Ordering::Acquire) && !w_done.load(Ordering::Acquire) {
-                if monitor.is_none() {
-                    monitor = Monitor::new(started);
-                }
-                // A monotonic poll timestamp is also a unique sequence number.
-                // Reserve zero for "no observation yet".
-                let stamp = (started.elapsed().as_micros() as u64 + 1) << 2;
-                let sample = monitor.as_mut().and_then(Monitor::busy);
-                let code = match sample {
-                    Some(false) => WATCH_IDLE,
-                    Some(true) => WATCH_BUSY,
-                    None => WATCH_UNKNOWN,
-                };
-                w_sample.store(stamp | u64::from(code), Ordering::Release);
-                let fast = w_fast.load(Ordering::Acquire);
-                // Leave room for AudioSrv jitter without extending the 350 ms lease.
-                let cadence = if fast { 75 } else { 100 };
-                let deadline = Instant::now() + Duration::from_millis(cadence);
-                while Instant::now() < deadline
-                    && (fast || !w_fast.load(Ordering::Acquire))
-                    && !stop.load(Ordering::Acquire)
-                    && !w_done.load(Ordering::Acquire)
-                {
-                    thread::sleep(Duration::from_millis(15));
-                }
-            }
-        });
-
-        struct EndWatch(Arc<AtomicBool>);
-        impl Drop for EndWatch {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let _end_watch = EndWatch(watch_done);
-
-        let mut last_seq = 0u64;
-        let mut connection = Connection::default();
-        let mut handoff = Handoff::starting(started);
-        let res = capture_loop(
-            stop,
-            quit,
-            epoch,
-            send,
-            remote,
-            |now| {
-                // A redirected device can keep returning silence after an RDP
-                // disconnect. Release it and acquire a fresh one only on return.
-                if connection.suspended(now, session_active) {
-                    watch_fast.store(true, Ordering::Release);
-                    return true;
-                }
-                let sample = watch_sample.load(Ordering::Acquire);
-                let seq = sample & !3;
-                if seq != last_seq {
-                    last_seq = seq;
-                    let obs = match (sample & 3) as u8 {
-                        WATCH_IDLE => Some(false),
-                        WATCH_BUSY => Some(true),
-                        _ => None,
-                    };
-                    let poll_started = started + Duration::from_micros((seq >> 2) - 1);
-                    handoff.observe(obs, poll_started);
-                }
-                let paused = handoff.paused(now);
-                watch_fast.store(paused, Ordering::Release);
-                paused
-            },
-            Capture::open,
-            Capture::next,
-        );
-        // capture_loop already closed the microphone. Keep observing other
-        // recorders until the editor consumes the last phrase. Do NOT extend
-        // the 350 ms freshness check or freeze the last "idle" observation.
-        let closed = Instant::now();
-        while res.is_ok() && outstanding(delivery, stop, closed.elapsed()) {
-            thread::sleep(Duration::from_millis(8));
-        }
-        drop(_end_watch);
-        let _ = watcher.join();
-        res
-    })
+    let mut connection = Connection::default();
+    // Shared-mode WASAPI safely coexists with browsers, messengers, and audio
+    // enhancers on the same Windows machine. Never abort capture because an
+    // unrelated background app holds an AudioSessionStateActive handle; only
+    // pause on real RDP disconnects or genuine WASAPI endpoint errors.
+    let res = capture_loop(
+        stop,
+        quit,
+        epoch,
+        send,
+        remote,
+        |now| {
+            let suspended = connection.suspended(now, session_active);
+            super::super::dictation::observe(!suspended);
+            suspended
+        },
+        Capture::open,
+        Capture::next,
+    );
+    // Keep the dictation lease fresh briefly while the last queued phrase
+    // finishes dispatching after Ctrl+Win stop.
+    let closed = Instant::now();
+    while res.is_ok() && outstanding(delivery, stop, closed.elapsed()) {
+        super::super::dictation::observe(true);
+        thread::sleep(Duration::from_millis(8));
+    }
+    res
 }
 
 // An RDP endpoint is commonly re-created after the desktop is already
@@ -920,11 +608,11 @@ impl Tail {
 
 fn reopen_backoff(restarts: u32) -> Duration {
     Duration::from_millis(match restarts {
-        0 => 400,
-        1 => 800,
-        2 => 1600,
-        3 => 3000,
-        _ => 5000,
+        0 => 150,
+        1 => 400,
+        2 => 800,
+        3 => 1600,
+        _ => 3000,
     })
 }
 
@@ -1047,11 +735,12 @@ fn capture_loop<T>(
                     }
                 }
             }
-            Ok(None) if last.elapsed() < Duration::from_secs(if remote { 6 } else { 3 }) => {
+            Ok(None) if last.elapsed() < Duration::from_secs(if remote { 6 } else { 5 }) => {
                 thread::sleep(Duration::from_millis(2))
             }
             result => {
                 streaming = false;
+                super::super::dictation::observe(false);
                 if !paused {
                     generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     pending_pause = true;

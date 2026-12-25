@@ -84,14 +84,30 @@ fn rms(frame: &[i16]) -> f32 {
     (frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
+// Fraction of adjacent sample sign changes in [0.0, 1.0]. Broadband hiss / white
+// noise sits near ~0.50; voiced human speech (vowels/formants at 24 kHz) is < 0.28.
+fn zcr(frame: &[i16]) -> f32 {
+    if frame.len() < 2 {
+        return 0.0;
+    }
+    let crossings = frame
+        .windows(2)
+        .filter(|w| (w[0] >= 0) != (w[1] >= 0))
+        .count();
+    crossings as f32 / (frame.len() - 1) as f32
+}
+
 #[derive(Default)]
 struct AdaptiveVad {
     noise: f32,
+    seen: u32,
     levels: VecDeque<f32>,
 }
 impl VoiceActivity for AdaptiveVad {
     fn voiced(&mut self, frame: &[i16], active: bool) -> bool {
         let level = rms(frame);
+        let rate = zcr(frame);
+        self.seen = self.seen.saturating_add(1);
         if self.levels.len() == 40 {
             self.levels.pop_front();
         }
@@ -101,26 +117,35 @@ impl VoiceActivity for AdaptiveVad {
         sorted[..n].copy_from_slice(self.levels.make_contiguous());
         sorted[..n].sort_unstable_by(f32::total_cmp);
         let low = sorted[n / 8];
-        // Adapt during speech only when the bottom of the distribution
-        // is stable. Lower the threshold promptly when the room goes quiet.
-        if low < self.noise {
+        // Seed the noise floor immediately on session start so constant laptop
+        // room noise never triggers a spurious onset during the first 120 ms.
+        if self.seen == 1 {
+            self.noise = level.min(600.0);
+        } else if low < self.noise {
             self.noise += 0.3 * (low - self.noise);
         } else if n >= 5 && sorted[n / 2] <= low * 1.45 + 12.0 {
             self.noise += 0.5 * (low - self.noise);
-        } else if !active && level <= 140.0 {
-            self.noise += 0.08 * (low - self.noise);
+        } else if !active && level <= 220.0 {
+            self.noise += 0.15 * (low - self.noise);
+        }
+        // During the first 120 ms (6 frames) learn room noise before allowing
+        // soft onsets; clearly loud speech still triggers immediately.
+        if self.seen < 6 && !active {
+            return level > (self.noise * 2.5).max(600.0) && rate < 0.28;
         }
         let threshold = if active {
             (self.noise * 1.65).clamp(75., 1400.)
         } else {
-            (self.noise * 2.35).clamp(105., 1800.)
+            (self.noise * 2.35).clamp(135., 1800.)
         };
-        // A fixed ceiling alone keeps the decoder running forever on a
-        // steady high-gain RDP input. Above the ceiling require a small rise
-        // over the measured floor, still allowing speech over a loud fan.
-        level > threshold.max(self.noise * if active { 1.18 } else { 1.30 })
+        let above = level > threshold.max(self.noise * if active { 1.18 } else { 1.35 });
+        // Reject broadband hiss / mic clicks on onset (high zero-crossing rate).
+        // Once active, allow fricatives ("с", "ш") to continue normally.
+        if !active && rate >= 0.30 {
+            return false;
+        }
+        above
     }
-
 }
 
 #[test]
@@ -132,6 +157,18 @@ fn voice_detection_respects_pauses_and_silence() {
     assert!(detector.voiced(&[1800; FRAME], false));
     assert!(!detector.voiced(&[0; FRAME], true));
     assert!(END_FRAMES * 20 > 350);
+    // Cold-start room noise (~150 RMS) and broadband hiss (high ZCR) must never trigger onset.
+    let mut cold = AdaptiveVad::default();
+    let mut seed: u32 = 0x1234_5678;
+    for _ in 0..30 {
+        let mut hiss = [0i16; FRAME];
+        for s in &mut hiss {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((seed >> 16) as f32 / 32768.0) - 1.0;
+            *s = (u * 260.0) as i16;
+        }
+        assert!(!cold.voiced(&hiss, false));
+    }
 }
 
 #[derive(Default)]
@@ -147,6 +184,7 @@ struct Gate<V = AdaptiveVad> {
     voiced_frames: u32,
     pre: VecDeque<Vec<i16>>,
     voiced: u32,
+    tonal: u32,
     quiet: u32,
     last_voice: Option<Instant>,
 }
@@ -215,6 +253,7 @@ impl<V: VoiceActivity> Gate<V> {
             self.pre.push_back(frame.to_vec());
             if !talking {
                 self.voiced = 0;
+                self.tonal = 0;
                 if self.pending_stop.as_ref().is_some_and(|(_, end, _)|at.saturating_duration_since(*end)>=Duration::from_millis(1350)) {
                     return Ok(self.flush_prefix());
                 }
@@ -226,6 +265,9 @@ impl<V: VoiceActivity> Gate<V> {
                 self.onset = Some(speech_focus(self.hotkey));
             }
             self.voiced += 1;
+            if zcr(frame) < 0.28 {
+                self.tonal = self.tonal.saturating_add(1);
+            }
             if self.voiced < 2 {
                 return Ok(None);
             }
@@ -247,6 +289,9 @@ impl<V: VoiceActivity> Gate<V> {
             if talking {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
+                if zcr(frame) < 0.28 {
+                    self.tonal = self.tonal.saturating_add(1);
+                }
             } else {
                 self.quiet += 1;
             }
@@ -262,12 +307,13 @@ impl<V: VoiceActivity> Gate<V> {
         if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
-        let keep = self.voiced >= 5;
-        let short_reply = self.voiced <= 60 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
+        let keep = self.voiced >= 5 && self.tonal >= 3;
+        let short_reply = self.voiced <= 60 && self.tonal >= 2 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         let quiet_ms = self.quiet.saturating_mul(20);
         self.pre.clear();
         self.voiced = 0;
+        self.tonal = 0;
         self.quiet = 0;
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
@@ -546,6 +592,100 @@ fn synthesized_named_stops() {
         misses+=usize::from(!ok);
     }
     assert_eq!(misses,0);
+}
+
+#[cfg(feature = "desktop-lab")]
+#[test]
+#[ignore = "diagnostic probe for GigaAM RNN-T hallucinations and pauses"]
+fn probe_rnnt_hallucinations() {
+    let _apt = crate::Apartment::new().unwrap();
+    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
+    let speaker = crate::giga::edge::Edge::new().unwrap();
+    let mut weights = prepared(&pack, true).unwrap();
+    // 1. Test non-speech bursts (clicks, breath, fan hum) through Gate::feed
+    let mut seed: u32 = 0x1234_5678;
+    let mut next_noise = |amp: f32| -> i16 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let u = ((seed >> 16) as f32 / 32768.0) - 1.0;
+        (u * amp) as i16
+    };
+    for (name, dur_frames, amp) in [
+        ("white_120ms_250", 6usize, 250.0f32),
+        ("white_200ms_400", 10, 400.0),
+        ("white_300ms_600", 15, 600.0),
+        ("click_140ms_900", 7, 900.0),
+        ("hum_240ms_300", 12, 300.0),
+    ] {
+        weights.dictation = true;
+        weights.reset();
+        let mut gate = Gate::new(true);
+        gate.hotkey = true;
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let total = 45 + dur_frames + 45;
+        for i in 0..total {
+            let mut block = [0i16; FRAME];
+            for (k, s) in block.iter_mut().enumerate() {
+                if i >= 45 && i < 45 + dur_frames {
+                    *s = if name.starts_with("hum") {
+                        (((i * FRAME + k) as f32 * 0.04).sin() * amp) as i16 + next_noise(amp * 0.3)
+                    } else {
+                        next_noise(amp)
+                    };
+                } else {
+                    *s = next_noise(35.0);
+                }
+            }
+            if let Some((text, _)) = gate.feed(&mut weights, &block, t0 + Duration::from_millis(20 * i as u64)).unwrap() {
+                out.push(text);
+            }
+        }
+        println!("NOISE {name} -> {out:?}");
+        assert!(out.is_empty(), "hallucination on {name}: {out:?}");
+    }
+    // 2. Test real Russian phrases with noise floor, trailing silence, and 260ms speculative pause
+    for (label, text) in [
+        ("smotri_clean", "Смотри, нужно проверить настройки."),
+        ("smotri_short", "Смотри."),
+        ("smotri_pause", "Смотри|нужно проверить настройки."),
+        ("smotri_260ms", "Смотри, я хочу сказать"),
+        ("privet_short", "Привет."),
+    ] {
+        let mut pcm = Vec::new();
+        for (idx, part) in text.split('|').enumerate() {
+            if idx > 0 { pcm.extend(std::iter::repeat_n(0i16, FRAME * 13)); } // 260ms pause -> triggers drain_quiet + rollback!
+            pcm.extend(speaker.render(part).unwrap());
+        }
+        for noise_amp in [0.0f32, 90.0, 220.0] {
+            weights.dictation = true;
+            weights.reset();
+            let mut gate = Gate::new(true);
+            gate.hotkey = true;
+            let t0 = Instant::now();
+            let mut got = Vec::new();
+            let lead = vec![0i16; FRAME * 45];
+            let tail = vec![0i16; FRAME * 45];
+            let mut full = Vec::with_capacity(lead.len() + pcm.len() + tail.len());
+            full.extend_from_slice(&lead);
+            full.extend_from_slice(&pcm);
+            full.extend_from_slice(&tail);
+            if noise_amp > 0.0 {
+                for s in &mut full {
+                    *s = s.saturating_add(next_noise(noise_amp));
+                }
+            }
+            for (i, chunk) in full.chunks(FRAME).enumerate() {
+                let mut block = [0i16; FRAME];
+                block[..chunk.len()].copy_from_slice(chunk);
+                if let Some((t, _)) = gate.feed(&mut weights, &block, t0 + Duration::from_millis(20 * i as u64)).unwrap() {
+                    got.push(t);
+                }
+            }
+            println!("SPEECH {label} noise={noise_amp} -> {got:?}");
+            assert_eq!(got.len(), 1, "expected 1 clean utterance for {label} noise={noise_amp}: {got:?}");
+            assert!(!got[0].to_lowercase().contains("okay"), "hallucinated okay on {label}: {got:?}");
+        }
+    }
 }
 
 #[cfg(feature = "desktop-lab")]
@@ -930,7 +1070,7 @@ fn stream(
     let mut muted = false;
     let mut switch = ModeSwitch::default();
     let quit = AtomicBool::new(false);
-    let (send, recv) = mpsc::sync_channel(50);
+    let (send, recv) = mpsc::sync_channel(250);
     thread::scope(|scope| {
         let read = scope.spawn(|| capture::run_draining(stop, &quit, epoch, send, delivery));
         struct StopOnExit<'a>(&'a AtomicBool);

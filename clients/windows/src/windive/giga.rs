@@ -887,7 +887,7 @@ impl Giga {
         result.map(|_| text)
     }
     fn features(&self, frames: usize) -> Vec<f32> {
-        let mut out = vec![0.; 64 * self.chunk];
+        let mut out = vec![(1e-9_f32).ln(); 64 * self.chunk];
         let mut power = [0f32; 161];
         for index in 0..frames {
             let audio = &self.pcm[index * 160..][..320];
