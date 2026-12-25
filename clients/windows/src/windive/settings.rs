@@ -282,7 +282,9 @@ pub fn go_effort(model: &str) -> Option<&'static str> {
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";
-const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub const DEEPSEEK: &str = "https://api.deepseek.com/v1";
+pub const KIMI: &str = "https://api.moonshot.ai/v1";
 pub const GOOGLE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const GOOGLE_MODELS: [&str; 4] = [
     "gemini-3.5-flash-lite",
@@ -298,7 +300,8 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("OpenCode Go · API", GO, GO_AUTO),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
     ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
-    ("DeepSeek", "https://api.deepseek.com/v1", ""),
+    ("DeepSeek", DEEPSEEK, "deepseek-chat"),
+    ("Kimi · Moonshot AI", KIMI, "kimi-k2.5"),
     ("LM Studio", "http://127.0.0.1:1234/v1", ""),
 ];
 

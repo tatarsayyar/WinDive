@@ -94,6 +94,7 @@ const DICTATE: i32 = 146;
 const ROUTES: i32 = 150;
 const CONVERSE: i32 = 151;
 const SHOW_HINT: i32 = 175;
+const SETUP_TOOLS: i32 = 176;
 const QUIET: i32 = 172;
 // The current worker drains text and releases its microphone and held keys.
 // Only finish() on the owning UI thread can start the next mode.
@@ -175,8 +176,9 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
     (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
     (SPEECH_DIR, "Выбрать папку речи…", [305, 292, 261, 43]),
-    (TRAY_SETTINGS, "Открыть настройки панели задач", [32, 442, 344, 43]),
-    (QUIT, "Выйти", [386, 442, 180, 43]),
+    (TRAY_SETTINGS, "Настройки трея", [32, 442, 178, 43]),
+    (SETUP_TOOLS, "Среды и ключи ▾", [218, 442, 200, 43]),
+    (QUIT, "Выйти", [426, 442, 140, 43]),
 ];
 #[derive(Clone, Copy)]
 struct Palette {
@@ -325,7 +327,7 @@ fn visible(id: i32, settings: bool) -> bool {
         return true;
     }
     if SETUP.get() {
-        return matches!(id, INSTALL | OPEN_HOME | DOWNLOAD | SPEECH_DIR | TRAY_SETTINGS | QUIT);
+        return matches!(id, INSTALL | OPEN_HOME | DOWNLOAD | SPEECH_DIR | TRAY_SETTINGS | SETUP_TOOLS | QUIT);
     }
     if settings {
         return matches!(id, ENDPOINT | KEY | MODEL | CHOOSE | MODELS | ROUTES
@@ -1437,12 +1439,19 @@ fn choose(hwnd: HWND) {
             };
             let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide(&name.replace('&', "&&")).as_ptr()));
         }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let get_keys = wide(bi("Runtimes & get AI key (links)…", "Среды и получить ключ ИИ (ссылки)…"));
+        let _ = AppendMenuW(menu, MF_STRING, choices.len() + 2, PCWSTR(get_keys.as_ptr()));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, CHOOSE), &mut r);
         let idx = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
         let _ = DestroyMenu(menu);
         idx
     };
+    if index as usize == choices.len() + 2 {
+        setup::components_menu(hwnd, CHOOSE);
+        return;
+    }
     if index < 1 {
         return;
     }
@@ -2214,6 +2223,7 @@ fn command(hwnd: HWND, id: i32) {
         MODELS => start(hwnd, Mode::Catalog, String::new()),
         SPEECH_DIR => pick(hwnd),
         TRAY_SETTINGS => setup::taskbar(hwnd),
+        SETUP_TOOLS => setup::components_menu(hwnd, SETUP_TOOLS),
         QUIT => quit(hwnd),
         THEME_BTN => apply_ui_setting(hwnd, crate::settings_cmd::Action::Theme(None)),
         CHOOSE => choose(hwnd),
@@ -2487,7 +2497,8 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         OPEN_HOME => bi("Continue without installing", "Продолжить без установки"),
         DOWNLOAD => bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"),
         SPEECH_DIR => bi("Choose speech folder…", "Выбрать папку речи…"),
-        TRAY_SETTINGS => bi("Open taskbar settings", "Открыть настройки панели задач"),
+        TRAY_SETTINGS => bi("Taskbar settings", "Настройки трея"),
+        SETUP_TOOLS => bi("Runtimes & keys  ▾", "Среды и ключи  ▾"),
         QUIT => i18n::tr(i18n::ui(), Key::Exit),
         _ => original,
     }

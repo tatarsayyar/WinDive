@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.21";
+const VERSION: &str = "5.2.22";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -693,7 +693,7 @@ fn live(
                     };
                     match outcome {
                         Ok(()) => {
-                            if dictate && duplex.clipboard.active() {
+                            if dictate && !engine.sent_text && duplex.clipboard.active() {
                                 if ui::coaching() { break Err("coach_no_field".into()); }
                                 let caption = i18n::bi("No field · stop to copy", "Нет поля · остановите для копирования");
                                 overlay::show(scene::window(), caption, None);

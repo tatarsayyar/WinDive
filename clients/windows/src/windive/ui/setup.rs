@@ -244,6 +244,85 @@ pub(super) fn privacy(hwnd: HWND) {
     open_system(hwnd, w!("ms-settings:privacy-microphone"));
 }
 
+pub(super) fn components_menu(hwnd: HWND, anchor_id: i32) {
+    use crate::settings::{DEEPSEEK, GO, GOOGLE, KIMI, OPENAI, OPENROUTER, ROUTER};
+    let vc_ok = crate::speech_setup::runtime_ready();
+    let br_ok = browser_name().is_some();
+    let asr_ok = speech_ready() && !matches!(ASR_STATE.get(), ModelState::Repair | ModelState::Invalid);
+    let tts_ok = matches!(TTS_STATE.get(), ModelState::Installed | ModelState::Current);
+    let badge = |ok: bool| if ok { bi("✓ installed", "✓ установлено") } else { bi("Download", "Скачать") };
+    let providers: [(&str, &str, &str); 7] = [
+        ("OpenCode Go (подписка · DeepSeek / Kimi)", GO, "https://opencode.ai"),
+        ("OpenRouter (единый API-ключ)", OPENROUTER, "https://openrouter.ai/keys"),
+        ("RouterAI (API · оплата из РФ)", ROUTER, "https://routerai.ru"),
+        ("DeepSeek (прямой API-ключ)", DEEPSEEK, "https://platform.deepseek.com/api_keys"),
+        ("Kimi · Moonshot AI (API-ключ)", KIMI, "https://platform.moonshot.ai/console/api-keys"),
+        ("Google Gemini (AI Studio ключ)", GOOGLE, "https://aistudio.google.com/apikey"),
+        ("OpenAI (API-ключ)", OPENAI, "https://platform.openai.com/api-keys"),
+    ];
+    let choice = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let hdr1 = wide(bi("Runtimes & components", "Среды и компоненты (1 клик)"));
+        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(hdr1.as_ptr()));
+        for (id, label) in [
+            (1usize, format!("Microsoft Visual C++ x64  ·  {}", badge(vc_ok))),
+            (2, format!("Google Chrome  ·  {}", badge(br_ok))),
+            (3, format!("GigaAM v4 ({})  ·  {}", bi("speech", "речь"), badge(asr_ok))),
+            (4, format!("GigaEdge TTS ({})  ·  {}", bi("voice", "озвучка"), badge(tts_ok))),
+        ] {
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide(&label).as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let hdr2 = wide(bi("AI Brains · subscriptions & API keys", "Мозги ИИ · подписки и API-ключи"));
+        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(hdr2.as_ptr()));
+        for (i, &(label, endpoint, _)) in providers.iter().enumerate() {
+            let saved = !crate::settings::for_endpoint(endpoint).key.is_empty();
+            let text = if saved {
+                format!("{label}  ·  ✓")
+            } else {
+                format!("{label}  ·  {}", bi("Get key ↗", "Получить ключ ↗"))
+            };
+            let _ = AppendMenuW(menu, MF_STRING, 10 + i, PCWSTR(wide(&text).as_ptr()));
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(child(hwnd, anchor_id), &mut r);
+        let idx = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, None, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        idx
+    };
+    match choice {
+        1 => {
+            open_system(hwnd, w!("https://aka.ms/vc14/vc_redist.x64.exe"));
+            status(hwnd, bi("Opening Microsoft Visual C++ x64 installer…", "Открываю загрузку Microsoft Visual C++ x64…"), false);
+        }
+        2 => {
+            open_system(hwnd, w!("https://www.google.com/chrome/"));
+            status(hwnd, bi("Opening Google Chrome download page…", "Открываю страницу загрузки Google Chrome…"), false);
+        }
+        3 => model_action(hwnd, DOWNLOAD),
+        4 => model_action(hwnd, VOICE),
+        n if n >= 10 => {
+            if let Some(&(label, endpoint, url)) = providers.get((n - 10) as usize) {
+                let target = wide(url);
+                open_system(hwnd, PCWSTR(target.as_ptr()));
+                page(hwnd, true);
+                select_provider(hwnd, endpoint);
+                unsafe { let _ = SetFocus(Some(child(hwnd, KEY))); }
+                status(
+                    hwnd,
+                    &format!(
+                        "{}: {label}. {}",
+                        bi("Opened key page", "Открыт сайт ключа"),
+                        bi("Paste the API key and click Save.", "Вставьте ключ API и нажмите «Сохранить».")
+                    ),
+                    false,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn model_action(hwnd: HWND, id: i32) {
     use ModelState::*;
     match model_state(id) {
@@ -395,9 +474,9 @@ pub(super) fn install(hwnd: HWND) {
 }
 fn tray_caption(enabled: bool) -> &'static str {
     if enabled {
-        bi("Open taskbar settings", "Открыть настройки панели задач")
+        bi("Taskbar settings", "Настройки трея")
     } else {
-        bi("Show tray icon", "Показывать значок у часов")
+        bi("Show tray icon", "Значок у часов")
     }
 }
 pub(super) fn taskbar(hwnd: HWND) {
@@ -513,7 +592,8 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
     heading(224, speech_label());
     line(
         [32, 256, 534, 26],
-        &format!("GigaAM {}   GigaEdge {}   {} {}   {} {}   {} {}",
+        &format!("VC++ {}   GigaAM {}   GigaEdge {}   {} {}   {} {}   {} {}",
+            ready(crate::speech_setup::runtime_ready()),
             ready(speech_ready() && !matches!(ASR_STATE.get(), ModelState::Repair | ModelState::Invalid)),
             ready(matches!(TTS_STATE.get(), ModelState::Installed | ModelState::Current)),
             bi("AI","ИИ"), ready(CLOUD.get()), browser_name().unwrap_or(bi("Browser","Браузер")),
