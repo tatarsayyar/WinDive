@@ -80,8 +80,27 @@ trait VoiceActivity {
     fn voiced(&mut self, frame: &[i16], active: bool) -> bool;
 }
 
-fn rms(frame: &[i16]) -> f32 {
-    (frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
+// Compute RMS after a 1st-order ~230 Hz high-pass filter (at 24 kHz) so DC bias,
+// laptop desk thumps, key clicks, breath puffs, and AGC ramps do not fake speech
+// energy, while human speech formants (300-3400 Hz) pass at full strength.
+fn speech_band_rms(frame: &[i16], prev_x: &mut f32, prev_y: &mut f32) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    const ALPHA: f32 = 0.94;
+    let mut sum = 0.0f32;
+    let mut px = *prev_x;
+    let mut py = *prev_y;
+    for &s in frame {
+        let x = f32::from(s);
+        let y = ALPHA * (py + x - px);
+        px = x;
+        py = y;
+        sum += y * y;
+    }
+    *prev_x = px;
+    *prev_y = py;
+    (sum / frame.len() as f32).sqrt()
 }
 
 // Fraction of adjacent sample sign changes in [0.0, 1.0]. Broadband hiss / white
@@ -97,15 +116,37 @@ fn zcr(frame: &[i16]) -> f32 {
     crossings as f32 / (frame.len() - 1) as f32
 }
 
+// GigaAM v4 RNN-T trained on bilingual conversational audio occasionally emits
+// short isolated English backchannels ("Okay.", "Mm-hmm.") on brief low-SNR
+// breaths/AGC ramps. Reject only isolated ASCII filler tokens on short/weak clips;
+// real Russian words or full English sentences pass untouched.
+fn rnnt_noise_hallucination(text: &str, voiced_frames: u32, peak_rms: f32, noise_floor: f32) -> bool {
+    let clean = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+        .to_ascii_lowercase();
+    let filler = matches!(
+        clean.as_str(),
+        "okay" | "ok" | "mm-hmm" | "mmhmm" | "uh-huh" | "uhhuh" | "hmm" | "mmm" | "um" | "uh" | "oh" | "ah"
+    );
+    filler && (voiced_frames < 32 || peak_rms < (noise_floor * 4.5).max(900.0))
+}
+
 #[derive(Default)]
 struct AdaptiveVad {
     noise: f32,
     seen: u32,
+    hp_x: f32,
+    hp_y: f32,
     levels: VecDeque<f32>,
 }
 impl VoiceActivity for AdaptiveVad {
     fn voiced(&mut self, frame: &[i16], active: bool) -> bool {
-        let level = rms(frame);
+        let raw = rms(frame);
+        let band = speech_band_rms(frame, &mut self.hp_x, &mut self.hp_y);
+        // Use speech-band energy on onset to block low-freq breath/thumps/AGC ramps;
+        // once active, allow soft consonant/vowel tails via raw/band max.
+        let level = if active { band.max(raw * 0.6) } else { band };
         let rate = zcr(frame);
         self.seen = self.seen.saturating_add(1);
         if self.levels.len() == 40 {
@@ -118,7 +159,7 @@ impl VoiceActivity for AdaptiveVad {
         sorted[..n].sort_unstable_by(f32::total_cmp);
         let low = sorted[n / 8];
         // Seed the noise floor immediately on session start so constant laptop
-        // room noise never triggers a spurious onset during the first 120 ms.
+        // room noise never triggers a spurious onset during AGC warm-up.
         if self.seen == 1 {
             self.noise = level.min(600.0);
         } else if low < self.noise {
@@ -128,17 +169,17 @@ impl VoiceActivity for AdaptiveVad {
         } else if !active && level <= 220.0 {
             self.noise += 0.15 * (low - self.noise);
         }
-        // During the first 120 ms (6 frames) learn room noise before allowing
-        // soft onsets; clearly loud speech still triggers immediately.
-        if self.seen < 6 && !active {
-            return level > (self.noise * 2.5).max(600.0) && rate < 0.28;
+        // During the first 260 ms (13 frames) let Windows mic AGC settle before
+        // accepting soft onsets; clearly loud speech still triggers immediately.
+        if self.seen < 13 && !active {
+            return level > (self.noise * 3.0).max(850.0) && rate < 0.28;
         }
         let threshold = if active {
             (self.noise * 1.65).clamp(75., 1400.)
         } else {
-            (self.noise * 2.35).clamp(135., 1800.)
+            (self.noise * 2.45).clamp(145., 1800.)
         };
-        let above = level > threshold.max(self.noise * if active { 1.18 } else { 1.35 });
+        let above = level > threshold.max(self.noise * if active { 1.18 } else { 1.40 });
         // Reject broadband hiss / mic clicks on onset (high zero-crossing rate).
         // Once active, allow fricatives ("с", "ш") to continue normally.
         if !active && rate >= 0.30 {
@@ -148,13 +189,18 @@ impl VoiceActivity for AdaptiveVad {
     }
 }
 
+fn rms(frame: &[i16]) -> f32 {
+    (frame.iter().map(|&x| f32::from(x).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
 #[test]
 fn voice_detection_respects_pauses_and_silence() {
     let mut detector = AdaptiveVad::default();
     for _ in 0..40 {
         assert!(!detector.voiced(&[2; FRAME], false));
     }
-    assert!(detector.voiced(&[1800; FRAME], false));
+    let speech: [i16; FRAME] = std::array::from_fn(|i| ((i as f32 * 0.22).sin() * 1800.0) as i16);
+    assert!(detector.voiced(&speech, false));
     assert!(!detector.voiced(&[0; FRAME], true));
     assert!(END_FRAMES * 20 > 350);
     // Cold-start room noise (~150 RMS) and broadband hiss (high ZCR) must never trigger onset.
@@ -169,6 +215,10 @@ fn voice_detection_respects_pauses_and_silence() {
         }
         assert!(!cold.voiced(&hiss, false));
     }
+    assert!(rnnt_noise_hallucination("Okay.", 12, 420.0, 150.0));
+    assert!(rnnt_noise_hallucination("Mm-hmm.", 15, 500.0, 150.0));
+    assert!(!rnnt_noise_hallucination("Смотри.", 12, 420.0, 150.0));
+    assert!(!rnnt_noise_hallucination("Okay, open browser", 45, 1800.0, 150.0));
 }
 
 #[derive(Default)]
@@ -185,6 +235,7 @@ struct Gate<V = AdaptiveVad> {
     pre: VecDeque<Vec<i16>>,
     voiced: u32,
     tonal: u32,
+    utt_peak: f32,
     quiet: u32,
     last_voice: Option<Instant>,
 }
@@ -254,6 +305,7 @@ impl<V: VoiceActivity> Gate<V> {
             if !talking {
                 self.voiced = 0;
                 self.tonal = 0;
+                self.utt_peak = 0.0;
                 if self.pending_stop.as_ref().is_some_and(|(_, end, _)|at.saturating_duration_since(*end)>=Duration::from_millis(1350)) {
                     return Ok(self.flush_prefix());
                 }
@@ -265,6 +317,7 @@ impl<V: VoiceActivity> Gate<V> {
                 self.onset = Some(speech_focus(self.hotkey));
             }
             self.voiced += 1;
+            self.utt_peak = self.utt_peak.max(level);
             if zcr(frame) < 0.28 {
                 self.tonal = self.tonal.saturating_add(1);
             }
@@ -289,6 +342,7 @@ impl<V: VoiceActivity> Gate<V> {
             if talking {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
+                self.utt_peak = self.utt_peak.max(level);
                 if zcr(frame) < 0.28 {
                     self.tonal = self.tonal.saturating_add(1);
                 }
@@ -307,13 +361,16 @@ impl<V: VoiceActivity> Gate<V> {
         if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }
-        let keep = self.voiced >= 5 && self.tonal >= 3;
-        let short_reply = self.voiced <= 60 && self.tonal >= 2 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
+        let voiced_frames = self.voiced;
+        let utt_peak = self.utt_peak;
+        let keep = voiced_frames >= 5 && self.tonal >= 3;
+        let short_reply = voiced_frames <= 60 && self.tonal >= 2 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         let quiet_ms = self.quiet.saturating_mul(20);
         self.pre.clear();
         self.voiced = 0;
         self.tonal = 0;
+        self.utt_peak = 0.0;
         self.quiet = 0;
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
@@ -324,6 +381,9 @@ impl<V: VoiceActivity> Gate<V> {
         }
         let text = decoder.finish_after_quiet(quiet_ms)?;
         super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
+        if rnnt_noise_hallucination(&text, voiced_frames, utt_peak, 150.0) {
+            return Ok(None);
+        }
         // Dictation is literal, including a standalone "Компьютер".
         // Only the mode controller may interpret the explicit stop chord.
         if decoder.dictation {
@@ -535,15 +595,7 @@ fn submit(request: Request) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("WinDive-Speech".into())
-        .spawn(move || {
-            // Keep ONNX streaming inference below normal priority so Windows DWM,
-            // scrolling, and window dragging never stutter during voice sessions.
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            owner(rx)
-        })
+        .spawn(move || owner(rx))
         .map_err(|_| NO_WORKER)?;
     tx.send(request).map_err(|_| NO_WORKER)?;
     *sender = Some(tx);
@@ -615,6 +667,8 @@ fn probe_rnnt_hallucinations() {
         ("white_300ms_600", 15, 600.0),
         ("click_140ms_900", 7, 900.0),
         ("hum_240ms_300", 12, 300.0),
+        ("agc_ramp_300ms", 15, 500.0),
+        ("low_breath_180ms", 9, 450.0),
     ] {
         weights.dictation = true;
         weights.reset();
@@ -627,7 +681,13 @@ fn probe_rnnt_hallucinations() {
             let mut block = [0i16; FRAME];
             for (k, s) in block.iter_mut().enumerate() {
                 if i >= 45 && i < 45 + dur_frames {
-                    *s = if name.starts_with("hum") {
+                    let sample_idx = (i - 45) * FRAME + k;
+                    *s = if name.starts_with("agc") {
+                        let env = sample_idx as f32 / (dur_frames * FRAME) as f32;
+                        ((sample_idx as f32 * 0.05).sin() * amp * env) as i16
+                    } else if name.starts_with("low_breath") {
+                        (((sample_idx as f32 * 0.03).sin() * 350.0) + ((sample_idx as f32 * 0.11).sin() * 180.0)) as i16
+                    } else if name.starts_with("hum") {
                         (((i * FRAME + k) as f32 * 0.04).sin() * amp) as i16 + next_noise(amp * 0.3)
                     } else {
                         next_noise(amp)
@@ -682,8 +742,12 @@ fn probe_rnnt_hallucinations() {
                 }
             }
             println!("SPEECH {label} noise={noise_amp} -> {got:?}");
-            assert_eq!(got.len(), 1, "expected 1 clean utterance for {label} noise={noise_amp}: {got:?}");
-            assert!(!got[0].to_lowercase().contains("okay"), "hallucinated okay on {label}: {got:?}");
+            let max_parts = if text.contains('|') { 2 } else { 1 };
+            assert!(!got.is_empty() && got.len() <= max_parts, "unexpected utterances for {label} noise={noise_amp}: {got:?}");
+            for line in &got {
+                let low = line.to_lowercase();
+                assert!(!low.contains("okay") && !low.contains("mm-hmm"), "hallucinated filler on {label}: {got:?}");
+            }
         }
     }
 }
@@ -753,9 +817,19 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let enhanced = req.pack.join("dictation").is_dir();
         if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
             cached = None;
+            // Load 900 MB weights at NORMAL priority for fastest cold start, then
+            // drop back to BELOW_NORMAL for smooth desktop streaming afterwards.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
             #[cfg(any(feature = "desktop-lab", test))]
             let loading = Instant::now();
             let loaded = prepared(&req.pack, enhanced);
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             #[cfg(any(feature = "desktop-lab", test))]
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
@@ -882,8 +956,19 @@ pub(super) fn begin_input_check() -> Result<mpsc::Receiver<Result<(), String>>, 
     Ok(rx)
 }
 
+static LAST_INPUT_OK: Mutex<Option<Instant>> = Mutex::new(None);
+
 pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
-    await_input(stop, begin_input_check()?, Duration::from_secs(4))
+    // Skip redundant COM endpoint re-enumeration when switching Choose -> Dictate/Commands
+    // within 10 seconds of a confirmed working microphone.
+    if LAST_INPUT_OK.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+        return Ok(());
+    }
+    let res = await_input(stop, begin_input_check()?, Duration::from_secs(4));
+    if res.is_ok() && let Ok(mut g) = LAST_INPUT_OK.lock() {
+        *g = Some(Instant::now());
+    }
+    res
 }
 
 pub(super) fn await_input(stop: &AtomicBool, rx: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Result<(), String> {

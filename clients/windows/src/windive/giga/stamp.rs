@@ -45,16 +45,24 @@ impl Receipt {
             if !kind.starts_with(&[78,84,70,83,0]) {return None;} // NTFS
             GetFileInformationByHandle(h,&mut id).ok()?;
             GetFileInformationByHandleEx(h,FileBasicInfo,(&raw mut basic).cast(),size_of::<FILE_BASIC_INFO>() as u32).ok()?;
-            // FSCTL_READ_FILE_USN_DATA, legacy output is USN_RECORD_V2.
-            if DeviceIoControl(h,590059,std::ptr::null(),0,buf.as_mut_ptr().cast(),
-                size_of_val(&buf) as u32,&mut n,std::ptr::null_mut()) == 0 {return None;}
+            // FSCTL_READ_FILE_USN_DATA requires elevated privilege on many standard
+            // Windows 11 laptop accounts. Use USN when available, otherwise bind the
+            // DPAPI receipt to exact NTFS volume + 64-bit file_id + size + all 3 timestamps.
+            let usn = if DeviceIoControl(h,590059,std::ptr::null(),0,buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,&mut n,std::ptr::null_mut()) != 0
+                && n >= 60 && (buf[0] >> 32) as u16 == 2 && buf[1] == (((id.nFileIndexHigh as u64)<<32) | id.nFileIndexLow as u64)
+                && (buf[3] as i64) > 0
+            {
+                buf[3] as i64
+            } else {
+                0
+            };
+            let file_id = ((id.nFileIndexHigh as u64)<<32) | id.nFileIndexLow as u64;
+            if file_id == 0 { return None; }
+            let data = format!("WinDive-verified-embedded-v2|{digest}|{}|{file_id}|{file_size}|{}|{}|{}|{usn}",
+                id.dwVolumeSerialNumber,basic.CreationTime,basic.LastWriteTime,basic.ChangeTime);
+            return Some(Self {path:base.join("WinDive/verified").join(format!("{digest}.stamp")), data});
         }
-        let file_id = ((id.nFileIndexHigh as u64)<<32) | id.nFileIndexLow as u64;
-        let usn = buf[3] as i64;
-        if n < 60 || (buf[0] >> 32) as u16 != 2 || buf[1] != file_id || usn <= 0 {return None;}
-        let data = format!("WinDive-verified-embedded-v2|{digest}|{}|{file_id}|{file_size}|{}|{}|{}|{usn}",
-            id.dwVolumeSerialNumber,basic.CreationTime,basic.LastWriteTime,basic.ChangeTime);
-        Some(Self {path:base.join("WinDive/verified").join(format!("{digest}.stamp")), data})
     }
     pub fn matches(&self) -> bool {
         let mut bytes = Vec::new();

@@ -18,7 +18,7 @@ use windows::{
 };
 
 const BLOCKED: &str = "Не подтверждено безопасное поле ввода. Установите курсор в доступное поле.";
-const LIMIT: Duration = Duration::from_millis(220);
+const LIMIT: Duration = Duration::from_millis(120);
 const EM_GETSEL: u32 = 0xb0;
 const EM_GETPASSWORDCHAR: u32 = 0xd2;
 
@@ -572,8 +572,27 @@ impl TextWitness {
                 el.CurrentClassName()
                     .is_ok_and(|s| !s.to_string().to_ascii_lowercase().contains("richedit"))
             },
-            Field::Window(_) => false,
+            // Modern Electron/Qt/WebView custom editors handle bounded Unicode bursts smoothly.
+            Field::Window(_) => true,
         }
+    }
+
+    /// Fast, zero-RPC check used between typing packets of a single already-verified
+    /// dictation phrase. Eliminates cross-process UIA COM stalls and false mid-word
+    /// aborts in Chrome/Electron/Telegram while preserving instant focus/Esc/input safety.
+    pub fn fast_valid(&self) -> bool {
+        let same = || addressed::valid_focus(self.focus, crate::voice::speech_focus(self.lease.is_some()));
+        let native_ok = match &self.field {
+            Field::Native(h) => super::native_edit(self.pid) == Ok(Some(*h)),
+            _ => true,
+        };
+        same()
+            && native_ok
+            && probe::start_time(self.pid) == Some(self.birth)
+            && self
+                .lease
+                .is_none_or(|expected| dictation::idle_since() == Some(expected))
+            && same()
     }
 
     pub fn valid(&self) -> bool {

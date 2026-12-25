@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FRESH: Duration = Duration::from_millis(350);
+const FRESH: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 struct Inventory {

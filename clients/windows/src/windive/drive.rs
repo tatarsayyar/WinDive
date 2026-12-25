@@ -563,10 +563,13 @@ impl Drive {
         self.sent_text = false;
         self.result = None;
         self.check(false)?;
-        let valid = || self.local_only && !self.stop.load(SeqCst)
+        let preflight = self.local_only && !self.stop.load(SeqCst)
             && self.origin.as_ref().is_some_and(|o| o.hotkey && o.valid())
             && self.generation.load(SeqCst) == self.epoch && field.valid();
-        if !valid() { return Err("Поле ввода изменилось.".into()); }
+        if !preflight { return Err("Поле ввода изменилось.".into()); }
+        let valid = || self.local_only && !self.stop.load(SeqCst)
+            && self.origin.as_ref().is_some_and(|o| o.hotkey && o.valid())
+            && self.generation.load(SeqCst) == self.epoch && field.fast_valid();
         self.edit_risk = Some(crate::scene::window());
         self.input.type_dictation(text, field.can_batch(), valid)?;
         self.sent_text = true;

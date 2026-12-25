@@ -2624,9 +2624,9 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         let speech_path = std::path::PathBuf::from(&warm_cfg.speech);
         if !isolated {
             // Start speech & TTS warm-up on its own background thread right after
-            // first paint (400 ms), never blocked behind Start Menu indexing.
+            // first paint (50 ms), never blocked behind Start Menu indexing.
             let _ = thread::Builder::new().name("WinDive-Warm".into()).spawn(move || {
-                thread::sleep(Duration::from_millis(400));
+                thread::sleep(Duration::from_millis(50));
                 let pack = if setup::giga_present(&speech_path) {
                     Some(speech_path)
                 } else {

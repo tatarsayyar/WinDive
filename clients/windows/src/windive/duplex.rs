@@ -536,11 +536,11 @@ impl Field {
             }).ok()?;
             let offscreen = el.CachedIsOffscreen().ok()?.as_bool();
             if !same_owner(api,&el,pid,el.CachedProcessId().ok()? as u32) || !el.CachedHasKeyboardFocus().ok()?.as_bool()
-                || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool()
-                || (continuous && offscreen) {return None;}
+                || el.CachedIsPassword().ok()?.as_bool() || !el.CachedIsEnabled().ok()?.as_bool() {return None;}
             let kind=el.CachedControlType().ok()?;
-            // Modern web/canvas editors (MathQuill, Monaco, CodeMirror, Google Docs, xterm)
-            // intentionally focus a hidden 1x1/offscreen textarea inside the active window.
+            // Modern web/canvas editors (MathQuill, Monaco, CodeMirror, Google Docs, xterm,
+            // Antigravity/Electron) intentionally focus a hidden 1x1/offscreen textarea inside
+            // the active window. Allow it after confirming it is neither password nor sensitive.
             if offscreen {
                 let name = el.CurrentName().ok().map(|s| s.to_string()).unwrap_or_default();
                 if crate::drive::private_text(&name) || crate::drive::sensitive(&name) {
@@ -737,7 +737,7 @@ impl Recipient {
             return None;
         }
         let birth = probe::start_time(pid)?;
-        let field = Field::bind(pid, true)?;
+        let field = Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?;
         let recipient = Self {
             focus,
             hotkey: origin.hotkey,
@@ -837,12 +837,9 @@ impl Session {
                 return Err(CHANGED.into());
             }
         }
-        if self.clipboard.active() {
-            if !clipboard_safe() { return Err(CHANGED.into()); }
-            return self.clipboard.append(text);
-        }
         // A click or Alt+Tab invalidates the old lease, not the dictation session.
-        // Try binding the new focused editor; otherwise preserve into clipboard.
+        // Try binding the current focused editor first (never stay permanently stuck
+        // in clipboard mode once the user clicks back into a real text field).
         if self.recipient.as_ref().is_some_and(|r| !r.live()) {
             self.suspend();
         }
@@ -850,7 +847,7 @@ impl Session {
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             let mut bound = Recipient::bind(origin);
             if bound.is_none() && origin.hotkey && origin.valid() {
-                std::thread::sleep(Duration::from_millis(45));
+                std::thread::sleep(Duration::from_millis(35));
                 engine.check(false)?;
                 let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
                 if origin.valid() {
@@ -930,7 +927,7 @@ impl Session {
             let confirmed = confirm_prefix(
                 || !engine.stop.load(SeqCst) && recipient.current(),
                 || recipient.field.equals(&expected),
-                if bound && !engine.verified_note { Duration::from_millis(1600) } else { Duration::ZERO },
+                if bound && !engine.verified_note { Duration::from_millis(250) } else { Duration::ZERO },
             );
             engine.verified_note = confirmed;
             if confirmed {
