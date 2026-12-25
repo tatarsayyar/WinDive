@@ -57,10 +57,10 @@ Offline Russian dictation (`GigaAM v4`) and spoken replies (`GigaEdge TTS`) need
 
 | Provider | Built-in Models / Highlights | Notes & Keys |
 | --- | --- | --- |
-| **OpenCode Go** | `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`, `gpt-6-luna` | [OpenCode Go Console ↗](https://opencode.ai/console) · Direct payment supported from major Russian retail bank apps |
-| **RouterAI** | `deepseek/deepseek-v4.1-flash-1214` (default), Decision 2 | [RouterAI Keys ↗](https://routerai.ru/settings/keys) · Russian bank cards & SBP |
-| **DeepSeek** | Direct DeepSeek API (`api.deepseek.com/v1`) | [DeepSeek API Keys ↗](https://platform.deepseek.com/api_keys) · Direct payment available from major Russian bank apps |
-| **OpenRouter** | Multi-model aggregator (`openrouter.ai/api/v1`) | [OpenRouter Keys ↗](https://openrouter.ai/keys) · Direct payment available from major Russian bank apps |
+| **OpenCode Go** | `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`, `gpt-6-luna` | [OpenCode Go Console ↗](https://opencode.ai/console) · Unified Go subscription |
+| **RouterAI** | `deepseek/deepseek-v4.1-flash-1214` (default), Decision 2 | [RouterAI Keys ↗](https://routerai.ru/settings/keys) · Pay-as-you-go gateway |
+| **DeepSeek** | Direct DeepSeek API (`api.deepseek.com/v1`) | [DeepSeek API Keys ↗](https://platform.deepseek.com/api_keys) |
+| **OpenRouter** | Multi-model aggregator (`openrouter.ai/api/v1`) | [OpenRouter Keys ↗](https://openrouter.ai/keys) |
 | **Google Gemini** | `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-live` | [Google AI Studio ↗](https://aistudio.google.com/apikey) · Supports Live conversation |
 | **OpenAI** | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-realtime` | [OpenAI API Keys ↗](https://platform.openai.com/api-keys) · Supports Live conversation |
 | **LM Studio** | Local OpenAI-compatible models (`127.0.0.1:1234/v1`) | 100% local, zero cloud traffic |

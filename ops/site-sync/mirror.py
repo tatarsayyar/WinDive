@@ -207,7 +207,7 @@ def page(text, tag, size, revision, body, ru):
     text = re.sub(r'<details id="release" class="release-help">.*?</details>\s*', '', text, flags=re.S)
     text = text.replace('/screens/', '/walkthrough/')
     text = text.replace('<div class="steps">',release_help(body, tag, ru, translation)+'\n<div class="steps">',1)
-    text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|site\.(?:css|js)|orbit\.js)(?:\?[^"]*)?"',
+    text = re.sub(r'(walkthrough/(?:ru|en)-(?:home|setup|settings)\.png|ru/(?:opencode-go-flow|api-paste-guide)\.png|site\.(?:css|js)|orbit\.js)(?:\?[^"]*)?"',
                   lambda m: m[1]+'?v='+revision[:12]+'"', text)
     return text
 
