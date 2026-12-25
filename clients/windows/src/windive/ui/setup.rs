@@ -92,6 +92,13 @@ pub(super) fn model_status(id: i32) -> &'static str {
         Installed if NEXT_CHECK.get().is_some() =>
             bi("Installed · update check failed", "Установлено · проверка не удалась"),
         Installed => bi("Installed · click to check", "Установлено · нажмите для проверки"),
+        Current if id == VOICE => {
+            if crate::settings::audio().spoken {
+                bi("Spoken narration ON · click to mute", "Озвучка вкл. · нажмите чтобы выкл.")
+            } else {
+                bi("Spoken narration OFF · click to enable", "Озвучка выкл. · нажмите чтобы вкл.")
+            }
+        }
         Current => bi("Installed · up to date", "Установлено · обновлений нет"),
         Update => bi("Update available", "Доступно обновление"),
         Optional => bi("Ready · optional enhanced dictation", "Готово · можно улучшить диктовку"),
@@ -252,6 +259,10 @@ pub(super) fn model_action(hwnd: HWND, id: i32) {
         }
         Installed if id != VOICE => {
             check_registry();
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+        Installed | Current if id == VOICE => {
+            apply_ui_setting(hwnd, Setting::Spoken(!crate::settings::audio().spoken));
             unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
         }
         Installed | Current => status(hwnd, model_status(id), false),

@@ -1668,7 +1668,7 @@ fn receive(hwnd: HWND) {
                     Ok(Event::Status(value)) => {
                         if matches!(
                             value.as_str(),
-                            super::READY_DICTATE | super::READY_AI | super::READY_LOCAL | super::READY_LIVE
+                            super::READY_DICTATE | super::READY_CHOOSE | super::READY_AI | super::READY_LOCAL | super::READY_LIVE
                         ) {
                             ready = true;
                         }
@@ -1905,7 +1905,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }
     let stage = ACTION.get();
     if next.controls_desktop() {
-        let hint = if DICTATING.get() {
+        let hint = if task == "::choose" {
+            bi("Control or dictation?", "Управление или диктовка?")
+        } else if DICTATING.get() {
             bi("Starting microphone…", "Подключаю микрофон…")
         } else { "" };
         crate::overlay::show(crate::scene::window(), hint, None);
@@ -1917,7 +1919,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 "connecting"
             } else { "executing" });
             let mut emit = |value: String| {
-                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_LIVE) {
+                if matches!(value.as_str(), super::READY_LOCAL | super::READY_AI | super::READY_DICTATE | super::READY_CHOOSE | super::READY_LIVE) {
                     crate::diagnostic::step(stage, "listening");
                 }
                 let _ = tx.send(Event::Status(value));
@@ -2022,8 +2024,21 @@ fn toggle_voice(hwnd: HWND) {
     match MODE.get() {
         Mode::Idle => {
             tour::close(hwnd);
-            ACTION.set("dictate");
-            start_session(hwnd, Mode::Live, "::dictate".into(), true);
+            let mode = crate::settings::audio().hotkey_mode;
+            match mode {
+                1 => {
+                    ACTION.set("dictate");
+                    start_session(hwnd, Mode::Live, "::dictate".into(), true);
+                }
+                2 => {
+                    ACTION.set("voice");
+                    start_session(hwnd, Mode::Live, String::new(), modes::offline());
+                }
+                _ => {
+                    ACTION.set("choose");
+                    start_session(hwnd, Mode::Live, "::choose".into(), modes::offline());
+                }
+            }
             if MODE.get() == Mode::Idle { tray::show(hwnd); }
         }
         Mode::Live if !DICTATING.get() => stop(hwnd),
@@ -2595,6 +2610,18 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             super::apps::init();
             if !crate::STORE {
                 let _ = crate::install::apps::refresh();
+            }
+            // Background speech & TTS warm-up after window settles: makes first
+            // Ctrl+Win instant without hurting cold-open latency or initial RAM.
+            if !isolated {
+                thread::sleep(Duration::from_millis(2500));
+                let pack = std::path::PathBuf::from(&warm_cfg.speech);
+                if setup::giga_present(&pack) {
+                    crate::voice::warm(&pack);
+                }
+                if crate::settings::audio().spoken {
+                    let _ = crate::feedback::prepare(&AtomicBool::new(false));
+                }
             }
         });
         fill(hwnd, &cfg);

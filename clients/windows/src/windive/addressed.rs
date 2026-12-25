@@ -138,8 +138,8 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
         folded.as_str()
     } else {mode};
     let selected = match mode {
-        "diktovka"|"diktovku"|"dictovka"|"dictoka"|"diktoka"|"dictation"|"diktation"=>Dictate,
-        "upravlenie"|"voice control"|"control"=>Command,
+        "diktovka"|"diktovku"|"diktovat"|"diktui"|"dictovka"|"dictoka"|"diktoka"|"dictation"|"diktation"=>Dictate,
+        "upravlenie"|"upravlyat"|"komandi"|"komandy"|"voice control"|"control"=>Command,
         "zhivoi"|"zhivoi razgovor"|"zhivoy"|"laiv"|"live"|"live conversation"=>Live,
         _=>return None,
     };

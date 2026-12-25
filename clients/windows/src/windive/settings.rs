@@ -137,6 +137,8 @@ pub(crate) struct AudioPrefs {
     pub spoken: bool,
     pub hints: bool,
     pub fast_live: bool,
+    /// 0 = ask "Управление или диктовка?", 1 = direct dictation, 2 = direct commands.
+    pub hotkey_mode: u8,
     pub mic: String,
     pub tts_voice: TtsVoice,
 }
@@ -163,10 +165,12 @@ pub(crate) fn audio() -> AudioPrefs {
 }
 
 fn audio_from_json(parsed: &Value) -> AudioPrefs {
+    let hotkey_mode = parsed["hotkey_mode"].as_u64().filter(|&v| v <= 2).unwrap_or(0) as u8;
     AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
+        hotkey_mode,
         spoken: parsed["spoken"].as_bool().unwrap_or_default(),
         mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
     }
@@ -196,6 +200,7 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "mic": p.mic,
         "hints": p.hints,
         "fast_live": p.fast_live,
+        "hotkey_mode": p.hotkey_mode,
         "tts_voice": p.tts_voice.id(),
     })
 }

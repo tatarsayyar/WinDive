@@ -408,6 +408,8 @@ pub(super) fn ready(hwnd: HWND) {
 
 const DICTATE_ITEM: i32 = 6;
 const CHECK_ITEM: i32 = 7;
+const SPOKEN_ITEM: i32 = 9;
+const HINTS_ITEM: i32 = 10;
 const _: () = assert!(RESTART_ITEM > CHECK_ITEM as usize);
 
 fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
@@ -438,6 +440,21 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 let _ = AppendMenuW(menu, MF_STRING, 4, if i18n::ui() == Lang::Ru { w!("Остановить") } else { w!("Stop") });
             }
         }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let spoken_on = crate::settings::audio().spoken;
+        let hints_on = !crate::settings::quiet();
+        let _ = AppendMenuW(
+            menu,
+            if spoken_on { MF_STRING | MF_CHECKED } else { MF_STRING },
+            SPOKEN_ITEM as usize,
+            if i18n::ui() == Lang::Ru { w!("Озвучка действий") } else { w!("Spoken narration") },
+        );
+        let _ = AppendMenuW(
+            menu,
+            if hints_on { MF_STRING | MF_CHECKED } else { MF_STRING },
+            HINTS_ITEM as usize,
+            if i18n::ui() == Lang::Ru { w!("Подсветка на экране") } else { w!("On-screen highlights") },
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 5, if i18n::ui() == Lang::Ru { w!("Выйти из WinDive") } else { w!("Quit WinDive") });
         let mut pt = POINT {
@@ -492,6 +509,8 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
                 show(hwnd);
             }
         }
+        SPOKEN_ITEM => apply_ui_setting(hwnd, Setting::Spoken(!crate::settings::audio().spoken)),
+        HINTS_ITEM => apply_ui_setting(hwnd, Setting::Quiet(!crate::settings::quiet())),
         4 => stop(hwnd),
         5 => quit(hwnd),
         CHECK_ITEM if MODE.get() == Mode::Idle => {

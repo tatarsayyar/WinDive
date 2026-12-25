@@ -423,7 +423,12 @@ pub(super) fn choose(hwnd: HWND) {
         }
         item(12, false, bi("Microphone privacy…", "Доступ к микрофону…"));
         divider();
-        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Dictation shortcut", "Клавиши диктовки")).as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Shortcut action (Ctrl+Win)", "Действие по Ctrl+Win")).as_ptr()));
+        item(20, pref.hotkey_mode == 0, bi("Ask: Control or dictation?", "Спрашивать: Управление или диктовка?"));
+        item(21, pref.hotkey_mode == 1, bi("Start dictation directly", "Сразу диктовка"));
+        item(22, pref.hotkey_mode == 2, bi("Start voice control directly", "Сразу управление"));
+        divider();
+        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Voice shortcut", "Горячая клавиша")).as_ptr()));
         for item in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
             let flags = if item == ACTIVE.get() {
                 MF_STRING | MF_CHECKED
@@ -449,6 +454,20 @@ pub(super) fn choose(hwnd: HWND) {
             return;
         }
         if result == 12 { return setup::privacy(hwnd); }
+        if matches!(result, 20..=22) {
+            let mut next_pref = crate::settings::audio();
+            next_pref.hotkey_mode = (result - 20) as u8;
+            if let Err(e) = crate::settings::save_audio(&next_pref) {
+                return status(hwnd, &e, true);
+            }
+            let msg = match next_pref.hotkey_mode {
+                1 => bi("Ctrl+Win starts dictation.", "Ctrl+Win сразу включает диктовку."),
+                2 => bi("Ctrl+Win starts voice control.", "Ctrl+Win сразу включает управление."),
+                _ => bi("Ctrl+Win asks: Control or dictation?", "Ctrl+Win спрашивает: Управление или диктовка?"),
+            };
+            let _ = crate::settings_cmd::confirm(msg, next_pref.spoken);
+            return status(hwnd, msg, false);
+        }
         if result >= 10 {
             let action = match result {
                 10 => Setting::Spoken(!pref.spoken),

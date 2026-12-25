@@ -55,8 +55,9 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.17";
+const VERSION: &str = "5.2.18";
 const READY_DICTATE: &str = "Микрофон готов";
+const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
 const READY_AI: &str = "Слушаю · локальные команды и ИИ";
@@ -126,6 +127,7 @@ enum Listening {
     Commands,
     Fast,
     Dictate,
+    Choose,
 }
 
 // A completed one-shot action can clear the transient overlay. In an ongoing
@@ -229,6 +231,7 @@ fn live(
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
     let dictate = mode == Listening::Dictate;
+    let choose = mode == Listening::Choose;
     let fast = mode == Listening::Fast;
     let mut fast_session = live_fast::Session::new(fast);
     if !dictate && trial.is_some() && let Err(e) = feedback::prepare(&engine.stop) {
@@ -299,6 +302,35 @@ fn live(
                 }
                 use addressed::Control;
                 let command = addressed::control(&text);
+                if choose {
+                    if feedback::reject_echo(end, false, &text) { return; }
+                    match command {
+                        Some(Control::Dictate) => {
+                            if settings::audio().spoken { let _ = feedback::say("Диктовка"); }
+                            if trial.is_none() { ui::switch_voice(Control::Dictate); }
+                            finished.store(true, SeqCst);
+                            flag.store(true, SeqCst);
+                            return;
+                        }
+                        Some(Control::Command) => {
+                            if settings::audio().spoken { let _ = feedback::say("Управление"); }
+                            if trial.is_none() { ui::switch_voice(Control::Command); }
+                            finished.store(true, SeqCst);
+                            flag.store(true, SeqCst);
+                            return;
+                        }
+                        Some(Control::Stop) => {
+                            finished.store(true, SeqCst);
+                            flag.store(true, SeqCst);
+                            return;
+                        }
+                        _ => {
+                            let hint = i18n::bi("Say «Control» or «Dictation»", "Скажите «Управление» или «Диктовка»");
+                            overlay::show(scene::window(), hint, None);
+                            return;
+                        }
+                    }
+                }
                 if let Some(next) = command.filter(|v| *v != Control::Stop) {
                     if feedback::reject_echo(end, false, &text) {return;}
                     if matches!((mode,next), (Listening::Dictate,Control::Dictate)
@@ -477,13 +509,21 @@ fn live(
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("ready");
                     health(format_args!("ready"));
-                    overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                    if choose {
+                        let prompt = i18n::bi("Control or dictation?", "Управление или диктовка?");
+                        overlay::show(scene::window(), prompt, None);
+                        engine.nav.respond(prompt);
+                    } else {
+                        overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                    }
                     // Leave the readiness instruction in the top bubble until its
                     // normal expiry. An actual command replaces it immediately.
                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
-                        if dictate {
+                        if choose {
+                            READY_CHOOSE
+                        } else if dictate {
                             READY_DICTATE
                         } else if engine.local_only {
                             READY_LOCAL
@@ -823,6 +863,7 @@ pub fn work(
         "" => Some(Listening::Commands),
         "::fast-live" => Some(Listening::Fast),
         "::dictate" => Some(Listening::Dictate),
+        "::choose" => Some(Listening::Choose),
         _ => None,
     };
     if let Some(mode) = mode {
@@ -833,7 +874,9 @@ pub fn work(
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);
         hints::hide();
-        feedback::quiet();
+        if mode != Listening::Choose {
+            feedback::quiet();
+        }
         outcome
     } else {
         let start = Instant::now();

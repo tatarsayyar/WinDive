@@ -1795,7 +1795,11 @@ impl Drive {
                     if self.origin.is_none() || mark.is_some() {
                         self.caption = Some((window, answer.to_owned(), mark));
                     }
-                    if self.origin.is_some() && answer.chars().count() <= 180 && !answer.chars().any(|c| c.is_ascii_alphabetic()) {
+                    if self.origin.is_some()
+                        && answer.chars().count() <= 180
+                        && !answer.contains("http")
+                        && !answer.contains('@')
+                    {
                         self.nav.respond(answer);
                     }
                     let text = format!("Ответ · {answer}");
