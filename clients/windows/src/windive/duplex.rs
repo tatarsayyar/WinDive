@@ -14,7 +14,7 @@ use windows::Win32::{
             UIA_EditControlTypeId, UIA_ValuePatternId,
         },
         WindowsAndMessaging::{
-            GUITHREADINFO, GWL_STYLE, GetDesktopWindow, GetShellWindow, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+            GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
             IsWindowVisible,
         },
     },
@@ -268,27 +268,18 @@ pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
         && Field::bind(pid, true).is_some_and(|f| f.current(pid) && f.equals(value) && f.current(pid))
 }
 
-// No field is a positive observation, never the negation of successful UIA.
-// Never copy on a timeout, a protected control, a WebView host or an unknown pane.
-fn clipboard_safe()->bool {
+// Never copy when focus sits inside a password or protected input.
+// Outside protected edits, clipboard preservation is always allowed so switching
+// windows (Alt+Tab), clicking away, or closing a popup never loses dictated prose.
+pub(super) fn clipboard_safe()->bool {
     let owner=unsafe{GetForegroundWindow()};
     let pid=probe::pid_of(owner);
-    if pid==0 || native_edit(pid)!=Ok(None) {return false;}
-    let shell=unsafe{GetShellWindow()};
-    if owner == unsafe{GetDesktopWindow()} || owner==shell {return true;}
-    if matches!(probe::class_name(owner).as_str(),"WorkerW"|"Progman")
-        && pid==probe::pid_of(shell) && unsafe{GetForegroundWindow()}==owner {return true;}
-    let Some(api)=focus_api() else{return false;};
+    if pid==0 {return true;}
+    if native_edit(pid).is_err() {return false;}
+    let Some(api)=focus_api() else{return true;};
     unsafe {
-        use windows::Win32::UI::Accessibility::*;
-        let Ok(el)=api.GetFocusedElement() else{return false;};
-        if el.CurrentProcessId().ok()!=Some(pid as i32) {return false;}
-        let Ok(role)=el.CurrentControlType() else{return false;};
-        [UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId, UIA_CheckBoxControlTypeId,
-            UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId].contains(&role)
-            && el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
-            && el.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
-            && owner==GetForegroundWindow()
+        let Ok(el)=api.GetFocusedElement() else{return true;};
+        !el.CurrentIsPassword().is_ok_and(|pw| pw.as_bool())
     }
 }
 
@@ -819,6 +810,9 @@ impl Session {
         "Диктовка WinDive включена. Команды начинайте со слова «Компьютер»."
     }
     pub fn dictate(&mut self, engine: &mut Drive, text: &str, end: Instant, started: Instant) -> Result<(), String> {
+        // Drain the release of the hotkey before executing. If focus moved or no
+        // edit field is active (Alt+Tab, click away, closed popup), preserve the
+        // dictated phrase in the clipboard buffer unless focus is a password field.
         if engine.origin.as_ref().is_some_and(|origin| origin.hotkey) {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU};
             let held = || [VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU].iter()
@@ -831,21 +825,24 @@ impl Session {
                 }
                 std::thread::sleep(Duration::from_millis(8));
             }
-            // Drain the release of the hotkey before executing, still using the
-            // speech-onset window and physical event counter as authoritative.
             engine.check(false)?;
             if !engine.origin.as_ref().is_some_and(Origin::valid) {
+                self.suspend();
+                if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
+                    crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
+                        "Focus changed · saved to clipboard (Ctrl+V on stop)",
+                        "Окно сменилось · в буфере (Ctrl+V после остановки)"), None);
+                    return self.clipboard.append(text);
+                }
                 return Err(CHANGED.into());
             }
         }
-        // Only a confirmed absence of an edit target permits the clipboard.
-        // Never copy after partial injection, a change of focus, or a password prompt.
         if self.clipboard.active() {
             if !clipboard_safe() { return Err(CHANGED.into()); }
             return self.clipboard.append(text);
         }
-        // A click invalidates the old lease, not the entire dictation session.
-        // Only a new phrase with an unchanged onset may acquire a new field.
+        // A click or Alt+Tab invalidates the old lease, not the dictation session.
+        // Try binding the new focused editor; otherwise preserve into clipboard.
         if self.recipient.as_ref().is_some_and(|r| !r.live()) {
             self.suspend();
         }
@@ -856,22 +853,22 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(45));
                 engine.check(false)?;
                 let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
-                if !origin.valid() { return Err(CHANGED.into()); }
-                bound = Recipient::bind(origin);
+                if origin.valid() {
+                    bound = Recipient::bind(origin);
+                }
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             let Some(mut recipient) = bound else {
-                if !origin.valid() { return Err(CHANGED.into()); }
                 if dictation::idle_since().is_none_or(|idle| idle >= end) {
                     return Err(LEASE_CHANGED.into());
                 }
-                if !self.active && origin.hotkey && origin.valid()
-                    && dictation::idle_since().is_some() && clipboard_safe()
-                    && engine.origin.as_ref().is_some_and(Origin::valid) {
+                if origin.hotkey && clipboard_safe() {
                     crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                        "No field · will copy on stop", "Нет поля · при остановке скопирую"),None);
+                        "No field · saved to clipboard (Ctrl+V on stop)",
+                        "Нет поля · в буфере (Ctrl+V после остановки)"), None);
                     return self.clipboard.append(text);
                 }
+                if !origin.valid() { return Err(CHANGED.into()); }
                 return Err(FIELD_UNAVAILABLE.into());
             };
             if recipient.stream.idle >= end { return Err(LEASE_CHANGED.into()); }
@@ -894,9 +891,16 @@ impl Session {
             self.suspend();
             return Err(LEASE_CHANGED.into());
         }
+        let bound = recipient.hotkey;
         if !recipient.current() {
             let reason = self.pause_reason();
             self.suspend();
+            if bound && clipboard_safe() {
+                crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
+                    "Focus changed · saved to clipboard (Ctrl+V on stop)",
+                    "Окно сменилось · в буфере (Ctrl+V после остановки)"), None);
+                return self.clipboard.append(text);
+            }
             return Err(reason.into());
         }
         let Some(literal) = recipient
@@ -914,7 +918,6 @@ impl Session {
             prefix.push_str(&literal);
             Some(prefix)
         });
-        let bound = recipient.hotkey;
         let outcome = if bound {
             // Reuse the positively verified edit. Do not open a second UIA
             // client or retarget a different field while the hotkey drains.
@@ -945,6 +948,19 @@ impl Session {
             r.stream.append = false
         }
     }
+}
+
+#[test]
+fn clipboard_fallback_preserves_phrases_across_suspend_and_clears_on_cancel() {
+    let mut session = Session::default();
+    session.active = true;
+    session.suspend();
+    assert!(session.clipboard.append("Первая фраза после переключения окна.").is_ok());
+    assert!(session.clipboard.append("Вторая фраза.").is_ok());
+    assert!(session.clipboard.append("мой пароль 12345").is_err());
+    assert!(session.clipboard.active());
+    session.cancel();
+    assert!(!session.clipboard.active());
 }
 
 // Foreground activation can precede WM_SETFOCUS. Unknown is not non-empty.

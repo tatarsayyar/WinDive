@@ -511,6 +511,7 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
         }
         SPOKEN_ITEM => apply_ui_setting(hwnd, Setting::Spoken(!crate::settings::audio().spoken)),
         HINTS_ITEM => apply_ui_setting(hwnd, Setting::Quiet(!crate::settings::quiet())),
+        4 if MODE.get() == Mode::Live && DICTATING.get() => toggle_dictation(hwnd),
         4 => stop(hwnd),
         5 => quit(hwnd),
         CHECK_ITEM if MODE.get() == Mode::Idle => {

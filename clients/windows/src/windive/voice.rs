@@ -307,7 +307,7 @@ impl<V: VoiceActivity> Gate<V> {
 
 // Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
 // unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
-pub(super) const MODEL_IDLE: Duration = Duration::from_secs(600);
+pub(super) const MODEL_IDLE: Duration = Duration::from_secs(3600);
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -472,7 +472,7 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     let missing = Path::new("");
     assert_eq!(transcribe_segment(missing, &[0], &true.into()).unwrap_err(), "Остановлено");
     assert!(transcribe_segment(missing, &vec![0; 240_001], &false.into()).is_err());
-    assert_eq!(MODEL_IDLE, Duration::from_secs(600));
+    assert_eq!(MODEL_IDLE, Duration::from_secs(3600));
 }
 
 fn submit(request: Request) -> Result<(), String> {

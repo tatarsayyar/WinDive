@@ -282,6 +282,7 @@ thread_local! {
     static PREFS: Cell<bool> = const { Cell::new(false) };
     static BACKUP: Cell<bool> = const { Cell::new(false) };
     static DICTATING: Cell<bool> = const { Cell::new(false) };
+    static CHOOSING: Cell<bool> = const { Cell::new(false) };
     static DICTATION_EDIT: Cell<Option<i32>> = const { Cell::new(None) };
     static CLOUD: Cell<bool> = const { Cell::new(false) };
     static LIGHT_MODE: Cell<bool> = const { Cell::new(false) };
@@ -1560,12 +1561,14 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         return;
     }
     let was_dictating = DICTATING.replace(false);
+    CHOOSING.set(false);
     DICTATION_EDIT.set(None);
     OFFLINE.set(false);
     modes::update_label(hwnd);
     mode(hwnd, Mode::Idle);
     let next_voice = NEXT_VOICE.swap(0, std::sync::atomic::Ordering::SeqCst);
     if next_voice != 0 && previous == Mode::Live && result.is_ok() {
+        crate::overlay::hide();
         command(hwnd, next_voice);
         return;
     }
@@ -1676,7 +1679,8 @@ fn receive(hwnd: HWND) {
                         if ready {
                             job.listening = true;
                             if MODE.get()==Mode::Live {
-                                crate::overlay::controls(hwnd, if job.conversation {8}
+                                crate::overlay::controls(hwnd, if CHOOSING.get() {7}
+                                    else if job.conversation {8}
                                     else if DICTATING.get() {2} else {3});
                             }
                         }
@@ -1737,16 +1741,30 @@ fn receive(hwnd: HWND) {
             catalog::show(hwnd, ids);
         }
     } else if ready && MODE.get() == Mode::Live {
-        crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         tray::ready(hwnd);
-        let prompt = if DICTATING.get() {
-            hotkey::hint()
-        } else if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
-            bi("Live · say «Стоп живой» to finish.", "Живой разговор · для завершения скажите «Стоп живой».").to_owned()
+        if CHOOSING.get() {
+            crate::overlay::show(
+                crate::scene::window(),
+                bi("Control or dictation?", "Управление или диктовка?"),
+                None,
+            );
+            crate::overlay::answer(
+                crate::scene::window(),
+                bi("Say «Control» or «Dictation».", "Скажите «Управление» или «Диктовка»."),
+                None,
+            );
+        } else if DICTATING.get() {
+            // Keep a single clean dictation strip without stacking a second capsule over the editor.
+            crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
         } else {
-            bi("Give commands one at a time. Say «Стоп управление» to finish.", "Говорите по одной команде. Для завершения скажите «Стоп управление».").to_owned()
-        };
-        crate::overlay::answer(crate::scene::window(), &prompt, None);
+            crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
+            let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
+                bi("Live · say «Стоп живой» to finish.", "Живой разговор · для завершения скажите «Стоп живой».").to_owned()
+            } else {
+                bi("Give commands one at a time. Say «Стоп управление» to finish.", "Говорите по одной команде. Для завершения скажите «Стоп управление».").to_owned()
+            };
+            crate::overlay::answer(crate::scene::window(), &prompt, None);
+        }
     }
 }
 
@@ -1872,6 +1890,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     }));
     VOICE_DOWNLOAD.set(next == Mode::Download && task == "::voice");
     DICTATING.set(task == "::dictate");
+    CHOOSING.set(task == "::choose");
     DICTATION_EDIT.set(if DICTATING.get() { own_dictation_edit(hwnd) } else { None });
     OFFLINE.set(local_only);
     mode(hwnd, next);
@@ -1907,8 +1926,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     if next.controls_desktop() {
         let hint = if task == "::choose" {
             bi("Control or dictation?", "Управление или диктовка?")
-        } else if DICTATING.get() {
-            bi("Starting microphone…", "Подключаю микрофон…")
         } else { "" };
         crate::overlay::show(crate::scene::window(), hint, None);
     }
@@ -2604,24 +2621,31 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         // Keep cold start instant: run temp sweep, Start menu indexing,
         // Installed Apps refresh, and DPAPI provider-tab prewarm off the UI thread.
         let warm_cfg = cfg.clone();
+        let speech_path = std::path::PathBuf::from(&warm_cfg.speech);
+        if !isolated {
+            // Start speech & TTS warm-up on its own background thread right after
+            // first paint (400 ms), never blocked behind Start Menu indexing.
+            let _ = thread::Builder::new().name("WinDive-Warm".into()).spawn(move || {
+                thread::sleep(Duration::from_millis(400));
+                let pack = if setup::giga_present(&speech_path) {
+                    Some(speech_path)
+                } else {
+                    setup::giga_path().filter(|p| setup::giga_present(p))
+                };
+                if let Some(pack) = pack {
+                    crate::voice::warm(&pack);
+                }
+                if crate::settings::audio().spoken {
+                    let _ = crate::feedback::prepare(&AtomicBool::new(false));
+                }
+            });
+        }
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(move || {
             crate::runtime_tmp::sweep();
             modes::prewarm(&warm_cfg);
             super::apps::init();
             if !crate::STORE {
                 let _ = crate::install::apps::refresh();
-            }
-            // Background speech & TTS warm-up after window settles: makes first
-            // Ctrl+Win instant without hurting cold-open latency or initial RAM.
-            if !isolated {
-                thread::sleep(Duration::from_millis(2500));
-                let pack = std::path::PathBuf::from(&warm_cfg.speech);
-                if setup::giga_present(&pack) {
-                    crate::voice::warm(&pack);
-                }
-                if crate::settings::audio().spoken {
-                    let _ = crate::feedback::prepare(&AtomicBool::new(false));
-                }
             }
         });
         fill(hwnd, &cfg);

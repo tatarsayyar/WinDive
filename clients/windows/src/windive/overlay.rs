@@ -931,11 +931,16 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     VISIBLE_ANCHOR.set(POINT{x:pos.x+w/2,y:pos.y+inset});
                 }
             }
-            bar.present(0,0,alpha)?;
-            if alpha>=64 && let Some((pos,image))=bar.frame.as_ref() {
+            if bar.present(0,0,alpha).is_none() {
+                bar.clear();
+                grab.clear();
+            } else if alpha>=64 && let Some((pos,image))=bar.frame.as_ref() {
                 place_grip(&mut grab,*pos,image.size.cx,dpi);
-                grab.present(0,0,255)?;
-                crate::platform::win::monitor::dictation_grip(grab.h.0 as isize);
+                if grab.present(0,0,255).is_some() {
+                    crate::platform::win::monitor::dictation_grip(grab.h.0 as isize);
+                } else {
+                    grab.clear();
+                }
             } else {
                 grab.clear();
             }

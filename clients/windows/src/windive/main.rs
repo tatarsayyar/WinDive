@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.18";
+const VERSION: &str = "5.2.19";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -306,6 +306,7 @@ fn live(
                     if feedback::reject_echo(end, false, &text) { return; }
                     match command {
                         Some(Control::Dictate) => {
+                            overlay::hide();
                             if settings::audio().spoken { let _ = feedback::say("Диктовка"); }
                             if trial.is_none() { ui::switch_voice(Control::Dictate); }
                             finished.store(true, SeqCst);
@@ -313,6 +314,7 @@ fn live(
                             return;
                         }
                         Some(Control::Command) => {
+                            overlay::hide();
                             if settings::audio().spoken { let _ = feedback::say("Управление"); }
                             if trial.is_none() { ui::switch_voice(Control::Command); }
                             finished.store(true, SeqCst);
@@ -320,6 +322,7 @@ fn live(
                             return;
                         }
                         Some(Control::Stop) => {
+                            overlay::hide();
                             finished.store(true, SeqCst);
                             flag.store(true, SeqCst);
                             return;
@@ -482,7 +485,12 @@ fn live(
             }
             if heard_pcm && !paused && trial.is_none() && !ui::coaching()
                 && badge.due(Instant::now(), win::monitor::user_input_count()) {
-                overlay::show(scene::window(), i18n::hint(i18n::Key::Listening), None);
+                let idle_hint = if choose {
+                    i18n::bi("Control or dictation?", "Управление или диктовка?")
+                } else {
+                    i18n::hint(i18n::Key::Listening)
+                };
+                overlay::show(scene::window(), idle_hint, None);
             }
             let pulse=voice::PARTIAL.load(SeqCst);
             if pulse!=partial {
@@ -583,6 +591,21 @@ fn live(
                     let invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
                     let changed_input = physical != voice::speech_input(dictate);
                     if invalid_origin || changed_input {
+                        if dictate && literal && !ui::coaching() && trial.is_none()
+                            && duplex::clipboard_safe()
+                            && duplex.clipboard.append(&task).is_ok()
+                        {
+                            duplex.suspend();
+                            health(format_args!("dictation_clipboard_fallback input={changed_input} origin={invalid_origin}"));
+                            let caption = i18n::bi(
+                                "Focus changed · saved to clipboard (Ctrl+V on stop)",
+                                "Окно сменилось · в буфере (Ctrl+V после остановки)",
+                            );
+                            overlay::answer(scene::window(), caption, None);
+                            badge.after(Instant::now(), 9500, win::monitor::user_input_count());
+                            emit(caption.into());
+                            continue;
+                        }
                         errors += 1;
                         missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
