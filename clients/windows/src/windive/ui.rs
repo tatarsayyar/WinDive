@@ -1763,8 +1763,15 @@ fn receive(hwnd: HWND) {
                 None,
             );
         } else if DICTATING.get() {
-            // Keep a single clean dictation strip without stacking a second capsule over the editor.
+            // Single clean dictation strip + brief non-intrusive wake-word highlight.
+            let cw = crate::settings::audio().control_word_display().to_owned();
+            let tip = format!(
+                "{} «{cw}»",
+                bi("Dictation · for control say", "Диктовка · для управления скажите")
+            );
             crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
+            crate::overlay::answer(crate::scene::window(), &tip, None);
+            status(hwnd, &tip, false);
         } else {
             crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
             let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
@@ -2629,28 +2636,10 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
             hotkey::install(hwnd);
             let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
         }
-        // Keep cold start instant: run temp sweep, Start menu indexing,
-        // Installed Apps refresh, and DPAPI provider-tab prewarm off the UI thread.
+        // Keep cold start instant and idle RAM minimal (~2–15 MiB): run only
+        // lightweight startup housekeeping off the UI thread. Do NOT eagerly load
+        // the 904 MiB speech model into RAM while idle; load on first voice use.
         let warm_cfg = cfg.clone();
-        let speech_path = std::path::PathBuf::from(&warm_cfg.speech);
-        if !isolated {
-            // Start speech & TTS warm-up on its own background thread right after
-            // first paint (50 ms), never blocked behind Start Menu indexing.
-            let _ = thread::Builder::new().name("WinDive-Warm".into()).spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                let pack = if setup::giga_present(&speech_path) {
-                    Some(speech_path)
-                } else {
-                    setup::giga_path().filter(|p| setup::giga_present(p))
-                };
-                if let Some(pack) = pack {
-                    crate::voice::warm(&pack);
-                }
-                if crate::settings::audio().spoken {
-                    let _ = crate::feedback::prepare(&AtomicBool::new(false));
-                }
-            });
-        }
         let _ = thread::Builder::new().name("WinDive-Apps".into()).spawn(move || {
             crate::runtime_tmp::sweep();
             modes::prewarm(&warm_cfg);

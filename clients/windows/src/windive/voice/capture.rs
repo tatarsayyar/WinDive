@@ -16,7 +16,6 @@ use windows::{
             Threading::{CreateEventW, WaitForSingleObject},
         },
     },
-    core::Interface,
 };
 
 type Samples = [i16; FRAME];

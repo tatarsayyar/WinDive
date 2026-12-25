@@ -251,9 +251,50 @@ fn collect(root: &Path, stale: impl Fn(u32) -> bool) {
         }
     }
 }
+fn cleanup_stale_artifacts() {
+    // 1. Keep at most 1 newest rollback copy next to the running binary.
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        let mut old: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                let is_old = name.starts_with("windive.") && name.ends_with(".previous")
+                    || name.starts_with("windive-") && name.ends_with(".bak.exe");
+                if !is_old { return None; }
+                let m = e.metadata().ok()?;
+                if !m.is_file() { return None; }
+                let ts = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                Some((ts, e.path()))
+            })
+            .collect();
+        old.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in old.into_iter().skip(1) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    // 2. Remove leftover *.previous* model directories after completed upgrades.
+    if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let models = local.join(r"WinDive\Models");
+        if let Ok(entries) = fs::read_dir(&models) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains(".previous") && entry.metadata().is_ok_and(|m| m.is_dir() && plain(&m)) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn sweep() {
     if let Some(root) = Root::open(false) {
         collect(&root.path, dead);
+    }
+    if !cfg!(test) {
+        cleanup_stale_artifacts();
     }
 }
 

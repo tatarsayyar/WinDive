@@ -18,6 +18,7 @@ pub(crate) enum Action {
     Spoken(bool), Quiet(bool), Offline(bool), Theme(Option<bool>),
     Conversation(Conversation), Shortcut(Shortcut), Languages(Option<Lang>, bool),
     Provider(Provider), Model(String), Microphone(String), MicrophoneDevice(String), MicrophoneStatus,
+    ControlWord(String),
     Page(Page), Operation(Operation),
 }
 
@@ -98,6 +99,7 @@ pub(crate) fn parse(raw: &str) -> Option<Action> {
             for (ru, en, build) in [
                 ("выбери модель ", "select model ", Model as fn(String) -> Action),
                 ("выбери микрофон ", "select microphone ", Microphone),
+                ("кодовое слово ", "control word ", ControlWord),
             ] {
                 if text.starts_with(ru) || text.starts_with(en) {
                     // Preserve a selected model's case and punctuation. Never
@@ -162,6 +164,16 @@ pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
                 bi("Spoken replies on. Install GigaEdge to hear them.", "Голосовые ответы включены. Для озвучки установите GigaEdge.")
             } else if *value { bi("Spoken replies on.", "Голосовые ответы включены.") }
             else { bi("Spoken replies off.", "Голосовые ответы выключены.") }.into()
+        }
+        ControlWord(word) => {
+            let trimmed = word.trim();
+            let count = trimmed.chars().count();
+            if !(3..=48).contains(&count) {
+                return Some(Err(bi("Control word must be 3–48 characters.", "Кодовое слово должно быть от 3 до 48 символов.").into()));
+            }
+            prefs.control_word = trimmed.to_owned();
+            save = true;
+            format!("{} «{}».", bi("Control word saved:", "Кодовое слово управления:"), trimmed)
         }
         Quiet(quiet) => {
             prefs.hints = !quiet;

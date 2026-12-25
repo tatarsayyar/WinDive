@@ -21,7 +21,7 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 mod witness;
-pub(super) use witness::{TextWitness, editor_boundary, select_unique, selection_state};
+pub(super) use witness::{TextWitness, select_unique, selection_state};
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
 pub(super) const FIELD_UNAVAILABLE: &str = "Не удалось подтвердить доступ к редактору.";
@@ -515,7 +515,7 @@ impl BrowserFind {
 }
 
 impl Field {
-    fn focused(api: &IUIAutomation, pid: u32, continuous: bool) -> Option<IUIAutomationElement> {
+    fn focused(api: &IUIAutomation, pid: u32, _continuous: bool) -> Option<IUIAutomationElement> {
         use windows::Win32::UI::Accessibility::*;
         // One focused-element snapshot replaces six cross-process calls.
         // No element, name, text or Value is cached across verifications.
@@ -631,9 +631,12 @@ impl Field {
         match self {
             Self::Native(h) => native_edit(pid) == Ok(Some(*h)),
             // SAFETY: compare two handles from the same thread's UIA client.
+            // In continuous dictation, moving the caret between paragraphs/lines
+            // inside Electron/Chromium/Word changes the child node without leaving
+            // the editor; verifying a live non-password focused edit suffices.
             Self::Automation(api, bound, continuous) => Self::focused(api, pid, *continuous)
                 .is_some_and(|now| {
-                    !*continuous
+                    *continuous
                         || unsafe { api.CompareElements(bound, &now).is_ok_and(|same| same.as_bool()) }
                 }),
             Self::Window((hwnd, api, _)) => {
@@ -754,8 +757,12 @@ impl Recipient {
         (origin.valid() && recipient.current()).then_some(recipient)
     }
     fn live(&self) -> bool {
-        addressed::valid_focus(self.focus, super::voice::speech_focus(self.hotkey))
-            && dictation::idle_since() == Some(self.stream.idle)
+        let same_window = if self.hotkey {
+            self.focus.0 != 0 && crate::scene::window() == self.focus.0
+        } else {
+            addressed::valid_focus(self.focus, super::voice::speech_focus(false))
+        };
+        same_window && dictation::idle_since() == Some(self.stream.idle)
     }
     fn current(&self) -> bool {
         self.live() && probe::start_time(self.pid) == Some(self.birth) && self.field.current(self.pid) && self.live()

@@ -829,7 +829,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     panel.frame.as_ref().map(|(pos,_)|*pos).unwrap_or_else(||
                         auto_position(work,owner_rect(crate::scene::window()),w,image.size.cy,dpi))
                 };
-                panel.replace(Some((pair_position(work,pos,w,dpi,main_caption()),image)));
+                panel.replace(Some((pair_position(work,pos,w,dpi,None),image)));
             }
             last_frame=None;
         }
@@ -854,7 +854,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             if let Some(point)=pinned {
                 *origin=POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32};
             }
-            *origin=pair_position(work,*origin,w,dpi,main_caption());
+            *origin=pair_position(work,*origin,w,dpi,None);
             let origin=*origin;
             let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
@@ -927,7 +927,6 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     let inset=(render::BUBBLE_INSET*dpi).round() as i32;
                     let point=pinned.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
                     *pos=bounded(work,w,h,POINT{x:point.x-w/2,y:point.y-inset});
-                    if let Some(title)=main_caption() { *pos=avoid_caption(work,*pos,w,h,title); }
                     VISIBLE_ANCHOR.set(POINT{x:pos.x+w/2,y:pos.y+inset});
                 }
             }

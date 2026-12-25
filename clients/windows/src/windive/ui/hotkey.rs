@@ -424,9 +424,22 @@ pub(super) fn choose(hwnd: HWND) {
         item(12, false, bi("Microphone privacy…", "Доступ к микрофону…"));
         divider();
         let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Shortcut action (Ctrl+Win)", "Действие по Ctrl+Win")).as_ptr()));
-        item(20, pref.hotkey_mode == 0, bi("Ask: Control or dictation?", "Спрашивать: Управление или диктовка?"));
-        item(21, pref.hotkey_mode == 1, bi("Start dictation directly", "Сразу диктовка"));
+        let cw = pref.control_word_display().to_owned();
+        let dictate_lbl = format!(
+            "{} («{cw}» → {})",
+            bi("Start dictation directly", "Сразу диктовка"),
+            bi("control", "управление")
+        );
+        item(21, pref.hotkey_mode == 1, &dictate_lbl);
         item(22, pref.hotkey_mode == 2, bi("Start voice control directly", "Сразу управление"));
+        item(20, pref.hotkey_mode == 0, bi("Ask: Control or dictation?", "Спрашивать: Управление или диктовка?"));
+        divider();
+        let cw_hdr = format!("{}: «{cw}»", bi("Control wake word", "Кодовое слово управления"));
+        let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(&cw_hdr).as_ptr()));
+        item(30, cw.eq_ignore_ascii_case(crate::settings::DEFAULT_CONTROL_WORD) || cw.to_lowercase() == "ракомакафо",
+            bi("«Ракомакафо» (default easter egg)", "«Ракомакафо» (по умолчанию)"));
+        item(31, cw.to_lowercase() == "управление", bi("«Управление»", "«Управление»"));
+        item(32, false, bi("Set custom word from command box…", "Взять своё слово из поля команды…"));
         divider();
         let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(wide(bi("Voice shortcut", "Горячая клавиша")).as_ptr()));
         for item in [Choice::CtrlWin, Choice::CtrlAltD, Choice::Off] {
@@ -457,16 +470,41 @@ pub(super) fn choose(hwnd: HWND) {
         if matches!(result, 20..=22) {
             let mut next_pref = crate::settings::audio();
             next_pref.hotkey_mode = (result - 20) as u8;
+            next_pref.hotkey_mode_set = true;
             if let Err(e) = crate::settings::save_audio(&next_pref) {
                 return status(hwnd, &e, true);
             }
+            let cw = next_pref.control_word_display().to_owned();
             let msg = match next_pref.hotkey_mode {
-                1 => bi("Ctrl+Win starts dictation.", "Ctrl+Win сразу включает диктовку."),
-                2 => bi("Ctrl+Win starts voice control.", "Ctrl+Win сразу включает управление."),
-                _ => bi("Ctrl+Win asks: Control or dictation?", "Ctrl+Win спрашивает: Управление или диктовка?"),
+                1 => format!("{} «{cw}».", bi("Ctrl+Win starts dictation. For control say", "Ctrl+Win включает диктовку. Для управления скажите")),
+                2 => bi("Ctrl+Win starts voice control.", "Ctrl+Win сразу включает управление.").to_owned(),
+                _ => bi("Ctrl+Win asks: Control or dictation?", "Ctrl+Win спрашивает: Управление или диктовка?").to_owned(),
             };
-            let _ = crate::settings_cmd::confirm(msg, next_pref.spoken);
-            return status(hwnd, msg, false);
+            let _ = crate::settings_cmd::confirm(&msg, next_pref.spoken);
+            return status(hwnd, &msg, false);
+        }
+        if matches!(result, 30..=32) {
+            let word = match result {
+                30 => crate::settings::DEFAULT_CONTROL_WORD.to_owned(),
+                31 => "Управление".to_owned(),
+                _ => {
+                    let typed = text(child(hwnd, TASK)).trim().to_owned();
+                    if typed.chars().count() < 3 || typed.len() > 48 {
+                        page(hwnd, false);
+                        unsafe { let _ = SetFocus(Some(child(hwnd, TASK))); }
+                        return status(
+                            hwnd,
+                            bi(
+                                "Type your wake word in the command box (or say «Кодовое слово …»), then pick this item.",
+                                "Введите своё кодовое слово в поле команды (или скажите «Кодовое слово …») и выберите этот пункт снова.",
+                            ),
+                            false,
+                        );
+                    }
+                    typed
+                }
+            };
+            return apply_ui_setting(hwnd, Setting::ControlWord(word));
         }
         if result >= 10 {
             let action = match result {

@@ -420,9 +420,21 @@ impl<V: VoiceActivity> Gate<V> {
     }
 }
 
-// Keep speech models loaded across idle gaps so ONNX Runtime is not repeatedly
-// unloaded and reloaded (avoiding repeated commit spikes and RADAR_PRE_LEAK_64).
-pub(super) const MODEL_IDLE: Duration = Duration::from_secs(3600);
+// Keep speech models warm briefly across back-to-back dictations (2 minutes),
+// then release weights and trim the OS working set so idle RAM returns to ~15 MiB.
+pub(super) const MODEL_IDLE: Duration = Duration::from_secs(120);
+
+fn trim_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+    }
+    // SAFETY: standard Win32 working-set trim request for the current process.
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -608,7 +620,7 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     let missing = Path::new("");
     assert_eq!(transcribe_segment(missing, &[0], &true.into()).unwrap_err(), "Остановлено");
     assert!(transcribe_segment(missing, &vec![0; 240_001], &false.into()).is_err());
-    assert_eq!(MODEL_IDLE, Duration::from_secs(3600));
+    assert_eq!(MODEL_IDLE, Duration::from_secs(120));
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -877,7 +889,9 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let req = match rx.recv_timeout(MODEL_IDLE) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                cached = None;
+                if cached.take().is_some() {
+                    trim_working_set();
+                }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,

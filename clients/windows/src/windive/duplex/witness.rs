@@ -578,21 +578,21 @@ impl TextWitness {
     }
 
     /// Fast, zero-RPC check used between typing packets of a single already-verified
-    /// dictation phrase. Eliminates cross-process UIA COM stalls and false mid-word
-    /// aborts in Chrome/Electron/Telegram while preserving instant focus/Esc/input safety.
+    /// dictation phrase. Ignores incidental mouse moves/scrolls/caret nudges inside
+    /// the same window while immediately stopping on window switch, Esc, or password focus.
     pub fn fast_valid(&self) -> bool {
-        let same = || addressed::valid_focus(self.focus, crate::voice::speech_focus(self.lease.is_some()));
+        let same_window = self.focus.0 != 0 && crate::scene::window() == self.focus.0;
         let native_ok = match &self.field {
             Field::Native(h) => super::native_edit(self.pid) == Ok(Some(*h)),
-            _ => true,
+            _ => super::native_edit(self.pid).is_ok(),
         };
-        same()
+        same_window
             && native_ok
             && probe::start_time(self.pid) == Some(self.birth)
             && self
                 .lease
                 .is_none_or(|expected| dictation::idle_since() == Some(expected))
-            && same()
+            && crate::scene::window() == self.focus.0
     }
 
     pub fn valid(&self) -> bool {

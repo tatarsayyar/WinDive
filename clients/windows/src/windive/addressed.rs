@@ -121,15 +121,51 @@ pub(crate) fn bare_stop(s:&str)->bool {
     matches!(key(&control_words(s)).as_str(),"stop"|"ctop")
 }
 
+fn compact_word(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ё' { 'е' } else { c })
+        .collect()
+}
+
+fn matches_control_word(raw_mode: &str) -> bool {
+    let spoken = compact_word(raw_mode);
+    if spoken.is_empty() {
+        return false;
+    }
+    let configured = compact_word(crate::settings::audio().control_word_display());
+    if !configured.is_empty() && spoken == configured {
+        return true;
+    }
+    // Built-in phonetic tolerance for the default "Ракомакафо" easter egg.
+    if configured == compact_word(crate::settings::DEFAULT_CONTROL_WORD) {
+        let phonetic = key(&control_words(raw_mode)).replace(' ', "");
+        return matches!(
+            spoken.as_str(),
+            "ракомакафо" | "ракамакафо" | "рокомакофо" | "рокамакафо" | "ракамакафа" | "ракомакафа"
+                | "ракамакофо" | "рокомакафо" | "rakamakafo" | "rockamakafo" | "rakomakafo"
+        ) || matches!(
+            phonetic.as_str(),
+            "rakomakafo" | "rakamakafo" | "rokomakofo" | "rokamakafo" | "rakamakafa" | "rakomakafa"
+        );
+    }
+    false
+}
+
 pub(crate) fn control(raw:&str) -> Option<Control> {
     use Control::*;
     if raw.len()>128 || raw.chars().any(char::is_control) {return None;}
-    let normalized=key(&control_words(raw));
-    let (stop,mode)=match normalized.split_once(' ') {
-        Some(("stop"|"ctop",tail))=>(true,tail),
-        Some(("vklyuchi"|"start"|"enable",tail))=>(false,tail),
-        _=>(false,normalized.as_str()),
+    let words = control_words(raw);
+    let normalized=key(&words);
+    let (stop,mode,raw_mode)=match normalized.split_once(' ') {
+        Some(("stop"|"ctop",tail))=>(true,tail,words.split_once(' ').map_or("", |x| x.1)),
+        Some(("vklyuchi"|"start"|"enable",tail))=>(false,tail,words.split_once(' ').map_or("", |x| x.1)),
+        _=>(false,normalized.as_str(),words.as_str()),
     };
+    if !stop && matches_control_word(raw_mode) {
+        return Some(Command);
+    }
     // Normalize graphemes only after an explicit stop word. GigaAM can
     // produce English “ck” for /k/ and confuse unstressed Russian vowels.
     let folded;
@@ -163,6 +199,10 @@ fn control_requires_a_complete_utterance(){
     assert_eq!(control("живой разговор"),Some(Live));
     assert_eq!(control("включи живой разговор"),Some(Live));
     assert_eq!(control("включи диктовку"),Some(Dictate));
+    for easter in ["Ракомакафо", "рака мака фо!", "Ракамакафо.", "Компьютер, ракомакафо", "Rakamakafo"] {
+        assert_eq!(control(easter), Some(Command), "{easter}");
+    }
+    assert_eq!(control("Напиши ракомакафо в чат"), None);
 }
 
 pub(super) fn stop_word(raw: &str) -> bool {
