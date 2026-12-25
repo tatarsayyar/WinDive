@@ -333,7 +333,7 @@ fn finish_check(notes:&mut Vec<Value>, last:Option<&Value>, observed:bool) {
     if !observed && last.is_some() {return;}
     notes.retain(|n| n["action"]!="finish_check");
     if observed && let Some(a)=last.filter(|a| matches!(a["action"].as_str(),
-        Some("click"|"double_click"|"right_click"|"drag"|"ax"|"press"|"type"|"scroll"))) {
+        Some("click"|"double_click"|"right_click"|"drag"|"stroke"|"ax"|"press"|"type"|"scroll"))) {
         let msg = if a["finish"] == true {
             "Terminal action changed the view. Verify every outcome and preserved item. If complete reply alone now. Never repeat the effect."
         } else {
@@ -1468,8 +1468,8 @@ impl Drive {
             if jpeg.is_empty() { continue 'observe; }
 
             let mut context = Vec::new();
-            if history.len() > 10 {
-                let older = &history[..history.len() - 10];
+            if history.len() > 12 {
+                let older = &history[..history.len() - 12];
                 let mut counts = std::collections::BTreeMap::<&str, usize>::new();
                 for item in older {
                     if let Some(act) = item["action"].as_str() { *counts.entry(act).or_insert(0) += 1; }
@@ -1477,7 +1477,7 @@ impl Drive {
                 let summary = counts.into_iter().map(|(k, v)| format!("{k}x{v}")).collect::<Vec<_>>().join(", ");
                 context.push(json!({"action":"prior_steps","attempts":older.len(),"summary":summary}));
             }
-            context.extend(history[history.len().saturating_sub(10)..].iter().cloned());
+            context.extend(history[history.len().saturating_sub(12)..].iter().cloned());
             if !working_memo.is_empty() {
                 context.push(json!({"action":"memo","text":working_memo}));
             }
