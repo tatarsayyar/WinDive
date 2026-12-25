@@ -1,18 +1,26 @@
 **English**　/　[Русский](docs/README.ru.md)　·　[WinDive website](https://windive.sayyar.space/en/)　·　[User guide](clients/windows/PORTABLE.en.md)　·　[Release notes](https://github.com/tatarsayyar/WinDive/releases/latest)
 
-[![WinDive 2.0 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
+[![WinDive 5.2 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
 
 <a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="docs/github/en-download.png" width="277" alt="Download WinDive.exe for Windows x64"></a> <a href="https://windive.sayyar.space/en/#guide"><img src="docs/github/en-guide.png" width="209" alt="How WinDive works — interactive tutorial"></a>
 
 # WinDive — voice control and offline dictation for Windows
 
-Turn Excel data into a chart and put the total on a PowerPoint slide. Ask a follow-up about an open Chrome or Edge tab. Dictate a draft without leaving your email app.
+Control any Windows application, browser tab, spreadsheet, code editor or drawing canvas by voice or text — with **zero app-specific hardcode**. Move data across windows (`Excel → PowerPoint`, `Chrome → Notepad`), draw smooth curves, dictate in Russian offline with **GigaAM v4**, and hear spoken replies locally via **GigaEdge TTS**.
 
-**[Download WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
+**[Download WinDive 5.2.15 (`WinDive.exe`, 6.9 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
 
-[Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
+SHA-256 (`WinDive.exe`): `5E558330B63D6B36347409DA68B2D055E9423DE5F2DD1402DEC885390502C3F3` · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
 
-**На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция](docs/README.ru.md)
+**На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция на русском](docs/README.ru.md)
+
+## What is in WinDive 5.2
+
+- **Universal control, zero hardcode:** works across unseen desktop apps, browser tabs, multiline/offscreen `<textarea>` editors (Monaco, CodeMirror, Desmos, Mermaid) and freehand canvases (`stroke` curves with guaranteed clean button release).
+- **Cross-window workflows:** reliable window focus switching (`focus_window`) for multi-app tasks such as `Excel → PowerPoint` and `Chrome → Notepad`.
+- **Non-English layout hotkeys:** single-letter tool hotkeys (`r`, `a`, `b`, `d`, `v`, etc.) deliver ASCII cleanly even when Windows is on Russian layout (`РУС`), without changing your taskbar language.
+- **Clean system tray workflow:** closing (`×`) or minimizing (`_`) hides WinDive into the tray while keeping voice and hotkeys active; quit completely via the tray menu or `Ctrl + Q`.
+- **Offline Russian speech loop:** verified local `GigaAM v4` (ASR) + `GigaEdge TTS` on ONNX Runtime, plus signed automatic updates via GitHub Releases.
 
 ## First launch
 
@@ -28,9 +36,9 @@ Turn Excel data into a chart and put the total on a PowerPoint slide. Ask a foll
 | [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | GigaAM v4 for Russian |
 | [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | GigaEdge TTS |
 | [Get a visual hint](https://windive.sayyar.space/en/#guide-key) | Under **Text command**, enter “Show me where to search without clicking” and click **Run**. | A vision model |
-| [Discuss your screen in English](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
+| [Discuss your screen](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
 
-**To stop a task**, press **Esc** twice. Minimizing can leave the microphone active. Press **Ctrl + Q** inside WinDive to quit.
+**To stop a task**, press **Esc** twice. Closing or minimizing hides WinDive to the system tray while keeping hotkeys active. Press **Ctrl + Q** inside WinDive or use the tray menu to quit.
 
 ## Offline Russian speech from Sber
 
@@ -55,9 +63,9 @@ An API key is a private code a provider uses to grant access and track usage. Of
 <summary>View the home, setup and settings screens</summary>
 
 <p>
-<img alt="Home" width="31%" src="docs/walkthrough/en-home.png">
-<img alt="Setup" width="31%" src="docs/walkthrough/en-setup.png">
-<img alt="Settings" width="31%" src="docs/walkthrough/en-settings.png">
+<img alt="Home" width="31%" src="docs/screens/en-home.png">
+<img alt="Setup" width="31%" src="docs/screens/en-setup.png">
+<img alt="Settings" width="31%" src="docs/screens/en-settings.png">
 </p>
 
 ![Hints in ten languages](docs/languages.png)
@@ -66,10 +74,14 @@ An API key is a private code a provider uses to grant access and track usage. Of
 
 ## Under the hood
 
-WinDive is written in Rust. Windows UI Automation locates controls, while public pages open in a separate Chrome or Edge profile. ONNX Runtime runs local speech models. To remove long pauses in a recording, use the `/trim` text command followed by a file path.
+WinDive is written in Rust. Windows UI Automation and screen vision locate controls across any desktop window or canvas, while ONNX Runtime runs local speech models. To remove long pauses in a recording, use the `/trim` text command followed by a file path.
 
 Cloud tasks can send your request, a screenshot and control labels to the selected provider. Live conversation also shares microphone audio. Close private windows before starting.
 
-Select **Check for updates**. For an installed copy, choose **Update and restart** from the tray. WinDive checks the manifest signature and SHA-256. The EXE has no Windows Authenticode signature.
+Select **Check for updates**. For an installed copy, choose **Update and restart** from the tray. WinDive checks the RSA-2048 manifest signature and SHA-256. The EXE has no Windows Authenticode signature.
+
+---
+
+Built with [Nonlinear AI Dev](https://github.com/tatarsayyar/nonlinear-ai-dev) · [sayyar.space](https://sayyar.space/)
 
 [Guide](clients/windows/PORTABLE.en.md) · [History](docs/HISTORY.md) · [Source](clients/windows/src/windive/) · [Security](.github/SECURITY.md) · [MIT](LICENSE) · [Notices](docs/THIRD_PARTY.md)
