@@ -3,7 +3,7 @@ use crate::platform::keys::EXTRA_INFO;
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -20,8 +20,8 @@ static INPUT: AtomicU64 = AtomicU64::new(0);
 static SPEECH: AtomicU64 = AtomicU64::new(0);
 static MOTION: AtomicUsize = AtomicUsize::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
-static PANEL: AtomicIsize = AtomicIsize::new(0);
-static BUBBLE_GRIP: AtomicIsize = AtomicIsize::new(0);
+static PANEL_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+static GRIP_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static ALT: AtomicBool = AtomicBool::new(false);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static ESC: AtomicU64 = AtomicU64::new(0);
@@ -31,14 +31,28 @@ fn clock() -> u64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
 }
-pub fn dictation_panel(h: isize) {
-    PANEL.store(h, SeqCst)
+fn store_rect(slot: &[AtomicI32; 4], l: i32, t: i32, r: i32, b: i32) {
+    slot[0].store(l, SeqCst);
+    slot[1].store(t, SeqCst);
+    slot[2].store(r, SeqCst);
+    slot[3].store(b, SeqCst);
 }
-pub fn dictation_grip(h: isize) {
-    BUBBLE_GRIP.store(h, SeqCst)
+fn in_rect(slot: &[AtomicI32; 4], pt: POINT) -> bool {
+    let (l, r) = (slot[0].load(SeqCst), slot[2].load(SeqCst));
+    let (t, b) = (slot[1].load(SeqCst), slot[3].load(SeqCst));
+    r > l && b > t && pt.x >= l && pt.x < r && pt.y >= t && pt.y < b
 }
-pub fn clear_dictation_grip(h: isize) {
-    let _ = BUBBLE_GRIP.compare_exchange(h, 0, SeqCst, SeqCst);
+pub fn dictation_panel_rect(l: i32, t: i32, r: i32, b: i32) {
+    store_rect(&PANEL_RECT, l, t, r, b);
+}
+pub fn clear_dictation_panel() {
+    store_rect(&PANEL_RECT, 0, 0, 0, 0);
+}
+pub fn dictation_grip_rect(l: i32, t: i32, r: i32, b: i32) {
+    store_rect(&GRIP_RECT, l, t, r, b);
+}
+pub fn clear_dictation_grip() {
+    store_rect(&GRIP_RECT, 0, 0, 0, 0);
 }
 pub fn dictation_alt_shortcut(on: bool) {
     ALT.store(on, SeqCst)
@@ -145,11 +159,9 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
                 )
             {
+                // Pure lock-free atomic bounds check (zero Win32 cross-process calls inside WH_MOUSE_LL).
                 let keep_dictation = matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
-                    || (msg == WM_LBUTTONDOWN && {
-                        let target=WindowFromPoint(m.pt).0 as isize;
-                        target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)
-                    });
+                    || (msg == WM_LBUTTONDOWN && (in_rect(&PANEL_RECT, m.pt) || in_rect(&GRIP_RECT, m.pt)));
                 // Wheel scrolling and own overlay presses never steal the text caret.
                 // They still increment INPUT/EVENTS for autonomous desktop actions.
                 notify(keep_dictation)

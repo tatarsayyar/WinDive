@@ -605,14 +605,6 @@ fn session_options(a: &Rc<Api>, threads: i32, optimization: i32) -> R<Obj> {
         c"session.intra_op.allow_spinning".as_ptr(),
         c"0".as_ptr()
     );
-    ort!(
-        a,
-        130,
-        (P, *const i8, *const i8),
-        opts.0,
-        c"session.memory.enable_memory_arena_shrinkage".as_ptr(),
-        c"cpu:0".as_ptr()
-    );
     Ok(opts)
 }
 

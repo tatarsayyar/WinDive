@@ -91,6 +91,13 @@ enum Event {
     Clear,
 }
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn wake_overlay() {
+    let tid = OVERLAY_TID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe { let _ = PostThreadMessageW(tid, WM_APP + 1, WPARAM(0), LPARAM(0)); }
+    }
+}
 pub(super) fn presented() -> u64 {
     PRESENTED.load(Ordering::Relaxed)
 }
@@ -100,6 +107,7 @@ pub fn hide() {
         && let Some(tx) = channel.as_ref()
     {
         let _ = tx.send(Event::Clear);
+        wake_overlay();
     }
 }
 pub fn show(owner: isize, label: impl Into<String>, target: Option<Mark>) {
@@ -167,7 +175,10 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
     let mut event = Event::Show(status);
     if let Some(tx) = channel.as_ref() {
         match tx.send(event) {
-            Ok(()) => return,
+            Ok(()) => {
+                wake_overlay();
+                return;
+            }
             Err(e) => event = e.0,
         }
     }
@@ -317,7 +328,11 @@ static CONTROL_OWNER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsi
 pub(super) fn controls(hwnd:HWND,state:u32) {
     CONTROL_OWNER.store(hwnd.0 as isize,Ordering::Release);
     CONTROL_STATE.store(state,Ordering::Release);
-    if state == 0 { crate::platform::win::monitor::dictation_panel(0); }
+    if state == 0 {
+        crate::platform::win::monitor::clear_dictation_panel();
+        crate::platform::win::monitor::clear_dictation_grip();
+    }
+    wake_overlay();
 }
 fn control_action(x:i32,width:i32)->u32 {
     if !(0..width).contains(&x) { return 0; }
@@ -462,7 +477,7 @@ struct Popup {
 }
 impl Drop for Popup {
     fn drop(&mut self) {
-        crate::platform::win::monitor::clear_dictation_grip(self.h.0 as isize);
+        crate::platform::win::monitor::clear_dictation_grip();
         unsafe {
             let _ = DestroyWindow(self.h);
         }
@@ -515,7 +530,7 @@ impl Popup {
         }
     }
     fn clear(&mut self) {
-        crate::platform::win::monitor::clear_dictation_grip(self.h.0 as isize);
+        crate::platform::win::monitor::clear_dictation_grip();
         if self.frame.take().is_some() {
             unsafe {
                 let _ = ShowWindow(self.h, SW_HIDE);
@@ -710,7 +725,17 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
 fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OVERLAY_TID.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Release);
     }
+    struct ClearTid;
+    impl Drop for ClearTid {
+        fn drop(&mut self) {
+            OVERLAY_TID.store(0, Ordering::Release);
+            crate::platform::win::monitor::clear_dictation_panel();
+            crate::platform::win::monitor::clear_dictation_grip();
+        }
+    }
+    let _tid_guard = ClearTid;
     let _runtime = render::Runtime::start()?;
     let mut highlight = Popup::new(w!("WinDive.TargetOverlay"))?;
     let mut bar = Popup::new(w!("WinDive.ActionOverlay"))?;
@@ -731,6 +756,51 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut listening = false;
     let mut last_frame = None;
     loop {
+        let mut had_event = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Event::Clear) => {
+                    had_event = true;
+                    listening = false;
+                    bar.clear();
+                    grab.clear();
+                    highlight.clear();
+                    active = None;
+                    indicator = None;
+                }
+                Ok(Event::Show(s)) => {
+                    had_event = true;
+                    // A listening heartbeat is not a new command. Let the message finish.
+                    if s.kind==Kind::Listening && active.as_ref().is_some_and(|prev:&Status|
+                        matches!(prev.kind,Kind::Answer|Kind::Coach|Kind::Done|Kind::Status)
+                        && prev.at.elapsed().as_millis()<prev.kind.lifetime(&prev.label)) {
+                        listening=true;
+                        continue;
+                    }
+                    if active.is_none() {
+                        since = Instant::now();
+                    }
+                    listening |= s.kind == Kind::Listening;
+                    last_frame = None;
+                    // A new planner status must not interrupt a stroke in progress.
+                    if s.target.is_some() {
+                        let from=indicator.as_ref().filter(|old|old.owner==s.owner && old.at.elapsed().as_millis()<old.duration_ms)
+                            .map(Indicator::pointer);
+                        indicator = Indicator::new(&s);
+                        if let Some(next)=indicator.as_mut() {
+                            let target=next.mark.origin();
+                            next.flight=from.filter(|p|p.x.abs_diff(target.x).max(p.y.abs_diff(target.y))>18);
+                        }
+                    } else if matches!(s.kind,Kind::Listening|Kind::Idle|Kind::Status|Kind::Answer|Kind::Thinking) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
+                        indicator=None;
+                    }
+                    if indicator.is_none() {highlight.clear();}
+                    active = Some(s);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -739,46 +809,6 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 }
                 let _ = DispatchMessageW(&msg);
             }
-        }
-        match rx.recv_timeout(Duration::from_millis(if active.is_some() || PRESS.get().is_some() { 16 } else { 80 })) {
-            Ok(Event::Clear) => {
-                listening = false;
-                bar.clear();
-                grab.clear();
-                highlight.clear();
-                active = None;
-                indicator = None;
-            }
-            Ok(Event::Show(s)) => {
-                // A listening heartbeat is not a new command. Let the message finish.
-                if s.kind==Kind::Listening && active.as_ref().is_some_and(|prev:&Status|
-                    matches!(prev.kind,Kind::Answer|Kind::Coach|Kind::Done|Kind::Status)
-                    && prev.at.elapsed().as_millis()<prev.kind.lifetime(&prev.label)) {
-                    listening=true;
-                    continue;
-                }
-                if active.is_none() {
-                    since = Instant::now();
-                }
-                listening |= s.kind == Kind::Listening;
-                last_frame = None;
-                // A new planner status must not interrupt a stroke in progress.
-                if s.target.is_some() {
-                    let from=indicator.as_ref().filter(|old|old.owner==s.owner && old.at.elapsed().as_millis()<old.duration_ms)
-                        .map(Indicator::pointer);
-                    indicator = Indicator::new(&s);
-                    if let Some(next)=indicator.as_mut() {
-                        let target=next.mark.origin();
-                        next.flight=from.filter(|p|p.x.abs_diff(target.x).max(p.y.abs_diff(target.y))>18);
-                    }
-                } else if matches!(s.kind,Kind::Listening|Kind::Idle|Kind::Status|Kind::Answer|Kind::Thinking) || active.as_ref().is_some_and(|prev|prev.physical!=s.physical) {
-                    indicator=None;
-                }
-                if indicator.is_none() {highlight.clear();}
-                active = Some(s);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-            Err(_) => (),
         }
         let mut dropped=DROPPED.take();
         if let Some(press)=PRESS.take() {
@@ -820,7 +850,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             MIC_PEAK.store(0, Ordering::Relaxed);
             if state==0 {
                 panel.clear();
-                crate::platform::win::monitor::dictation_panel(0);
+                crate::platform::win::monitor::clear_dictation_panel();
             } else if let Some(image)=Surface::controls(state,i18n::ui(),dpi) {
                 let w=image.size.cx;
                 let pos=if let Some(point)=pinned {
@@ -833,16 +863,17 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             }
             last_frame=None;
         }
-        // Replace only the bitmap. Hiding the HWND or moving it between
-        // down and up loses a click and also invalidates the editor lease.
-        if rendered==state && matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(60) {
+        // Throttle layered bitmap redraws: redraw at most every 160ms and ONLY
+        // when the quantized mic level actually changes (eliminates 16 FPS DWM/CPU load).
+        if rendered==state && matches!(state, 2 | 3 | 7 | 8) && sampled.elapsed() >= Duration::from_millis(160) {
             sampled = Instant::now();
-            let level = MIC_PEAK.swap(0, Ordering::Relaxed).max(meter.saturating_sub(2));
-            phase = if level==0 {0.} else {(phase+0.14+0.019*f32::from(level)) % std::f32::consts::TAU};
-            if (level != meter || level>0) && let Some(panel) = controls.as_mut()
+            let raw = MIC_PEAK.swap(0, Ordering::Relaxed);
+            let level = (raw / 2).max(meter.saturating_sub(1));
+            if level != meter && let Some(panel) = controls.as_mut()
                 && let Some((_,dpi)) = display && let Some((_,image)) = panel.frame.as_mut()
-                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level, phase)
+                && let Some(next) = Surface::meter(state, i18n::ui(), dpi, level * 2, phase)
             {
+                phase = (phase + 0.5) % std::f32::consts::TAU;
                 *image = next;
                 panel.last = None;
                 meter = level;
@@ -850,103 +881,120 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         }
         let mut strip=None;
         if let Some(panel)=controls.as_mut() && let Some((origin,image))=panel.frame.as_mut() {
-            let w=image.size.cx;
+            let (w, h) = (image.size.cx, image.size.cy);
             if let Some(point)=pinned {
                 *origin=POINT{x:point.x-w/2,y:point.y-(RIBBON_INSET*dpi).round() as i32};
             }
             *origin=pair_position(work,*origin,w,dpi,None);
             let origin=*origin;
-            let first=panel.last.is_none();
             if panel.present(0,0,255).is_some() {
-                if first { crate::platform::win::monitor::dictation_panel(panel.h.0 as isize); }
+                crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + w, origin.y + h);
                 VISIBLE_ANCHOR.set(POINT{x:origin.x+w/2,y:origin.y+(RIBBON_INSET*dpi).round() as i32});
                 strip=Some((work,dpi,origin,w));
             }
         }
-        let Some(s) = active.as_mut() else { continue };
-        if pressed || dropped.is_some() {
-            // Leave the informational bubble under the current drag. The
-            // input hook still stops real desktop actions on physical motion.
-            s.physical=user_input_count();
-            s.input=s.input.and_then(|_|last_input());
-        }
-        let age = s.at.elapsed().as_millis();
-        let ttl = s.kind.lifetime(&s.label);
-        let interrupted = (s.kind != Kind::Coach && (s.physical == u64::MAX
-            || s.physical != user_input_count()
-            || s.input.is_some_and(|stamp| Some(stamp) != last_input())))
-            || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-        if interrupted || age >= ttl && !listening && !pressed {
-            bar.clear();
-            grab.clear();
-            highlight.clear();
-            active = None;
-            indicator = None;
-            continue;
-        }
-        if age >= ttl && !pressed {
-            s.kind = Kind::Listening;
-            s.label.clear();
-            s.at = Instant::now();
-            s.input = None;
-            s.target = None;
-            indicator = None;
-            highlight.clear();
-            last_frame = None;
-        }
-        let remaining = if pressed { ttl } else { ttl.saturating_sub(age) } as f32;
-        let ease = |v: f32| {
-            let p = v.clamp(0., 1.);
-            p * p * (3. - 2. * p)
-        };
-        let reveal = if s.kind.compact() { 0. }
-            else { ease((age as f32 / 165.).min(remaining / 175.)) };
-        // Static while idle. Only active planning animates the dots.
-        let tick = if s.kind == Kind::Thinking && age < 1500 { (age / 125) % 12 } else { 0 };
-        let frame = ((reveal * 255.).round() as u8, tick);
-        if last_frame != Some(frame) {
-            let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
-            if strip.is_none() || !matches!(s.kind, Kind::Idle | Kind::Listening){
-                bar.replace(with_progress(s,reveal,pulse,"",0.,placement));
+        if let Some(s) = active.as_mut() {
+            if pressed || dropped.is_some() {
+                // Leave the informational bubble under the current drag. The
+                // input hook still stops real desktop actions on physical motion.
+                s.physical=user_input_count();
+                s.input=s.input.and_then(|_|last_input());
             }
-            last_frame = Some(frame);
-        }
-        let fade = if listening { 1. } else { remaining / 175. };
-        let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
-        let alpha = (255. * ease(progress)) as u8;
-        if strip.is_some() && matches!(s.kind, Kind::Idle | Kind::Listening) {
-            bar.clear();
-            grab.clear();
-        }
-        else {
-            if let Some((pos,image))=bar.frame.as_mut() {
-                let (w,h)=(image.size.cx,image.size.cy);
-                if let Some((work,dpi,origin,strip_width))=strip {
-                    *pos=message_position(work,origin,strip_width,w,dpi);
-                } else {
-                    let inset=(render::BUBBLE_INSET*dpi).round() as i32;
-                    let point=pinned.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
-                    *pos=bounded(work,w,h,POINT{x:point.x-w/2,y:point.y-inset});
-                    VISIBLE_ANCHOR.set(POINT{x:pos.x+w/2,y:pos.y+inset});
-                }
-            }
-            if bar.present(0,0,alpha).is_none() {
+            let age = s.at.elapsed().as_millis();
+            let ttl = s.kind.lifetime(&s.label);
+            let interrupted = (s.kind != Kind::Coach && (s.physical == u64::MAX
+                || s.physical != user_input_count()
+                || s.input.is_some_and(|stamp| Some(stamp) != last_input())))
+                || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+            if interrupted || age >= ttl && !listening && !pressed {
                 bar.clear();
                 grab.clear();
-            } else if alpha>=64 && let Some((pos,image))=bar.frame.as_ref() {
-                place_grip(&mut grab,*pos,image.size.cx,dpi);
-                if grab.present(0,0,255).is_some() {
-                    crate::platform::win::monitor::dictation_grip(grab.h.0 as isize);
-                } else {
-                    grab.clear();
-                }
+                highlight.clear();
+                active = None;
+                indicator = None;
             } else {
-                grab.clear();
+                if age >= ttl && !pressed {
+                    s.kind = Kind::Listening;
+                    s.label.clear();
+                    s.at = Instant::now();
+                    s.input = None;
+                    s.target = None;
+                    indicator = None;
+                    highlight.clear();
+                    last_frame = None;
+                }
+                let remaining = if pressed { ttl } else { ttl.saturating_sub(age) } as f32;
+                let ease = |v: f32| {
+                    let p = v.clamp(0., 1.);
+                    p * p * (3. - 2. * p)
+                };
+                let reveal = if s.kind.compact() { 0. }
+                    else { ease((age as f32 / 165.).min(remaining / 175.)) };
+                // Static while idle. Only active planning animates the dots.
+                let tick = if s.kind == Kind::Thinking && age < 1500 { (age / 125) % 12 } else { 0 };
+                let frame = ((reveal * 255.).round() as u8, tick);
+                if last_frame != Some(frame) {
+                    let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
+                    if strip.is_none() || !matches!(s.kind, Kind::Idle | Kind::Listening){
+                        bar.replace(with_progress(s,reveal,pulse,"",0.,placement));
+                    }
+                    last_frame = Some(frame);
+                }
+                let fade = if listening { 1. } else { remaining / 175. };
+                let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
+                let alpha = (255. * ease(progress)) as u8;
+                if strip.is_some() && matches!(s.kind, Kind::Idle | Kind::Listening) {
+                    bar.clear();
+                    grab.clear();
+                } else {
+                    if let Some((pos,image))=bar.frame.as_mut() {
+                        let (w,h)=(image.size.cx,image.size.cy);
+                        if let Some((work,dpi,origin,strip_width))=strip {
+                            *pos=message_position(work,origin,strip_width,w,dpi);
+                        } else {
+                            let inset=(render::BUBBLE_INSET*dpi).round() as i32;
+                            let point=pinned.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
+                            *pos=bounded(work,w,h,POINT{x:point.x-w/2,y:point.y-inset});
+                            VISIBLE_ANCHOR.set(POINT{x:pos.x+w/2,y:pos.y+inset});
+                        }
+                    }
+                    if bar.present(0,0,alpha).is_none() {
+                        bar.clear();
+                        grab.clear();
+                    } else if alpha>=64 && let Some((pos,image))=bar.frame.as_ref() {
+                        place_grip(&mut grab,*pos,image.size.cx,dpi);
+                        if grab.present(0,0,255).is_some() {
+                            if let Some((gp, gimg)) = grab.frame.as_ref() {
+                                crate::platform::win::monitor::dictation_grip_rect(gp.x, gp.y, gp.x + gimg.size.cx, gp.y + gimg.size.cy);
+                            }
+                        } else {
+                            grab.clear();
+                        }
+                    } else {
+                        grab.clear();
+                    }
+                }
+                if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
+                    highlight.clear();
+                    indicator = None;
+                }
             }
         }
-        if indicator.as_mut().is_some_and(|mark| mark.update(&mut highlight).is_none()) {
-            highlight.clear();
-            indicator = None;
+        // Wake IMMEDIATELY on any Win32 click/drag/thread message (0ms lag!),
+        // and sleep cleanly with 0% CPU when nothing is animating.
+        if !had_event {
+            let wait_ms = if PRESS.get().is_some() {
+                12
+            } else if active.is_some() || indicator.is_some() {
+                33
+            } else if state != 0 {
+                160
+            } else {
+                500
+            };
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
         }
     }
 }

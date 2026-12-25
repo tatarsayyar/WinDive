@@ -392,11 +392,27 @@ fn writable(el:&IUIAutomationElement, editor:bool) -> bool {
     }
 }
 
+pub(crate) fn is_desktop_or_shell(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(probe::hwnd(hwnd), &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
+    )
+}
+
 #[derive(Clone)]
 enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),
-    Window((isize, IUIAutomation, IUIAutomationElement)),
+    Window((isize, Option<IUIAutomation>)),
 }
 fn in_browser_document(api:&IUIAutomation, el:&IUIAutomationElement) -> bool {
     use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
@@ -601,8 +617,37 @@ impl Field {
     }
     fn bind_canvas(hwnd:isize,pid:u32)->Option<Self> {
         let api=focus_api()?;
-        let el=Self::canvas_focus(&api,hwnd,pid)?;
-        Some(Self::Window((hwnd,api,el)))
+        let _el=Self::canvas_focus(&api,hwnd,pid)?;
+        Some(Self::Window((hwnd,Some(api))))
+    }
+    /// Hotkey dictation binder: strictly enforces password protection (Hard Safety Core)
+    /// and skips Desktop/Taskbar/WinDive, but NEVER rejects a real foreground application
+    /// just because its Electron/Chromium/WebView UIA tree doesn't expose Edit/ValuePattern.
+    fn bind_dictation(hwnd: isize, pid: u32) -> Option<Self> {
+        if hwnd == 0 || pid == 0 || pid == std::process::id() || is_desktop_or_shell(hwnd) {
+            return None;
+        }
+        // Hard Safety Core: native ES_PASSWORD / EM_GETPASSWORDCHAR -> immediate block.
+        match native_edit(pid) {
+            Err(()) => return None,
+            Ok(Some(h)) => return Some(Self::Native(h)),
+            Ok(None) => {}
+        }
+        // Hard Safety Core: UIA IsPassword -> immediate block.
+        let api = focus_api();
+        if let Some(ref uia) = api {
+            if unsafe {
+                uia.GetFocusedElement()
+                    .ok()
+                    .is_some_and(|el| el.CurrentIsPassword().is_ok_and(|v| v.as_bool()))
+            } {
+                return None;
+            }
+            if let Some(el) = Self::focused(uia, pid, true) {
+                return Some(Self::Automation(uia.clone(), el, true));
+            }
+        }
+        Some(Self::Window((hwnd, api)))
     }
     // Query equality on this one UIA element. The provider compares the proposed
     // value. We never request the field contents through ValuePattern.
@@ -639,14 +684,15 @@ impl Field {
                     *continuous
                         || unsafe { api.CompareElements(bound, &now).is_ok_and(|same| same.as_bool()) }
                 }),
-            Self::Window((hwnd, api, _)) => {
+            Self::Window((hwnd, api)) => {
                 crate::scene::window() == *hwnd
                     && probe::owner_of(probe::hwnd(*hwnd)).0 == pid
-                    && unsafe {
-                        api.GetFocusedElement()
+                    && native_edit(pid).is_ok()
+                    && api.as_ref().is_none_or(|uia| unsafe {
+                        uia.GetFocusedElement()
                             .ok()
                             .is_none_or(|el| !el.CurrentIsPassword().is_ok_and(|v| v.as_bool()))
-                    }
+                    })
             }
         }
     }
@@ -740,7 +786,11 @@ impl Recipient {
             return None;
         }
         let birth = probe::start_time(pid)?;
-        let field = Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?;
+        let field = if origin.hotkey {
+            Field::bind_dictation(focus.0, pid)?
+        } else {
+            Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?
+        };
         let recipient = Self {
             focus,
             hotkey: origin.hotkey,

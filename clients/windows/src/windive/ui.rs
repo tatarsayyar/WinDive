@@ -102,7 +102,7 @@ static NEXT_VOICE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 pub(crate) fn switch_voice(mode: crate::addressed::Control) {
     use crate::addressed::Control::*;
     NEXT_VOICE.store(match mode {
-        Dictate => DICTATE, Command => LIVE, Live => CONVERSE, Stop => 0,
+        Dictate => DICTATE, Command | ToggleCommand => LIVE, Live => CONVERSE, Stop => 0,
     }, std::sync::atomic::Ordering::SeqCst);
 }
 fn quiet_label() -> &'static str {
@@ -1538,6 +1538,8 @@ fn stop(hwnd: HWND) {
         j.warned = false;
     });
     mode(hwnd, Mode::Stopping);
+    crate::overlay::controls(hwnd, 0);
+    crate::overlay::hide();
     status(hwnd, bi("Stopping session…", "Останавливаю сеанс…"), false);
 }
 fn finish(hwnd: HWND, result: Result<(), String>) {
@@ -1777,7 +1779,11 @@ fn receive(hwnd: HWND) {
             let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
                 bi("Live · say «Стоп живой» to finish.", "Живой разговор · для завершения скажите «Стоп живой».").to_owned()
             } else {
-                bi("Give commands one at a time. Say «Стоп управление» to finish.", "Говорите по одной команде. Для завершения скажите «Стоп управление».").to_owned()
+                let cw = crate::settings::audio().control_word_display().to_owned();
+                format!(
+                    "{} «{cw}»",
+                    bi("Control ON · to turn off say", "Управление · выключить — скажите")
+                )
             };
             crate::overlay::answer(crate::scene::window(), &prompt, None);
         }
@@ -2346,8 +2352,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             SETTING_REQUEST => receive_setting(hwnd),
             crate::overlay::END_SESSION if MODE.get()==Mode::Live && DICTATING.get()=>toggle_dictation(hwnd),
-            crate::overlay::END_SESSION if MODE.get()==Mode::Live || MODE.get()==Mode::Task=>stop(hwnd),
-            // X cancels pending speech without quitting the tray or activating a dialog.
+            crate::overlay::END_SESSION if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
+            // X cancels immediately and hides the strip in 0ms without blocking the UI thread.
             crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
             WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
             hotkey::TOGGLE => toggle_voice(hwnd),

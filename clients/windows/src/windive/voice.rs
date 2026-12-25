@@ -420,21 +420,10 @@ impl<V: VoiceActivity> Gate<V> {
     }
 }
 
-// Keep speech models warm briefly across back-to-back dictations (2 minutes),
-// then release weights and trim the OS working set so idle RAM returns to ~15 MiB.
-pub(super) const MODEL_IDLE: Duration = Duration::from_secs(120);
-
-fn trim_working_set() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
-    }
-    // SAFETY: standard Win32 working-set trim request for the current process.
-    unsafe {
-        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
-    }
-}
+// Keep speech models warm across an active work session (5 minutes),
+// then drop weights cleanly so idle RAM returns to ~15–25 MiB without
+// paging out WinDive's own UI pages.
+pub(super) const MODEL_IDLE: Duration = Duration::from_secs(300);
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -489,17 +478,27 @@ impl Origin {
             && self.focus.0 == crate::scene::window()
     }
 
-    /// While dictating inside the same foreground window, mouse motion, scrolling,
-    /// or cursor repositioning inside the editor should not drop the spoken phrase.
-    /// Refresh only the input counter; keep the original window and audio generation.
+    /// While hotkey dictation is active, moving the mouse, scrolling, clicking,
+    /// or moving focus into another normal application window must not drop the
+    /// spoken phrase. Refresh to the current live non-WinDive foreground window
+    /// while keeping the audio generation check intact.
     pub(super) fn refresh_for_dictation(&mut self) -> bool {
-        if !self.hotkey || !self.same_window() {
+        if !self.hotkey || self.epoch.load(Ordering::Acquire) != self.generation {
+            return false;
+        }
+        let hwnd = crate::scene::window();
+        if hwnd == 0 || crate::duplex::is_desktop_or_shell(hwnd) {
+            return false;
+        }
+        let pid = crate::platform::win::probe::owner_of(crate::platform::win::probe::hwnd(hwnd)).0;
+        if pid == 0 || pid == std::process::id() {
             return false;
         }
         let now = speech_input(true);
         if now == u64::MAX {
             return false;
         }
+        self.focus.0 = hwnd;
         self.focus.1 = now;
         true
     }
@@ -620,7 +619,7 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     let missing = Path::new("");
     assert_eq!(transcribe_segment(missing, &[0], &true.into()).unwrap_err(), "Остановлено");
     assert!(transcribe_segment(missing, &vec![0; 240_001], &false.into()).is_err());
-    assert_eq!(MODEL_IDLE, Duration::from_secs(120));
+    assert_eq!(MODEL_IDLE, Duration::from_secs(300));
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -889,9 +888,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let req = match rx.recv_timeout(MODEL_IDLE) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cached.take().is_some() {
-                    trim_working_set();
-                }
+                cached = None;
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1121,11 +1118,11 @@ fn correction_keeps_the_original_window_input_and_microphone() {
     assert!(!origin.matches((8, 19)));
     epoch.fetch_add(1, Ordering::SeqCst);
     assert!(!origin.matches((7, 19)));
-    // Dictation origin refreshes input counter only for same window + same generation.
+    // Dictation origin refreshes only for live audio generation (never stale generation).
     let ep2 = Arc::new(AtomicU64::new(5));
     let mut dict_origin = Origin { hotkey: true, delivery: None, focus: (0, 10), epoch: ep2.clone(), generation: 5 };
-    assert!(!dict_origin.refresh_for_dictation()); // hwnd 0 never refreshes
     ep2.fetch_add(1, Ordering::SeqCst);
+    assert!(!dict_origin.refresh_for_dictation()); // stale audio generation rejected
     dict_origin.focus.0 = 42;
     assert!(!dict_origin.same_window()); // stale audio generation rejected
 }
@@ -1272,7 +1269,7 @@ fn stream(
             let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
                 Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
                 Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(260)) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(140)) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };

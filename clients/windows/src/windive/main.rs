@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.25";
+const VERSION: &str = "5.2.26";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -313,7 +313,7 @@ fn live(
                             flag.store(true, SeqCst);
                             return;
                         }
-                        Some(Control::Command) => {
+                        Some(Control::Command | Control::ToggleCommand) => {
                             overlay::hide();
                             if settings::audio().spoken { let _ = feedback::say("Управление"); }
                             if trial.is_none() { ui::switch_voice(Control::Command); }
@@ -334,7 +334,32 @@ fn live(
                         }
                     }
                 }
-                if let Some(next) = command.filter(|v| *v != Control::Stop) {
+                if command == Some(Control::ToggleCommand) {
+                    if feedback::reject_echo(end, false, &text) { return; }
+                    finished.store(true, SeqCst);
+                    match mode {
+                        Listening::Commands => {
+                            // Saying the wake word ("Ракомакафо") while in Control turns Control OFF:
+                            // returns to Dictation when Ctrl+Win defaults to dictation, or ends Control.
+                            if trial.is_none() && settings::audio().hotkey_mode == 1 {
+                                ui::switch_voice(Control::Dictate);
+                            }
+                            flag.store(true, SeqCst);
+                            win::monitor::interrupt_typing();
+                        }
+                        Listening::Dictate => {
+                            if trial.is_none() { ui::switch_voice(Control::Command); }
+                            let _ = tx.send(Event::FinishDictation);
+                        }
+                        Listening::Fast | Listening::Choose => {
+                            if trial.is_none() { ui::switch_voice(Control::Command); }
+                            flag.store(true, SeqCst);
+                            win::monitor::interrupt_typing();
+                        }
+                    }
+                    return;
+                }
+                if let Some(next) = command.filter(|v| !matches!(v, Control::Stop | Control::ToggleCommand)) {
                     if feedback::reject_echo(end, false, &text) {return;}
                     if matches!((mode,next), (Listening::Dictate,Control::Dictate)
                         | (Listening::Commands,Control::Command) | (Listening::Fast,Control::Live)) {return;}

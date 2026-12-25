@@ -89,7 +89,7 @@ fn trim_marks(s: &str) -> &str {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Control { Stop, Dictate, Command, Live }
+pub(crate) enum Control { Stop, Dictate, Command, ToggleCommand, Live }
 
 // Compare entire command words, never replace substrings in the transcript.
 // A Russian decoder sometimes emits one English word inside a Russian phrase.
@@ -164,7 +164,7 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
         _=>(false,normalized.as_str(),words.as_str()),
     };
     if !stop && matches_control_word(raw_mode) {
-        return Some(Command);
+        return Some(ToggleCommand);
     }
     // Normalize graphemes only after an explicit stop word. GigaAM can
     // produce English “ck” for /k/ and confuse unstressed Russian vowels.
@@ -200,7 +200,7 @@ fn control_requires_a_complete_utterance(){
     assert_eq!(control("включи живой разговор"),Some(Live));
     assert_eq!(control("включи диктовку"),Some(Dictate));
     for easter in ["Ракомакафо", "рака мака фо!", "Ракамакафо.", "Компьютер, ракомакафо", "Rakamakafo"] {
-        assert_eq!(control(easter), Some(Command), "{easter}");
+        assert_eq!(control(easter), Some(ToggleCommand), "{easter}");
     }
     assert_eq!(control("Напиши ракомакафо в чат"), None);
 }
