@@ -1672,6 +1672,11 @@ impl Drive {
                         last_note = Some(json!({"action":"unavailable","effect":"browser_read (CDP) unavailable in this window. Read from screenshot and UIA instead."}));
                         continue 'observe;
                     }
+                    Err(e) if matches!(act, "objects" | "media") && e != BLOCKED => {
+                        stagnant_turns = stagnant_turns.saturating_add(1);
+                        last_note = Some(json!({"action":"unavailable","effect":format!("{act} unavailable here. Inspect the screenshot and UIA directly instead.")}));
+                        continue 'observe;
+                    }
                     Err(e) if is_win && e != BLOCKED => {
                         stagnant_turns = stagnant_turns.saturating_add(1);
                         last_note = Some(json!({"action":"unavailable","effect":format!("Window action failed ({e}). Use exact integer hwnd from windows.")}));
@@ -1752,7 +1757,10 @@ impl Drive {
             }
 
             let mut steps_iter = steps.into_iter().peekable();
+            let mut batch_idx = 0usize;
             while let Some(mut a) = steps_iter.next() {
+                let step_i = batch_idx;
+                batch_idx += 1;
                 self.active()?;
                 if !scene.current() { continue 'observe; }
                 let kind = a["action"].as_str().unwrap_or_default().to_owned();
@@ -1801,7 +1809,13 @@ impl Drive {
 
                 let tick = Instant::now();
                 capture(device)?;
-                if validate(&mut scene, device.as_mut().ok_or(STALE)?, &ax, &a).is_err() {
+                let cap = device.as_mut().ok_or(STALE)?;
+                let valid = if step_i > 0 && matches!(kind.as_str(), "drag" | "stroke") {
+                    scene.check(cap)
+                } else {
+                    validate(&mut scene, cap, &ax, &a)
+                };
+                if valid.is_err() {
                     self.wait(70)?;
                     continue 'observe;
                 }
@@ -1919,8 +1933,8 @@ impl Drive {
                             return Ok(());
                         }
                     }
-                    if matches!(key.as_str(), "ctrl+l" | "alt+d" | "f2" | "ctrl+a") && steps_iter.peek().is_some() && guard.valid() {
-                        self.wait(70)?;
+                    if steps_iter.peek().is_some() && guard.valid() {
+                        self.wait(65)?;
                         continue;
                     }
                 }
@@ -1933,15 +1947,10 @@ impl Drive {
                     live::confirm_switch(window)?;
                 }
                 if matches!(kind.as_str(), "click" | "double_click")
-                    && steps_iter.peek().is_some_and(|next| {
-                        next["action"] == "type"
-                            || next["action"] == "drag"
-                            || next["action"] == "wait_for"
-                            || (next["action"] == "press" && next["value"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("ctrl+a")))
-                    })
+                    && steps_iter.peek().is_some()
                     && scene.current() && guard.valid()
                 {
-                    self.wait(if kind == "double_click" { 85 } else { 60 })?;
+                    self.wait(if kind == "double_click" { 85 } else { 65 })?;
                     continue;
                 }
                 if matches!(kind.as_str(), "open"|"open_url"|"open_path"|"switch"|"drag"|"stroke"|"click"|"double_click"|"move")

@@ -82,13 +82,34 @@ impl WinInput {
             .map(|c| GetSystemMetrics(c))
         };
         let mut pending = Vec::new();
-        for op in batch {
-            if matches!(op, PlannedEvent::Unicode { .. }) {
-                // All real text goes through the focused-field witness. A raw
-                // planned event must never bypass password and focus checks.
-                return Err("Требуется проверка поля ввода.".into());
+        // Bare single-letter hotkeys (e.g. `r`, `b`, `d`) on non-English layouts
+        // (such as Russian `РУС`) translate VK_* into Cyrillic and break canvas/CAD tools.
+        let bare_ascii_letter = self.held.is_empty()
+            && matches!(
+                batch,
+                [PlannedEvent::KeyDown { key: a }, PlannedEvent::KeyUp { key: b }]
+                    if a == b && a.len() == 1 && a.as_bytes()[0].is_ascii_alphabetic()
+            );
+        if bare_ascii_letter {
+            let fg_tid = unsafe { GetWindowThreadProcessId(owner, None) };
+            let primary_lang = unsafe { GetKeyboardLayout(fg_tid).0 as usize & 0x3ff };
+            if primary_lang != 0x09 {
+                if let PlannedEvent::KeyDown { key } = &batch[0] {
+                    let ch = key.as_bytes()[0] as u16;
+                    pending.push(Record::Character(ch, true));
+                    pending.push(Record::Character(ch, false));
+                }
             }
-            pending.extend(keys::records(std::slice::from_ref(op), area)?);
+        }
+        if pending.is_empty() {
+            for op in batch {
+                if matches!(op, PlannedEvent::Unicode { .. }) {
+                    // All real text goes through the focused-field witness. A raw
+                    // planned event must never bypass password and focus checks.
+                    return Err("Требуется проверка поля ввода.".into());
+                }
+                pending.extend(keys::records(std::slice::from_ref(op), area)?);
+            }
         }
         if pending.is_empty() {
             return Ok(());

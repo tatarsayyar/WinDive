@@ -448,7 +448,7 @@ impl Scene {
     pub fn current(&self) -> bool {
         anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
     }
-    fn check(&self, cap: &mut WinCapture) -> Result<(), String> {
+    pub(crate) fn check(&self, cap: &mut WinCapture) -> Result<(), String> {
         cap.refresh();
         if self.monitor.number()? != self.display
             || cap.display_bounds(self.display) != Some(self.bounds)
