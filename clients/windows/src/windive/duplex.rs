@@ -827,14 +827,17 @@ impl Session {
             }
             engine.check(false)?;
             if !engine.origin.as_ref().is_some_and(Origin::valid) {
-                self.suspend();
-                if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
-                    crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                        "Focus changed · saved to clipboard (Ctrl+V on stop)",
-                        "Окно сменилось · в буфере (Ctrl+V после остановки)"), None);
-                    return self.clipboard.append(text);
+                let refreshed = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation);
+                if !refreshed {
+                    self.suspend();
+                    if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
+                        crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
+                            "Return cursor to a field · text in clipboard (Ctrl+V)",
+                            "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
+                        return self.clipboard.append(text);
+                    }
+                    return Err(CHANGED.into());
                 }
-                return Err(CHANGED.into());
             }
         }
         // A click or Alt+Tab invalidates the old lease, not the dictation session.
@@ -861,8 +864,8 @@ impl Session {
                 }
                 if origin.hotkey && clipboard_safe() {
                     crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                        "No field · saved to clipboard (Ctrl+V on stop)",
-                        "Нет поля · в буфере (Ctrl+V после остановки)"), None);
+                        "Return cursor to a field · text in clipboard (Ctrl+V)",
+                        "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
                     return self.clipboard.append(text);
                 }
                 if !origin.valid() { return Err(CHANGED.into()); }
@@ -894,8 +897,8 @@ impl Session {
             self.suspend();
             if bound && clipboard_safe() {
                 crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                    "Focus changed · saved to clipboard (Ctrl+V on stop)",
-                    "Окно сменилось · в буфере (Ctrl+V после остановки)"), None);
+                    "Return cursor to a field · text in clipboard (Ctrl+V)",
+                    "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
                 return self.clipboard.append(text);
             }
             return Err(reason.into());
@@ -935,7 +938,15 @@ impl Session {
             }
         }
         if outcome.is_err() {
-            self.suspend()
+            self.suspend();
+            // If typing was rejected before any character was sent (e.g. momentary
+            // mouse click or focus loss), preserve the full phrase in clipboard.
+            if bound && !engine.sent_text && clipboard_safe() && self.clipboard.append(text).is_ok() {
+                crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
+                    "Return cursor to a field · text in clipboard (Ctrl+V)",
+                    "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
+                return Ok(());
+            }
         }
         outcome
     }

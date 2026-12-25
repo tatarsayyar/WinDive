@@ -471,6 +471,27 @@ impl Origin {
             && self.focus.1 == speech_input(self.hotkey)
     }
 
+    pub(super) fn same_window(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.generation
+            && self.focus.0 != 0
+            && self.focus.0 == crate::scene::window()
+    }
+
+    /// While dictating inside the same foreground window, mouse motion, scrolling,
+    /// or cursor repositioning inside the editor should not drop the spoken phrase.
+    /// Refresh only the input counter; keep the original window and audio generation.
+    pub(super) fn refresh_for_dictation(&mut self) -> bool {
+        if !self.hotkey || !self.same_window() {
+            return false;
+        }
+        let now = speech_input(true);
+        if now == u64::MAX {
+            return false;
+        }
+        self.focus.1 = now;
+        true
+    }
+
     pub(super) fn retarget(&mut self, window: isize) {
         // Only after an explicit window transition has verified its target.
         // Keep the original physical-input counter and microphone generation.
@@ -1086,6 +1107,13 @@ fn correction_keeps_the_original_window_input_and_microphone() {
     assert!(!origin.matches((8, 19)));
     epoch.fetch_add(1, Ordering::SeqCst);
     assert!(!origin.matches((7, 19)));
+    // Dictation origin refreshes input counter only for same window + same generation.
+    let ep2 = Arc::new(AtomicU64::new(5));
+    let mut dict_origin = Origin { hotkey: true, delivery: None, focus: (0, 10), epoch: ep2.clone(), generation: 5 };
+    assert!(!dict_origin.refresh_for_dictation()); // hwnd 0 never refreshes
+    ep2.fetch_add(1, Ordering::SeqCst);
+    dict_origin.focus.0 = 42;
+    assert!(!dict_origin.same_window()); // stale audio generation rejected
 }
 
 pub fn timed_with_wake(

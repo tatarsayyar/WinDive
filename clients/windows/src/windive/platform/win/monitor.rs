@@ -145,12 +145,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
                 )
             {
-                let keep_dictation = msg == WM_LBUTTONDOWN && {
-                    let target=WindowFromPoint(m.pt).0 as isize;
-                    target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)
-                };
-                // Own overlay presses keep the dictation destination. They
-                // still interrupt general desktop work through INPUT/EVENTS.
+                let keep_dictation = matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+                    || (msg == WM_LBUTTONDOWN && {
+                        let target=WindowFromPoint(m.pt).0 as isize;
+                        target != 0 && [PANEL.load(SeqCst), BUBBLE_GRIP.load(SeqCst)].contains(&target)
+                    });
+                // Wheel scrolling and own overlay presses never steal the text caret.
+                // They still increment INPUT/EVENTS for autonomous desktop actions.
                 notify(keep_dictation)
             }
         }

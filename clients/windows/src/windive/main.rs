@@ -55,7 +55,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.23";
+const VERSION: &str = "5.2.24";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -588,8 +588,19 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    let invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
-                    let changed_input = physical != voice::speech_input(dictate);
+                    let mut invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
+                    let mut changed_input = physical != voice::speech_input(dictate);
+                    // During hotkey dictation inside the SAME window, mouse moves,
+                    // scrolling, or minor clicks must not break dictation: refresh
+                    // the origin and let duplex.dictate() either type into the field
+                    // or save cleanly into the clipboard if no field is focused.
+                    if (invalid_origin || changed_input)
+                        && dictate && literal && !ui::coaching() && trial.is_none()
+                        && origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation)
+                    {
+                        invalid_origin = false;
+                        changed_input = false;
+                    }
                     if invalid_origin || changed_input {
                         if dictate && literal && !ui::coaching() && trial.is_none()
                             && duplex::clipboard_safe()
@@ -598,8 +609,8 @@ fn live(
                             duplex.suspend();
                             health(format_args!("dictation_clipboard_fallback input={changed_input} origin={invalid_origin}"));
                             let caption = i18n::bi(
-                                "Focus changed · saved to clipboard (Ctrl+V on stop)",
-                                "Окно сменилось · в буфере (Ctrl+V после остановки)",
+                                "Return cursor to a field · text in clipboard (Ctrl+V)",
+                                "Верните курсор в поле · текст в буфере (Ctrl+V)",
                             );
                             overlay::answer(scene::window(), caption, None);
                             badge.after(Instant::now(), 9500, win::monitor::user_input_count());
@@ -695,7 +706,10 @@ fn live(
                         Ok(()) => {
                             if dictate && !engine.sent_text && duplex.clipboard.active() {
                                 if ui::coaching() { break Err("coach_no_field".into()); }
-                                let caption = i18n::bi("No field · stop to copy", "Нет поля · остановите для копирования");
+                                let caption = i18n::bi(
+                                    "Return cursor to a field · text in clipboard (Ctrl+V)",
+                                    "Верните курсор в поле · текст в буфере (Ctrl+V)",
+                                );
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
                                 continue;
