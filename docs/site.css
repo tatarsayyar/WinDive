@@ -376,3 +376,43 @@ header .small{padding:9px}
 .release-help summary{color:#ff6371}
 .release-help p{padding:0;margin:12px 0;color:#dfdfe4}
 .release-help a{display:inline-block;margin:4px 0 18px;text-decoration:underline;text-underline-offset:4px}
+
+/* RU-only subscription, Skydive comparison, accessibility & payment guide */
+.access-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:26px}
+.access-card{background:#111116;border:1px solid #262630;border-radius:18px;padding:24px 26px}
+.access-card.hot{border-color:#ff2b3a66;background:linear-gradient(180deg,#1a1014 0%,#111116 100%)}
+.access-tag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#ff5464;margin-bottom:10px}
+.access-card h3{font-size:22px;margin:0 0 10px;letter-spacing:-.025em}
+.access-card p{margin:0 0 12px;color:#c7c7d2;font-size:15px;line-height:1.55}
+.access-list{margin:12px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px;color:#e4e4ec;font-size:14.5px;line-height:1.5}
+.access-list li{padding-left:18px;position:relative}
+.access-list li::before{content:"";position:absolute;left:0;top:9px;width:7px;height:7px;border-radius:50%;background:#ff3545}
+.compare-wrap{margin-top:34px;background:#101015;border:1px solid #262630;border-radius:18px;padding:22px 24px;overflow-x:auto}
+.compare-wrap h3{font-size:20px;margin:0 0 6px}
+.compare-wrap .sub{margin:0 0 16px;font-size:14px;color:#a5a5b2}
+.compare-tbl{width:100%;border-collapse:collapse;font-size:14.5px;line-height:1.45;min-width:560px}
+.compare-tbl th,.compare-tbl td{padding:13px 14px;text-align:left;border-bottom:1px solid #24242e;vertical-align:top}
+.compare-tbl th{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:#9d9daa;font-weight:650}
+.compare-tbl tr:last-child td{border-bottom:0}
+.compare-tbl td.win{color:#fff;font-weight:500}
+.compare-tbl td.win b{color:#ff5a69}
+.compare-tbl td.other{color:#a8a8b5}
+.a11y-box{margin-top:26px;border-left:3px solid #ff2b3a;background:#121116;border-radius:0 16px 16px 0;padding:20px 24px}
+.a11y-box h3{font-size:19px;margin:0 0 8px}
+.a11y-box p{margin:0;color:#cccdd7;font-size:15px;line-height:1.55}
+.guide-figure{margin:26px 0 0;border-radius:18px;overflow:hidden;border:1px solid #262630;background:#080809}
+.guide-figure img{display:block;width:100%;height:auto}
+.guide-figure figcaption{padding:12px 18px;font-size:13.5px;color:#a6a6b4;border-top:1px solid #1f1f28;background:#0e0e13}
+.pay-steps{margin:22px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+.pay-steps li{background:#111116;border:1px solid #25252f;border-radius:14px;padding:16px 18px;font-size:14.5px;line-height:1.52;color:#d2d2dc}
+.pay-steps li b{color:#fff}
+.pay-steps li a{color:#ff6371;text-decoration:underline;text-underline-offset:3px}
+.pay-alt{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:22px}
+.pay-alt article{background:#111116;border:1px solid #25252f;border-radius:16px;padding:20px 22px}
+.pay-alt h4{margin:0 0 8px;font-size:17px;color:#fff}
+.pay-alt p{margin:0;font-size:14.5px;line-height:1.52;color:#c3c3cf}
+.pay-alt a{color:#ff6371;text-decoration:underline;text-underline-offset:3px}
+@media(max-width:860px){
+  .access-grid,.pay-steps,.pay-alt{grid-template-columns:1fr}
+  .access-card,.compare-wrap{padding:18px}
+}

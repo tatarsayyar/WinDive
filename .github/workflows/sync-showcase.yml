@@ -36,7 +36,7 @@ jobs:
             git add README.md docs/
             git commit -m "docs: auto-sync showcase metadata for $RELEASE_TAG [skip ci]"
           fi
-          git push origin HEAD:refs/heads/main
+          git push --force-with-lease origin HEAD:refs/heads/main
       - name: Prune obsolete pre-release workflow runs
         run: |
           python3 - <<'PY'

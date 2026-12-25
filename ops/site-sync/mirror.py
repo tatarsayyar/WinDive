@@ -39,6 +39,7 @@ PAGES = ("index.html", "ru/index.html", "en/index.html")
 STATIC = ("ru/share.png", "en/share.png", "fonts/onest-cyrillic.woff2",
           "fonts/onest-latin.woff2", "fonts/OFL.txt", "site.js", "site.css",
           "voice-ring.webp", "mark.svg", "robots.txt", "sitemap.xml")
+OPTIONAL_STATIC = ("ru/opencode-go-flow.png", "ru/api-paste-guide.png")
 MIB = 1024 ** 2
 
 
@@ -245,6 +246,11 @@ def render(stage, tag, size, revision, body, source):
 .release-help a{display:inline-block;margin-bottom:18px}
 """
             put(stage, name, data)
+        for name in OPTIONAL_STATIC:
+            matches = [p for p in bundle.namelist() if p.partition("/")[2] == "docs/" + name]
+            if len(matches) == 1:
+                check(bundle.getinfo(matches[0]).file_size <= 5*MIB, "oversized optional asset")
+                put(stage, name, bundle.read(matches[0]))
         # Artwork follows UI changes, not every bugfix. Keep its true version
         # and verify all six images against the manifest from the same archive.
         images = "walkthrough" if tag == "v2.0.1" else "screens"
