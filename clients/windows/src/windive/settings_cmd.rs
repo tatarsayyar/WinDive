@@ -158,6 +158,7 @@ pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
         }
         Spoken(value) => {
             prefs.spoken = *value;
+            prefs.spoken_explicit = true;
             save = true;
             if !value { crate::feedback::quiet(); }
             if *value && !crate::giga::edge::present() {

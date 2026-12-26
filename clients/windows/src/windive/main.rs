@@ -57,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.32";
+const VERSION: &str = "5.2.33";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -617,13 +617,13 @@ fn live(
                     }
                     let mut invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
                     let mut changed_input = physical != voice::speech_input(dictate);
-                    // During hotkey dictation inside the SAME window, mouse moves,
-                    // scrolling, or minor clicks must not break dictation: refresh
-                    // the origin and let duplex.dictate() either type into the field
-                    // or save cleanly into the clipboard if no field is focused.
+                    // During hotkey dictation, minor clicks/scrolls or transient focus loss
+                    // (toast/popup/desktop/WinDive) must not break typing: refresh to the new
+                    // editable window OR let Smart Caret-Lock restore focus back to the caret.
                     if (invalid_origin || changed_input)
                         && dictate && literal && !ui::coaching() && trial.is_none()
-                        && origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation)
+                        && (origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation)
+                            || duplex.restore_caret(&mut origin))
                     {
                         invalid_origin = false;
                         changed_input = false;

@@ -142,6 +142,7 @@ pub(crate) const DEFAULT_CONTROL_WORD: &str = "Ракомакафо";
 #[derive(Clone)]
 pub(crate) struct AudioPrefs {
     pub spoken: bool,
+    pub spoken_explicit: bool,
     pub hints: bool,
     pub fast_live: bool,
     /// 0 = ask "Управление или диктовка?", 1 = direct dictation (default), 2 = direct commands.
@@ -157,6 +158,7 @@ impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
             spoken: false,
+            spoken_explicit: false,
             hints: false,
             fast_live: false,
             agent_mode: 0,
@@ -213,6 +215,9 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         .filter(|s| valid_word(s))
         .unwrap_or(DEFAULT_CONTROL_WORD)
         .to_owned();
+    let spoken_explicit = parsed["spoken_explicit"].as_bool().unwrap_or(false);
+    // Spoken narration is strictly OFF by default until explicitly opted in.
+    let spoken = spoken_explicit && parsed["spoken"].as_bool().unwrap_or(false);
     AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
@@ -222,7 +227,8 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         hotkey_mode,
         hotkey_mode_set: explicit,
         control_word,
-        spoken: parsed["spoken"].as_bool().unwrap_or_default(),
+        spoken,
+        spoken_explicit,
         mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
     }
 }
@@ -248,6 +254,7 @@ pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
 fn audio_json(p: &AudioPrefs) -> Value {
     json!({
         "spoken": p.spoken,
+        "spoken_explicit": p.spoken_explicit,
         "mic": p.mic,
         "hints": p.hints,
         "fast_live": p.fast_live,
@@ -258,6 +265,60 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "control_word": p.control_word_display(),
         "tts_voice": p.tts_voice.id(),
     })
+}
+
+/// Optional per-user Windows startup entry (HKCU\...\Run\WinDive). Strictly OFF unless opted in.
+pub(crate) fn autostart_enabled() -> bool {
+    use windows::Win32::System::Registry::*;
+    use windows::core::w;
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            w!("WinDive"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+            && size > 2
+    }
+}
+
+pub(crate) fn set_autostart(enable: bool) -> Result<(), String> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::w;
+    unsafe {
+        let mut key = HKEY::default();
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .map_err(|_| "Не удалось открыть автозагрузку Windows.".to_owned())?;
+        let res = if enable {
+            let exe = env::current_exe().map_err(|_| "Не удалось определить путь WinDive.exe.".to_owned())?;
+            let cmd: Vec<u16> = format!("\"{}\"", exe.to_string_lossy()).encode_utf16().chain([0]).collect();
+            let bytes = std::slice::from_raw_parts(cmd.as_ptr().cast::<u8>(), cmd.len() * 2);
+            RegSetValueExW(key, w!("WinDive"), None, REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|_| "Не удалось сохранить автозагрузку.".to_owned())
+        } else {
+            let _ = RegDeleteValueW(key, w!("WinDive"));
+            Ok(())
+        };
+        let _ = RegCloseKey(key);
+        res
+    }
 }
 
 #[test]
@@ -271,7 +332,12 @@ fn custom_audio_round_trip() {
 }
 #[test]
 fn audio_prefs_migrate_without_resetting_other_values() {
-    let old = json!({"hints":true,"spoken":true,"fast_live":true,"mic":"test endpoint"});
+    let legacy = json!({"hints":true,"spoken":true,"fast_live":true,"mic":"test endpoint"});
+    let legacy_prefs = audio_from_json(&legacy);
+    assert!(!legacy_prefs.spoken); // legacy unconfirmed spoken resets to silent by default
+    assert!(legacy_prefs.hints && legacy_prefs.fast_live);
+
+    let old = json!({"hints":true,"spoken":true,"spoken_explicit":true,"fast_live":true,"mic":"test endpoint"});
     let mut prefs = audio_from_json(&old);
     assert_eq!(prefs.tts_voice, TtsVoice::Female);
     assert_eq!(prefs.tts_voice.speaker(), 0);

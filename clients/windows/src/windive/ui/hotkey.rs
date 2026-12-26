@@ -654,6 +654,7 @@ pub(super) fn choose(hwnd: HWND) {
         };
         let divider = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
+        item(13, crate::settings::autostart_enabled(), bi("Start with Windows", "Запускать с Windows"));
         divider();
         item(11, pref.mic.is_empty(), bi("Microphone · system default", "Микрофон · как в Windows"));
         for (i, (id, label)) in mics.iter().enumerate() {
@@ -708,6 +709,21 @@ pub(super) fn choose(hwnd: HWND) {
         }
         if result == 33 {return edit(hwnd,true);}
         if result == 12 { return setup::privacy(hwnd); }
+        if result == 13 {
+            let next = !crate::settings::autostart_enabled();
+            return match crate::settings::set_autostart(next) {
+                Ok(()) => status(
+                    hwnd,
+                    if next {
+                        bi("Autostart with Windows enabled.", "Автозапуск с Windows включён.")
+                    } else {
+                        bi("Autostart with Windows disabled.", "Автозапуск с Windows выключен.")
+                    },
+                    false,
+                ),
+                Err(e) => status(hwnd, &e, true),
+            };
+        }
         if matches!(result, 20..=22) {
             let mut next_pref = crate::settings::audio();
             next_pref.hotkey_mode = (result - 20) as u8;

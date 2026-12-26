@@ -210,8 +210,12 @@ fn invoke(q: &Value, tray: bool) -> Value {
                 Ok(content(json!({"requested":true})))
             }
             "windive_speak" => {
-                crate::feedback::say(label()?)?;
-                Ok(content(json!({"requested":true})))
+                let text = label()?;
+                let spoken = crate::settings::audio().spoken;
+                if spoken {
+                    crate::feedback::say(text)?;
+                }
+                Ok(content(json!({"requested":true,"spoken":spoken})))
             }
             "windive_inbox" => Ok(content(json!({"task":INBOX.lock().map_err(|_|"Inbox busy")?.take()}))),
             "windive_act" => {

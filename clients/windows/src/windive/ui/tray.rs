@@ -402,7 +402,8 @@ const DICTATE_ITEM: i32 = 6;
 const CHECK_ITEM: i32 = 7;
 const SPOKEN_ITEM: i32 = 9;
 const HINTS_ITEM: i32 = 10;
-const _: () = assert!(RESTART_ITEM > CHECK_ITEM as usize);
+const AUTOSTART_ITEM: i32 = 11;
+const _: () = assert!(RESTART_ITEM > CHECK_ITEM as usize && RESTART_ITEM != AUTOSTART_ITEM as usize);
 
 fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
     let choice = unsafe {
@@ -446,6 +447,13 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
             if hints_on { MF_STRING | MF_CHECKED } else { MF_STRING },
             HINTS_ITEM as usize,
             if i18n::ui() == Lang::Ru { w!("Подсветка на экране") } else { w!("On-screen highlights") },
+        );
+        let auto_on = crate::settings::autostart_enabled();
+        let _ = AppendMenuW(
+            menu,
+            if auto_on { MF_STRING | MF_CHECKED } else { MF_STRING },
+            AUTOSTART_ITEM as usize,
+            if i18n::ui() == Lang::Ru { w!("Запускать с Windows") } else { w!("Start with Windows") },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 5, if i18n::ui() == Lang::Ru { w!("Выйти из WinDive") } else { w!("Quit WinDive") });
@@ -503,6 +511,21 @@ fn popup(hwnd: HWND, wp: WPARAM, modern: bool) {
         }
         SPOKEN_ITEM => apply_ui_setting(hwnd, Setting::Spoken(!crate::settings::audio().spoken)),
         HINTS_ITEM => apply_ui_setting(hwnd, Setting::Quiet(!crate::settings::quiet())),
+        AUTOSTART_ITEM => {
+            let next = !crate::settings::autostart_enabled();
+            match crate::settings::set_autostart(next) {
+                Ok(()) => status(
+                    hwnd,
+                    if next {
+                        bi("Autostart with Windows enabled.", "Автозапуск с Windows включён.")
+                    } else {
+                        bi("Autostart with Windows disabled.", "Автозапуск с Windows выключен.")
+                    },
+                    false,
+                ),
+                Err(e) => status(hwnd, &e, true),
+            }
+        }
         4 if MODE.get() == Mode::Live && DICTATING.get() => toggle_dictation(hwnd),
         4 => stop(hwnd),
         5 => quit(hwnd),

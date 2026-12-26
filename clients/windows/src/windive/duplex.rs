@@ -764,20 +764,90 @@ impl Recipient {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CaretAnchor {
+    hwnd: isize,
+    pid: u32,
+    birth: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     pub typing: Arc<AtomicBool>,
     active: bool,
     recipient: Option<Recipient>,
+    anchor: Option<CaretAnchor>,
     pub(super) clipboard: crate::clipboard::Pending,
 }
 impl Session {
+    fn remember_anchor(&mut self, hwnd: isize, pid: u32, birth: u64) {
+        if hwnd != 0 && pid != 0 && pid != std::process::id() && !is_desktop_or_shell(hwnd) {
+            self.anchor = Some(CaretAnchor { hwnd, pid, birth });
+        }
+    }
+
+    /// Smart Caret-Lock: if focus drifted to Desktop/Taskbar/Toast/WinDive (not a
+    /// password field and not another intentional text editor), automatically
+    /// restore focus back to the remembered editable window so the user doesn't
+    /// have to manually click back onto the blinking caret.
+    pub fn restore_caret(&mut self, origin: &mut Option<Origin>) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+        let Some(anchor) = self.anchor else { return false };
+        // Never yank focus away from a password field (Hard Safety Core).
+        if !clipboard_safe() {
+            return false;
+        }
+        let target = probe::hwnd(anchor.hwnd);
+        let alive = unsafe {
+            IsWindow(Some(target)).as_bool()
+                && IsWindowVisible(target).as_bool()
+                && !IsIconic(target).as_bool()
+        };
+        if !alive
+            || probe::owner_of(target).0 != anchor.pid
+            || probe::start_time(anchor.pid) != Some(anchor.birth)
+        {
+            self.anchor = None;
+            return false;
+        }
+        // Only auto-refocus when the current foreground is NOT already a valid
+        // non-shell app window with a live text field (respect intentional window switches).
+        let cur = crate::scene::window();
+        if cur == anchor.hwnd {
+            return origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd));
+        }
+        let cur_pid = probe::owner_of(probe::hwnd(cur)).0;
+        let cur_is_real_app = cur != 0
+            && cur_pid != 0
+            && cur_pid != std::process::id()
+            && !is_desktop_or_shell(cur);
+        if cur_is_real_app && Field::bind(cur_pid, true).is_some() {
+            return false;
+        }
+        crate::platform::win::input::activate_window(target);
+        let deadline = Instant::now() + Duration::from_millis(90);
+        while crate::scene::window() != anchor.hwnd && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if crate::scene::window() != anchor.hwnd || !clipboard_safe() {
+            return false;
+        }
+        // Also gently restore focus to the last focused UIA control if needed.
+        if let Some(api) = focus_api()
+            && let Some(el) = Field::focused(&api, anchor.pid, true)
+        {
+            let _ = unsafe { el.SetFocus() };
+        }
+        origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd))
+    }
+
     pub fn suspend(&mut self) {
         self.typing.store(false, SeqCst);
         self.recipient = None;
     }
     pub fn cancel(&mut self) {
         self.suspend();
+        self.anchor = None;
         self.active = false;
         self.clipboard = Default::default();
     }
@@ -829,7 +899,8 @@ impl Session {
             }
             engine.check(false)?;
             if !engine.origin.as_ref().is_some_and(Origin::valid) {
-                let refreshed = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation);
+                let refreshed = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation)
+                    || self.restore_caret(&mut engine.origin);
                 if !refreshed {
                     self.suspend();
                     if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
@@ -851,7 +922,12 @@ impl Session {
         if self.recipient.is_none() {
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             let mut bound = Recipient::bind(origin);
-            if bound.is_none() && origin.hotkey && origin.valid() {
+            if bound.is_none() && origin.hotkey && self.restore_caret(&mut engine.origin) {
+                if let Some(ref o) = engine.origin {
+                    bound = Recipient::bind(o);
+                }
+            }
+            if bound.is_none() && engine.origin.as_ref().is_some_and(|o| o.hotkey && o.valid()) {
                 std::thread::sleep(Duration::from_millis(35));
                 engine.check(false)?;
                 let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
@@ -878,6 +954,7 @@ impl Session {
                 crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
             }
+            self.remember_anchor(recipient.focus.0, recipient.pid, recipient.birth);
             recipient.stream.last = started.max(recipient.stream.idle);
             self.recipient = Some(recipient);
             self.active = true;

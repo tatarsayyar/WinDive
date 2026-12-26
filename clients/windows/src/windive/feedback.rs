@@ -606,6 +606,10 @@ fn plain(s: &str) -> String {
 }
 
 pub fn say(message: &str) -> Result<(), String> {
+    // Hard default-mute gate: never speak aloud unless the user explicitly enabled spoken replies.
+    if !settings::audio().spoken {
+        return Ok(());
+    }
     speak(message, &std::sync::atomic::AtomicBool::new(false), Duration::from_millis(390))
 }
 
