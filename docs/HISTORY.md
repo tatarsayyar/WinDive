@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.4.0 · 2026-12-26
+
+[0b71526](https://github.com/tatarsayyar/WinDive/commit/0b71526692c64919d40ed6a95e846add841b3b0a)
+
+- **Lush Volumetric Nebula Orb (Like `windive.sayyar.space`):** Replaced 1px GDI+ wireframe rings with a direct premultiplied BGRA software nebula shader in `overlay/render/ribbon.rs` — rich volumetric crimson-coral glow on transparent desktop at **`0.39%` CPU / `3.5–6.2 MiB` RAM**.
+- **Instant 0.1 s Visual Mode Clarity (`Ракомакафо` ON vs OFF):**
+- **Control ON / Live / Working:** fiery crimson-coral nebula orb + `«Управление ВКЛ»` wing banner.
+
+WinDive.exe SHA-256 `2774667F54D75632BC6EA34948AA7AB227B88C0E2D3E6ECBE57B0466ABF722DB`
+
 ## 5.3.2 · 2026-12-26
 
 [6d1f782](https://github.com/tatarsayyar/WinDive/commit/6d1f782fda36a438e52210b53bb16bcec3ecbab0)
