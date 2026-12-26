@@ -1,0 +1,173 @@
+[
+  {
+    "id": "antigravity",
+    "name": "Antigravity (CLI + Desktop)",
+    "cli": ["%LOCALAPPDATA%\\agy\\bin\\agy.exe", "agy.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.gemini\\config\\mcp_config.json", "format": "json_mcp_servers"}
+    ],
+    "runner": "antigravity"
+  },
+  {
+    "id": "codex",
+    "name": "Codex / ChatGPT (CLI + Desktop)",
+    "cli": ["%ProgramFiles%\\WindowsApps\\OpenAI.Codex_*__2p2nqsd0c76g0\\app\\resources\\codex.exe", "codex.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.codex\\config.toml", "format": "detect_only"}
+    ],
+    "runner": "codex"
+  },
+  {
+    "id": "claude",
+    "name": "Claude Code (CLI + Desktop)",
+    "cli": ["claude.exe", "%USERPROFILE%\\.local\\bin\\claude.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.claude.json", "format": "json_mcp_servers"},
+      {"path": "%APPDATA%\\Claude\\claude_desktop_config.json", "format": "json_mcp_servers"},
+      {"path": "%LOCALAPPDATA%\\Packages\\Claude_*\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json", "format": "json_mcp_servers"}
+    ],
+    "runner": "claude"
+  },
+  {
+    "id": "opencode",
+    "name": "OpenCode (CLI + Desktop · DeepSeek/Qwen/Kimi)",
+    "cli": ["opencode.exe", "%USERPROFILE%\\.opencode\\bin\\opencode.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.config\\opencode\\opencode.json", "format": "json_opencode"},
+      {"path": "%APPDATA%\\opencode\\opencode.json", "format": "json_opencode"}
+    ],
+    "runner": "opencode"
+  },
+  {
+    "id": "hermes",
+    "name": "Hermes Agent (Nous · DeepSeek/Qwen/Ollama)",
+    "cli": ["hermes.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.hermes\\config.yaml", "format": "yaml_mcp_servers"}
+    ],
+    "runner": "hermes"
+  },
+  {
+    "id": "kimi",
+    "name": "Kimi Code (CLI + Desktop)",
+    "cli": ["kimi.exe"],
+    "cli_mcp": ["mcp", "add", "--transport", "stdio", "windive", "--", "{exe}", "--mcp"],
+    "configs": [
+      {"path": "%USERPROFILE%\\.kimi-code\\mcp.json", "format": "json_mcp_servers"}
+    ],
+    "runner": "kimi"
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%USERPROFILE%\\.cursor\\mcp.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "windsurf",
+    "name": "Windsurf / Devin Desktop",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%APPDATA%\\devin\\mcp_config.json", "format": "json_mcp_servers"},
+      {"path": "%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "vscode",
+    "name": "VS Code / GitHub Copilot",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%APPDATA%\\Code\\User\\mcp.json", "format": "json_vscode_servers"},
+      {"path": "%USERPROFILE%\\.copilot\\mcp-config.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "cline",
+    "name": "Cline",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "roo",
+    "name": "Roo Code",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%APPDATA%\\Code\\User\\globalStorage\\rooveterinaryinc.roo-cline\\settings\\mcp_settings.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "trae",
+    "name": "Trae IDE",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%USERPROFILE%\\.trae\\mcp.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "zed",
+    "name": "Zed",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%APPDATA%\\Zed\\settings.json", "format": "json_zed_context"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "goose",
+    "name": "Goose",
+    "cli": ["goose.exe"],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%USERPROFILE%\\.goose\\config.yaml", "format": "yaml_mcp_servers"}
+    ],
+    "runner": ""
+  },
+  {
+    "id": "amp",
+    "name": "Amp",
+    "cli": ["amp.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [],
+    "runner": ""
+  },
+  {
+    "id": "droid",
+    "name": "Factory Droid",
+    "cli": ["droid.exe"],
+    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "configs": [],
+    "runner": ""
+  },
+  {
+    "id": "lmstudio",
+    "name": "LM Studio",
+    "cli": [],
+    "cli_mcp": [],
+    "configs": [
+      {"path": "%USERPROFILE%\\.lmstudio\\mcp.json", "format": "json_mcp_servers"}
+    ],
+    "runner": ""
+  }
+]

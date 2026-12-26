@@ -709,10 +709,11 @@ impl Drive {
         }
         // Minimize only our own UI, then bind input to the newly verified foreground.
         self.leave_window()?;
-        let route=settings::audio().agent_mode;
-        if route!=0 && password.is_none() && !own_command(task) {
-            let result=crate::agent_bridge::route(self,route,task)?;
-            self.result=Some(result.clone());
+        let audio = settings::audio();
+        let harness = audio.active_harness();
+        if !harness.is_empty() && password.is_none() && !own_command(task) {
+            let result = crate::agent_bridge::route(self, harness, task)?;
+            self.result = Some(result.clone());
             emit(result);
             return Ok(());
         }

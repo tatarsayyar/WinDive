@@ -214,8 +214,20 @@ pub(super) fn labels(hwnd: HWND) {
             })
             .unwrap_or_else(|| "—".to_owned())
     };
-    let name=["API","Antigravity","Codex","Inbox"][settings::audio().agent_mode as usize];
-    let route_text = format!("{} · {name} / {live} ▾",bi("Agent","Агент"));
+    let audio = settings::audio();
+    let active = audio.active_harness();
+    let name = match active {
+        "" => "API",
+        "antigravity" => "Antigravity",
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "opencode" => "OpenCode",
+        "hermes" => "Hermes",
+        "kimi" => "Kimi",
+        "inbox" => "Inbox",
+        other => other,
+    };
+    let route_text = format!("{} · {name} / {live} ▾", bi("Agent", "Агент"));
     if text(child(hwnd, ROUTES)) != route_text {
         set(child(hwnd, ROUTES), &route_text);
     }
@@ -252,16 +264,50 @@ pub(super) fn set_offline(hwnd: HWND, offline_mode: bool) -> Result<&'static str
         })
 }
 pub(super) fn conversation(hwnd: HWND) {
+    let detected = crate::agent_bridge::harnesses::detect_all();
+    let cli_harnesses: Vec<(String, String, bool)> = detected
+        .iter()
+        .filter(|d| d.bidirectional())
+        .map(|d| (d.harness.id.clone(), d.harness.name.clone(), d.present()))
+        .collect();
+    let detected_count = detected.iter().filter(|d| d.present()).count();
+    let prefs_now = settings::audio();
+    let active_id = prefs_now.active_harness().to_owned();
     let item = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let start = wide(bi("Start live conversation", "Начать живой разговор"));
-        let current=settings::audio().agent_mode as usize;
-        for (i,label) in [bi("Fast API","Быстрый API"),"Antigravity","Codex",bi("Chat inbox","Передача в чат · inbox"),
-            bi("Connect Antigravity…","Подключить Antigravity…"),bi("Connect Codex…","Подключить Codex…")].into_iter().enumerate(){
-            let flags=if i==current{MF_STRING|MF_CHECKED}else{MF_STRING};
-            let _=AppendMenuW(menu,flags,10+i,PCWSTR(wide(label).as_ptr()));
+        let add = |id: usize, checked: bool, label: &str| {
+            let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(label).as_ptr()));
+        };
+        add(10, active_id.is_empty(), bi("Fast API (built-in)", "Быстрый API (встроенный)"));
+        for (i, (id, name, present)) in cli_harnesses.iter().enumerate() {
+            let label = if *present { format!("{name} ✓") } else { name.clone() };
+            add(20 + i, active_id == *id, &label);
         }
-        let _=AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null());
+        add(11, active_id == "inbox", bi("Chat inbox (any IDE/Desktop MCP)", "Передача в открытый чат · inbox"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(
+            12,
+            prefs_now.mission_isolated,
+            bi("Separate chat per task (fresh mission)", "Отдельный чат под каждую задачу"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let connect_all = if i18n::ui() == Lang::Ru {
+            format!("Подключить все найденные (CLI + Desktop · {detected_count})…")
+        } else {
+            format!("Connect all detected (CLI + Desktop · {detected_count})…")
+        };
+        add(14, false, &connect_all);
+        for (i, (id, name, present)) in cli_harnesses.iter().enumerate() {
+            if *present {
+                let lbl = format!("{} {name}", bi("Connect MCP:", "Подключить MCP:"));
+                let _ = id;
+                add(50 + i, false, &lbl);
+            }
+        }
+        add(15, false, bi("Copy universal MCP JSON (any CLI/IDE)", "Скопировать MCP-конфиг (для любого харнесса)"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let start = wide(bi("Start live conversation", "Начать живой разговор"));
         let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(start.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         for (i, (name, url)) in [("Google Gemini", GOOGLE), ("OpenAI Realtime", OPENAI)]
@@ -284,20 +330,65 @@ pub(super) fn conversation(hwnd: HWND) {
     let route = match item {
         1 => Gemini, 2 => OpenAi, 3 => Fast,
         4 => return command(hwnd, CONVERSE),
-        10..=13=>{
-            let mut prefs=settings::audio();
-            prefs.agent_mode=(item-10) as u8;
-            if let Err(e)=settings::save_audio(&prefs){return status(hwnd,&e,true);}
-            set(child(hwnd,ROUTES),&format!("{} · {} ▾",bi("Agent","Агент"),["API","Antigravity","Codex","Inbox"][prefs.agent_mode as usize]));
-            return status(hwnd,bi("Agent selected","Способ управления сохранён"),false);
+        10 | 11 => {
+            let mut prefs = settings::audio();
+            prefs.harness_id = if item == 11 { "inbox".into() } else { String::new() };
+            prefs.agent_mode = if item == 11 { 3 } else { 0 };
+            if let Err(e) = settings::save_audio(&prefs) { return status(hwnd, &e, true); }
+            labels(hwnd);
+            return status(hwnd, bi("Agent selected.", "Способ управления сохранён."), false);
         }
-        14|15=>{
-            let target=hwnd.0 as isize;
-            std::thread::spawn(move||{
-                let ok=crate::agent_bridge::register((item-13) as u8).is_ok();
-                let _=unsafe{PostMessageW(Some(HWND(target as *mut _)),WM_APP+92,WPARAM(ok as usize),LPARAM(0))};
+        12 => {
+            let mut prefs = settings::audio();
+            prefs.mission_isolated = !prefs.mission_isolated;
+            if let Err(e) = settings::save_audio(&prefs) { return status(hwnd, &e, true); }
+            return status(
+                hwnd,
+                if prefs.mission_isolated {
+                    bi("Each task will start a fresh agent chat.", "Каждая задача будет открывать отдельный чат агента.")
+                } else {
+                    bi("Tasks will continue the shared WinDive chat.", "Задачи будут продолжать общий чат WinDive.")
+                },
+                false,
+            );
+        }
+        14 => {
+            let target = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let count = crate::agent_bridge::register_all().map(|v| v.len()).unwrap_or(0);
+                let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_APP + 92, WPARAM(count), LPARAM(0)) };
             });
-            return status(hwnd,bi("Connecting…","Подключаю…"),false);
+            return status(hwnd, bi("Connecting all detected harnesses…", "Подключаю все найденные харнессы…"), false);
+        }
+        15 => {
+            let snippet = crate::agent_bridge::harnesses::mcp_snippet();
+            return match crate::clipboard::copy_text(&snippet) {
+                Ok(()) => status(hwnd, bi("MCP JSON copied to clipboard.", "MCP-конфиг скопирован в буфер обмена."), false),
+                Err(e) => status(hwnd, &e, true),
+            };
+        }
+        id if (20..50).contains(&id) => {
+            if let Some((hid, _, _)) = cli_harnesses.get((id - 20) as usize) {
+                let mut prefs = settings::audio();
+                prefs.harness_id = hid.clone();
+                prefs.agent_mode = match hid.as_str() { "antigravity" => 1, "codex" => 2, _ => 1 };
+                if let Err(e) = settings::save_audio(&prefs) { return status(hwnd, &e, true); }
+                labels(hwnd);
+                return status(hwnd, bi("Agent harness selected.", "Агентский харнесс выбран."), false);
+            }
+            return;
+        }
+        id if id >= 50 => {
+            if let Some((hid, _, _)) = cli_harnesses.get((id - 50) as usize) {
+                let hid = hid.clone();
+                let target = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let ok = usize::from(crate::agent_bridge::register_harness(&hid).is_ok());
+                    let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_APP + 92, WPARAM(ok), LPARAM(0)) };
+                });
+                return status(hwnd, bi("Connecting MCP…", "Подключаю MCP…"), false);
+            }
+            return;
         }
         _ => return,
     };

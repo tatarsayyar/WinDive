@@ -149,6 +149,8 @@ pub(crate) struct AudioPrefs {
     pub hotkey_mode: u8,
     pub custom_key: u16,
     pub agent_mode: u8,
+    pub harness_id: String,
+    pub mission_isolated: bool,
     pub hotkey_mode_set: bool,
     pub control_word: String,
     pub mic: String,
@@ -162,6 +164,8 @@ impl Default for AudioPrefs {
             hints: false,
             fast_live: false,
             agent_mode: 0,
+            harness_id: String::new(),
+            mission_isolated: false,
             custom_key: 0,
             hotkey_mode: 1,
             hotkey_mode_set: false,
@@ -175,6 +179,19 @@ impl AudioPrefs {
     pub(crate) fn control_word_display(&self) -> &str {
         let trimmed = self.control_word.trim();
         if trimmed.is_empty() { DEFAULT_CONTROL_WORD } else { trimmed }
+    }
+    /// Active external harness ID ("" = built-in Fast API cascade).
+    pub(crate) fn active_harness(&self) -> &str {
+        let id = self.harness_id.trim();
+        if !id.is_empty() {
+            return id;
+        }
+        match self.agent_mode {
+            1 => "antigravity",
+            2 => "codex",
+            3 => "inbox",
+            _ => "",
+        }
     }
 }
 
@@ -218,11 +235,25 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
     let spoken_explicit = parsed["spoken_explicit"].as_bool().unwrap_or(false);
     // Spoken narration is strictly OFF by default until explicitly opted in.
     let spoken = spoken_explicit && parsed["spoken"].as_bool().unwrap_or(false);
+    let agent_mode = parsed["agent_mode"].as_u64().filter(|v| *v <= 3).unwrap_or(0) as u8;
+    let harness_id = parsed["harness_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .map(str::to_owned)
+        .unwrap_or_else(|| match agent_mode {
+            1 => "antigravity".into(),
+            2 => "codex".into(),
+            3 => "inbox".into(),
+            _ => String::new(),
+        });
     AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
-        agent_mode: parsed["agent_mode"].as_u64().filter(|v|*v<=3).unwrap_or(0) as u8,
+        agent_mode,
+        harness_id,
+        mission_isolated: parsed["mission_isolated"].as_bool().unwrap_or(false),
         custom_key: parsed["custom_key"].as_u64().and_then(|v| u16::try_from(v).ok()).unwrap_or_default(),
         hotkey_mode,
         hotkey_mode_set: explicit,
@@ -258,7 +289,9 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "mic": p.mic,
         "hints": p.hints,
         "fast_live": p.fast_live,
-        "agent_mode":p.agent_mode,
+        "agent_mode": p.agent_mode,
+        "harness_id": p.active_harness(),
+        "mission_isolated": p.mission_isolated,
         "custom_key": p.custom_key,
         "hotkey_mode": p.hotkey_mode,
         "hotkey_mode_set": p.hotkey_mode_set,

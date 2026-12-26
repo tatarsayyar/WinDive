@@ -416,6 +416,38 @@ impl Scene {
         }
         with_jpeg(|j|j.encode(&image))
     }
+    /// Lightweight luma grid sample inside an optional desktop-coordinate rectangle
+    /// `[x, y, w, h]` (or the full captured window when None). Used by `windive_wait_change`
+    /// to watch e.g. a chessboard region without being fooled by ticking clocks outside it.
+    pub(crate) fn region_luma(&self, region: Option<[i32; 4]>) -> Option<Vec<u8>> {
+        let img = self.reduced(32768).ok()?;
+        let [ox, oy, ow, oh] = self.image_bounds;
+        if ow <= 0. || oh <= 0. || img.width == 0 || img.height == 0 {
+            return None;
+        }
+        let (l, t, r, b) = if let Some([rx, ry, rw, rh]) = region {
+            let col = |x: i32| (((x as f64 - ox) * img.width as f64 / ow).clamp(0., img.width as f64)) as usize;
+            let row = |y: i32| (((y as f64 - oy) * img.height as f64 / oh).clamp(0., img.height as f64)) as usize;
+            (col(rx), row(ry), col(rx.saturating_add(rw)), row(ry.saturating_add(rh)))
+        } else {
+            (0, 0, img.width as usize, img.height as usize)
+        };
+        if r <= l || b <= t {
+            return None;
+        }
+        let sx = ((r - l) / 64).max(1);
+        let sy = ((b - t) / 64).max(1);
+        let mut out = Vec::with_capacity(((r - l) / sx + 1) * ((b - t) / sy + 1));
+        for y in (t..b).step_by(sy) {
+            for x in (l..r).step_by(sx) {
+                let idx = 4 * (y * img.width as usize + x);
+                if let Some(p) = img.data.get(idx..idx + 3) {
+                    out.push(((u16::from(p[0]) + 2 * u16::from(p[1]) + u16::from(p[2])) >> 2) as u8);
+                }
+            }
+        }
+        Some(out)
+    }
     fn reduced(&self, limit:u32)->Result<std::sync::Arc<Bgra>,String> {
         if let Some(raw) = &self.raw {
             return Ok(raw.reduced(self.region, limit));

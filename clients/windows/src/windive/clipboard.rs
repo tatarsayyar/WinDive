@@ -119,6 +119,19 @@ fn write_to(owner: windows::Win32::Foundation::HWND, text: &str) -> Result<(), (
     Err(())
 }
 
+pub(crate) fn copy_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Empty text.".into());
+    }
+    write(text).map_err(|_| {
+        crate::i18n::bi(
+            "Could not copy to clipboard. Clipboard unavailable.",
+            "Не удалось скопировать. Буфер обмена недоступен.",
+        )
+        .into()
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Pending(String);
 impl Pending {
