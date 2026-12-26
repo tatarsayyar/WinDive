@@ -61,10 +61,12 @@ impl WinInput {
     }
 
     pub fn pencil_move(&mut self, x: i32, y: i32) -> Result<(), String> {
+        let before = monitor::user_input_count();
         self.post(&[PlannedEvent::MouseMove {
             x: x.into(),
             y: y.into(),
-        }])
+        }])?;
+        monitor::settle_move(before)
     }
     fn drive(&mut self, batch: &[PlannedEvent]) -> Result<(), String> {
         let before = monitor::user_input_count();

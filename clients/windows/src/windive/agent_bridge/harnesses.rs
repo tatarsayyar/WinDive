@@ -36,7 +36,7 @@ impl Detected {
         self.cli_path.is_some() || !self.config_paths.is_empty()
     }
     pub(crate) fn bidirectional(&self) -> bool {
-        !self.harness.runner.is_empty()
+        self.cli_path.is_some() && !self.harness.runner.is_empty()
     }
 }
 
@@ -186,13 +186,14 @@ pub(crate) fn detect_all() -> Vec<Detected> {
         .collect()
 }
 
-fn backup_file(path: &Path) {
+fn backup_file(path: &Path) -> Result<(), String> {
     if path.is_file() {
         let bak = PathBuf::from(format!("{}.windive.bak", path.display()));
         if !bak.exists() {
-            let _ = std::fs::copy(path, bak);
+            std::fs::copy(path, bak).map_err(|_| "Не удалось сохранить резервную копию настроек агента.")?;
         }
     }
+    Ok(())
 }
 
 fn merge_json_config(path: &Path, format: &str, exe: &str) -> Result<(), String> {
@@ -254,9 +255,9 @@ fn merge_json_config(path: &Path, format: &str, exe: &str) -> Result<(), String>
                 );
             }
         }
-        _ => return Ok(()),
+        _ => return Err("Неизвестный формат настройки MCP.".into()),
     }
-    backup_file(path);
+    backup_file(path)?;
     let text = serde_json::to_string_pretty(&doc).map_err(|_| "Ошибка сериализации JSON.".to_owned())?;
     let tmp = path.with_extension("windive.tmp");
     std::fs::write(&tmp, text).map_err(|_| "Не удалось записать конфиг.".to_owned())?;
@@ -274,7 +275,7 @@ fn merge_yaml_config(path: &Path, exe: &str) -> Result<(), String> {
     if existing.contains("windive:") && existing.contains("--mcp") {
         return Ok(());
     }
-    backup_file(path);
+    backup_file(path)?;
     let escaped = exe.replace('\\', "\\\\");
     let block = format!("  windive:\n    command: \"{escaped}\"\n    args: [\"--mcp\"]\n");
     let updated = if existing.contains("mcp_servers:") {
@@ -292,6 +293,7 @@ fn register_detected(det: &Detected, exe: &str) -> Result<bool, String> {
     if let Some(cli) = &det.cli_path
         && !det.harness.cli_mcp.is_empty()
     {
+        for (path, _) in &det.config_paths { backup_file(path)?; }
         let mut cmd = Command::new(cli);
         cmd.creation_flags(CREATE_NO_WINDOW);
         for arg in &det.harness.cli_mcp {

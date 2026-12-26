@@ -30,8 +30,8 @@ fn tools() -> Value {
         ),
         tool(
             "windive_see",
-            "Observe foreground. Use absolute desktop pixels, add origin to image pixels. No action without verification.",
-            json!({"mode":{"enum":["full","fast_canvas"]},"grid":{"type":"boolean"}}),
+            "Observe foreground or mode=tray for notification area, overflow or active popup. Pass returned tray_target and hwnd on one click, then observe again. Use absolute desktop pixels, add origin to image pixels. No action without verification.",
+            json!({"mode":{"enum":["full","fast_canvas","tray"]},"grid":{"type":"boolean"}}),
             &[]
         ),
         tool(
@@ -51,7 +51,7 @@ fn tools() -> Value {
             "windive_act",
             "Ordered steps. Use action, absolute x,y, x2,y2 for drag, key, ms, text, dy, exe or strokes [[[x,y],...]]. Verify after. Never retry uncertain input. Observation only for protected games.",
             json!({
-            "hwnd":i,"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["action"],"properties":{"action":{"enum":["click","right_click","double_click","drag","strokes","press","press_hold","type_text","scroll","focus_window","open"]},"x":i,"y":i,"x2":i,"y2":i,"dy":i,"key":{"type":"string"},"text":{"type":"string"},"ms":i,"exe":{"type":"string"},"strokes":{"type":"array"}}}}}),
+            "hwnd":i,"tray_target":i,"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["action"],"properties":{"action":{"enum":["click","right_click","double_click","drag","strokes","press","press_hold","type_text","scroll","focus_window","open"]},"x":i,"y":i,"x2":i,"y2":i,"dy":i,"key":{"type":"string"},"text":{"type":"string"},"ms":i,"exe":{"type":"string"},"strokes":{"type":"array"}}}}}),
             &["steps"]
         ),
         tool(
@@ -116,36 +116,37 @@ pub(crate) fn serve() {
 
 // WGC and the JPEG encoder stay on their owning COM thread during a burst.
 // Only freshly observed frames leave it; release the device after two idle seconds.
-type Shot = (isize, bool, Option<[i32; 4]>, mpsc::Sender<R<(Value, Vec<u8>, Option<Vec<u8>>)>>);
-fn snapshot_with_luma(owner: isize, grid: bool, region: Option<[i32; 4]>) -> R<(Value, Vec<u8>, Option<Vec<u8>>)> {
+type Shot = (isize, bool, bool, Option<[i32; 4]>, mpsc::Sender<R<(Value, Vec<u8>, Option<Vec<u8>>)>>);
+fn snapshot_with_luma(owner: isize, grid: bool, tray: bool, region: Option<[i32; 4]>) -> R<(Value, Vec<u8>, Option<Vec<u8>>)> {
     static CAMERA: Mutex<Option<mpsc::SyncSender<Shot>>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel();
     let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
     if !slot
         .as_ref()
-        .is_some_and(|c| c.try_send((owner, grid, region, tx.clone())).is_ok())
+        .is_some_and(|c| c.try_send((owner, grid, tray, region, tx.clone())).is_ok())
     {
         let (sender, requests) = mpsc::sync_channel::<Shot>(1);
-        sender.send((owner, grid, region, tx)).map_err(|_| "Camera offline")?;
+        sender.send((owner, grid, tray, region, tx)).map_err(|_| "Camera offline")?;
         std::thread::Builder::new()
             .spawn(move || {
                 let Ok(_apt) = crate::Apartment::new() else { return };
                 let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
                     return;
                 };
-                while let Ok((owner, grid, region, reply)) = requests.recv_timeout(Duration::from_secs(3)) {
+                while let Ok((owner, grid, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(3)) {
                     let _ = reply.send((|| {
                         if scene::window() != owner {
                             return Err("Focus changed".into());
                         }
-                        let (scene, frame) = crate::panorama::Scene::planner(&mut cap, 0)?;
+                        let (scene, frame) = if tray { crate::panorama::Scene::tray(&mut cap)? }
+                            else { crate::panorama::Scene::planner(&mut cap, 0)? };
                         let luma = scene.region_luma(region);
                         let bytes = scene.bridge_image(grid)?;
                         if scene.window != owner || !scene.current() {
                             return Err("Focus changed".into());
                         }
                         Ok((
-                            json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height]}),
+                            json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height],"tray_target":scene.tray.map(|v|v.0)}),
                             bytes,
                             luma,
                         ))
@@ -157,11 +158,6 @@ fn snapshot_with_luma(owner: isize, grid: bool, region: Option<[i32; 4]>) -> R<(
     }
     rx.recv_timeout(Duration::from_secs(4))
         .map_err(|_| "Camera unavailable".to_string())?
-}
-
-fn snapshot(owner: isize, grid: bool) -> R<(Value, Vec<u8>)> {
-    let (meta, bytes, _) = snapshot_with_luma(owner, grid, None)?;
-    Ok((meta, bytes))
 }
 
 fn luma_diff_pct(a: &[u8], b: &[u8]) -> f64 {
@@ -202,7 +198,7 @@ fn wait_change(a: &Value) -> R<Value> {
     let grid = a["grid"] == true;
     let before_input = crate::platform::win::monitor::user_input_count();
     let started = Instant::now();
-    let (mut last_meta, mut last_bytes, baseline) = snapshot_with_luma(owner, grid, region)?;
+    let (mut last_meta, mut last_bytes, baseline) = snapshot_with_luma(owner, grid, false, region)?;
     let baseline = baseline.ok_or("Empty watch region")?;
     let mut changed = false;
     let mut interrupted = false;
@@ -216,7 +212,7 @@ fn wait_change(a: &Value) -> R<Value> {
             interrupted = true;
             break;
         }
-        if let Ok((meta, bytes, Some(now_luma))) = snapshot_with_luma(owner, grid, region) {
+        if let Ok((meta, bytes, Some(now_luma))) = snapshot_with_luma(owner, grid, false, region) {
             delta_pct = luma_diff_pct(&baseline, &now_luma);
             last_meta = meta;
             last_bytes = bytes;
@@ -243,7 +239,8 @@ fn see(a: &Value) -> R<Value> {
     if !crate::duplex::bridge_safe(owner) {
         return Err("Protected or unavailable window".into());
     }
-    let fast = a["mode"] == "fast_canvas";
+    let tray = a["mode"] == "tray";
+    let fast = tray || a["mode"] == "fast_canvas";
     let mut nodes = Vec::new();
     if !fast {
         let frame = scene::Watcher::new().read(700)?;
@@ -259,7 +256,7 @@ fn see(a: &Value) -> R<Value> {
             nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"rect":n.rect,"kind":n.kind}));
         }
     }
-    let (mut meta, bytes) = snapshot(owner, a["grid"] == true)?;
+    let (mut meta, bytes, _) = snapshot_with_luma(owner, a["grid"] == true, tray, None)?;
     if !crate::duplex::bridge_safe(owner) {
         return Err("Focus changed".into());
     }
@@ -346,22 +343,42 @@ pub(crate) fn register_harness(id: &str) -> R<()> {
 fn valid_id(v: &str) -> bool {
     (8..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-fn record(harness_id: &str, path: &std::path::Path, mut state: Value, line: &str) -> Value {
-    if let Ok(v) = serde_json::from_str::<Value>(line) {
-        for name in ["conversation_id", "thread_id", "session_id"] {
-            if let Some(id) = v[name].as_str().filter(|s| valid_id(s)) {
-                if state[harness_id] != id {
-                    state[harness_id] = json!(id);
-                    let tmp = path.with_extension("new");
-                    if std::fs::write(&tmp, state.to_string()).is_ok() {
-                        let _ = std::fs::rename(tmp, path);
-                    }
-                }
-                break;
-            }
-        }
+fn isolated_mission(task: &str, isolated: bool) -> bool {
+    let lower = task.trim_start().to_lowercase();
+    isolated || lower.starts_with("новая задача ") || lower.starts_with("new task ")
+}
+
+#[test]
+fn mission_scope_preserves_the_shared_thread() {
+    assert!(isolated_mission("новая задача открой",false));
+    assert!(isolated_mission(" New task check",false));
+    assert!(isolated_mission("continue",true));
+    assert!(!isolated_mission("continue",false));
+}
+
+fn record(harness_id: &str, path: &std::path::Path, state: &mut Value, event: &Value) -> std::io::Result<()> {
+    let Some(id) = ["conversation_id", "thread_id", "session_id"].into_iter()
+        .find_map(|name| event[name].as_str().filter(|s| valid_id(s))) else { return Ok(()) };
+    if state[harness_id] != id {
+        let mut updated = state.clone();
+        updated[harness_id] = json!(id);
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, updated.to_string())?;
+        std::fs::rename(tmp, path)?;
+        *state = updated;
     }
-    state
+    Ok(())
+}
+#[test]
+fn shared_threads_survive_a_reload_per_runner() {
+    let path = std::env::temp_dir().join(format!("windive-session-{}.json", std::process::id()));
+    let mut state = json!({});
+    record("one",&path,&mut state,&json!({"thread_id":"01234567"})).unwrap();
+    record("two",&path,&mut state,&json!({"conversation_id":"abcdefgh"})).unwrap();
+    record("one",&path,&mut state,&json!({"session_id":"invalid/id"})).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved,json!({"one":"01234567","two":"abcdefgh"}));
 }
 pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
     if harness_id == "inbox" {
@@ -387,9 +404,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
 
     // Voice prefix "новая задача ..." / "new task ..." OR mission_isolated setting
     // starts a clean per-mission chat instead of polluting the shared companion thread.
-    let lower = task.trim().to_lowercase();
-    let voice_new = lower.starts_with("новая задача ") || lower.starts_with("new task ");
-    let isolated = voice_new || crate::settings::audio().mission_isolated;
+    let isolated = isolated_mission(task, crate::settings::audio().mission_isolated);
     let id = if isolated {
         None
     } else {
@@ -397,7 +412,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
     };
 
     let prompt = format!(
-        "WinDive companion mission. Use windive_see(mode=fast_canvas) for fast visual observation, windive_act(strokes/drag/press_hold/click/type_text/open) for physical control, windive_wait_change(region, min_changed_pct) to wait for opponent moves or UI changes at zero tokens, and windive_hint for on-screen callouts. Work in focused batches until the full goal (e.g. full chess match, complete painting, or task) finishes or user takes over (Escx2). Never touch credentials/payments/deletions; for VAC/anti-cheat games observe and hint only. Read or distill short reusable skills in local skills/*.md. User request: {task}"
+        "WinDive companion mission. Check windive_status first. For notification icons use windive_see(mode=tray), expand hidden icons if needed, pass tray_target and hwnd for a single centered click, then reobserve the menu without switching focus. Use windive_see(mode=fast_canvas) for fast visual observation, windive_act(strokes/drag/press_hold/click/type_text/open) for physical control, windive_wait_change(region, min_changed_pct) to wait for opponent moves or UI changes at zero tokens, and windive_hint for on-screen callouts. Work in focused batches until the full goal (e.g. full chess match, complete painting, or task) finishes or user takes over (Escx2). Never touch credentials/payments/deletions; for VAC/anti-cheat games observe and hint only. Read or distill short reusable skills in local skills/*.md. User request: {task}"
     );
     let (mut cmd, line) = harnesses::build_runner(harness_id, &dir, &prompt, id)?;
 
@@ -448,6 +463,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
             writeln!(stdin, "{line}").map_err(|_| OFFLINE)?;
         }
         let mut reply = None;
+        let mut drained = false;
         loop {
             d.check(true)?;
             if start.elapsed() > mission_budget {
@@ -457,11 +473,16 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
                 let report = d.bridge_steps(&args);
                 let _ = reply.send(report);
             }
-            while let Ok(line) = lines.try_recv() {
-                if !isolated {
-                    state = record(harness_id, &path, state, &line);
-                }
+            loop {
+                let line = match lines.try_recv() {
+                    Ok(line) => line,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => { drained = true; break; }
+                };
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if !isolated && record(harness_id, &path, &mut state, &v).is_err() {
+                        crate::diagnostic::record("agent", "SESSION_WRITE_FAILED");
+                    }
                     let text = if v["item"]["type"] == "agent_message" {
                         v["item"]["text"].as_str()
                     } else if v["type"] == "assistant" {
@@ -479,7 +500,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
                     }
                 }
             }
-            if let Some(exit) = child.try_wait().map_err(|_| OFFLINE)? {
+            if drained && let Some(exit) = child.try_wait().map_err(|_| OFFLINE)? {
                 if exit.success()
                     && let Some(text) = reply
                 {
@@ -498,6 +519,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
 
 #[test]
 fn bridge_envelope_and_boundaries() {
+    assert_eq!(tools().as_array().unwrap().len(),7);
     for name in [
         "windive_act",
         "windive_see",

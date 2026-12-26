@@ -57,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.3.0";
+const VERSION: &str = "5.3.1";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -232,7 +232,8 @@ fn live(
     trial: Option<lab::Trial<'_>>,
 ) -> Result<(), String> {
     let _health = HealthRun::begin();
-    let dictate = mode == Listening::Dictate;
+    let mut dictate = mode == Listening::Dictate;
+    let hotkey = Arc::new(AtomicBool::new(dictate));
     let choose = mode == Listening::Choose;
     let fast = mode == Listening::Fast;
     let mut fast_session = live_fast::Session::new(fast);
@@ -259,6 +260,7 @@ fn live(
     let mut inputs = 0usize;
     dictation::reset();
     let commands_offline = engine.local_only;
+    engine.local_only |= dictate;
     let mut partial=voice::PARTIAL.load(SeqCst);
     if !dictate && !commands_offline && trial.is_none() && cfg.provider==settings::Provider::Api {
         engine.preview=drive::agent::prefetch::Cache::for_settings(cfg);
@@ -273,6 +275,7 @@ fn live(
         Ready,
         Paused,
         FinishDictation,
+        Mode(bool, Instant),
         Text(
             u64,
             u64,
@@ -289,6 +292,7 @@ fn live(
         let wake_required = addressed_only.clone();
         scope.spawn(move || {
             let mut correction: Option<drive::steer::VoicePause> = None;
+            let capture_mode = hotkey.clone();
             let process = |text: String, end: Instant, origin: Option<voice::Origin>| {
                 if finished.load(SeqCst) { return; }
                 if text.trim().is_empty() {
@@ -303,7 +307,10 @@ fn live(
                     return;
                 }
                 use addressed::Control;
-                let command = addressed::control(&text);
+                let started = Instant::now();
+                let mut dictate = hotkey.load(SeqCst);
+                let tail = (!choose && !fast).then(|| addressed::inline(&text)).flatten();
+                let command = if tail.is_some() { Some(Control::Command) } else { addressed::control(&text) };
                 if choose {
                     if feedback::reject_echo(end, false, &text) { return; }
                     match command {
@@ -336,45 +343,30 @@ fn live(
                         }
                     }
                 }
-                if command == Some(Control::ToggleCommand) {
+                if let Some(next) = command.filter(|v| *v != Control::Stop) {
                     if feedback::reject_echo(end, false, &text) { return; }
-                    finished.store(true, SeqCst);
-                    match mode {
-                        Listening::Commands => {
-                            // Saying the wake word ("Ракомакафо") while in Control turns Control OFF:
-                            // returns to Dictation when Ctrl+Win defaults to dictation, or ends Control.
-                            if trial.is_none() && settings::audio().hotkey_mode == 1 {
-                                ui::switch_voice(Control::Dictate);
-                            }
-                            flag.store(true, SeqCst);
-                            win::monitor::interrupt_typing();
-                        }
-                        Listening::Dictate => {
-                            if trial.is_none() { ui::switch_voice(Control::Command); }
-                            let _ = tx.send(Event::FinishDictation);
-                        }
-                        Listening::Fast | Listening::Choose => {
-                            if trial.is_none() { ui::switch_voice(Control::Command); }
-                            flag.store(true, SeqCst);
-                            win::monitor::interrupt_typing();
-                        }
+                    if fast || next == Control::Live {
+                        if fast && next == Control::Live { return; }
+                        if trial.is_none() { ui::switch_voice(if next == Control::ToggleCommand { Control::Command } else { next }); }
+                        finished.store(true, SeqCst);
+                        if dictate { let _ = tx.send(Event::FinishDictation); }
+                        else { flag.store(true, SeqCst); win::monitor::interrupt_typing(); }
+                        return;
                     }
-                    return;
-                }
-                if let Some(next) = command.filter(|v| !matches!(v, Control::Stop | Control::ToggleCommand)) {
-                    if feedback::reject_echo(end, false, &text) {return;}
-                    if matches!((mode,next), (Listening::Dictate,Control::Dictate)
-                        | (Listening::Commands,Control::Command) | (Listening::Fast,Control::Live)) {return;}
-                    if trial.is_none() { ui::switch_voice(next); }
-                    finished.store(true, SeqCst);
-                    if dictate {
-                        let _ = tx.send(Event::FinishDictation);
-                    } else {
-                        flag.store(true, SeqCst);
-                        win::monitor::interrupt_typing();
+                    let target = if next == Control::ToggleCommand { !dictate } else { next == Control::Dictate };
+                    if target != dictate || wake_required.load(SeqCst) != target {
+                        correction = None;
+                        generation.fetch_add(1, SeqCst);
+                        typing.store(false, SeqCst);
+                        dictate = target;
+                        hotkey.store(target, SeqCst);
+                        wake_required.store(target, SeqCst);
+                        if trial.is_none() { ui::voice_mode(target); }
+                        let _ = tx.send(Event::Mode(target, started));
                     }
-                    return;
+                    if tail.is_none() { return; }
                 }
+                let text = tail.unwrap_or(&text);
                 let finish_dictation = dictate && command == Some(Control::Stop);
                 let addressed_body = addressed::addressed(&text);
                 let addressed = addressed_body.is_some();
@@ -383,7 +375,7 @@ fn live(
                 } else if dictate {
                     Some(match addressed_body.filter(|body| settings_cmd::parse(body).is_some()) {
                         Some(body) => duplex::Speech::Command(body.to_string()),
-                        None => duplex::Speech::Literal(text.clone()),
+                        None => duplex::Speech::Literal(text.to_owned()),
                     })
                 } else {
                     duplex::recognize(&text, wake_required.load(SeqCst), typing.load(SeqCst))
@@ -485,7 +477,7 @@ fn live(
                     Path::new(&cfg.speech),
                     &flag,
                     wake_required.clone(),
-                    dictate,
+                    capture_mode,
                     process,
                 ),
             };
@@ -534,6 +526,21 @@ fn live(
             }
             let incoming = rx.recv_timeout(Duration::from_millis(30));
             match incoming {
+                Ok(Event::Mode(target, started)) => {
+                    dictate = target;
+                    missed_dictation = false;
+                    duplex.cancel();
+                    dictation::reset();
+                    engine.origin = None;
+                    engine.local_only = commands_offline || dictate;
+                    let hint = if dictate { i18n::bi("Dictation", "Диктовка") }
+                        else { i18n::bi("Control", "Управление") };
+                    if trial.is_none() { overlay::show(scene::window(), hint, None); }
+                    emit(if dictate { READY_DICTATE } else if commands_offline { READY_LOCAL } else { READY_AI }.into());
+                    health(format_args!("dictation={dictate} switch_us={}", started.elapsed().as_micros()));
+                    #[cfg(feature="desktop-lab")]
+                    println!("dictation={dictate} switch_us={}", started.elapsed().as_micros());
+                }
                 Ok(Event::FinishDictation) => break Ok(()),
                 Ok(Event::Ready) => {
                     if paused && heard_pcm {
@@ -584,6 +591,7 @@ fn live(
                     emit("Пауза · жду микрофон".into())
                 }
                 Ok(Event::Text(n, id, physical, speech, start, mut origin)) => {
+                    heard_pcm = true;
                     // Release on every return/continue, including stale or rejected text.
                     let _delivery = origin.as_mut().and_then(|o| o.delivery.take());
                     if n != engine.generation.load(SeqCst) {
@@ -610,7 +618,7 @@ fn live(
                     {
                         engine.nav.cancel();
                         duplex.cancel();
-                        engine.local_only = commands_offline;
+                        engine.local_only = commands_offline || dictate;
                         addressed_only.store(dictate, SeqCst);
                         emit("Отменено · слушаю".into());
                         continue;
@@ -820,16 +828,12 @@ fn live(
                                 }
                                 emit(if dictate { message.into() } else { ui::readable_error(&e).into() })
                             } else {
+                                let hint = ui::command_error(&e);
                                 if trial.is_none() && !engine.redirected {
                                     overlay::answer(scene::window(),
-                                        i18n::bi("Action failed. Still listening.", "Команда не выполнена. Слушаю дальше."), None);
+                                        hint, None);
                                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
-                                let hint=if e.contains("HTTP 429"){"Лимит запросов. Повторите позже"}
-                                    else if e.contains("не подтвержд") || e.contains("Проверьте документ"){"Проверьте документ. Повтор остановлен"}
-                                    else if e.contains("Сменилось") || e.contains("изменил"){"Проверьте активное окно"}
-                                    else if e.contains("заблокирован"){"Действие заблокировано"}
-                                    else {"Не получилось. Слушаю дальше"};
                                 if !engine.redirected { engine.nav.respond(hint); }
                                 emit(ui::readable_error(&e).into())
                             }
@@ -932,8 +936,9 @@ pub fn work(
     };
     if let Some(mode) = mode {
         emit(i18n::bi("Checking the microphone…", "Проверяю микрофон…").into());
+        voice::warm(Path::new(&cfg.speech));
         voice::check_input(&stop)?;
-        engine.local_only = local_only || mode == Listening::Dictate;
+        engine.local_only = local_only;
         engine.nav.restore_speech();
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);

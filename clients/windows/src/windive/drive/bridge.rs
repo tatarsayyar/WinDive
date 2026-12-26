@@ -77,7 +77,12 @@ impl Drive {
                 match kind {
                     "click" | "double_click" | "right_click" => {
                         let p = point(&step["x"], &step["y"])?;
-                        if !hit(owner, p) {
+                        let allowed = match args["tray_target"].as_i64() {
+                            Some(h) => steps.len() == 1 && args["hwnd"] == owner as i64
+                                && crate::panorama::tray_hit(h as isize,p),
+                            None => hit(owner, p),
+                        };
+                        if !allowed {
                             return Err("target".into());
                         }
                         self.execute(&json!({"action":kind,"x":0,"y":0}), [p.x.into(), p.y.into(), 1., 1.])?;
@@ -140,20 +145,21 @@ impl Drive {
                             }
                             paths.push(path);
                         }
+                        let spacing = if crate::voice::session_rdp() { 12 } else { 4 };
                         for path in paths {
                             self.check(true)?;
                             let a = path[0];
                             if crate::scene::window() != owner || !hit(owner, a) {
                                 return Err("focus".into());
                             }
-                            if crate::scene::window()!=owner || !hit(owner,a){return Err("focus".into());}
                             self.input.pencil_move(a.x, a.y)?;
                             self.wait(20)?;
+                            self.check(true)?;
                             if crate::scene::window()!=owner || !hit(owner,a){return Err("focus".into());}
                             self.input.post(&[E::MouseDown { button: Button::Left }])?;
                             for pair in path.windows(2) {
                                 let (a, b) = (pair[0], pair[1]);
-                                let n = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y)).div_ceil(4).max(1) as i32;
+                                let n = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y)).div_ceil(spacing).max(1) as i32;
                                 for i in 1..=n {
                                     self.check(true)?;
                                     if Instant::now() > deadline {
@@ -195,7 +201,11 @@ impl Drive {
             Ok(())
         })();
         let released = self.input.release_all().is_ok();
-        json!({"dispatched":count,"held":self.input.held().len(),"ok":outcome.is_ok()&&released&&self.input.held().is_empty(),
+        let reason = outcome.err().map(|e| match e.as_str() {
+            "outside" | "target" | "capture" | "focus" | "protected" | "takeover" | "foreground" | "timeout" => e,
+            _ => "action failed".into(),
+        });
+        json!({"reason":reason,"dispatched":count,"held":self.input.held().len(),"ok":reason.is_none()&&released&&self.input.held().is_empty(),
                "stopped":self.stop.load(SeqCst),"interrupted":before!=monitor::user_input_count(),"verify_before_continuing":true})
     }
 }

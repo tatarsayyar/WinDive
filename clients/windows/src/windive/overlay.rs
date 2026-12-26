@@ -934,7 +934,9 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             }
             let age = s.at.elapsed().as_millis();
             let ttl = s.kind.lifetime(&s.label);
-            let interrupted = (s.kind != Kind::Coach && (s.physical == u64::MAX
+            let interrupted = (s.kind != Kind::Coach && (// Standalone MCP hints outlive the previous action monitor.
+                // LastInputInfo still cancels on actual input while the hook is detached.
+                (s.physical == u64::MAX && s.input.is_none())
                 || s.physical != user_input_count()
                 || s.input.is_some_and(|stamp| Some(stamp) != last_input())))
                 || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;

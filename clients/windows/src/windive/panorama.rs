@@ -77,6 +77,43 @@ struct Anchor {
     start: u64,
     rect: [i32; 4],
 }
+// Explicit tray requests use only the shell notification area, its overflow,
+// or the foreground thread's native popup. Never expose the whole desktop.
+pub(crate) fn tray_surface() -> Option<(isize,[i32;4])> {
+    use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+    unsafe {
+        let shell = probe::pid_of(GetShellWindow());
+        let fg = GetForegroundWindow();
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let menu = GetGUIThreadInfo(0, &mut info).is_ok() && !info.hwndMenuOwner.is_invalid();
+        let xaml = FindWindowW(w!("Xaml_WindowedPopupClass"), None).ok().filter(|&h|
+            shell != 0 && probe::pid_of(fg) == shell && probe::pid_of(h) == shell && IsWindowVisible(h).as_bool()
+            && probe::class_name(fg) == "Shell_TrayWnd");
+        let target = if let Some(popup) = xaml { popup } else if menu {
+            let popup = FindWindowW(w!("#32768"), None).ok()?;
+            if probe::pid_of(popup) != probe::pid_of(info.hwndMenuOwner) { return None; }
+            popup
+        } else if shell != 0 && probe::pid_of(fg) == shell &&
+            matches!(probe::class_name(fg).as_str(),"NotifyIconOverflowWindow"|"TopLevelWindowForOverflowXamlIsland") {
+            fg
+        } else {
+            let bar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+            if shell == 0 || probe::pid_of(bar) != shell { return None; }
+            FindWindowExW(Some(bar), None, w!("TrayNotifyWnd"), None).ok()?
+        };
+        let mut r = RECT::default();
+        GetWindowRect(target, &mut r).ok()?;
+        (IsWindowVisible(target).as_bool() && r.right > r.left && r.bottom > r.top)
+            .then_some((target.0 as isize,[r.left,r.top,r.right,r.bottom]))
+    }
+}
+
+pub(crate) fn tray_hit(target: isize, p: POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    tray_surface().is_some_and(|(h,[l,t,r,b])| h == target && (l..r).contains(&p.x) && (t..b).contains(&p.y)
+        && unsafe { GetAncestor(WindowFromPoint(p),GA_ROOT) == GetAncestor(probe::hwnd(h),GA_ROOT) })
+}
+
 fn anchor(window: HWND) -> Result<Anchor, String> {
     let mut rect = RECT::default();
     // SAFETY: foreground identity and coordinates are queried only.
@@ -282,6 +319,7 @@ pub struct Scene {
     pub display: u32,
     monitor: Selection,
     owner: Anchor,
+    pub(crate) tray: Option<(isize,[i32;4])>,
     reference: Frame,
     initial_pixels: Decoded,
     raw: Option<std::sync::Arc<snapshot::Reference>>,
@@ -299,17 +337,22 @@ impl Scene {
         Self::capture_mode(cap,requested,false)
     }
     pub fn capture_mode(cap:&mut WinCapture,requested:u32,crop:bool)->Result<(Self,Frame),String>{
-        Self::capture_impl(cap,requested,crop,false)
+        Self::capture_impl(cap,requested,crop,false,false)
     }
     pub fn planner(cap:&mut WinCapture,requested:u32)->Result<(Self,Frame),String>{
-        Self::capture_impl(cap,requested,true,true)
+        Self::capture_impl(cap,requested,true,true,false)
     }
-    fn capture_impl(cap:&mut WinCapture,requested:u32,crop:bool,raw:bool)->Result<(Self,Frame),String>{
+    pub(crate) fn tray(cap: &mut WinCapture) -> Result<(Self,Frame),String> {
+        Self::capture_impl(cap,0,true,true,true)
+    }
+    fn capture_impl(cap:&mut WinCapture,requested:u32,crop:bool,raw:bool,notifications:bool)->Result<(Self,Frame),String>{
         cap.refresh();
         // SAFETY: the handle is validated by anchor and rechecked after capture.
         let window = unsafe { GetForegroundWindow() };
         let owner = anchor(window)?;
-        let display = select(&cap.displays(), owner.rect, requested).ok_or(NO_SCREEN)?;
+        let tray = if notifications { Some(tray_surface().ok_or(MOVED)?) } else { None };
+        let area = tray.map_or(owner.rect, |(_,rect)| rect);
+        let display = select(&cap.displays(), area, requested).ok_or(NO_SCREEN)?;
         let bounds = cap.display_bounds(display).ok_or(NO_SCREEN)?;
         let monitor = Selection::choose(display as usize)?;
         if !monitor.matches_capture(bounds) {
@@ -321,7 +364,7 @@ impl Scene {
         let frame = if raw {
             let image = cap.monitor_snapshot(display)?;
             if image.width as u64 * image.height as u64 > 22_000_000 { return Err(NO_SCREEN.into()); }
-            signal = Some(Signal::new(display, bounds, owner.rect, image));
+            signal = Some(Signal::new(display, bounds, area, image));
             raw_frame = Some(image.clone());
             Frame { width:image.width, height:image.height, jpeg:Vec::new() }
         } else {
@@ -335,7 +378,7 @@ impl Scene {
             window:window.0 as isize,
             display,
             monitor,
-            owner,
+            owner, tray,
             image_bounds: bounds,
             region:[0,0,frame.width as usize,frame.height as usize],
             reference: frame.clone(),
@@ -346,7 +389,7 @@ impl Scene {
         // Preserve monitor coordinates while keeping unrelated windows out of the image.
         let mut frame = frame;
         let [ox, oy, w, h] = bounds;
-        let [l, t, r, b] = scene.owner.rect;
+        let [l, t, r, b] = area;
         let width = frame.width as usize;
         let height = frame.height as usize;
         let col = |x: i32| ((x as f64 - ox) * width as f64 / w).clamp(0., width as f64);
@@ -364,7 +407,7 @@ impl Scene {
             if !raw { let _ = scene.initial_pixels.set(Ok(decode(&frame)?)); }
             // The reference, bounds and check_point stay at full monitor resolution.
             // Crop only the outgoing frame and describe that exact pixel grid to UIA.
-            if crop && (right-left)*(bottom-top)*10 < width*height*7 && right-left>=32 && bottom-top>=32 {
+            if tray.is_some() || crop && (right-left)*(bottom-top)*10 < width*height*7 && right-left>=32 && bottom-top>=32 {
                 scene.region=[left,top,right-left,bottom-top];
                 scene.image_bounds=[ox+left as f64*w/width as f64,oy+top as f64*h/height as f64,
                     (right-left) as f64*w/width as f64,(bottom-top) as f64*h/height as f64];
@@ -473,13 +516,13 @@ impl Scene {
         }
     }
     pub fn current(&self) -> bool {
-        anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
+        (self.tray.is_none() || tray_surface() == self.tray) && anchor(probe::hwnd(self.window)).is_ok_and(|a| a == self.owner) && self.monitor.matches_capture(self.bounds)
     }
     pub(crate) fn check(&self, cap: &mut WinCapture) -> Result<(), String> {
         cap.refresh();
         if self.monitor.number()? != self.display
             || cap.display_bounds(self.display) != Some(self.bounds)
-            || anchor(probe::hwnd(self.window))? != self.owner
+            || !self.current()
         {
             return Err(MOVED.into());
         }
@@ -564,10 +607,14 @@ impl Scene {
                 (region_axis(self.region,0,&a["x"])?,region_axis(self.region,1,&a["y"])?)
             };
             // Pixels hidden outside the owner can never be action targets.
-            let [left, top, right, bottom] = self.owner.rect;
+            let [left, top, right, bottom] = self.tray.map_or(self.owner.rect, |(_,rect)| rect);
             let screen_x = x + (px as f64 + 0.5) * w / self.reference.width as f64;
             let screen_y = y + (py as f64 + 0.5) * h / self.reference.height as f64;
             if !(left as f64..right as f64).contains(&screen_x) || !(top as f64..bottom as f64).contains(&screen_y) {
+                return Err(CHANGED.into());
+            }
+            if let Some((target,_)) = self.tray
+                && !tray_hit(target, POINT { x:screen_x.floor() as i32, y:screen_y.floor() as i32 }) {
                 return Err(CHANGED.into());
             }
             self.check_point(cap, px, py)?;

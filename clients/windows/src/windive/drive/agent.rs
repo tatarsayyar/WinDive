@@ -999,13 +999,13 @@ impl Drive {
     fn capture_view(
         &mut self,
         cap: &mut WinCapture,
-        crop: bool, planner: bool,
+        crop: bool, planner: bool, tray: bool,
     ) -> ResultOf<(panorama::Scene, crate::platform::backend::Frame, panorama::View)> {
         let start = Instant::now();
         loop {
             self.active()?;
             let number=self.nav.screen.number()?;
-            let image=if planner { panorama::Scene::planner(cap,number) }
+            let image=if tray { panorama::Scene::tray(cap) } else if planner { panorama::Scene::planner(cap,number) }
                 else { panorama::Scene::capture_mode(cap,number,crop) };
             let result = image.and_then(|(s, f)| {
                 let view = self.nav.screen.bind(s.window)?;
@@ -1322,6 +1322,8 @@ impl Drive {
 
         let guide_only = super::guidance_only(task) || guidance(task);
         let request = task.to_lowercase();
+        let tray = ["трей","трее","трея","областях уведомлений","области уведомлений","область уведомлений","system tray","notification area"]
+            .iter().any(|word| request.contains(word));
         let web_authorized=requested_web(task);
         let multi_step = request.matches(',').count() >= 2
             || ["затем","потом","после этого","and then","экспорт","export","скача","download","сохрани","save","->","→"]
@@ -1362,7 +1364,7 @@ impl Drive {
             }
             retries += 1;
 
-            let ready = if turns == 1 { self.preview.as_ref().and_then(|p| p.take(self)) } else { None };
+            let ready = if !tray && turns == 1 { self.preview.as_ref().and_then(|p| p.take(self)) } else { None };
             if self.trace && turns == 1 { println!("prefetch_read_ms={} ready={}", turn.elapsed().as_millis(), ready.is_some()); }
             let mut prepared = None;
             let (mut scene, frame, view) = if let Some(mut p) = ready {
@@ -1371,7 +1373,7 @@ impl Drive {
                 (p.scene, p.frame, p.view)
             } else {
                 capture(device)?;
-                match self.capture_view(device.as_mut().ok_or(STALE)?, false, !crate::lab::baseline()) {
+                match self.capture_view(device.as_mut().ok_or(STALE)?, false, !crate::lab::baseline(), tray) {
                     Ok(s) => s,
                     Err(e) if transient_uia(&e) && transient < 6 => {
                         transient += 1;
@@ -1391,7 +1393,7 @@ impl Drive {
             let hash = match signal { Some(p) => p.hash, None => settings::digest(&frame.jpeg)? };
             let capture_ms = turn.elapsed().as_millis();
             let window = scene.window;
-            let is_browser = browser(window);
+            let is_browser = !tray && browser(window);
             let guard = scene::Guard {
                 window,
                 view: Some(view),
@@ -1421,7 +1423,8 @@ impl Drive {
                         Some(scene.start_scale(limit, true)?)
                     };
                     let t = Instant::now();
-                    let ax = Targets::read(&mut self.nav, &scene, &view, &guard, opening, task);
+                    let ax = if tray { Targets {window, nodes:vec![], bounds:scene.image_bounds} }
+                        else { Targets::read(&mut self.nav, &scene, &view, &guard, opening, task) };
                     let uia = t.elapsed().as_millis();
                     let (jpeg, ms) = match scale {
                         Some(job) => job.finish(|| self.active())?,
@@ -1848,6 +1851,10 @@ impl Drive {
                 let tick = Instant::now();
                 capture(device)?;
                 let cap = device.as_mut().ok_or(STALE)?;
+                if tray && (step_i > 0 || !matches!(kind.as_str(),"click"|"right_click"|"double_click"|"move"|"wait")) {
+                    last_note = Some(json!({"effect":"Tray crop: one pointer action per observation."}));
+                    continue 'observe;
+                }
                 let valid = if step_i > 0 && matches!(kind.as_str(), "drag" | "stroke") {
                     scene.check(cap)
                 } else {

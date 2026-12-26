@@ -543,9 +543,43 @@ pub(crate) fn finish_dictation() -> bool {
 }
 
 type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool, Option<Arc<()>>), String>;
+type Frames = mpsc::Receiver<(u64, Option<(Instant, [i16; FRAME])>)>;
+struct Microphone {
+    frames: Frames,
+    delivery: Weak<()>,
+    quit: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<Result<(), String>>>,
+}
+impl Drop for Microphone {
+    fn drop(&mut self) { self.quit.store(true, Ordering::Release); }
+}
+impl Microphone {
+    // Only explicit listening starts WASAPI. Buffer up to 12s while the
+    // decoder loads. On overflow the capture loop invalidates the whole epoch.
+    fn start(stop: Arc<AtomicBool>, epoch: Arc<AtomicU64>, events: mpsc::Sender<VoiceEvent>) -> Result<Self,String> {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (send,frames) = mpsc::sync_channel(600);
+        let ticket = Arc::new(());
+        let delivery = Arc::downgrade(&ticket);
+        let quit = Arc::new(AtomicBool::new(false));
+        let done = quit.clone();
+        let reader = thread::Builder::new().name("WinDive-Capture".into()).spawn(move || {
+            if ACTIVE.swap(true,Ordering::AcqRel) { return Err("Микрофон занят".into()); }
+            struct Lease;
+            impl Drop for Lease { fn drop(&mut self) { ACTIVE.store(false,Ordering::Release); } }
+            let _lease = Lease;
+            capture::run_draining(&stop, &done, &epoch, send, &ticket, || {
+                let _ = events.send(Ok((epoch.load(Ordering::Acquire),String::new(),Instant::now(),None,false,None)));
+            })
+        }).map_err(|_| NO_WORKER)?;
+        Ok(Self { frames, delivery, quit, reader:Some(reader) })
+    }
+}
+
 struct Listening {
+    mic: Option<Microphone>,
     cutoff: Option<Arc<Cutoff>>,
-    dictate: bool,
+    dictate: Arc<AtomicBool>,
     wake: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -558,7 +592,6 @@ struct Request {
     job: Job,
 }
 enum Job {
-    #[cfg(feature="desktop-lab")]
     Warm,
     Listen(Listening),
     Segment {
@@ -571,7 +604,6 @@ enum Job {
 impl Job {
     fn cancelled(&self) -> bool {
         match self {
-            #[cfg(feature="desktop-lab")]
             Self::Warm => false,
             Self::Listen(l) => l.cancel.load(Ordering::Acquire),
             Self::Segment { cancel, .. } => cancel.load(Ordering::Acquire),
@@ -911,9 +943,6 @@ fn owner(rx: mpsc::Receiver<Request>) {
             cached = None;
             // Background warm-up stays BELOW_NORMAL when idle so app startup stays snappy;
             // active user listening/loading runs at NORMAL so background apps never preempt ASR.
-            #[cfg(not(feature="desktop-lab"))]
-            let prio = windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
-            #[cfg(feature="desktop-lab")]
             let prio = if matches!(req.job, Job::Warm) {
                 windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
             } else {
@@ -940,7 +969,6 @@ fn owner(rx: mpsc::Receiver<Request>) {
                     match req.job {
                         Job::Listen(l) => { let _ = l.events.send(Err(error)); }
                         Job::Segment { reply, .. } => { let _ = reply.send(Err(error)); }
-                        #[cfg(feature="desktop-lab")]
                         Job::Warm => {}
                     }
                     continue;
@@ -952,8 +980,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         }
         let Some((_, _, weights)) = cached.as_mut() else { continue };
         let decoder = weights.as_mut();
-        let live = match req.job {
-            #[cfg(feature="desktop-lab")]
+        let mut live = match req.job {
             Job::Warm => continue,
             Job::Segment { pcm, cancel, reply } => {
                 decoder.dictation = true;
@@ -974,10 +1001,10 @@ fn owner(rx: mpsc::Receiver<Request>) {
         };
         LISTENING.store(true, Ordering::Release);
         let _lease = MicLease;
-        decoder.dictation = live.dictate;
+        decoder.dictation = live.dictate.load(Ordering::Acquire);
         // Keep speech decoding at normal priority so it never preempts Windows
         // Raw Input, RDP rdpinpt, or our high-priority input monitor hook thread.
-        let result = listen_with(decoder, &live);
+        let result = listen_with(decoder, &mut live);
         // The model weights are reusable. Never keep speech or recurrent state.
         decoder.reset();
         // Cancellation ends a session, not the lifetime of verified model weights.
@@ -991,7 +1018,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
     }
 }
 
-fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
+fn listen_with(decoder: &mut Giga, live: &mut Listening) -> Result<(),String> {
     #[cfg(any(feature = "desktop-lab", test))]
     if let Some((paths, ack)) = &live.playback {
         let addressed = live.wake.load(Ordering::SeqCst);
@@ -1000,7 +1027,7 @@ fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
             paths,
             &live.cancel,
             addressed,
-            live.dictate,
+            live.dictate.load(Ordering::Acquire),
             |file, text, end, focus| {
                 live.events
                     .send(Ok((file as u64, text.to_owned(), end, focus, addressed, None)))
@@ -1009,24 +1036,27 @@ fn listen_with(decoder: &mut Giga, live: &Listening) -> Result<(),String> {
             },
         );
     }
-    let delivery = Arc::new(());
-    stream(
+    let mut mic = live.mic.take().ok_or(NO_WORKER)?;
+    let result = stream(
         decoder,
-        &delivery,
+        &mic.frames,
         &live.cancel,
         &live.epoch,
         &live.wake,
+        &live.dictate,
         live.cutoff.as_deref(),
         |generation, text, end, focus, addressed| {
-            let pending = (live.dictate && !text.trim().is_empty()).then(|| delivery.clone());
+            let pending = (live.dictate.load(Ordering::Acquire) && !text.trim().is_empty()).then(|| mic.delivery.upgrade()).flatten();
             if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
                 live.cancel.store(true, Ordering::Release)
             }
         },
-    )
+    );
+    mic.quit.store(true,Ordering::Release);
+    let capture = mic.reader.take().ok_or(NO_WORKER)?.join().map_err(|_| "Ошибка потока захвата.")?;
+    result.and(capture)
 }
 
-#[cfg(feature="desktop-lab")]
 pub fn warm(pack: &Path) {
     if pack.join("network/streaming.json").is_file() {
         let _ = submit(Request {
@@ -1145,7 +1175,7 @@ pub fn timed_with_wake(
     pack: &Path,
     stop: &AtomicBool,
     wake: Arc<AtomicBool>,
-    dictate: bool,
+    dictate: Arc<AtomicBool>,
     mut emit: impl FnMut(String, Instant, Option<Origin>),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
@@ -1161,7 +1191,7 @@ pub fn timed_with_wake(
         }
     }
     let guard = Cancel(cancel.clone());
-    let cutoff = dictate.then(|| Arc::new(Cutoff::new()));
+    let cutoff = Some(Arc::new(Cutoff::new()));
     // Register before submitting. The second chord may arrive while the first
     // PCM event is still queued behind a cold decoder or an RDP handoff.
     if let Some(end) = &cutoff {
@@ -1170,7 +1200,8 @@ pub fn timed_with_wake(
     submit(Request {
         pack: pack.to_owned(),
         job: Job::Listen(Listening {
-            dictate,
+            mic: Some(Microphone::start(cancel.clone(),epoch.clone(),events.clone())?),
+            dictate: dictate.clone(),
             wake: wake.clone(),
             cutoff: cutoff.clone(),
             #[cfg(any(feature = "desktop-lab", test))]
@@ -1195,7 +1226,7 @@ pub fn timed_with_wake(
                 }
                 forward_event(generation, text, end, &epoch, stop, &mut |text, end| {
                     let origin = focus.filter(|_| bind_origin(addressed, &text)).map(|focus| Origin {
-                        hotkey: dictate,
+                        hotkey: dictate.load(Ordering::Acquire),
                         delivery: delivery.clone(),
                         focus,
                         generation,
@@ -1249,10 +1280,11 @@ impl ModeSwitch {
 
 fn stream(
     decoder: &mut Giga,
-    delivery: &Arc<()>,
+    recv: &Frames,
     stop: &AtomicBool,
     epoch: &AtomicU64,
     wake: &AtomicBool,
+    dictate: &AtomicBool,
     cutoff: Option<&Cutoff>,
     mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
 ) -> Result<(), String> {
@@ -1264,17 +1296,7 @@ fn stream(
     let remote = session_rdp();
     let mut muted = false;
     let mut switch = ModeSwitch::default();
-    let quit = AtomicBool::new(false);
-    let (send, recv) = mpsc::sync_channel(250);
-    thread::scope(|scope| {
-        let read = scope.spawn(|| capture::run_draining(stop, &quit, epoch, send, delivery));
-        struct StopOnExit<'a>(&'a AtomicBool);
-        impl Drop for StopOnExit<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let guard = StopOnExit(&quit);
+    {
         let mut current = None;
         loop {
             if stop.load(Ordering::Acquire) {
@@ -1315,12 +1337,15 @@ fn stream(
                     switch = ModeSwitch::default();
                     decoder.reset();
                 }
+                if current.is_some() || generation != 0 {
+                    emit(generation, String::new(), at, None, gate.addressed);
+                }
                 current = Some(generation);
-                // Readiness requires actual PCM, including after a reconnect.
-                emit(generation, String::new(), at, None, gate.addressed);
             }
             let required = wake.load(Ordering::SeqCst);
-            if required != gate.addressed {
+            let hotkey = dictate.load(Ordering::Acquire);
+            if required != gate.addressed || hotkey != decoder.dictation {
+                decoder.dictation = hotkey;
                 switch.change(gate.voiced > 0 || gate.wake.is_some(), Instant::now());
                 // Reset only the utterance. Do not recycle the model or microphone.
                 gate = Gate::new(required);
@@ -1341,7 +1366,7 @@ fn stream(
             if switch.discard(&mut gate, &pcm, at) {
                 continue;
             }
-            gate.hotkey = cutoff.is_some();
+            gate.hotkey = hotkey;
             let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
                 if !gate.addressed
                     && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(decoder.partial()) {
@@ -1376,9 +1401,8 @@ fn stream(
                 emit(generation,text,last_voice,gate.onset,gate.addressed);
             }
         }
-        drop(guard);
-        read.join().map_err(|_| "Ошибка потока захвата.")?
-    })
+        Ok(())
+    }
 }
 
 fn can_flush(stop: &AtomicBool, epoch: &AtomicU64, generation: u64) -> bool {
@@ -1605,7 +1629,8 @@ fn playback(
     submit(Request {
         pack: pack.to_owned(),
         job: Job::Listen(Listening {
-            dictate,
+            mic: None,
+            dictate: Arc::new(AtomicBool::new(dictate)),
             wake: Arc::new(AtomicBool::new(addressed)),
             cutoff: None,
             cancel,

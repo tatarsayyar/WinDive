@@ -202,7 +202,7 @@ pub fn run() -> Result<(), String> {
     );
     let mut paused = None;
     let mut last = String::new();
-    let result = super::voice::timed_with_wake(&pack, &stop, Arc::new(AtomicBool::new(false)), false, |text, end, origin| {
+    let result = super::voice::timed_with_wake(&pack, &stop, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), |text, end, origin| {
         let log = |s: &str| {
             println!("{} {}", t.elapsed().as_millis(), s);
             let _ = std::io::Write::flush(&mut std::io::stdout());

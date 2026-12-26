@@ -527,7 +527,7 @@ pub(super) fn run(
     epoch: &AtomicU64,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
 ) -> Result<(), String> {
-    run_draining(stop, quit, epoch, send, &Arc::new(()))
+    run_draining(stop, quit, epoch, send, &Arc::new(()), || {})
 }
 
 fn outstanding(delivery: &Arc<()>, stop: &AtomicBool, elapsed: Duration) -> bool {
@@ -554,7 +554,9 @@ pub(super) fn run_draining(
     epoch: &AtomicU64,
     send: mpsc::SyncSender<(u64, Option<(Instant, Samples)>)>,
     delivery: &Arc<()>,
+    ready: impl FnOnce(),
 ) -> Result<(), String> {
+    let mut ready = Some(ready);
     let remote = session_rdp();
     let mut connection = Connection::default();
     // Shared-mode WASAPI safely coexists with browsers, messengers, and audio
@@ -573,7 +575,11 @@ pub(super) fn run_draining(
             suspended
         },
         Capture::open,
-        Capture::next,
+        |mic| {
+            let frame = mic.next()?;
+            if frame.is_some() && let Some(notify) = ready.take() { notify(); }
+            Ok(frame)
+        },
     );
     // Keep the dictation lease fresh briefly while the last queued phrase
     // finishes dispatching after Ctrl+Win stop.
@@ -628,7 +634,7 @@ fn capture_loop<T>(
     remote: bool,
     mut other_capture: impl FnMut(Instant) -> bool,
     open: impl Fn() -> Result<T, String>,
-    next: impl Fn(&mut T) -> Result<Option<Samples>, String>,
+    mut next: impl FnMut(&mut T) -> Result<Option<Samples>, String>,
 ) -> Result<(), String> {
     let mut resume = Instant::now();
     let mut mic: Option<T> = None;

@@ -581,7 +581,7 @@ impl Snapshot {
     ) -> ResultOf<Option<Self>> {
         // Match planner capture: mask and resize directly from one WGC generation.
         // Compare the image actually sent; hit testing keeps full-resolution pixels.
-        let (scene, frame, view) = d.capture_view(cap,true,true)?;
+        let (scene, frame, view) = d.capture_view(cap,true,true,false)?;
         let jpeg = scene.scale(&frame,768)?;
         let hash = settings::digest(&jpeg)?;
         if !force

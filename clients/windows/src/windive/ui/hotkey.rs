@@ -16,6 +16,7 @@ use windows::Win32::{
     System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
 };
 
+pub(super) const WARM: u32 = WM_APP + 93;
 pub(super) const TOGGLE: u32 = WM_APP + 53;
 pub(super) const ALT_ID: i32 = 0x5745;
 
@@ -388,7 +389,14 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if eat {return LRESULT(1);}
             (false,None)
         }else{chord.transition(event.vkCode, down, event.dwExtraInfo)};
+        let armed = down && chord.armed && !chord.blocked && !CHORD.get().armed;
         CHORD.set(chord);
+        if armed {
+            let owner = HOOK_OWNER.load(Ordering::Acquire);
+            if owner != 0 {
+                let _ = unsafe { PostMessageW(Some(HWND(owner as *mut _)), WARM, WPARAM(0), LPARAM(0)) };
+            }
+        }
         // Publish state before SendInput can re-enter this hook. On failure
         // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
         let replaced = mask.is_some_and(|win| {

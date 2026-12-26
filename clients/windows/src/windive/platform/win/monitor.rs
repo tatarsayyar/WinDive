@@ -1,4 +1,4 @@
-//! A foreground cancellation latch. No keystrokes, window titles or pointer positions are retained.
+//! Foreground cancellation. Only pending RDP move acknowledgements live on the hook thread.
 use crate::platform::keys::EXTRA_INFO;
 use std::{
     sync::{
@@ -83,7 +83,7 @@ pub fn precision() -> Precision {
     Precision
 }
 impl Drop for Precision {
-    fn drop(&mut self) { PRECISION.store(false, SeqCst); }
+    fn drop(&mut self) { PRECISION.store(false, SeqCst); AWAITING.store(false,SeqCst); }
 }
 pub struct Motion;
 pub fn watch_motion() -> Motion {
@@ -175,12 +175,53 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         CallNextHookEx(None, code, w, l)
     }
 }
+// RDP can echo a tagged absolute move as an untagged packet. Keep at most
+// one outstanding position, never a history of allowed pointer locations.
+static AWAITING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static RDP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TARGET: std::cell::Cell<Option<(i32,i32)>> = const { std::cell::Cell::new(None) };
+}
+fn physical_move(point: (i32,i32), own: bool) -> bool {
+    if !RDP.get() { return !own; }
+    if own {
+        TARGET.set(Some(point));
+        AWAITING.store(true,SeqCst);
+        return false;
+    }
+    let same = TARGET.take()==Some(point) && AWAITING.load(SeqCst);
+    if same { AWAITING.store(false,SeqCst); }
+    !same
+}
+
+pub(super) fn settle_move(before: u64) -> Result<(),String> {
+    let start = Instant::now();
+    while AWAITING.load(SeqCst) && start.elapsed() < Duration::from_millis(120) {
+        if user_input_count() != before || STOP.load(SeqCst) { return Err("Действие прервано".into()); }
+        thread::sleep(Duration::from_millis(2));
+    }
+    AWAITING.store(false,SeqCst);
+    Ok(())
+}
+
+#[test]
+fn rdp_echo_cannot_mask_takeover() {
+    RDP.set(true);
+    assert!(!physical_move((13,20),true));
+    assert!(physical_move((14,20),false));
+    assert!(!physical_move((31,21),true));
+    assert!(!physical_move((31,21),false));
+    assert!(physical_move((31,21),false));
+    RDP.set(false);
+}
+
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == 0 {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
             let msg = w.0 as u32;
-            if msg == WM_MOUSEMOVE && PRECISION.load(SeqCst) && m.dwExtraInfo != EXTRA_INFO {
+            if msg == WM_MOUSEMOVE && PRECISION.load(SeqCst)
+                && physical_move((m.pt.x,m.pt.y),m.dwExtraInfo == EXTRA_INFO) {
                 notify(true);
             }
             if m.dwExtraInfo != EXTRA_INFO
@@ -232,6 +273,7 @@ impl Monitor {
             .name("WinDive physical stop".into())
             .spawn(move || unsafe {
                 let _guard = lock;
+                RDP.set(crate::voice::session_rdp());
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                 let Ok(_keyboard) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).map(Hook) else {

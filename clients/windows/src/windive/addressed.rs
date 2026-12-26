@@ -109,10 +109,14 @@ fn key(word:&str)->String {
         normalized = format!("{} {}",first.replace('р',"p").replace('с',"s"),rest);
         normalized.trim_end()
     } else {word};
+    transliterate(word)
+}
+
+fn transliterate(word: &str) -> String {
     word.replace('ю', "yu").replace('ч', "ch").replace('ж', "zh").chars().map(|c| match c {
         'а'=>'a','б'=>'b','в'=>'v','г'=>'g','д'=>'d','е'|'ё'=>'e',
         'з'=>'z','и'|'й'=>'i','к'=>'k','л'=>'l','м'=>'m','н'=>'n','о'=>'o',
-        'п'=>'p','р'=>'r','с'=>'s','т'=>'t','у'=>'u','ф'=>'f',
+        'п'=>'p','р'=>'r','с'=>'s','т'=>'t','у'=>'u','ф'=>'f','ы'=>'y',
         _=>c,
     }).collect()
 }
@@ -133,28 +137,63 @@ fn compact_word(s: &str) -> String {
 fn custom_word_spacing_and_accent() {
     assert_eq!(compact_word("Ёлка, лети!"),compact_word("елкалети"));
 }
-fn matches_control_word(raw_mode: &str) -> bool {
-    let spoken = compact_word(raw_mode);
-    if spoken.is_empty() {
-        return false;
+fn distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<_> = (0..=b.chars().count()).collect();
+    for x in a.chars() {
+        let mut diagonal = row[0];
+        row[0] += 1;
+        for (j,y) in b.chars().enumerate() {
+            let cost = (diagonal + usize::from(x != y)).min(1 + row[j].min(row[j+1]));
+            diagonal = std::mem::replace(&mut row[j+1], cost);
+        }
     }
-    let configured = compact_word(crate::settings::audio().control_word_display());
-    if !configured.is_empty() && spoken == configured {
-        return true;
+    *row.last().unwrap()
+}
+
+// Score complete words only. Keep the original suffix, including case and punctuation.
+fn prefix<'a>(raw: &'a str, configured: &str) -> Option<&'a str> {
+    let word = compact_word(configured);
+    let len = word.chars().count();
+    if len == 0 { return None; }
+    let limit = match len { 1..=3 => 0, 4..=5 => 1, _ => 2 };
+    let sound = |s: &str| transliterate(s).replace("ck","k").replace("ca","ka").replace("co","ko").replace("cu","ku");
+    let phonetic = sound(&word);
+    let mut best = None;
+    let mut spoken = String::new();
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i,c)) = chars.next() {
+        if !c.is_alphanumeric() { continue; }
+        spoken.extend(c.to_lowercase().map(|c| if c=='ё' {'е'} else {c}));
+        let n = spoken.chars().count();
+        if n > len.max(phonetic.len()) + limit { break; }
+        if chars.peek().is_some_and(|(_,next)| next.is_alphanumeric()) { continue; }
+        let mut score = distance(&spoken,&word);
+        if len >= 4 { score = score.min(distance(&sound(&spoken), &phonetic)); }
+        if score <= limit && best.is_none_or(|(d,_)| score < d) {
+            let tail = raw[i+c.len_utf8()..].trim_start_matches(|c:char| space(c) || ",.!?:;…—–-".contains(c));
+            best = Some((score,tail));
+            if score == 0 { break; }
+        }
     }
-    // Built-in phonetic tolerance for the default "Ракомакафо" easter egg.
-    if configured == compact_word(crate::settings::DEFAULT_CONTROL_WORD) {
-        let phonetic = key(&control_words(raw_mode)).replace(' ', "");
-        return matches!(
-            spoken.as_str(),
-            "ракомакафо" | "ракамакафо" | "рокомакофо" | "рокамакафо" | "ракамакафа" | "ракомакафа"
-                | "ракамакофо" | "рокомакафо" | "rakamakafo" | "rockamakafo" | "rakomakafo"
-        ) || matches!(
-            phonetic.as_str(),
-            "rakomakafo" | "rakamakafo" | "rokomakofo" | "rokamakafo" | "rakamakafa" | "rakomakafa"
-        );
+    best.map(|(_,tail)| tail)
+}
+
+pub(crate) fn inline(raw: &str) -> Option<&str> {
+    if raw.chars().any(char::is_control) { return None; }
+    prefix(addressed(raw).unwrap_or(raw), crate::settings::audio().control_word_display())
+        .filter(|tail| !tail.is_empty())
+}
+
+#[test]
+fn spoken_prefix_keeps_command_boundaries() {
+    for word in ["Рак McAfo","ракомакафу","рак мака фо","рако мака фу","ракомакофа","рака мака фо"] {
+        assert_eq!(prefix(&format!("{word}, Введи «А»!"), "Ракомакафо"), Some("Введи «А»!"));
     }
-    false
+    assert_eq!(prefix("пор ус, далее", "парус"), Some("далее"));
+    assert_eq!(prefix("ветрик", "ветерок"), Some(""));
+    assert_eq!(prefix("ах", "ох"), None);
+    assert_eq!(prefix("парусник", "парус"), None);
+    assert_eq!(prefix("введи парус", "парус"), None);
 }
 
 pub(crate) fn control(raw:&str) -> Option<Control> {
@@ -167,7 +206,7 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
         Some(("vklyuchi"|"start"|"enable",tail))=>(false,tail,words.split_once(' ').map_or("", |x| x.1)),
         _=>(false,normalized.as_str(),words.as_str()),
     };
-    if !stop && matches_control_word(raw_mode) {
+    if !stop && prefix(raw_mode, crate::settings::audio().control_word_display()) == Some("") {
         return Some(ToggleCommand);
     }
     // Normalize graphemes only after an explicit stop word. GigaAM can
@@ -200,6 +239,7 @@ fn control_requires_a_complete_utterance(){
     for s in ["стоп","не надо управление","напиши стоп диктовка","управление проектом","напиши живой разговор"] {
         assert_eq!(control(s),None);
     }
+    assert_eq!(control("Команды."),Some(Command));
     assert_eq!(control("живой разговор"),Some(Live));
     assert_eq!(control("включи живой разговор"),Some(Live));
     assert_eq!(control("включи диктовку"),Some(Dictate));

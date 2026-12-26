@@ -724,6 +724,9 @@ struct Recipient {
 }
 impl Recipient {
     fn bind(origin: &Origin) -> Option<Self> {
+        Self::bind_field(origin, false)
+    }
+    fn bind_field(origin: &Origin, require_edit: bool) -> Option<Self> {
         let focus = super::voice::speech_focus(origin.hotkey);
         let idle = dictation::idle_since()?;
         let pid = probe::owner_of(probe::hwnd(focus.0)).0;
@@ -731,7 +734,9 @@ impl Recipient {
             return None;
         }
         let birth = probe::start_time(pid)?;
-        let field = if origin.hotkey {
+        let field = if require_edit {
+            Field::bind(pid,true)?
+        } else if origin.hotkey {
             Field::bind_dictation(focus.0, pid)?
         } else {
             Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?
@@ -764,8 +769,8 @@ impl Recipient {
     }
 }
 
-#[derive(Clone, Copy)]
 struct CaretAnchor {
+    edit: Field,
     hwnd: isize,
     pid: u32,
     birth: u64,
@@ -780,10 +785,12 @@ pub(super) struct Session {
     pub(super) clipboard: crate::clipboard::Pending,
 }
 impl Session {
-    fn remember_anchor(&mut self, hwnd: isize, pid: u32, birth: u64) {
-        if hwnd != 0 && pid != 0 && pid != std::process::id() && !is_desktop_or_shell(hwnd) {
-            self.anchor = Some(CaretAnchor { hwnd, pid, birth });
-        }
+    fn remember_anchor(&mut self, recipient: &Recipient) {
+        let mut edit = recipient.field.clone();
+        if let Field::Automation(_,_,continuous) = &mut edit { *continuous = false; }
+        self.anchor = Some(CaretAnchor {
+            hwnd: recipient.focus.0, pid: recipient.pid, birth: recipient.birth, edit,
+        });
     }
 
     /// Smart Caret-Lock: if focus drifted to Desktop/Taskbar/Toast/WinDive (not a
@@ -792,7 +799,7 @@ impl Session {
     /// have to manually click back onto the blinking caret.
     pub fn restore_caret(&mut self, origin: &mut Option<Origin>) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
-        let Some(anchor) = self.anchor else { return false };
+        let Some(anchor) = self.anchor.as_ref() else { return false };
         // Never yank focus away from a password field (Hard Safety Core).
         if !clipboard_safe() {
             return false;
@@ -813,7 +820,7 @@ impl Session {
         // Only auto-refocus when the current foreground is NOT already a valid
         // non-shell app window with a live text field (respect intentional window switches).
         let cur = crate::scene::window();
-        if cur == anchor.hwnd {
+        if cur == anchor.hwnd && Field::bind(anchor.pid,true).is_some() {
             return origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd));
         }
         let cur_pid = probe::owner_of(probe::hwnd(cur)).0;
@@ -824,19 +831,48 @@ impl Session {
         if cur_is_real_app && Field::bind(cur_pid, true).is_some() {
             return false;
         }
+        let before = crate::voice::speech_input(true);
         crate::platform::win::input::activate_window(target);
         let deadline = Instant::now() + Duration::from_millis(90);
         while crate::scene::window() != anchor.hwnd && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(8));
         }
-        if crate::scene::window() != anchor.hwnd || !clipboard_safe() {
-            return false;
+        if crate::scene::window() != anchor.hwnd || !clipboard_safe() { return false; }
+        // Activation may select a default button or panel. Keep the original
+        // element in this apartment only, then verify live focus independently.
+        if !anchor.edit.current(anchor.pid) {
+            if Field::bind(anchor.pid,true).is_some() || before != crate::voice::speech_input(true) {
+                return false;
+            }
+            let el = match &anchor.edit {
+                Field::Native(edit) => {
+                    use windows::Win32::UI::WindowsAndMessaging::*;
+                    let h = probe::hwnd(*edit);
+                    unsafe {
+                        if probe::pid_of(h) != anchor.pid || GetAncestor(h, GA_ROOT) != target
+                            || !IsWindowVisible(h).as_bool() || !witness::unmasked(*edit)
+                            || GetWindowLongPtrW(h,GWL_STYLE) & (0x20|0x800|0x08000000) != 0 { return false; }
+                        let Some(api) = focus_api() else { return false; };
+                        let Ok(el) = api.ElementFromHandle(h) else { return false; };
+                        el
+                    }
+                }
+                Field::Automation(_, el, _) => el.clone(),
+                Field::Window(_) => return false,
+            };
+            unsafe {
+                if !el.CurrentIsPassword().is_ok_and(|p| !p.as_bool())
+                    || !el.CurrentIsEnabled().is_ok_and(|p| p.as_bool())
+                    || crate::scene::window() != anchor.hwnd || before != crate::voice::speech_input(true)
+                    || el.SetFocus().is_err() { return false; }
+            }
         }
-        // Also gently restore focus to the last focused UIA control if needed.
-        if let Some(api) = focus_api()
-            && let Some(el) = Field::focused(&api, anchor.pid, true)
-        {
-            let _ = unsafe { el.SetFocus() };
+        let until = Instant::now() + Duration::from_millis(150);
+        loop {
+            if crate::scene::window() != anchor.hwnd || before != crate::voice::speech_input(true) { return false; }
+            if anchor.edit.current(anchor.pid) { break; }
+            if Instant::now() >= until { return false; }
+            std::thread::sleep(Duration::from_millis(6));
         }
         origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd))
     }
@@ -882,6 +918,8 @@ impl Session {
         "Диктовка WinDive включена. Команды начинайте со слова «Компьютер»."
     }
     pub fn dictate(&mut self, engine: &mut Drive, text: &str, end: Instant, started: Instant) -> Result<(), String> {
+        engine.sent_text = false;
+        engine.verified_note = false;
         // Drain the release of the hotkey before executing. If focus moved or no
         // edit field is active (Alt+Tab, click away, closed popup), preserve the
         // dictated phrase in the clipboard buffer unless focus is a password field.
@@ -921,10 +959,13 @@ impl Session {
         }
         if self.recipient.is_none() {
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
-            let mut bound = Recipient::bind(origin);
+            // A foreground window alone is not an editor. Once a caret is
+            // known, require a verified edit before replacing or resuming it.
+            let anchored = origin.hotkey && self.anchor.is_some();
+            let mut bound = Recipient::bind_field(origin, anchored);
             if bound.is_none() && origin.hotkey && self.restore_caret(&mut engine.origin) {
                 if let Some(ref o) = engine.origin {
-                    bound = Recipient::bind(o);
+                    bound = Recipient::bind_field(o, anchored);
                 }
             }
             if bound.is_none() && engine.origin.as_ref().is_some_and(|o| o.hotkey && o.valid()) {
@@ -932,7 +973,7 @@ impl Session {
                 engine.check(false)?;
                 let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
                 if origin.valid() {
-                    bound = Recipient::bind(origin);
+                    bound = Recipient::bind_field(origin, anchored);
                 }
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
@@ -954,7 +995,11 @@ impl Session {
                 crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
             }
-            self.remember_anchor(recipient.focus.0, recipient.pid, recipient.birth);
+            if !matches!(recipient.field, Field::Window(_)) {
+                recipient.stream.append = self.active && self.anchor.as_ref().is_some_and(|a|
+                    a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth);
+                self.remember_anchor(&recipient);
+            }
             recipient.stream.last = started.max(recipient.stream.idle);
             self.recipient = Some(recipient);
             self.active = true;

@@ -68,6 +68,7 @@ pub(super) fn pencil(input: &mut WinInput, g: &Guard, points: &[(i32, i32)]) -> 
         return Err(CHANGED.into());
     }
     let button = Button::Left;
+    let _precision = crate::platform::win::monitor::precision();
     let draw = (|| -> R<()> {
         for (i, &(x, y)) in points.iter().enumerate() {
             if !owns(g, (x, y)) {

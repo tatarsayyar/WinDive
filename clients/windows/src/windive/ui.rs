@@ -98,6 +98,13 @@ const SETUP_TOOLS: i32 = 176;
 const QUIET: i32 = 172;
 // The current worker drains text and releases its microphone and held keys.
 // Only finish() on the owning UI thread can start the next mode.
+const VOICE_MODE: u32 = WM_APP + 94;
+pub(super) fn voice_mode(dictate: bool) {
+    let owner = SETTINGS_OWNER.load(std::sync::atomic::Ordering::Acquire);
+    if owner != 0 {
+        unsafe { let _ = PostMessageW(Some(HWND(owner as *mut _)), VOICE_MODE, WPARAM(dictate as usize), LPARAM(0)); }
+    }
+}
 static NEXT_VOICE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub(crate) fn switch_voice(mode: crate::addressed::Control) {
     use crate::addressed::Control::*;
@@ -828,6 +835,22 @@ fn error_code(message: &str) -> &'static str {
         return "API_KEY";
     }
     "FAILED"
+}
+
+pub(super) fn command_error(e: &str) -> &'static str {
+    match error_code(e) {
+        "HTTP_429" => bi("AI rate limit reached", "Лимит запросов к ИИ"),
+        "HTTP_401" | "HTTP_403" => bi("Check your API key", "Проверьте ключ API"),
+        "NETWORK" | "LIVE_CONNECTION" => bi("Check your connection", "Проверьте соединение"),
+        "HTTP_5XX" | "TIMEOUT" => bi("No model response", "Нет ответа модели"),
+        _ if e.contains("подключите ИИ") || e.contains("ключа API") || e.contains("No API key") || e.contains("Agent unavailable") || e.contains("CLI ") || e.contains("Офлайн") =>
+            bi("Connect AI or an agent in Settings", "Подключите ИИ или агента в настройках"),
+        _ if e.contains("защищ") => bi("Protected window", "Окно защищено"),
+        _ if e.contains("заблокирован") => bi("Action blocked", "Действие заблокировано"),
+        _ if e.contains("прерван") || e.contains("изменил") || e.contains("Сменилось") => bi("Check the active window", "Проверьте активное окно"),
+        _ if e.contains("подтверд") || e.contains("подтвержд") => bi("Check the result before retrying", "Проверьте результат перед повтором"),
+        _ => bi("See WinDive for details", "Причина в окне WinDive"),
+    }
 }
 
 pub(super) fn readable_error(message: &str) -> &str {
@@ -1821,14 +1844,16 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     clear_answer(hwnd);
     let mut cfg = settings(hwnd);
     crate::diagnostic::reset();
-    let use_route=next.controls_desktop() && !matches!(task.as_str(),"::conversation"|"::dictate");
+    let use_route=next.controls_desktop() && task != "::conversation";
+    let mut unavailable = false;
     if use_route && (crate::settings::audio().active_harness().is_empty() || task=="::fast-live") {
         cfg=match modes::config(&cfg) {
             Ok(v)=>v,
+            Err(_) if next == Mode::Live => { unavailable = true; cfg }
             Err(e)=>{status(hwnd,&e,true);return;}
         };
     }
-    let local_only=local_only || use_route && (modes::offline() || crate::settings::audio().active_harness().is_empty() && next==Mode::Live && !crate::drive::ai_configured(&cfg));
+    let local_only=unavailable || (local_only && task != "::dictate") || use_route && (modes::offline() || crate::settings::audio().active_harness().is_empty() && next==Mode::Live && !crate::drive::ai_configured(&cfg));
     if task == "::fast-live" && local_only {
         let hint = bi("Add a model API key to start Fast Live.", "Для быстрого разговора нужен ключ модели в настройках.");
         status(hwnd,hint,true);
@@ -2361,7 +2386,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     };
                     status(hwnd, &msg, false);
                 } else {
-                    status(hwnd, bi("No installed CLI/Desktop harnesses found. Use Copy MCP JSON.", "Харнессы не найдены. Используйте «Скопировать MCP-конфиг»."), true);
+                    status(hwnd, bi("Could not connect an agent. Check MCP settings or copy the MCP JSON.", "Не удалось подключить агента. Проверьте настройки MCP или скопируйте MCP-конфиг."), true);
                 }
             }
             SETTING_REQUEST => receive_setting(hwnd),
@@ -2380,6 +2405,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if std::slice::from_raw_parts(ptr, n).iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
                     mark::apply(hwnd);
                     let _ = tray::sync(hwnd);
+                }
+            }
+            VOICE_MODE if MODE.get() == Mode::Live => {
+                let dictate = wp.0 != 0;
+                DICTATING.set(dictate);
+                DICTATION_EDIT.set(if dictate { own_dictation_edit(hwnd) } else { None });
+                ACTION.set(if dictate { "dictate" } else { "voice" });
+                mode(hwnd, Mode::Live);
+                crate::overlay::controls(hwnd, if dictate {2} else {3});
+            }
+            hotkey::WARM => {
+                if MODE.get() == Mode::Idle {
+                    let pack = settings(hwnd).speech;
+                    let _ = thread::Builder::new().name("WinDive-Warm".into()).spawn(move ||
+                        crate::voice::warm(std::path::Path::new(&pack)));
                 }
             }
             hotkey::TOGGLE => toggle_voice(hwnd),

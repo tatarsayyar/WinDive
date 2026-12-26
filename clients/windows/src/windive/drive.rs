@@ -179,7 +179,7 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
     {
         return None;
     }
-    let rest = ["открой ", "запусти ", "open ", "launch "]
+    let rest = ["открой ", "открыть ", "запусти ", "запустить ", "включить ", "включи ", "open ", "launch "]
         .iter()
         .find_map(|p| clean.strip_prefix(p))?
         .trim();
@@ -192,6 +192,9 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
 #[test]
 fn quick_open_app_handles_single_launches_only() {
     assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
+    for verb in ["открыть", "запустить", "включить"] {
+        assert_eq!(quick_open_app(&format!("{verb} браузер")),Some("браузер"));
+    }
     assert_eq!(quick_open_app("open browser!"), Some("браузер"));
     assert_eq!(quick_open_app("Открой Chrome"), Some("chrome.exe"));
     assert_eq!(quick_open_app("Открой блокнот"), Some("notepad.exe"));
@@ -670,13 +673,7 @@ impl Drive {
             && self.physical == crate::platform::win::monitor::user_input_count()
             && !e.contains("прервано") {
             // Only fixed local labels. Do not echo provider text or credentials.
-            let label = if e.contains("заблокировано") {
-                crate::i18n::bi("Action blocked", "Действие заблокировано")
-            } else if self.local_only && e.contains("подключите ИИ") {
-                crate::i18n::bi("Set up AI in Settings", "Подключите ИИ в настройках")
-            } else {
-                crate::i18n::bi("Check WinDive for details", "Подробности в окне WinDive")
-            };
+            let label = crate::ui::command_error(e);
             crate::overlay::answer(crate::scene::window(),label,None);
         } else {
             crate::overlay::hide();
@@ -776,7 +773,13 @@ impl Drive {
         }
         if let Some(target) = quick_open_app(task) {
             crate::apps::init();
-            let opened = self.input.open_app(target)?;
+            let opened = match self.input.open_app(target) {
+                Ok(opened) => opened,
+                // Only failures before dispatch are safe to delegate.
+                Err(e) if matches!(e.as_str(), "Приложение не найдено" | "Не найден исполняемый файл" | "Не удалось открыть приложение") =>
+                    return self.run_agent(cfg, task, emit),
+                Err(e) => return Err(e),
+            };
             let label = if crate::i18n::ui() == crate::i18n::Lang::Ru {
                 format!("Открыто: {opened}.")
             } else {
@@ -797,7 +800,7 @@ impl Drive {
         self.run_agent(cfg, task, emit)
     }
     fn run_agent(&mut self, cfg: &Settings, task: &str, emit: &mut impl FnMut(String)) -> Result<(), String> {
-        if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ в настройках.".into()); }
+        if self.local_only || settings::ui_route() == 4 { return Err("Для этой команды подключите ИИ или агента в настройках.".into()); }
         self.check(true)?;
         validate_planner(cfg)?;
         emit(crate::i18n::bi("Connecting to the AI service…", "Подключаюсь к сервису ИИ…").into());
