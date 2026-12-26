@@ -176,8 +176,11 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
 }
 /// Single-app launch commands handled locally without an API key or cloud latency.
 fn quick_open_app(task: &str) -> Option<&'static str> {
-    let lower = task.trim().to_lowercase();
-    let clean = lower.trim_end_matches(['.', '!', '?']).trim();
+    let mut clean = task.trim().to_lowercase();
+    for polite in [", пожалуйста,", ", пожалуйста", "пожалуйста,", ", please,", ", please", "please,"] {
+        clean = clean.replace(polite, " ");
+    }
+    let clean = clean.trim_end_matches(['.', '!', '?']).trim();
     if [",", " и ", " and ", "затем", "then", "напиши", "найди", "введи", "http", "://", "сайт"]
         .iter()
         .any(|w| clean.contains(w))
@@ -189,7 +192,10 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
         .find_map(|p| clean.strip_prefix(p))?
         .trim();
     loop {
-        let stripped = ["пожалуйста ", "мне ", "сейчас ", "программу ", "программа ", "приложение ", "окно ", "please ", "the "]
+        let stripped = [
+            "пожалуйста ", "для меня ", "мне ", "нам ", "сейчас ",
+            "программу ", "программа ", "приложение ", "окно ", "please ", "for me ", "the ",
+        ]
             .iter()
             .find_map(|p| rest.strip_prefix(p));
         match stripped {
@@ -197,7 +203,7 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
             None => break,
         }
     }
-    let rest = rest.trim_end_matches(" пожалуйста").trim();
+    let rest = rest.trim_end_matches(" пожалуйста").trim_end_matches(" please").trim();
     if matches!(rest, "браузер" | "браузеры" | "интернет" | "browser" | "web browser") {
         return Some("браузер");
     }
@@ -207,6 +213,8 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
 #[test]
 fn quick_open_app_handles_single_launches_only() {
     assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
+    assert_eq!(quick_open_app("Открой для меня браузер"), Some("браузер"));
+    assert_eq!(quick_open_app("Запусти, пожалуйста, Блокнот"), Some("notepad.exe"));
     for verb in ["открыть", "запустить", "включить"] {
         assert_eq!(quick_open_app(&format!("{verb} браузер")),Some("браузер"));
     }

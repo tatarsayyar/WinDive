@@ -894,6 +894,7 @@ fn desktop(
     task: Option<&str>,
     events: mpsc::Receiver<Event>,
     turn: &AtomicU64,
+    acted: &AtomicBool,
     emit: &mut impl FnMut(String),
 ) -> ResultOf<&'static str> {
     let mut cap = WinCapture::new()?;
@@ -1073,7 +1074,7 @@ fn desktop(
                         }
                     }
                     if task.is_some() && called {
-                        return Ok("task_done");
+                        acted.store(true, SeqCst);
                     }
                 }
                 _ => return Err("Неизвестный инструмент Live".into()),
@@ -1173,7 +1174,9 @@ fn loop_io(
     task: Option<&str>,
     notices: mpsc::Receiver<ResultOf<MicNotice>>,
     turn: &AtomicU64,
+    stop: &AtomicBool,
     quit: &AtomicBool,
+    acted: &AtomicBool,
     events: mpsc::SyncSender<Event>,
     continuity: &std::sync::Mutex<LiveContinuity>,
 ) -> ResultOf<&'static str> {
@@ -1193,7 +1196,7 @@ fn loop_io(
             .try_send(event)
             .map_err(|_| "Live WS · очередь команд недоступна.")
     };
-    while !quit.load(SeqCst) {
+    while !quit.load(SeqCst) && !stop.load(SeqCst) {
         out.pump()?;
         if task.is_none() {
             match notices.try_recv() {
@@ -1203,8 +1206,9 @@ fn loop_io(
                     send(Event::Text("Микрофон занят. Поток приостановлен.".into()))?;
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(mpsc::TryRecvError::Disconnected) if !quit.load(SeqCst) =>
+                Err(mpsc::TryRecvError::Disconnected) if !quit.load(SeqCst) && !stop.load(SeqCst) =>
                     return Err("Остановлен микрофон Live".into()),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok("canceled"),
                 Err(_) => (),
             }
         }
@@ -1298,7 +1302,7 @@ fn loop_io(
                 transcript.push_str(text);
             }
         }
-        if task.is_none() {
+        {
             let mut pcm = |b64: &str| {
                 out.push(&BASE64.decode(b64.as_bytes()).map_err(|_| "Live PCM")?)?;
                 if trace && !audio_active {println!("live audio_out ms={}",clock.elapsed().as_millis());}
@@ -1316,18 +1320,28 @@ fn loop_io(
                 }
             }
         }
-        if content["turnComplete"] == true || kind == "response.done" {
+        let turn_done = content["turnComplete"] == true || kind == "response.done";
+        let has_tool = msg.get("toolCall").is_some() || realtime_calls(&msg).next().is_some();
+        if turn_done {
             audio_active=false;
-            if task.is_none() && msg.get("toolCall").is_none() && realtime_calls(&msg).next().is_none() {
+            if task.is_none() && !has_tool {
                 let _ = events.try_send(Event::Listening);
             }
         }
-        if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
+        if turn_done && !transcript.is_empty() {
             let reply = std::mem::take(&mut transcript);
             if let Ok(mut c) = continuity.lock() {
                 c.note("assistant", &reply);
             }
             send(Event::Text(format!("Ответ · {reply}")))?;
+        }
+        if turn_done && task.is_some() && acted.load(SeqCst) && !has_tool {
+            let drain = Instant::now();
+            while out.queued() && !quit.load(SeqCst) && !stop.load(SeqCst) && drain.elapsed() < Duration::from_secs(12) {
+                out.pump()?;
+                thread::sleep(Duration::from_millis(15));
+            }
+            return Ok("task_done");
         }
         if !live.google && kind=="response.done" {
             let has_calls = realtime_calls(&msg).next().is_some();
@@ -1458,6 +1472,7 @@ impl Drive {
                 let (tx, rx) = mpsc::sync_channel(24);
                 let epoch = AtomicU64::new(0);
                 let quit = AtomicBool::new(false);
+                let acted = AtomicBool::new(false);
                 let stop = self.stop.clone();
                 let turn = AtomicU64::new(0);
                 let (events, commands) = mpsc::sync_channel(16);
@@ -1495,12 +1510,12 @@ impl Drive {
                         })
                     });
                     let audio = scope.spawn(|| {
-                        let result = loop_io(&live, task, notices, &turn, &quit, events, &continuity);
+                        let result = loop_io(&live, task, notices, &turn, &stop, &quit, &acted, events, &continuity);
                         quit.store(true, SeqCst);
                         turn.fetch_add(1, SeqCst);
                         result
                     });
-                    let result = desktop(self, &live, task, commands, &turn, emit);
+                    let result = desktop(self, &live, task, commands, &turn, &acted, emit);
                     drop(finish);
                     let audio = audio.join().map_err(|_| "Сбой аудиопотока Live")?;
                     if let Some(upload) = upload {
