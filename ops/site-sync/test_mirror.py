@@ -10,6 +10,7 @@ from unittest.mock import patch
 from cryptography.exceptions import InvalidSignature
 
 import mirror as m
+import sync_showcase
 
 
 class CurrentShowcaseTests(unittest.TestCase):
@@ -24,12 +25,14 @@ class CurrentShowcaseTests(unittest.TestCase):
             stage = Path(tmp)
             tag = "v" + (docs / "screens/gallery.txt").read_text(encoding="utf-8-sig").split()[0]
             m.render(stage, tag, 11753472, "a"*16, "", archive.getvalue())
-            self.assertEqual(m.sha((stage / "orbit-15-squall.mp3").read_bytes()),
-                             "269a5c177b795edacda0b6a6cad25a296a56e6584aa54bb4d9e31f6ffee3cde1")
+            sync_showcase.verify_orbit(stage)
             self.assertFalse((stage / "orbit-link.html").exists())
             self.assertIn("player.handoff(", (stage / "site.js").read_text(encoding="utf8"))
             for page in m.PAGES:
                 self.assertIn("orbit.js?v=aaaaaaaaaaaa", (stage / page).read_text(encoding="utf8"))
+            (stage / "orbit-15-squall.mp3").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "Orbit"):
+                sync_showcase.verify_orbit(stage)
 
 
 class MirrorTests(unittest.TestCase):

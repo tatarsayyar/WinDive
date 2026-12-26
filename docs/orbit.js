@@ -15,7 +15,7 @@
   }
   const track=new URL('orbit-15-squall.mp3',document.currentScript.src);
   async function load(){
-    const response=await fetch(track);
+    const response=await fetch(track,{cache:'force-cache',priority:'high'});
     if(!response.ok)throw Error('Unable to load Orbit');
     return response.arrayBuffer();
   }
@@ -64,10 +64,11 @@
       return {pcm,base:pcm.duration>loop+.025?encoderDelay:0};
     };
     const bytes=new Uint8Array(raw);
-    if(at>loop-8||bytes.length!==2208524||bytes[128]!==88)return full();
+    const count=initial?.mode===2?112:320;
+    if(at>loop-count*frameSec||bytes.length!==2208524||bytes[128]!==88)return full();
     // The Xing frame ends at 284 in Squall 269a5c17. Include bit reservoir preroll.
     const rate=[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320];
-    const first=Math.max(0,Math.floor(at/frameSec)-16),count=320;
+    const first=Math.max(0,Math.floor(at/frameSec)-16);
     let pos=284,begin=pos;
     for(let i=0;i<first+count;i++){
       const header=bytes[pos+2],kbps=rate[header>>4];
@@ -117,13 +118,13 @@
     }
     function seconds(){
       if(media)return media.readyState?media.currentTime%loop:offset;
-      if(!source)return offset;
+      if(!source)return anchor?(offset+Math.max(0,stamp()-anchor)*.001)%loop:offset;
       const out=ctx.getOutputTimestamp?.();
       const t=out?.performanceTime>0?Math.min(ctx.currentTime,out.contextTime+Math.max(0,performance.now()-out.performanceTime)/1000):ctx.currentTime;
       return (offset+Math.max(0,t-start))%loop;
     }
     function pack(){
-      const mode=!desired?0:last==='playing'?2:1;
+      const mode=!desired?0:(last==='playing'||anchor)?2:1;
       return ['o15',stamp(),Math.floor(seconds()*1000),Math.round(level*100),mode].join('-');
     }
     function schedule(track,when,at){
@@ -151,17 +152,19 @@
           const elapsed=anchor?(stamp()-anchor)*.001:0;
           // Slow transfers must keep musical time even beyond the short decode window.
           if(elapsed>0){
-            if(elapsed>=5&&track.next){
+            if(track.next&&elapsed+offset+track.base>track.pcm.duration-.75){
               waiting=true;
               track.next.then(full=>{waiting=false;if(full)sync();else{score=null;notify('error')}});
               return;
             }
-            offset=(offset+elapsed)%loop;
+            // Match the point that will be audible when the first new buffer reaches the device.
+            const latency=Math.min(.25,(ctx.baseLatency||0)+(ctx.outputLatency||0));
+            offset=(offset+elapsed+latency)%loop;
           }
           anchor=0;
           start=ctx.currentTime;
           source=schedule(track,start,offset);
-          ramp(desired,initial?.mode===2 ? .028 : .14);
+          ramp(desired,initial?.mode===2 ? .008 : .14);
           if(track.next){
             const intro=source;
             track.next.then(masterTrack=>{

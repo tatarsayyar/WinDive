@@ -5,6 +5,7 @@ or inside a ~10s ubuntu-latest GitHub Action on `release: published`.
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
 import re
 import sys
@@ -175,6 +176,21 @@ def sync_history(text: str, rel: dict) -> str:
     return text.rstrip() + "\n\n" + entry
 
 
+def verify_orbit(docs: Path) -> None:
+    """Reject an old two-tab bundle before publishing the release snapshot."""
+    player = (docs / "orbit.js").read_text(encoding="utf-8")
+    ui = (docs / "site.js").read_text(encoding="utf-8")
+    track = "orbit-15-squall.mp3"
+    digest = "269a5c177b795edacda0b6a6cad25a296a56e6584aa54bb4d9e31f6ffee3cde1"
+    if (track not in player or "player.handoff(" not in ui or "window.open(" in player
+            or "createOrbit.pair" in ui or hashlib.sha256((docs / track).read_bytes()).hexdigest() != digest):
+        raise ValueError("Orbit: missing track or obsolete cross-tab player")
+    for folder in (docs, docs / "ru", docs / "en"):
+        page = (folder / "index.html").read_text(encoding="utf-8")
+        if not 0 < page.find("orbit.js?") < page.find("site.js?"):
+            raise ValueError(f"Orbit: missing or misordered scripts in {folder.name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync WinDive README/docs/HISTORY to latest signed release")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
@@ -196,6 +212,7 @@ def main() -> int:
     for path, updater in targets:
         if path.is_file() and update_text(path, updater):
             changed.append(path.relative_to(root).as_posix())
+    verify_orbit(root / "docs")
     print(json.dumps({"tag": rel["tag"], "size": rel["size"], "sha256": rel["sha256"], "changed": changed}))
     return 0
 
