@@ -704,16 +704,17 @@ impl Drive {
         if (password.is_none() && private_text(task)) || (!cfg.key.is_empty() && task.contains(&cfg.key)) {
             return Err("Конфиденциальные данные не отправлены. Для локального ввода выберите поле пароля.".into());
         }
-        // Minimize only our own UI, then bind input to the newly verified foreground.
-        self.leave_window()?;
         let audio = settings::audio();
         let harness = audio.active_harness();
         if !harness.is_empty() && password.is_none() && !own_command(task) {
+            let _ = self.leave_window();
             let result = crate::agent_bridge::route(self, harness, task)?;
             self.result = Some(result.clone());
             emit(result);
             return Ok(());
         }
+        // Minimize only our own UI, then bind input to the newly verified foreground.
+        self.leave_window()?;
         // A quoted step in a guidance request is data, never a local gesture.
         if guidance_only(task) {
             return self.run_agent(cfg, task, emit);

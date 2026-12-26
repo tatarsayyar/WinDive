@@ -72,6 +72,8 @@ fn quiet_tail_overlaps_the_pause_guard() {
     assert!(DRAIN_QUIET * 20 >= 200);
     assert!(DICTATION_END >= 20 && DICTATION_END * 20 <= 520);
     assert!(DICTATION_EOU_TAIL >= EOU_TAIL_FRAMES);
+    let flush = DICTATION_END.max(END_FRAMES) + DICTATION_EOU_TAIL.max(EOU_TAIL_FRAMES) + 2;
+    assert!(flush > DICTATION_END + DICTATION_EOU_TAIL);
 }
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
