@@ -490,6 +490,7 @@ impl Session {
         let now = Instant::now();
         let mut last_err = String::from("Live WS недоступен.");
         let mut live = None;
+        let mut connected_idx = 0usize;
         for (idx, slot) in candidates.into_iter().enumerate() {
             if stop.load(SeqCst) {
                 return Err("Остановлено".into());
@@ -509,6 +510,7 @@ impl Session {
                     if idx > 0 || continuity_brief.is_some() || use_handle.is_some() {
                         crate::health(format_args!("live_pool_switched idx={idx} model={} resumed={}", slot.model, use_handle.is_some()));
                     }
+                    connected_idx = idx;
                     live = Some(s);
                     break;
                 }
@@ -520,8 +522,8 @@ impl Session {
         }
         let live = live.ok_or(last_err)?;
         let connected_ms = now.elapsed().as_millis();
-        crate::health(format_args!("live_connected http=101 ms={connected_ms}"));
-        println!("live connected HTTP 101 ms={connected_ms}");
+        crate::health(format_args!("live_connected http=101 ms={connected_ms} model={} slot={connected_idx}", live.model));
+        println!("live connected HTTP 101 ms={connected_ms} model={} slot={connected_idx}", live.model);
         emit(crate::i18n::bi("Connected", "Подключено").into());
         Ok(live)
     }
@@ -602,7 +604,9 @@ fn live_plan(plan: &str) -> Result<Vec<Value>,String> {
     let mut doc: Value = serde_json::from_str(plan).map_err(|_| RETRY_PLAN)?;
     if doc.is_array() { doc = json!({"steps":doc}); }
     let steps = if let Some(list) = doc.get("steps") {
-        if doc.as_object().is_none_or(|o|o.len()!=1) { return Err(RETRY_PLAN.into()); }
+        if doc.as_object().is_none_or(|o| !o.keys().all(|k| matches!(k.as_str(), "steps" | "memo"))) {
+            return Err(RETRY_PLAN.into());
+        }
         list.as_array().ok_or(RETRY_PLAN)?.as_slice()
     } else {
         std::slice::from_ref(&doc)

@@ -1038,8 +1038,12 @@ impl Session {
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
             }
             if !matches!(recipient.field, Field::Window(_)) {
-                recipient.stream.append = self.active && self.anchor.as_ref().is_some_and(|a|
-                    a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth);
+                let already_nonempty = recipient.prefix.is_none()
+                    && !recipient.field.equals("")
+                    && !recipient.field.equals("\n");
+                recipient.stream.append = already_nonempty
+                    || (self.active && self.anchor.as_ref().is_some_and(|a|
+                        a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth));
                 self.remember_anchor(&recipient);
             }
             recipient.stream.last = started.max(recipient.stream.idle).min(end.checked_sub(Duration::from_millis(1)).unwrap_or(end));

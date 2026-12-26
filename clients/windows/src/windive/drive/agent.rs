@@ -1818,13 +1818,14 @@ impl Drive {
                 if kind == "error" {
                     if !fallback && !guide_only && !sensitive(&v) && !private_text(&v)
                         && (completed_steps == 0
+                            || v.trim().is_empty()
                             || ["not found","cannot find","not visible","не найден","не наш","не вижу"].iter().any(|m| v.to_lowercase().contains(m)))
                     {
                         fallback = true;
-                        if completed_steps == 0 {
+                        if completed_steps == 0 || v.trim().is_empty() {
                             cascade.unchanged();
                         }
-                        last_note = Some(json!({"action":"unavailable","effect":"Do not give up yet. Inspect the screenshot/UI, or use click, scroll, browser_read, open_url, or shortcuts to make concrete progress."}));
+                        last_note = Some(json!({"action":"unavailable","effect":"Do not give up with an empty error. Inspect the screenshot/UI, dismiss popups/cookies, click a visible target, or use browser_read + open_url to make concrete progress."}));
                         continue 'observe;
                     }
                     return Err(v);

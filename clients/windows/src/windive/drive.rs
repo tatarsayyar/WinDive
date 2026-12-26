@@ -809,7 +809,23 @@ impl Drive {
         if let Some(steps)=local(task) {
             for a in steps {
                 self.check_activation(&a,task)?;
+                let before_win = crate::scene::window();
                 self.execute(&a,[0.;4])?;
+                let val = a["value"].as_str().unwrap_or("");
+                if matches!(val, "alt+tab" | "ctrl+w" | "alt+f4" | "win+m" | "win+d" | "win+shift+m") {
+                    // Wait briefly for Windows/browser to finish tab close or focus switch
+                    // so rapid back-to-back commands never fire into mid-transition air.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    while std::time::Instant::now() < deadline {
+                        if val == "alt+tab" && crate::scene::window() != before_win {
+                            std::thread::sleep(Duration::from_millis(25));
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                } else if matches!(val, "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+s") {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
             }
             return Ok(());
         }
