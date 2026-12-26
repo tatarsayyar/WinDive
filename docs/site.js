@@ -297,6 +297,7 @@ function setupOrbit() {
     paint=null;
   });
   canvas.addEventListener('webglcontextrestored',init);
+  let waiting=!!window.createOrbit?.incoming;
   let last=0;
   const image=ring.querySelector('img');
   const glow=ring.querySelector('.core');
@@ -351,10 +352,11 @@ function setupOrbit() {
         b.setAttribute('y1',12-Number(b.dataset.h));
         b.setAttribute('y2',12+Number(b.dataset.h));
       }
-    } else if(paint===undefined)init();
+    } else if(!waiting&&paint===undefined)init();
     last=performance.now();
     frame=requestAnimationFrame(draw);
   }
+  if(waiting)window.createOrbit.incoming.then(()=>{waiting=false;refresh()});
   motion.addEventListener('change',refresh);
   document.addEventListener('visibilitychange',refresh);
   new IntersectionObserver(([item])=>{

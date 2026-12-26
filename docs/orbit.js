@@ -43,7 +43,17 @@
   }catch{}
   const quiet=initial?.mode===0;
   let last='idle', callback;
-  const notify=s=>{if(last!==s){last=s;callback?.(s)}};
+  // On navigation let the short audio segment start before compiling graphics.
+  // Never wait for a gesture, an unavailable decoder or a stalled connection.
+  let ready;
+  const incoming=initial?.mode===2?new Promise(resolve=>{
+    ready=resolve;
+    setTimeout(resolve,180);
+  }):null;
+  const notify=s=>{
+    if(s==='playing'||s==='error')ready?.();
+    if(last!==s){last=s;callback?.(s)}
+  };
   // Start from a short range of the existing MP3, on exact MPEG frame boundaries.
   // No re-encoding. Fall back to the gapless master for other encodings or the seam.
   const encoderDelay=1105/48000, frameSec=1152/48000;
@@ -254,6 +264,7 @@
   if(player&&!quiet)player.play(level);
   window.createOrbit=fn=>{player?.listen(fn);return player};
   // Only the effect buffer follows the frame budget. Keep text and controls native.
+  window.createOrbit.incoming=incoming;
   window.createOrbit.resolution=()=>{
     const compact=matchMedia('(max-width: 760px), (max-height: 520px) and (pointer: coarse)');
     let tier=0,count=0,elapsed=0,previous=0;
