@@ -2358,7 +2358,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // X cancels immediately and hides the strip in 0ms without blocking the UI thread.
             crate::overlay::POWER if matches!(MODE.get(),Mode::Live|Mode::Task|Mode::Stopping)=>stop(hwnd),
             WM_HOTKEY if wp.0==RESTORE_HOTKEY as usize => tray::show(hwnd),
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {mark::apply(hwnd); let _=tray::sync(hwnd);},
+            WM_THEMECHANGED => { mark::apply(hwnd); let _ = tray::sync(hwnd); }
+            WM_SETTINGCHANGE if lp.0 != 0 => {
+                // Only sync tray icon when Windows theme actually changed — never
+                // spam synchronous Shell_NotifyIconW on unrelated system broadcasts.
+                let ptr = lp.0 as *const u16;
+                let mut n = 0usize;
+                while n < 32 && *ptr.add(n) != 0 { n += 1; }
+                if std::slice::from_raw_parts(ptr, n).iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
+                    mark::apply(hwnd);
+                    let _ = tray::sync(hwnd);
+                }
+            }
             hotkey::TOGGLE => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),

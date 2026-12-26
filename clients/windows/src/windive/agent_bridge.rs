@@ -242,7 +242,20 @@ fn local() -> R<PathBuf> {
 fn client(mode: u8) -> R<Command> {
     let dir = local()?.parent().unwrap().to_owned();
     let path = match mode {
-        1 => dir.join("agy/bin/agy.exe"),
+        1 => {
+            let direct = dir.join("agy/bin/agy.exe");
+            if direct.is_file() {
+                direct
+            } else {
+                std::env::var_os("PATH")
+                    .and_then(|p| {
+                        std::env::split_paths(&p)
+                            .map(|d| d.join("agy.exe"))
+                            .find(|cand| cand.is_file())
+                    })
+                    .unwrap_or(direct)
+            }
+        }
         2 => {
             let apps = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(OFFLINE)?).join("WindowsApps");
             std::fs::read_dir(apps)

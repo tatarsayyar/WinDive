@@ -703,16 +703,24 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
     };
     Some((pos, image))
 }
-// Sample the transparent gap above the bars without retaining any pixels.
-fn light_under_cloud(pos: POINT, dpi: f32, prior: bool) -> bool {
+// Read Windows app theme from Registry instead of GetPixel(GetDC(None)).
+// GetPixel on the desktop DC forces a synchronous DWM GPU->CPU stall every call.
+fn apps_light_theme() -> bool {
+    use windows::Win32::System::Registry::*;
+    let mut value = 1u32;
+    let mut size = 4u32;
     unsafe {
-        let dc = GetDC(None);
-        if dc.is_invalid() { return prior; }
-        let rgb = GetPixel(dc, pos.x + (40.*dpi).round() as i32, pos.y + (24.*dpi).round() as i32).0;
-        let _ = ReleaseDC(None, dc);
-        if rgb == u32::MAX { return prior; }
-        let luma = 54*(rgb&255) + 183*((rgb>>8)&255) + 19*((rgb>>16)&255);
-        luma > 256 * if prior { 111 } else { 140 }
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+            && value != 0
     }
 }
 
@@ -873,17 +881,25 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let show=state!=0 && (over || changed.elapsed()<Duration::from_millis(2400));
         let target=if show {1.} else {0.};
         let animate=wing!=target || hover!=over;
-        if rendered==state && state!=0 && (animate || sampled.elapsed()>=Duration::from_millis(40)) {
+        let peek_level=MIC_PEAK.load(Ordering::Relaxed);
+        let interval=if animate {
+            Duration::from_millis(33)
+        } else if peek_level>0 || meter>0 {
+            Duration::from_millis(90)
+        } else {
+            Duration::from_millis(200)
+        };
+        if rendered==state && state!=0 && (animate || sampled.elapsed()>=interval) {
             let dt=sampled.elapsed().as_secs_f32();
             sampled=Instant::now();
-            let next=(wing+(target-wing).clamp(-dt*6.,dt*6.)).clamp(0.,1.);
+            let next=(wing+(target-wing).clamp(-dt*7.,dt*7.)).clamp(0.,1.);
             let raw=MIC_PEAK.swap(0,Ordering::Relaxed);
             let level=(raw/2).max(meter.saturating_sub(1));
-            phase=(phase+dt.min(0.1)*(1.25+level as f32*0.29))%std::f32::consts::TAU;
+            phase=(phase+dt.min(0.25)*(1.15+level as f32*0.28))%std::f32::consts::TAU;
             if let Some(panel)=controls.as_mut()
-                && let Some((pos,image))=panel.frame.as_mut() {
-                if tone.is_none_or(|t:Instant| t.elapsed()>=Duration::from_millis(500)) {
-                    light=light_under_cloud(*pos,dpi,light);
+                && let Some((_,image))=panel.frame.as_mut() {
+                if tone.is_none_or(|t:Instant| t.elapsed()>=Duration::from_secs(5)) {
+                    light=apps_light_theme();
                     tone=Some(Instant::now());
                 }
                 let frame=Surface::floating(state,i18n::ui(),dpi,level*2,phase,next*next*(3.-2.*next),over,light)?;
@@ -903,7 +919,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             *origin=pair_position(work,*origin,w,dpi,None);
             let origin=*origin;
             if panel.present(0,0,255).is_some() {
-                crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + if wing>0. {w} else {(72.*dpi) as i32}, origin.y + h);
+                let hit_w = if over { w } else if wing > 0. { (225.*dpi) as i32 } else { (76.*dpi) as i32 };
+                crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + hit_w, origin.y + h);
                 VISIBLE_ANCHOR.set(POINT{x:origin.x+(40.*dpi).round() as i32,y:origin.y+(RIBBON_INSET*dpi).round() as i32});
                 strip=Some((work,dpi,origin,w));
             }
@@ -996,14 +1013,16 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             }
         }
         // Wake IMMEDIATELY on any Win32 click/drag/thread message (0ms lag!),
-        // and sleep cleanly with 0% CPU when nothing is animating.
+        // and sleep cleanly at adaptive pace (<=1% CPU active, 0% idle).
         if !had_event {
-            let wait_ms = if animate {16} else if PRESS.get().is_some() {
-                12
-            } else if active.is_some() || indicator.is_some() {
+            let wait_ms = if animate {
                 33
+            } else if PRESS.get().is_some() {
+                16
+            } else if active.is_some() || indicator.is_some() {
+                45
             } else if state != 0 {
-                40
+                if meter > 0 { 90 } else { 200 }
             } else {
                 500
             };

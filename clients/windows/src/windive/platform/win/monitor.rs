@@ -3,7 +3,7 @@ use crate::platform::keys::EXTRA_INFO;
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -23,6 +23,7 @@ static FIRST: AtomicU64 = AtomicU64::new(0);
 static PANEL_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static GRIP_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static ALT: AtomicBool = AtomicBool::new(false);
+static CUSTOM_KEY: AtomicU16 = AtomicU16::new(0);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static ESC: AtomicU64 = AtomicU64::new(0);
 static PRESSED: AtomicBool = AtomicBool::new(false);
@@ -56,6 +57,9 @@ pub fn clear_dictation_grip() {
 }
 pub fn dictation_alt_shortcut(on: bool) {
     ALT.store(on, SeqCst)
+}
+pub fn dictation_custom_shortcut(code: u16) {
+    CUSTOM_KEY.store(code, SeqCst)
 }
 fn count(n: &AtomicU64) -> u64 {
     if INVALID.load(SeqCst) { u64::MAX } else { n.load(SeqCst) }
@@ -138,14 +142,25 @@ fn on_key(vk: u32, down: bool) {
         escape()
     }
     if down {
-        let alt = ALT.load(SeqCst);
-        let chord = matches!(vk, 17 | 162 | 163)
-            || if alt {
-                matches!(vk, 18 | 164 | 165)
-                    || vk == 68 && unsafe { GetAsyncKeyState(17) < 0 && GetAsyncKeyState(18) < 0 }
-            } else {
-                matches!(vk, 91 | 92)
-            };
+        let custom = CUSTOM_KEY.load(SeqCst);
+        let chord = if custom != 0 {
+            let ck = (custom & 255) as u32;
+            let cm = custom >> 8;
+            let is_mod = (cm & 1 != 0 && matches!(vk, 18 | 164 | 165))
+                || (cm & 2 != 0 && matches!(vk, 17 | 162 | 163))
+                || (cm & 4 != 0 && matches!(vk, 16 | 160 | 161))
+                || (cm & 8 != 0 && matches!(vk, 91 | 92));
+            is_mod || (ck != 0 && vk == ck)
+        } else {
+            let alt = ALT.load(SeqCst);
+            matches!(vk, 17 | 162 | 163)
+                || if alt {
+                    matches!(vk, 18 | 164 | 165)
+                        || vk == 68 && unsafe { GetAsyncKeyState(17) < 0 && GetAsyncKeyState(18) < 0 }
+                } else {
+                    matches!(vk, 91 | 92)
+                }
+        };
         notify(chord)
     }
 }

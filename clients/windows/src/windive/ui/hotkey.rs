@@ -209,7 +209,26 @@ thread_local! {
     static WORD: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+fn live_mods() -> u16 {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+    let mut m = 0u16;
+    if down(18) || down(164) || down(165) { m |= 1; }
+    if down(17) || down(162) || down(163) { m |= 2; }
+    if down(16) || down(160) || down(161) { m |= 4; }
+    if down(91) || down(92) { m |= 8; }
+    m
+}
+
 impl Custom {
+    fn sync_mods(&mut self, real: u16) {
+        // Clear any stale modifier bit whose keyup was dropped by an elevated window (UAC/Admin).
+        self.mods &= real;
+        if self.mods == 0 && self.pending & 255 == 0 {
+            self.pending = 0;
+            self.blocked = false;
+            self.swallowed = false;
+        }
+    }
     fn update(&mut self,k:u16,down:bool,binding:u16) -> (bool,u16) {
         let bit=modifier(k);
         let recording=binding==0;
@@ -359,6 +378,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 return unsafe {CallNextHookEx(None,code,wp,lp)};
             }
             let mut state=CUSTOM.get();
+            if down { state.sync_mods(live_mods()); }
             let (eat,key)=state.update(event.vkCode as u16,down,binding);
             CUSTOM.set(state);
             if key!=0 {
@@ -482,6 +502,7 @@ fn detach(hwnd: HWND, choice: Choice) {
         }
     }
     CHORD.set(Chord::default());
+    CUSTOM.set(Custom::default());
 }
 
 fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
@@ -533,9 +554,11 @@ fn apply(hwnd: HWND, next: Choice, persist: bool) -> Result<(), &'static str> {
         detach(hwnd, old);
     }
     BINDING.store(binding,Ordering::Release);
+    CUSTOM.set(Custom::default());
     ACTIVE.set(next);
     HOOK_ACTIVE.store(matches!(next, Choice::CtrlWin|Choice::Custom), Ordering::Release);
     crate::platform::win::monitor::dictation_alt_shortcut(next == Choice::CtrlAltD);
+    crate::platform::win::monitor::dictation_custom_shortcut(binding);
     Ok(())
 }
 
@@ -591,8 +614,13 @@ pub(super) fn install(hwnd: HWND) {
             )
         })
         .and_then(|(choice, legacy)| {
-            apply(hwnd, choice, false)?;
-            if legacy { save_choice(choice).map_err(|_| save_error())?; }
+            let effective = if choice == Choice::Custom && !allowed(crate::settings::audio().custom_key) {
+                Choice::CtrlWin
+            } else {
+                choice
+            };
+            apply(hwnd, effective, false)?;
+            if legacy || effective != choice { save_choice(effective).map_err(|_| save_error())?; }
             Ok(())
         });
     set(child(hwnd, PREF_MODE), &caption());
