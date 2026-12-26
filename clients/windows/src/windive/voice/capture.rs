@@ -740,7 +740,7 @@ fn capture_loop<T>(
                     }
                 }
             }
-            Ok(None) if last.elapsed() < Duration::from_secs(if remote { 6 } else { 5 }) => {
+            Ok(None) if last.elapsed() < Duration::from_secs(if remote { 45 } else { 5 }) => {
                 thread::sleep(Duration::from_millis(2))
             }
             result => {

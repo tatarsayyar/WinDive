@@ -1838,8 +1838,23 @@ impl Drive {
                 if matches!(kind.as_str(), "done" | "say" | "answer" | "highlight") {
                     if multi_step && kind == "done" && !guide_only && !done_verified && completed_steps > 0 {
                         done_verified = true;
+                        // Escalate verification to the next stronger planner instead of re-asking
+                        // the same fast/low-effort slot that just tried to exit early.
+                        cascade.unchanged();
                         if self.trace { println!("done_verified=true"); }
-                        last_note = Some(json!({"action":"verify_all","effect":"Before finishing this multi-step task, inspect the current screen and confirm EVERY requested step (including saving, copying, or final state) is complete. Perform any missing step now, or return done again if fully verified."}));
+                        let needs_typing = ["допиши", "напиши", "введи", "type ", "write ", "add line", "добавь строку"]
+                            .iter().any(|w| request.contains(w));
+                        let did_type = history.iter().any(|h| h["action"] == "type");
+                        let needs_tabs = ["вкладк", "tab", "две статьи", "2 статьи", "два матча", "2 матча", "two articles"]
+                            .iter().any(|w| request.contains(w));
+                        let extra = if needs_typing && !did_type {
+                            " You have NOT typed any text yet! Type the requested text, save if asked, and verify it on screen."
+                        } else if needs_tabs && !history.iter().any(|h| matches!(h["action"].as_str(), Some("open_url" | "browser_read"))) {
+                            " Confirm ALL requested tabs are actually open in the browser (use browser_read + open_url or ctrl+click links if needed)."
+                        } else {
+                            ""
+                        };
+                        last_note = Some(json!({"action":"verify_all","effect":format!("Before finishing this multi-step task, inspect the current screen and confirm EVERY requested step (including typing, saving, opening all tabs, drawing all requested parts, or final state) is visibly complete.{extra} Perform any missing step now, or return done again ONLY if 100% verified.")}));
                         continue 'observe;
                     }
                     let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
