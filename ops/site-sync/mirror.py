@@ -230,6 +230,8 @@ def render(stage, tag, size, revision, body, source):
         needs_score = b'orbit.js?' in asset("index.html")
         if needs_score:
             score = asset("orbit.js")
+            if b"orbit-15-squall.mp3" in score:
+                put(stage, "orbit-15-squall.mp3", asset("orbit-15-squall.mp3"))
             put(stage, "orbit.js", score)
             if b"/orbit-link.html" in score:
                 relay = asset("orbit-link.html")

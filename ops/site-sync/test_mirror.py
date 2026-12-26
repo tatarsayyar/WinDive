@@ -3,11 +3,33 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import io
+import zipfile
 from unittest.mock import patch
 
 from cryptography.exceptions import InvalidSignature
 
 import mirror as m
+
+
+class CurrentShowcaseTests(unittest.TestCase):
+    def test_one_tab_orbit_survives_release_refresh(self):
+        docs = Path(__file__).resolve().parents[2] / "docs"
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for file in docs.rglob("*"):
+                if file.is_file():
+                    bundle.write(file, "release/docs/" + file.relative_to(docs).as_posix())
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            tag = "v" + (docs / "screens/gallery.txt").read_text(encoding="utf-8-sig").split()[0]
+            m.render(stage, tag, 11753472, "a"*16, "", archive.getvalue())
+            self.assertEqual(m.sha((stage / "orbit-15-squall.mp3").read_bytes()),
+                             "269a5c177b795edacda0b6a6cad25a296a56e6584aa54bb4d9e31f6ffee3cde1")
+            self.assertFalse((stage / "orbit-link.html").exists())
+            self.assertIn("player.handoff(", (stage / "site.js").read_text(encoding="utf8"))
+            for page in m.PAGES:
+                self.assertIn("orbit.js?v=aaaaaaaaaaaa", (stage / page).read_text(encoding="utf8"))
 
 
 class MirrorTests(unittest.TestCase):

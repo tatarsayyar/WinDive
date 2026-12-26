@@ -1,5 +1,38 @@
 'use strict';
 
+// Opt-in only. Count actual animation draws, excluding background time.
+const measuring = new URLSearchParams(location.search).get('fps')==='1';
+const meter = measuring ? (()=>{
+  const badge=document.createElement('output');
+  badge.id='orbit-fps';
+  badge.setAttribute('aria-hidden','true');
+  document.body.append(badge);
+  let start=0, frames=0, last=0;
+  function reset(){start=frames=last=0;badge.textContent='— FPS'}
+  reset();
+  document.addEventListener('visibilitychange',reset);
+  return {
+    reset,
+    draw(now){
+      if(!start || now-last>1000){start=now;frames=0}
+      else frames++;
+      if(now-start>=1200){
+        badge.textContent=Math.round(frames*1000/(now-start))+' FPS';
+        start=now;frames=0;
+      }
+      last=now;
+    }
+  };
+})() : null;
+function measuredLink(path){
+  if(!measuring)return path;
+  const url=new URL(path,location.href);
+  url.searchParams.set('fps','1');
+  return url.href;
+}
+
+if(measuring)document.querySelectorAll('.langs a').forEach(a=>a.href=measuredLink(a.href));
+
 const examples = [...document.querySelectorAll('.prompt [aria-live] span')];
 const next = document.querySelector('.prompt button:not([data-orbit])');
 let index = 0;
@@ -132,8 +165,8 @@ function nebula(canvas) {
       float swell=sin(2.*turn-1.6*p-.53*t);
       float depth=.5+.5*cos(3.*a-.63*t+2.*p);
       float radius=.647+.020*(layer-1.5)+.047*fold+.042*swell+.016*sin(4.*a+t*.52-p);
-      radius+=.023*beat.y+.012*beat.z*sin(a*3.+p-t)+.009*sin(.92*t);
-      float width=.051+.051*depth+.016*swell+.013*beat.y;
+      radius+=(.055+.011*swell)*beat.y+.023*beat.z*sin(a*3.+p-t)+.009*sin(.92*t);
+      float width=.051+.051*depth+.016*swell+.030*beat.y;
       radius+=u*width;
       gl_Position=vec4(radius*vec2(cos(a),sin(a)),0.,1.);
       flow=vec4(a,u,depth,p);
@@ -153,7 +186,7 @@ function nebula(canvas) {
       float edge=exp(-abs(vein-.38)*29.);
       float spec=pow(.5+.5*cos(3.*a-1.05*t+p+.84*vein),8.);
       float energy=(.39+.52*wave+.32*spec)*(.66+.34*d);
-      float lum=core*energy*(.16+.34*filaments+.88*edge)*(.76+.26*beat.y+.48*beat.z);
+      float lum=core*energy*(.16+.34*filaments+.88*edge)*(.76+.46*beat.y+.68*beat.z);
       vec3 warm=mix(vec3(.92,.008,.035),vec3(1.,.36,.16),spec*.71+edge*.26);
       color=vec4(lum*warm,lum);
     }`);
@@ -163,15 +196,17 @@ function nebula(canvas) {
   const beat=gl.getUniformLocation(program,'beat');
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE,gl.ONE);
+  const resolution=window.createOrbit?.resolution?.();
   let size=0;
   const fit=()=>{
-    size=Math.min(1620,Math.ceil(canvas.clientWidth*Math.min(2,devicePixelRatio)));
+    size=Math.min(1620,Math.ceil(canvas.clientWidth*(resolution?.ratio(2)??Math.min(2,devicePixelRatio))));
   };
   fit();
   new ResizeObserver(fit).observe(canvas);
-  return (t,low,high)=>{
+  return (t,low,high,now)=>{
+    if(resolution?.adjust(now))fit();
     if(!size||gl.isContextLost())return;
-    if(canvas.width!==size){
+    if(canvas.width!==size||canvas.height!==size){
       canvas.width=canvas.height=size;
       gl.viewport(0,0,size,size);
     }
@@ -181,23 +216,9 @@ function nebula(canvas) {
   };
 }
 
-// Three coarse levels, normalized for the user's volume. No audio data
-// leaves the document that owns the player.
-function spectrum(meter,volume,bins) {
-  meter.getByteFrequencyData(bins);
-  const hz=meter.context.sampleRate/meter.fftSize;
-  function band(lo,hi) {
-    let peak=0;
-    for(let i=Math.max(1,Math.round(lo/hz));i<=Math.round(hi/hz);i++)peak=Math.max(peak,bins[i]);
-    return Math.max(0,Math.min(1,(peak-106-59*Math.log10(Math.max(.06,volume)))/111));
-  }
-  return [band(50,250),band(260,890),band(900,3200)];
-}
-
 function setupOrbit() {
   const buttons = [...document.querySelectorAll('[data-orbit]')];
   if(!buttons.length)return;
-  let pair;
   const ru=document.documentElement.lang==='ru';
   const ring=document.querySelector('.orb');
   const visual=document.querySelector('.visual');
@@ -205,14 +226,14 @@ function setupOrbit() {
   const original=caption.textContent;
   const motion=matchMedia('(prefers-reduced-motion: reduce)');
   const bars=buttons.map(b=>[...b.querySelectorAll('line')]);
-  const bins=new Uint8Array(512);
+  const base=bars[0].map(line=>Number(line.dataset.h));
   const levelKey='windive-orbit-volume';
-  let volume=.36, meter, active=false, frame=0, visible=true, paint, time=0;
+  let volume=.36, active=false, frame=0, visible=true, paint, time=0;
   let levels=[0,0,0], bass=0, middle=0, air=0;
   const volumeLabel=ru?'Громкость «Орбиты»':'Orbit volume';
   const strip=document.createElement('label');
   strip.className='mix';
-  strip.innerHTML='<span>♫ '+(ru?'Орбита':'Orbit')+'</span><input type="range" min="1" max="100">';
+  strip.innerHTML='<span>♫ '+(ru?'Орбита 15 · Шквал':'Orbit 15 · Squall')+'</span><input type="range" min="1" max="100">';
   const slider=strip.querySelector('input');
   slider.setAttribute('aria-label',volumeLabel);
   strip.hidden=true;
@@ -224,15 +245,13 @@ function setupOrbit() {
   }
   try { volume=Number(localStorage.getItem(levelKey))||volume; } catch {}
   gain(volume);
-  function change(state, analyser) {
-    meter=analyser;
-    if(meter){meter.maxDecibels=-14;meter.smoothingTimeConstant=.47}
+  function change(state) {
     active=state==='playing'||state==='loading';
     if(!active)levels=[0,0,0];
-    pair?.state();
     for (const button of buttons) {
       button.disabled=false;
       button.title=active?(ru?'Остановить «Орбиту»':'Stop Orbit'):(ru?'Послушать «Орбиту»':'Play Orbit');
+      button.title+=ru?' · Шквал':' · Squall';
       button.setAttribute('aria-label',button.title);
     }
     visual.classList.toggle('sounding',active);
@@ -243,33 +262,23 @@ function setupOrbit() {
   const player=window.createOrbit?.(change);
   if(!player)buttons.forEach(b=>b.disabled=true);
   const link=document.querySelector('.maker');
-  link.href='https://sayyar.space/'+(ru?'ru/':'en/');
+  link.href=measuredLink('https://sayyar.space/'+(ru?'ru/':'en/'));
   if(player){
-    pair=window.createOrbit.pair({
-      link,pending:()=>player.pending,playing:()=>active,level:()=>volume,
-      set(on,v){gain(v);if(on)player.play(.72*v);else player.pause()},
-      display(on,v){gain(v);change(on?'playing':'idle')},
-      onMeter(bands){if(active)levels=bands},
-      local(last){if(last)change('idle');else player.play(.72*volume)}
-    });
-    change('idle');
-    if(pair.quiet)gain(pair.quiet);
-    else if(!pair.guest)player.play(.72*volume);
-    if(player.pending&&'requestIdleCallback' in window)
-      requestIdleCallback(window.createOrbit.preload,{timeout:1500});
-    window.addEventListener('pageshow',e=>{
-      if(e.persisted&&!pair.guest&&!pair.quiet&&!history.state?.orbit)player.play(.72*volume);
-    });
-    window.addEventListener('pagehide',()=>{if(active)player.pause()});
+    gain(player.level);
+    for(const a of [link,...document.querySelectorAll('.langs a')]){
+      a.addEventListener('click',e=>{
+        if(e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.altKey||e.shiftKey||a.hash)return;
+        e.preventDefault();
+        player.handoff(a);
+      });
+    }
     function toggle() {
-      if(pair.guest)pair.control(!active,volume);
-      else if(active)player.pause();
-      else player.play(.72*volume);
+      if(active)player.pause();
+      else player.play(volume);
     }
     slider.oninput=()=>{
       gain(Number(slider.value)/100);
-      if(pair.guest)pair.control(true,volume);
-      else if(active){player.play(.72*volume);pair.state()}
+      if(active)player.play(volume);
     };
     buttons.forEach(b=>b.addEventListener('click',toggle));
     document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()});
@@ -293,34 +302,38 @@ function setupOrbit() {
   const glow=ring.querySelector('.core');
   function draw(t) {
     const dt=Math.min(65,t-last);
-    if(dt>=(motion.matches?48:16)) {
+    if(dt>=(motion.matches?48:14)) {
       last=t;
+      meter?.draw(t);
       time+=dt*.001;
-      if(meter && active)levels=spectrum(meter,volume,bins);
+      if(active)levels=player.bands();
       const smooth=(a,b,attack,release)=>a+(b-a)*(1-Math.exp(-dt/(b>a?attack:release)));
-      bass=smooth(bass,levels[0],180,640);
-      middle=smooth(middle,levels[1],78,380);
-      air=smooth(air,levels[2],55,300);
+      // Accentuate the strong Squall attacks while keeping quiet passages soft.
+      const low=levels[0];
+      bass=motion.matches?smooth(bass,low,22,96):smooth(bass,low*(1.05+.30*low),26,102);
+      middle=smooth(middle,levels[1],39,120);
+      air=smooth(air,levels[2],18,86);
       const breath=.5-.5*Math.cos(time*(motion.matches ? .98:1.15));
-      const drive=.56*bass+.34*middle+.10*air;
-      const shine=.56*middle+.44*air;
+      const drive=.8*bass+.2*middle;
+      const shine=.35*middle+.65*air;
       // Reduced motion keeps a slow change of light without zooming or rotation.
       if(motion.matches){
         image.style.opacity=(.68+.21*breath+.10*shine).toFixed(3);
         glow.style.setProperty('--halo',(.12+.28*breath+.35*drive).toFixed(3));
       } else {
-        if(paint)paint(time*1.38,drive,shine);
-        image.style.scale=(.974+.055*breath+.052*drive).toFixed(4);
-        image.style.opacity=((paint ? .66 : .76)+.14*breath+.18*shine).toFixed(3);
-        glow.style.setProperty('--halo',(.12+.20*breath+.52*drive).toFixed(3));
+        if(paint)paint(time*1.38,drive,shine,t);
+        image.style.scale=(.974+.047*breath+.094*drive).toFixed(4);
+        image.style.opacity=((paint ? .66 : .76)+.11*breath+.13*shine+.16*drive).toFixed(3);
+        glow.style.setProperty('--halo',(.12+.18*breath+.72*drive).toFixed(3));
       }
       if(!motion.matches&&(active||middle>.008||bass>.008)){
         for(let i=0;i<6;i++){
-          const strength=i===0||i===4?bass:i===1||i===3?middle:air;
-          const h=Math.min(10,Number(bars[0][i].dataset.h)*(1-.69*drive)+strength*(4.5+2.9*Math.sin(time*3.4+i*1.7)));
-          for(const group of bars) {
-            group[i].setAttribute('y1',(12-h).toFixed(2));
-            group[i].setAttribute('y2',(12+h).toFixed(2));
+          const strength=i===0||i===5?air:i===1||i===4?middle:bass;
+          const h=Math.min(10,base[i]*(1-.65*middle)+strength*(6.5+1.6*Math.sin(time*3.4+i*1.7)));
+          const top=(12-h).toFixed(2),bottom=(12+h).toFixed(2);
+          for(const group of bars){
+            group[i].setAttribute('y1',top);
+            group[i].setAttribute('y2',bottom);
           }
         }
       }
@@ -331,7 +344,7 @@ function setupOrbit() {
     cancelAnimationFrame(frame);
     const run=visible&&!document.hidden;
     ring.classList.toggle('resting',!run);
-    if(!run)return;
+    if(!run){meter?.reset();return}
     if(motion.matches){
       image.style.removeProperty('scale');
       for(const group of bars)for(const b of group) {
