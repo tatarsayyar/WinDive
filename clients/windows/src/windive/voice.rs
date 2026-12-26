@@ -501,7 +501,7 @@ impl<V: VoiceActivity> Gate<V> {
             && !crate::addressed::bare_stop(&text)
         {
             let never_stop = AtomicBool::new(false);
-            if let Ok(refined) = cloud::transcribe_pcm16(&utt_pcm16, &never_stop, Duration::from_millis(2200))
+            if let Ok(refined) = cloud::transcribe_pcm16(&utt_pcm16, &never_stop, Duration::from_millis(4500))
                 && !refined.is_empty()
                 && !rnnt_noise_hallucination(&refined, voiced_frames, utt_peak, 150.0)
             {

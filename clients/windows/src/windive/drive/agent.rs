@@ -1695,11 +1695,6 @@ impl Drive {
                 let is_win = matches!(act, "list_windows"|"focus_window"|"minimize_window"|"maximize_window"|"restore_window"|"close_window");
                 if !is_win && (!guard.valid() || !scene.current()) { continue 'observe; }
                 let value = step["value"].as_str().unwrap_or("");
-                if act == "browser_read" && is_browser {
-                    stagnant_turns = stagnant_turns.saturating_add(1);
-                    last_note = Some(json!({"action":"note","effect":"The browser page is already open on screen. Read directly from the screenshot and UIA instead of launching browser_read."}));
-                    continue 'observe;
-                }
                 if act == "select_text" {
                     if sensitive(value) || private_text(value) { return Err(BLOCKED.into()); }
                     let selected = crate::duplex::select_unique(window, value, || guard.valid() && self.active().is_ok());
@@ -1822,10 +1817,14 @@ impl Drive {
                 }
                 if kind == "error" {
                     if !fallback && !guide_only && !sensitive(&v) && !private_text(&v)
-                        && ["not found","cannot find","not visible","не найден","не наш","не вижу"].iter().any(|m| v.to_lowercase().contains(m))
+                        && (completed_steps == 0
+                            || ["not found","cannot find","not visible","не найден","не наш","не вижу"].iter().any(|m| v.to_lowercase().contains(m)))
                     {
                         fallback = true;
-                        last_note = Some(json!({"action":"unavailable","effect":"Target unavailable. Try another menu, shortcut, window, or coordinates within task scope."}));
+                        if completed_steps == 0 {
+                            cascade.unchanged();
+                        }
+                        last_note = Some(json!({"action":"unavailable","effect":"Do not give up yet. Inspect the screenshot/UI, or use click, scroll, browser_read, open_url, or shortcuts to make concrete progress."}));
                         continue 'observe;
                     }
                     return Err(v);
@@ -1838,6 +1837,7 @@ impl Drive {
                 if matches!(kind.as_str(), "done" | "say" | "answer" | "highlight") {
                     if multi_step && kind == "done" && !guide_only && !done_verified && completed_steps > 0 {
                         done_verified = true;
+                        if self.trace { println!("done_verified=true"); }
                         last_note = Some(json!({"action":"verify_all","effect":"Before finishing this multi-step task, inspect the current screen and confirm EVERY requested step (including saving, copying, or final state) is complete. Perform any missing step now, or return done again if fully verified."}));
                         continue 'observe;
                     }

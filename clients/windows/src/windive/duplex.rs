@@ -591,8 +591,14 @@ impl Field {
             if let Some(el) = Self::focused(uia, pid, true) {
                 return Some(Self::Automation(uia.clone(), el, true));
             }
+            // Do not blindly type into non-editable windows (e.g. Calculator buttons);
+            // only allow Window fallback when UIA confirms a non-button canvas/pane/editor surface.
+            if Self::canvas_focus(uia, hwnd, pid).is_some() {
+                return Some(Self::Window((hwnd, api)));
+            }
+            return None;
         }
-        Some(Self::Window((hwnd, api)))
+        None
     }
     // Query equality on this one UIA element. The provider compares the proposed
     // value. We never request the field contents through ValuePattern.
@@ -1001,22 +1007,19 @@ impl Session {
                     engine.check(false)?;
                     let _ = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation);
                     let Some(ref o) = engine.origin else { break };
-                    bound = Recipient::bind_field(o, anchor_hwnd)
-                        .or_else(|| {
-                            let hwnd = crate::scene::window();
-                            let pid = probe::owner_of(probe::hwnd(hwnd)).0;
-                            Field::bind_dictation(hwnd, pid).and_then(|_| Recipient::bind_field(o, None))
-                        });
+                    bound = Recipient::bind_field(o, anchor_hwnd);
                     if bound.is_some() { break; }
                 }
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             let Some(mut recipient) = bound else {
-                if dictation::idle_since().is_none_or(|idle| idle >= end) {
+                if dictation::idle_since().is_none_or(|idle| idle >= end) && !origin.hotkey {
                     return Err(LEASE_CHANGED.into());
                 }
                 if origin.hotkey && clipboard_safe() {
-                    if self.pending.is_empty() {
+                    // Never lose phrase #1 into a non-editor window (e.g. Calculator): hold in RAM
+                    // queue so all phrases flush in order once focus returns to a real editor.
+                    if self.pending.len() < 3 {
                         return self.enqueue_pending(text);
                     }
                     let mut batch: Vec<String> = self.pending.drain(..).collect();

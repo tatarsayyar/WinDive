@@ -2,7 +2,7 @@
 //! Never send the key to a redirect or print a provider response on failure.
 mod cascade;
 mod contract;
-mod google;
+pub(crate) mod google;
 pub(crate) mod key_pool;
 pub(crate) mod meter;
 pub(super) use cascade::Cascade;

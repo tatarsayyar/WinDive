@@ -46,6 +46,36 @@ pub(super) fn beta(url: &str) -> String {
         .trim_end_matches("/v1beta");
     format!("{base}/v1beta")
 }
+
+pub(crate) fn transcribe_wav(key: &str, model: &str, wav_b64: &str, stop: &AtomicBool) -> Result<String, String> {
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": "Transcribe verbatim with punctuation and exact technical/brand spelling (e.g. WinDive, API, CTO). Output ONLY the transcript."},
+                {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}}
+            ]
+        }]
+    });
+    let doc = post(
+        &beta(crate::settings::routes::REST),
+        &format!("/models/{model}:generateContent"),
+        key,
+        body,
+        stop,
+        true,
+        HttpBudget::Quick,
+    )?;
+    let out = doc["candidates"][0]["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() { Err("cloud_stt_empty".into()) } else { Ok(clean) }
+}
 pub(super) fn generate(
     cfg: &crate::Settings,
     level: &str,
