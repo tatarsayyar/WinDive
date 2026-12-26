@@ -56,7 +56,7 @@ em{font-style:normal;color:var(--accent)}
 @keyframes drift{0%,100%{transform:rotate(-7deg)}50%{transform:rotate(11deg)}}
 @keyframes breathe{0%,100%{transform:scale(.97);opacity:.6}50%{transform:scale(1.06);opacity:1}}
 @keyframes turn{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.orb canvas{display:none}}
+
 .prompt .mix{display:flex;align-items:center;justify-content:center;gap:14px;margin:10px auto -5px;width:max-content;height:28px;color:#ffe0dc;font-size:12px;text-shadow:0 1px 6px #080809}
 .mix input{width:102px;cursor:pointer;accent-color:#ff4450;height:23px;margin:0}
 .mix input:focus-visible{outline-offset:1px}
