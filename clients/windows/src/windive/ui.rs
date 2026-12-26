@@ -176,7 +176,7 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
     (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
     (SPEECH_DIR, "Выбрать папку речи…", [305, 292, 261, 43]),
-    (TRAY_SETTINGS, "Настройки трея", [32, 442, 178, 43]),
+    (TRAY_SETTINGS, "Показать в трее", [32, 442, 178, 43]),
     (SETUP_TOOLS, "Среды и ключи ▾", [218, 442, 200, 43]),
     (QUIT, "Выйти", [426, 442, 140, 43]),
 ];
@@ -2513,7 +2513,7 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         OPEN_HOME => bi("Continue without installing", "Продолжить без установки"),
         DOWNLOAD => bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"),
         SPEECH_DIR => bi("Choose speech folder…", "Выбрать папку речи…"),
-        TRAY_SETTINGS => bi("Taskbar settings", "Настройки трея"),
+        TRAY_SETTINGS => bi("Show in tray", "Показать в трее"),
         SETUP_TOOLS => bi("Runtimes & keys  ▾", "Среды и ключи  ▾"),
         QUIT => i18n::tr(i18n::ui(), Key::Exit),
         _ => original,

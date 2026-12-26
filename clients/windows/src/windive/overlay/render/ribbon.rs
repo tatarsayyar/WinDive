@@ -1,5 +1,5 @@
 // All geometry is logical pixels. The microphone, text and buttons share
-// a fixed strip. Only samples from the microphone advance the ribbon.
+// a fixed strip. The halo breathes independently of the microphone.
 use super::{Graphics, Path, Surface, check, gp};
 use crate::i18n::Lang;
 use std::f32::consts::TAU;
@@ -9,10 +9,6 @@ pub(crate) const HEIGHT: i32 = 76;
 pub(crate) const STOP: i32 = 242;
 pub(crate) const CLOSE: i32 = 284;
 pub(crate) const BODY_BOTTOM: f32 = 68.;
-
-fn disc(x: f32, y: f32, r: f32, s: f32) -> Option<Path> {
-    Path::rounded((x - r) * s, (y - r) * s, 2. * r * s, 2. * r * s, r * s)
-}
 
 impl Graphics {
     fn line(&self, a: (f32, f32), b: (f32, f32), color: u32, weight: f32, s: f32) -> Option<()> {
@@ -34,10 +30,11 @@ impl Graphics {
         Some(())
     }
 
-    fn ribbon(&self, s: f32, level: f32, phase: f32) -> Option<()> {
+    fn ribbon(&self, s: f32, level: f32, phase: f32, light: bool) -> Option<()> {
         const N: usize = 100;
         let (x, y) = (40., 38.);
-        self.fill(&disc(x,y,19.8,s)?,0xffe31733)?;
+        // Alpha 1 keeps the gaps between waves draggable on a layered HWND.
+        self.fill(&Path::rounded(20.*s,20.*s,40.*s,36.*s,6.*s)?,0x01000000)?;
         // Sweep a pair of translucent ribbons around the same core. Their
         // changing width and crossings come from the polar curves, not a GIF.
         let mut points = [gp::PointF::default(); N + 1];
@@ -47,7 +44,9 @@ impl Graphics {
                 let a = TAU * i as f32 / N as f32;
                 let outer = (a * 3. + phase).sin() * 2.7 + (a * 5. - phase * 2.).cos() * 1.3;
                 let inner = (a * 4. - phase - 0.6).cos() * 3.8 + (a * 2. + phase).sin() * 1.4;
-                let r = 21.8 + 3.0 * t + (1. - t) * inner + t * outer + level * 1.8;
+                let breath = (phase*2.).sin() * (0.85 + level);
+                let r = 20. + 6. * t + (1. - t) * inner + t * outer
+                    + (phase + 2. * a + t * 4.).sin() * 1.6 + breath + level;
                 let (sn, cs) = a.sin_cos();
                 *p = gp::PointF {
                     X: (x + r * cs) * s,
@@ -60,18 +59,18 @@ impl Graphics {
                 check(gp::GdipAddPathLine2(path.0, points.as_ptr(), points.len() as i32))?;
             }
             if matches!(layer, 0 | 7 | 14) {
-                self.stroke(&path, 0x24ff0414, 5.5 * s)?;
-                self.stroke(&path, 0x45ff1525, 2.4 * s)?;
+                self.stroke(&path, 0x16ff0414, 5.5 * s)?;
+                self.stroke(&path, 0x36ff1525, 2.4 * s)?;
             }
             let color = match layer {
-                0 | 14 => 0xe5ff4142,
-                1 | 13 => 0x96ff171d,
+                0 | 14 => 0xbcff2036,
+                1 | 13 => 0x78ff171d,
                 7 => 0x99ff6650,
-                _ => 0x4cff1a27,
+                _ => 0x48ff1a27,
             };
             self.stroke(&path, color, 0.85 * s)?;
         }
-        self.waveform(x, y, s, level, phase, 0xfffff6f4)
+        self.waveform(x, y, s, level, phase, if light {0xff101014} else {0xffffffff})
     }
 }
 
@@ -82,9 +81,9 @@ impl Surface {
     }
     #[cfg(any(test,feature="desktop-lab"))]
     pub(in crate::overlay) fn meter(state: u32, lang: Lang, s: f32, level: u8, phase: f32) -> Option<Self> {
-        Self::floating(state, lang, s, level, phase, 1., true)
+        Self::floating(state, lang, s, level, phase, 1., true, false)
     }
-    pub(in crate::overlay) fn floating(state:u32, lang:Lang, s:f32, level:u8, phase:f32, reveal:f32, hover:bool) -> Option<Self> {
+    pub(in crate::overlay) fn floating(state:u32, lang:Lang, s:f32, level:u8, phase:f32, reveal:f32, hover:bool, light:bool) -> Option<Self> {
         let (en, ru) = match state {
             1 => ("Starting…", "Запуск…"),
             2 => ("Dictation", "Диктовка"),
@@ -100,7 +99,7 @@ impl Surface {
             (WIDTH as f32 * s).ceil() as i32,
             (HEIGHT as f32 * s).ceil() as i32,
             |g| {
-                g.ribbon(s, f32::from(level) / 10., phase)?;
+                g.ribbon(s, f32::from(level) / 10., phase, light)?;
                 if reveal<=0. {return Some(());}
                 let shift=10.*(1.-reveal);
                 let fade=|a:f32, rgb:u32| ((a*reveal) as u32)<<24 | rgb;

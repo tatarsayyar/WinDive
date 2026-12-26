@@ -703,6 +703,19 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
     };
     Some((pos, image))
 }
+// Sample the transparent gap above the bars without retaining any pixels.
+fn light_under_cloud(pos: POINT, dpi: f32, prior: bool) -> bool {
+    unsafe {
+        let dc = GetDC(None);
+        if dc.is_invalid() { return prior; }
+        let rgb = GetPixel(dc, pos.x + (40.*dpi).round() as i32, pos.y + (24.*dpi).round() as i32).0;
+        let _ = ReleaseDC(None, dc);
+        if rgb == u32::MAX { return prior; }
+        let luma = 54*(rgb&255) + 183*((rgb>>8)&255) + 19*((rgb>>16)&255);
+        luma > 256 * if prior { 111 } else { 140 }
+    }
+}
+
 fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -730,6 +743,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut hover=false;
     let mut meter = 0u8;
     let mut phase = 0f32;
+    let mut light=false;
+    let mut tone=None;
     let mut sampled = Instant::now();
     let mut pinned=read_anchor();
     let mut display=None;
@@ -837,11 +852,12 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             }
             rendered=state;
             meter=0;
+            tone=None;
             MIC_PEAK.store(0, Ordering::Relaxed);
             if state==0 {
                 panel.clear();
                 crate::platform::win::monitor::clear_dictation_panel();
-            } else if let Some(image)=Surface::floating(state,i18n::ui(),dpi,0,0.,wing,hover) {
+            } else if let Some(image)=Surface::floating(state,i18n::ui(),dpi,0,phase,wing,hover,light) {
                 let w=image.size.cx;
                 let pos=if let Some(point)=pinned {
                     POINT{x:point.x-(40.*dpi).round() as i32,y:point.y-(RIBBON_INSET*dpi).round() as i32}
@@ -857,16 +873,20 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let show=state!=0 && (over || changed.elapsed()<Duration::from_millis(2400));
         let target=if show {1.} else {0.};
         let animate=wing!=target || hover!=over;
-        if rendered==state && state!=0 && (animate || sampled.elapsed()>=Duration::from_millis(160)) {
+        if rendered==state && state!=0 && (animate || sampled.elapsed()>=Duration::from_millis(40)) {
             let dt=sampled.elapsed().as_secs_f32();
             sampled=Instant::now();
             let next=(wing+(target-wing).clamp(-dt*6.,dt*6.)).clamp(0.,1.);
             let raw=MIC_PEAK.swap(0,Ordering::Relaxed);
             let level=(raw/2).max(meter.saturating_sub(1));
-            if (animate || level!=meter) && let Some(panel)=controls.as_mut()
-                && let Some((_,image))=panel.frame.as_mut()
-                && let Some(frame)=Surface::floating(state,i18n::ui(),dpi,level*2,phase,next*next*(3.-2.*next),over) {
-                phase=(phase+0.5)%std::f32::consts::TAU;
+            phase=(phase+dt.min(0.1)*(1.25+level as f32*0.29))%std::f32::consts::TAU;
+            if let Some(panel)=controls.as_mut()
+                && let Some((pos,image))=panel.frame.as_mut() {
+                if tone.is_none_or(|t:Instant| t.elapsed()>=Duration::from_millis(500)) {
+                    light=light_under_cloud(*pos,dpi,light);
+                    tone=Some(Instant::now());
+                }
+                let frame=Surface::floating(state,i18n::ui(),dpi,level*2,phase,next*next*(3.-2.*next),over,light)?;
                 *image=frame;
                 panel.last=None;
                 meter=level;
@@ -983,7 +1003,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             } else if active.is_some() || indicator.is_some() {
                 33
             } else if state != 0 {
-                160
+                40
             } else {
                 500
             };

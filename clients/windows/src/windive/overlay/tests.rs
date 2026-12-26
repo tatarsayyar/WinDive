@@ -94,6 +94,14 @@ fn meter_animates_only_the_microphone_at_any_scale() {
         let scale = dpi as f32 / 100.;
         let rest = Surface::controls(2, Lang::Ru, scale).unwrap();
         let active = Surface::meter(2, Lang::Ru, scale, 10, 0.8).unwrap();
+        let dark=Surface::floating(2,Lang::Ru,scale,0,0.,0.,false,false).unwrap();
+        let light=Surface::floating(2,Lang::Ru,scale,0,0.,0.,false,true).unwrap();
+        let pulse=Surface::floating(2,Lang::Ru,scale,0,1.,0.,false,false).unwrap();
+        assert_ne!(dark.bytes(),pulse.bytes());
+        let pixel=|x:f32,y:f32| ((y*scale) as usize*dark.size.cx as usize+(x*scale) as usize)*4;
+        let center=pixel(40.,38.);
+        assert!(dark.bytes()[center]>200 && light.bytes()[center]<40);
+        assert!(dark.bytes()[pixel(40.,28.)+3]<4);
         assert_eq!(rest.size, active.size);
         assert_ne!(rest.bytes(), active.bytes());
         let row = rest.size.cx as usize * 4;

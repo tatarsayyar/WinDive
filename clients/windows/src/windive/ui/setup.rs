@@ -436,7 +436,7 @@ pub(super) fn labels(hwnd: HWND) {
             bi("Open without installing", "Открыть без установки")
         },
     );
-    set(child(hwnd, TRAY_SETTINGS), tray_caption(tray::enabled()));
+    set(child(hwnd, TRAY_SETTINGS), bi("Show in tray","Показать в трее"));
     buttons(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -472,36 +472,49 @@ pub(super) fn install(hwnd: HWND) {
         Err(err) => status(hwnd, &err, true),
     }
 }
-fn tray_caption(enabled: bool) -> &'static str {
-    if enabled {
-        bi("Taskbar settings", "Настройки трея")
-    } else {
-        bi("Show tray icon", "Значок у часов")
+// Only on explicit user request. Explorer keeps a separate preference for
+// each portable path. Never promote by filename or change system-wide policy.
+fn pin_current_icon() -> bool {
+    use windows::Win32::System::Registry::*;
+    use windows::core::PWSTR;
+    let Ok(exe) = std::env::current_exe() else {return false};
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER,w!(r"Control Panel\NotifyIconSettings"),None,KEY_READ,&mut root).is_err() {
+            return false;
+        }
+        let mut exact = None;
+        for i in 0..4096 {
+            let mut id=[0u16;64];
+            let mut len=63;
+            if RegEnumKeyExW(root,i,Some(PWSTR(id.as_mut_ptr())),&mut len,None,None,None,None).is_err() {break;}
+            let mut buf=[0u16;1024];
+            let mut bytes=size_of_val(&buf) as u32;
+            if RegGetValueW(root,PCWSTR(id.as_ptr()),w!("ExecutablePath"),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ,None,
+                Some(buf.as_mut_ptr().cast()),Some(&mut bytes)).is_err() {continue;}
+            let path=String::from_utf16_lossy(&buf[..bytes as usize/2]);
+            if exe.to_string_lossy().eq_ignore_ascii_case(path.trim_end_matches('\0')) {
+                if exact.is_some() {exact=None;break;}
+                exact=Some(id);
+            }
+        }
+        let ok=exact.is_some_and(|id| {
+            let mut key=HKEY::default();
+            if RegOpenKeyExW(root,PCWSTR(id.as_ptr()),None,KEY_SET_VALUE,&mut key).is_err(){return false;}
+            let result=RegSetValueExW(key,w!("IsPromoted"),None,REG_DWORD,Some(&1u32.to_le_bytes())).is_ok();
+            let _=RegCloseKey(key);
+            result
+        });
+        let _=RegCloseKey(root);
+        ok
     }
 }
 pub(super) fn taskbar(hwnd: HWND) {
-    if !tray::enabled() {
-        let visible = tray::enable(hwnd);
-        set(child(hwnd, TRAY_SETTINGS), tray_caption(true));
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        if visible {
-            status(
-                hwnd,
-                bi("W will appear near the clock. Close hides the window. Ctrl + Q quits.", "Значок появится рядом с часами. Теперь × скрывает окно. Для выхода нажмите Ctrl + Q."),
-                false,
-            );
-        } else {
-            status(
-                hwnd,
-                bi("Tray icon unavailable. WinDive will retry automatically.", "Значок пока недоступен. WinDive повторит попытку автоматически."),
-                true,
-            );
-        }
+    if tray::enable(hwnd) && pin_current_icon() {
+        status(hwnd,bi("Show WinDive next to the clock is enabled.","Включён показ WinDive рядом с часами."),false);
         return;
     }
-    // Only open the system personalization page. Windows owns promotion of icons.
+    // Older shells and ambiguous entries keep the Windows settings route.
     let action = unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(
             Some(hwnd),

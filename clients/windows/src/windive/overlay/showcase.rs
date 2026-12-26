@@ -89,7 +89,7 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
                 if is_ru {0xff464a56} else {0xffe7e9ef})?;
             let center_frame=|frame:&Surface,y:f32|blit(frame,center-frame.size.cx/2,px(y));
             for (i,state) in [2,3,8,7].into_iter().enumerate() {
-                let frame=Surface::floating(state,lang,s,6,0.35,if i==0 {0.}else{1.},i>=2)?;
+                let frame=Surface::floating(state,lang,s,6,0.35,if i==0 {0.}else{1.},i>=2,!is_ru)?;
                 center_frame(&frame,56.+74.*i as f32)?;
             }
             let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,"",0.);
@@ -99,7 +99,7 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
                 "The answer is supported by two sources.\nBoth sources give the same details."),Kind::Answer)?,510.)?;
             center_frame(&bubble(local("На странице два расписания. Первое\nотносится к рабочим дням, второе —\nк выходным. Ближайшая встреча\nназначена на четверг, на десять утра.",
                 "The page lists two schedules. The first\nis for weekdays and the second is for\nweekends. The next meeting is on\nThursday at ten in the morning."),Kind::Answer)?,598.)?;
-            let strip=Surface::meter(8,lang,s,7,0.2)?;
+            let strip=Surface::floating(8,lang,s,7,0.2,1.,true,!is_ru)?;
             let origin=POINT{x:center-strip.size.cx/2,y:px(723.)};
             let answer=bubble(local("Калькуляция подтверждена.\nДва источника дают одинаковые цифры.",
                 "The calculation is confirmed.\nBoth sources give the same figures."),Kind::Answer)?;
