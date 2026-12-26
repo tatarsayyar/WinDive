@@ -283,6 +283,34 @@ def render(stage, tag, size, revision, body, source):
                 put(stage, "walkthrough/" + name, data)
 
 
+def render_sayyar_view(stage, revision):
+    """Build the same-document view from the final localized release pages."""
+    view = stage / "sayyar-view"
+    view.mkdir()
+    js = (stage / "site.js").read_text(encoding="utf-8")
+    check("function mountWinDive(host)" in js, "missing in-page WinDive support")
+    pages = {}
+    for lang in ("ru", "en"):
+        source = (stage / lang / "index.html").read_text(encoding="utf-8")
+        title = re.search(r"<title>([^<]+)</title>", source)
+        body = re.search(r'<body id="top">(.*?)</body>', source, re.S)
+        check(title and body and "<script" not in body[1].lower(), "invalid WinDive body")
+        content = body[1].replace('src="../', 'src="/windive/live/')
+        content = content.replace('href="../ru/"', 'href="/windive/ru/"')
+        content = content.replace('href="../en/"', 'href="/windive/en/"')
+        check('src="../' not in content and "WinDive.exe" in content, "missing WinDive resources")
+        pages[lang] = {"title": html.unescape(title[1]), "body": content}
+    # No download copies, tracking, second audio engine, or cross-site requests.
+    module = ("export const pages=" + json.dumps(pages, ensure_ascii=False) + ";\n"
+              "export const revision=" + json.dumps(revision) + ";\n"
+              + js + "\nexport {mountWinDive};\n")
+    put(view, "page.mjs", module.encode())
+    for name in (*STATIC, *OPTIONAL_STATIC, *("walkthrough/" + f.name for f in (stage / "walkthrough").glob("*.png"))):
+        if name.endswith((".woff2", ".png", ".svg", ".webp", ".css")) and (stage / name).is_file():
+            (view / name).parent.mkdir(exist_ok=True, parents=True)
+            os.link(stage / name, view / name)
+
+
 def activate(root, stage, name, previous):
     dest = root / name
     check(not dest.exists(), "duplicate snapshot")
@@ -345,6 +373,7 @@ def publish_current():
                     shutil.rmtree(child) if child.is_dir() else child.unlink()
         if last_err is not None:
             raise last_err
+        render_sayyar_view(stage, rev)
         put(stage, f"downloads/{tag}/WinDive.exe", exe)
         os.link(stage / "downloads" / tag / "WinDive.exe", stage / "downloads/WinDive.exe")
         if previous and tag != old_tag:

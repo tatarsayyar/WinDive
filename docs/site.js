@@ -1,5 +1,9 @@
 'use strict';
 
+// The standalone page owns its player. The SAYYAR route borrows the existing one.
+function mountWinDive(host) {
+const lifetime=new AbortController();
+const {signal}=lifetime;
 // Opt-in only. Count actual animation draws, excluding background time.
 const measuring = new URLSearchParams(location.search).get('fps')==='1';
 const meter = measuring ? (()=>{
@@ -10,7 +14,7 @@ const meter = measuring ? (()=>{
   let start=0, frames=0, last=0;
   function reset(){start=frames=last=0;badge.textContent='— FPS'}
   reset();
-  document.addEventListener('visibilitychange',reset);
+  document.addEventListener('visibilitychange',reset,{signal});
   return {
     reset,
     draw(now){
@@ -135,7 +139,7 @@ document.querySelector('.version[href="#release"]')?.addEventListener('click',()
   const notes=document.getElementById('release');
   if (notes) notes.open=true;
 });
-window.addEventListener('hashchange',readHash);
+window.addEventListener('hashchange',readHash,{signal});
 readHash();
 
 // A transparent layer of moving filaments. The original ring remains the
@@ -202,7 +206,9 @@ function nebula(canvas) {
     size=Math.min(1620,Math.ceil(canvas.clientWidth*(resolution?.ratio(2)??Math.min(2,devicePixelRatio))));
   };
   fit();
-  new ResizeObserver(fit).observe(canvas);
+  const sizes=new ResizeObserver(fit);
+  sizes.observe(canvas);
+  signal.addEventListener('abort',()=>sizes.disconnect(),{once:true});
   return (t,low,high,now)=>{
     if(resolution?.adjust(now))fit();
     if(!size||gl.isContextLost())return;
@@ -259,13 +265,13 @@ function setupOrbit() {
     caption.hidden=active;
     caption.textContent=state==='error'?(ru?'Не удалось включить звук':'Audio unavailable'):original;
   }
-  const player=window.createOrbit?.(change);
+  const player=host?host.listen(change):window.createOrbit?.(change);
   if(!player)buttons.forEach(b=>b.disabled=true);
   const link=document.querySelector('.maker');
-  link.href=measuredLink('https://sayyar.space/'+(ru?'ru/':'en/'));
+  link.href=measuredLink((host?'/':'https://sayyar.space/')+(ru?'ru/':'en/'));
   if(player){
     gain(player.level);
-    for(const a of [link,...document.querySelectorAll('.langs a')]){
+    if(!host)for(const a of [link,...document.querySelectorAll('.langs a')]){
       a.addEventListener('click',e=>{
         if(e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.altKey||e.shiftKey||a.hash)return;
         e.preventDefault();
@@ -281,7 +287,7 @@ function setupOrbit() {
       if(active)player.play(volume);
     };
     buttons.forEach(b=>b.addEventListener('click',toggle));
-    document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape' && active)toggle()},{signal});
   }
 
   const canvas=document.createElement('canvas');
@@ -296,7 +302,7 @@ function setupOrbit() {
     ring.classList.remove('layers');
     paint=null;
   });
-  canvas.addEventListener('webglcontextrestored',init);
+  canvas.addEventListener('webglcontextrestored',init,{signal});
   let waiting=!!window.createOrbit?.incoming;
   let last=0;
   const image=ring.querySelector('img');
@@ -342,6 +348,7 @@ function setupOrbit() {
     frame=requestAnimationFrame(draw);
   }
   function refresh() {
+    if(signal.aborted)return;
     cancelAnimationFrame(frame);
     const run=visible&&!document.hidden;
     ring.classList.toggle('resting',!run);
@@ -357,12 +364,21 @@ function setupOrbit() {
     frame=requestAnimationFrame(draw);
   }
   if(waiting)window.createOrbit.incoming.then(()=>{waiting=false;refresh()});
-  motion.addEventListener('change',refresh);
-  document.addEventListener('visibilitychange',refresh);
-  new IntersectionObserver(([item])=>{
+  motion.addEventListener('change',refresh,{signal});
+  document.addEventListener('visibilitychange',refresh,{signal});
+  const observer=new IntersectionObserver(([item])=>{
     visible=item.isIntersecting;
     refresh();
-  }).observe(visual);
+  });
+  observer.observe(visual);
+  signal.addEventListener('abort',()=>{
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+    if(paint)canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+  },{once:true});
   refresh();
 }
 setupOrbit();
+return ()=>lifetime.abort();
+}
+if(document.currentScript)mountWinDive();

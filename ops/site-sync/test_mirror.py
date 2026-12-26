@@ -26,6 +26,18 @@ class CurrentShowcaseTests(unittest.TestCase):
             tag = "v" + (docs / "screens/gallery.txt").read_text(encoding="utf-8-sig").split()[0]
             m.render(stage, tag, 11753472, "a"*16, "", archive.getvalue())
             sync_showcase.verify_orbit(stage)
+            m.render_sayyar_view(stage, "a"*16)
+            view = stage / "sayyar-view"
+            module = (view / "page.mjs").read_text(encoding="utf8")
+            pages = json.loads(module.splitlines()[0].removeprefix("export const pages=")[:-1])
+            for lang in ("ru", "en"):
+                self.assertIn(f"/windive/live/walkthrough/{lang}-home.png", pages[lang]["body"])
+                self.assertIn(f"/downloads/{tag}/WinDive.exe", pages[lang]["body"])
+                self.assertIn('href="/windive/en/"', pages[lang]["body"])
+                self.assertNotIn("orbit.js", pages[lang]["body"])
+                self.assertTrue((view / "walkthrough" / f"{lang}-home.png").is_file())
+            self.assertFalse((view / "orbit-15-squall.mp3").exists())
+            self.assertTrue((view / "site.css").samefile(stage / "site.css"))
             self.assertFalse((stage / "orbit-link.html").exists())
             self.assertIn("player.handoff(", (stage / "site.js").read_text(encoding="utf8"))
             for page in m.PAGES:
