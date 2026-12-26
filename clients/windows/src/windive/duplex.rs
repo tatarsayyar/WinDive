@@ -724,9 +724,9 @@ struct Recipient {
 }
 impl Recipient {
     fn bind(origin: &Origin) -> Option<Self> {
-        Self::bind_field(origin, false)
+        Self::bind_field(origin, None)
     }
-    fn bind_field(origin: &Origin, require_edit: bool) -> Option<Self> {
+    fn bind_field(origin: &Origin, anchor_hwnd: Option<isize>) -> Option<Self> {
         let focus = super::voice::speech_focus(origin.hotkey);
         let idle = dictation::idle_since()?;
         let pid = probe::owner_of(probe::hwnd(focus.0)).0;
@@ -734,8 +734,16 @@ impl Recipient {
             return None;
         }
         let birth = probe::start_time(pid)?;
-        let field = if require_edit {
-            Field::bind(pid,true)?
+        // When an anchor is known in ANOTHER window (e.g. focus drifted to Paint/Calculator),
+        // require a strict verified edit so Smart Caret-Lock pulls focus back to the real editor.
+        // Inside the SAME anchored window, allow bind_dictation fallback so Chromium/Electron UIA
+        // hiccups never drop phrase #2 into the clipboard.
+        let field = if let Some(anchor) = anchor_hwnd {
+            if focus.0 == anchor && origin.hotkey {
+                Field::bind(pid, true).or_else(|| Field::bind_dictation(focus.0, pid))?
+            } else {
+                Field::bind(pid, true)?
+            }
         } else if origin.hotkey {
             Field::bind_dictation(focus.0, pid)?
         } else {
@@ -961,11 +969,11 @@ impl Session {
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
             // A foreground window alone is not an editor. Once a caret is
             // known, require a verified edit before replacing or resuming it.
-            let anchored = origin.hotkey && self.anchor.is_some();
-            let mut bound = Recipient::bind_field(origin, anchored);
+            let anchor_hwnd = origin.hotkey.then(|| self.anchor.as_ref().map(|a| a.hwnd)).flatten();
+            let mut bound = Recipient::bind_field(origin, anchor_hwnd);
             if bound.is_none() && origin.hotkey && self.restore_caret(&mut engine.origin) {
                 if let Some(ref o) = engine.origin {
-                    bound = Recipient::bind_field(o, anchored);
+                    bound = Recipient::bind_field(o, anchor_hwnd);
                 }
             }
             if bound.is_none() && engine.origin.as_ref().is_some_and(|o| o.hotkey && o.valid()) {
@@ -973,7 +981,7 @@ impl Session {
                 engine.check(false)?;
                 let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
                 if origin.valid() {
-                    bound = Recipient::bind_field(origin, anchored);
+                    bound = Recipient::bind_field(origin, anchor_hwnd);
                 }
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;

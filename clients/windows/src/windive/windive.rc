@@ -6,8 +6,8 @@
 202 RCDATA "src\\windive\\notices.zip"
 
 1 VERSIONINFO
- FILEVERSION 5,3,1,0
- PRODUCTVERSION 5,3,1,0
+ FILEVERSION 5,3,2,0
+ PRODUCTVERSION 5,3,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WinDive contributors\0"
             VALUE "FileDescription", "WinDive Live for Windows\0"
-            VALUE "FileVersion", "5.3.1\0"
+            VALUE "FileVersion", "5.3.2\0"
             VALUE "InternalName", "WinDive\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 WinDive and Freefall contributors. MIT License.\0"
             VALUE "OriginalFilename", "WinDive.exe\0"
             VALUE "ProductName", "WinDive\0"
-            VALUE "ProductVersion", "5.3.1\0"
+            VALUE "ProductVersion", "5.3.2\0"
             VALUE "Comments", "MIT license in resource 201 and third-party notices in resource 202 (ZIP).\0"
         END
     END

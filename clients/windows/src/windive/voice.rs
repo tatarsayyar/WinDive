@@ -60,13 +60,13 @@ fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
-// An undecided endpoint may extend VAD by at most 80 ms for commands, or 280 ms
-// for natural mid-sentence dictation pauses (up to 760 ms total when EOU says mid-clause).
+// An undecided endpoint may extend VAD by at most 80 ms for commands, or 320 ms
+// for natural mid-sentence dictation pauses (up to 840 ms total when EOU says mid-clause).
 const EOU_TAIL_FRAMES: u32 = 4;
-const DICTATION_EOU_TAIL: u32 = 8;
+const DICTATION_EOU_TAIL: u32 = 16;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
 const DRAIN_QUIET: u32 = 11; // 220 ms before speculative tail decode
-const DICTATION_END: u32 = 22; // 440 ms natural end-of-phrase pause in dictation (600 ms with mid-clause EOU)
+const DICTATION_END: u32 = 26; // 520 ms natural end-of-phrase pause in dictation (840 ms with mid-clause EOU)
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
     assert!(DRAIN_QUIET * 20 >= 200);
@@ -160,10 +160,11 @@ impl VoiceActivity for AdaptiveVad {
         sorted[..n].copy_from_slice(self.levels.make_contiguous());
         sorted[..n].sort_unstable_by(f32::total_cmp);
         let low = sorted[n / 8];
-        // Seed the noise floor immediately on session start so constant laptop
-        // room noise never triggers a spurious onset during AGC warm-up.
+        // Seed the noise floor conservatively on session start: with early PCM capture
+        // frame 1 can already contain live speech or hotkey click, so never poison the
+        // floor above quiet room noise (~180 RMS).
         if self.seen == 1 {
-            self.noise = level.min(600.0);
+            self.noise = level.min(180.0);
         } else if low < self.noise {
             self.noise += 0.3 * (low - self.noise);
         } else if n >= 5 && sorted[n / 2] <= low * 1.45 + 12.0 {
@@ -171,17 +172,17 @@ impl VoiceActivity for AdaptiveVad {
         } else if !active && level <= 220.0 {
             self.noise += 0.15 * (low - self.noise);
         }
-        // During the first 260 ms (13 frames) let Windows mic AGC settle before
-        // accepting soft onsets; clearly loud speech still triggers immediately.
-        if self.seen < 13 && !active {
-            return level > (self.noise * 3.0).max(850.0) && rate < 0.28;
+        // Only guard the very first 80 ms (4 frames) against hotkey mechanical click
+        // while letting normal-volume opening speech trigger immediately without clipping.
+        if self.seen < 4 && !active {
+            return level > (self.noise * 2.6).max(450.0) && rate < 0.36;
         }
         let threshold = if active {
-            (self.noise * 1.55).clamp(60., 1400.)
+            (self.noise * 1.35).clamp(45., 1400.)
         } else {
-            (self.noise * 2.45).clamp(145., 1800.)
+            (self.noise * 2.25).clamp(95., 1600.)
         };
-        let above = level > threshold.max(self.noise * if active { 1.15 } else { 1.40 });
+        let above = level > threshold.max(self.noise * if active { 1.12 } else { 1.35 });
         // Reject broadband white hiss (ZCR ~0.50) on onset while letting Russian
         // fricatives ("с", "ш", "ч" at ~0.30-0.37) trigger cleanly.
         if !active && rate >= 0.38 {
@@ -221,6 +222,12 @@ fn voice_detection_respects_pauses_and_silence() {
     assert!(rnnt_noise_hallucination("Mm-hmm.", 15, 500.0, 150.0));
     assert!(!rnnt_noise_hallucination("Смотри.", 12, 420.0, 150.0));
     assert!(!rnnt_noise_hallucination("Okay, open browser", 45, 1800.0, 150.0));
+    // Early cold speech on frame 1 must NOT poison noise floor and clip soft continuation.
+    let mut early = AdaptiveVad::default();
+    let loud_start: [i16; FRAME] = std::array::from_fn(|i| ((i as f32 * 0.22).sin() * 2000.0) as i16);
+    let soft_cont: [i16; FRAME] = std::array::from_fn(|i| ((i as f32 * 0.22).sin() * 480.0) as i16);
+    assert!(early.voiced(&loud_start, false));
+    assert!(early.voiced(&soft_cont, true));
 }
 
 #[derive(Default)]
@@ -320,7 +327,7 @@ impl<V: VoiceActivity> Gate<V> {
             }
             self.voiced += 1;
             self.utt_peak = self.utt_peak.max(level);
-            if zcr(frame) < 0.28 {
+            if zcr(frame) < 0.33 {
                 self.tonal = self.tonal.saturating_add(1);
             }
             if self.voiced < 2 {
@@ -345,7 +352,7 @@ impl<V: VoiceActivity> Gate<V> {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
                 self.utt_peak = self.utt_peak.max(level);
-                if zcr(frame) < 0.28 {
+                if zcr(frame) < 0.33 {
                     self.tonal = self.tonal.saturating_add(1);
                 }
             } else {
@@ -366,7 +373,7 @@ impl<V: VoiceActivity> Gate<V> {
         }
         let voiced_frames = self.voiced;
         let utt_peak = self.utt_peak;
-        let keep = voiced_frames >= 5 && self.tonal >= 3;
+        let keep = voiced_frames >= 5 && self.tonal >= 2;
         let short_reply = voiced_frames <= 60 && self.tonal >= 2 && self.addressed && self.wake.is_some_and(|w| w.current(self.onset));
         let end = self.last_voice.take().unwrap_or(at);
         let quiet_ms = self.quiet.saturating_mul(20);
@@ -554,11 +561,11 @@ impl Drop for Microphone {
     fn drop(&mut self) { self.quit.store(true, Ordering::Release); }
 }
 impl Microphone {
-    // Only explicit listening starts WASAPI. Buffer up to 12s while the
+    // Only explicit listening starts WASAPI. Buffer up to 20s while the
     // decoder loads. On overflow the capture loop invalidates the whole epoch.
     fn start(stop: Arc<AtomicBool>, epoch: Arc<AtomicU64>, events: mpsc::Sender<VoiceEvent>) -> Result<Self,String> {
         static ACTIVE: AtomicBool = AtomicBool::new(false);
-        let (send,frames) = mpsc::sync_channel(600);
+        let (send,frames) = mpsc::sync_channel(1000);
         let ticket = Arc::new(());
         let delivery = Arc::downgrade(&ticket);
         let quit = Arc::new(AtomicBool::new(false));
@@ -941,24 +948,11 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let enhanced = req.pack.join("dictation").is_dir();
         if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
             cached = None;
-            // Background warm-up stays BELOW_NORMAL when idle so app startup stays snappy;
-            // active user listening/loading runs at NORMAL so background apps never preempt ASR.
-            let prio = if matches!(req.job, Job::Warm) {
-                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
-            } else {
-                windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-            };
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                let _ = SetThreadPriority(GetCurrentThread(), prio);
-            }
+            // Keep model warm-up at NORMAL priority so an immediately following
+            // Ctrl+Win Listen request is never stuck behind a BELOW_NORMAL load.
             #[cfg(any(feature = "desktop-lab", test))]
             let loading = Instant::now();
             let loaded = prepared(&req.pack, enhanced);
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-            }
             #[cfg(any(feature = "desktop-lab", test))]
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
@@ -1388,7 +1382,8 @@ fn stream(
         if let Some(end) = cutoff.and_then(Cutoff::get)
             && let Some(generation) = current
         {
-            for _ in 0..DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES {
+            let flush_frames = DICTATION_END.max(END_FRAMES) + DICTATION_EOU_TAIL.max(EOU_TAIL_FRAMES) + 2;
+            for _ in 0..flush_frames {
                 if gate.voiced < 2 || !can_flush(stop, epoch, generation) { break; }
                 if let Some((text, last_voice)) = gate.feed(decoder, &[0; FRAME], *end)? {
                     if can_flush(stop, epoch, generation) {
@@ -1689,7 +1684,7 @@ fn play_frames(
         let start = Instant::now();
         let frames = raw
             .chunks(FRAME * 2)
-            .chain(std::iter::repeat_n(&[][..], (DICTATION_END.max(END_FRAMES) + EOU_TAIL_FRAMES) as usize));
+            .chain(std::iter::repeat_n(&[][..], (DICTATION_END.max(END_FRAMES) + DICTATION_EOU_TAIL.max(EOU_TAIL_FRAMES) + 2) as usize));
         for (index, data) in frames.enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("Остановлено".into());

@@ -57,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.3.1";
+const VERSION: &str = "5.3.2";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -936,7 +936,6 @@ pub fn work(
     };
     if let Some(mode) = mode {
         emit(i18n::bi("Checking the microphone…", "Проверяю микрофон…").into());
-        voice::warm(Path::new(&cfg.speech));
         voice::check_input(&stop)?;
         engine.local_only = local_only;
         engine.nav.restore_speech();
