@@ -193,6 +193,17 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
                     continue;
                 }
                 let _ = AllowSetForegroundWindow(pid);
+                // If an older or different WinDive binary holds the tray (e.g. right after
+                // updating or launching a newly downloaded EXE), cleanly close the old copy
+                // so global hooks never conflict; if it's the SAME binary, just restore it.
+                let mine = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+                let other = crate::platform::win::probe::image_path(pid).and_then(|p| std::fs::canonicalize(p).ok());
+                let different_binary = mine.is_some() && other.is_some() && mine != other;
+                if different_binary {
+                    let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(crate::ui::QUIT as usize), LPARAM(0));
+                    thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
                 // Acknowledge the actual restore, even if the user immediately
                 // minimizes again. Never infer delivery from a later visibility poll.
                 let installed = super::super::install::installed_here();

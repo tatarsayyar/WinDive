@@ -360,14 +360,14 @@ const APPS: &[App] = &[
     app("winword.exe", &["ворд", "word", "microsoft word"]),
     app("excel.exe", &["эксель", "microsoft excel"]),
     app("charmap.exe", &["таблица символов", "таблицу символов"]),
-    app("telegram.exe", &["телеграм", "телеграмм", "телеграме"]),
-    browser("chrome.exe", &["хром", "гугл хром", "хроме", "google chrome"]),
+    app("telegram.exe", &["телеграм", "телеграмм", "телеграме", "телегу", "телега"]),
+    browser("chrome.exe", &["хром", "гугл хром", "гугл", "хроме", "google chrome"]),
     browser("msedge.exe", &["эдж", "эджи", "edge", "microsoft edge"]),
-    browser("firefox.exe", &["firefox", "mozilla firefox"]),
-    browser("brave.exe", &["brave"]),
-    browser("opera.exe", &["opera"]),
-    browser("vivaldi.exe", &["vivaldi"]),
-    browser("browser.exe", &["яндекс браузер", "yandex browser"]),
+    browser("firefox.exe", &["firefox", "mozilla firefox", "фаерфокс", "лису"]),
+    browser("brave.exe", &["brave", "брейв"]),
+    browser("opera.exe", &["opera", "оперу", "опера"]),
+    browser("vivaldi.exe", &["vivaldi", "вивальди"]),
+    browser("browser.exe", &["яндекс браузер", "яндекс", "yandex browser"]),
 ];
 
 fn lookup(name: &str) -> Option<&'static App> {

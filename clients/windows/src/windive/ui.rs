@@ -16,7 +16,6 @@ pub(crate) fn coaching()->bool {
 use modes::{HOME_MODE, PREF_MODE, OFFLINE_TOGGLE, GO_TAB, GOOGLE_TAB, OPENAI_TAB, ROUTER_TAB};
 pub(crate) fn hybrid_route() -> bool { modes::hybrid() }
 pub(crate) fn manual_route() -> bool { modes::manual() }
-pub(crate) fn offline_mode() -> bool { modes::offline() }
 mod setup;
 mod tips;
 mod tour;
@@ -1808,27 +1807,20 @@ fn receive(hwnd: HWND) {
                 None,
             );
         } else if DICTATING.get() {
-            // Single clean dictation strip + brief non-intrusive wake-word highlight.
+            // Silent clean startup: the floating coral orb itself is the status indicator (zero nagging banner).
             let cw = crate::settings::audio().control_word_display().to_owned();
             let tip = format!(
                 "{} «{cw}»",
                 bi("Dictation · for control say", "Диктовка · для управления скажите")
             );
-            crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
-            crate::overlay::answer(crate::scene::window(), &tip, None);
             status(hwnd, &tip, false);
         } else {
-            crate::overlay::show(crate::scene::window(), i18n::hint(Key::Listening), None);
             let prompt = if JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.conversation)) {
                 bi("Live · say «Стоп живой» to finish.", "Живой разговор · для завершения скажите «Стоп живой».").to_owned()
             } else {
-                let cw = crate::settings::audio().control_word_display().to_owned();
-                format!(
-                    "{} «{cw}»",
-                    bi("Control ON · to turn off say", "Управление · выключить — скажите")
-                )
+                bi("Control ON · listening for commands", "Управление ВКЛ · слушаю команды").to_owned()
             };
-            crate::overlay::answer(crate::scene::window(), &prompt, None);
+            status(hwnd, &prompt, false);
         }
     }
 }

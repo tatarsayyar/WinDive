@@ -1,6 +1,5 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
-pub(crate) mod cloud;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
@@ -293,8 +292,6 @@ struct Gate<V = AdaptiveVad> {
     /// Stateful smooth AGC tracker (never jumps 3.2x -> 1.0x mid-word!).
     speech_rms: f32,
     smooth_gain: f32,
-    /// Clean 16 kHz utterance buffer for optional cloud live STT refinement (max 15 s).
-    utt_pcm16: Vec<i16>,
     quiet: u32,
     last_voice: Option<Instant>,
 }
@@ -328,15 +325,6 @@ impl<V: VoiceActivity> Gate<V> {
         // Max ±0.08 gain slew per 20 ms frame -> smooth envelope, zero log-mel discontinuity.
         self.smooth_gain = (self.smooth_gain + (target - self.smooth_gain).clamp(-0.08, 0.08)).clamp(1.0, 2.8);
         self.smooth_gain
-    }
-    fn push_utt_pcm(&mut self, frame: &[i16]) {
-        if self.utt_pcm16.len() < 16_000 * 15 {
-            if frame.len() == 320 {
-                self.utt_pcm16.extend_from_slice(frame);
-            } else {
-                self.utt_pcm16.extend_from_slice(&resample(frame));
-            }
-        }
     }
     // Only the isolated stop prefix is held. Ordinary prose is never delayed.
     // Join across a brief acoustic boundary, never across a change of focus.
@@ -414,10 +402,8 @@ impl<V: VoiceActivity> Gate<V> {
                 return Ok(None);
             }
             let gain = self.next_gain(level, true);
-            self.utt_pcm16.clear();
             let pre_frames: Vec<Vec<i16>> = self.pre.drain(..).collect();
             for data in pre_frames {
-                if decoder.dictation { self.push_utt_pcm(&data); }
                 accept_frame_gain(decoder, &data, gain)?;
             }
         } else {
@@ -432,10 +418,8 @@ impl<V: VoiceActivity> Gate<V> {
             } else {
                 let pend: Vec<Vec<i16>> = self.pre.drain(..).collect();
                 for pending in pend {
-                    if decoder.dictation { self.push_utt_pcm(&pending); }
                     accept_frame_gain(decoder, &pending, gain)?;
                 }
-                if decoder.dictation { self.push_utt_pcm(frame); }
                 accept_frame_gain(decoder, frame, gain)?;
             }
             if talking {
@@ -478,7 +462,6 @@ impl<V: VoiceActivity> Gate<V> {
         self.tonal = 0;
         self.utt_peak = 0.0;
         self.quiet = 0;
-        let utt_pcm16 = std::mem::take(&mut self.utt_pcm16);
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
         if !keep && !short_reply {
@@ -486,31 +469,7 @@ impl<V: VoiceActivity> Gate<V> {
             decoder.reset();
             return Ok(None);
         }
-        let mut text = decoder.finish_after_quiet(quiet_ms)?;
-        // Optional hybrid cloud STT refinement for dictation utterances when online & Google keys configured:
-        // uses dedicated `gemini-3.5-transcribe-live` (4-key pool, 2.2s hard budget), falling back
-        // instantaneously to local GigaAM if offline, no key, control word, or slow.
-        #[cfg(not(test))]
-        if decoder.dictation
-            && self.hotkey
-            && keep
-            && utt_pcm16.len() >= 8000
-            && !crate::ui::offline_mode()
-            && cloud::configured()
-            && crate::addressed::control(&text).is_none()
-            && !crate::addressed::bare_stop(&text)
-        {
-            let never_stop = AtomicBool::new(false);
-            if let Ok(refined) = cloud::transcribe_pcm16(&utt_pcm16, &never_stop, Duration::from_millis(4500))
-                && !refined.is_empty()
-                && !rnnt_noise_hallucination(&refined, voiced_frames, utt_peak, 150.0)
-            {
-                super::health(format_args!("cloud_stt_used len={}", refined.chars().count()));
-                text = refined;
-            }
-        }
-        #[cfg(test)]
-        let _ = utt_pcm16;
+        let text = decoder.finish_after_quiet(quiet_ms)?;
         super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
         if rnnt_noise_hallucination(&text, voiced_frames, utt_peak, 150.0) {
             return Ok(None);

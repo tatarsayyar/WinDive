@@ -502,14 +502,9 @@ fn live(
             if engine.check(false).is_err() || stop.load(SeqCst) {
                 break Ok(());
             }
-            if heard_pcm && !paused && trial.is_none() && !ui::coaching()
+            if heard_pcm && !paused && trial.is_none() && !ui::coaching() && choose
                 && badge.due(Instant::now(), win::monitor::user_input_count()) {
-                let idle_hint = if choose {
-                    i18n::bi("Control or dictation?", "Управление или диктовка?")
-                } else {
-                    i18n::hint(i18n::Key::Listening)
-                };
-                overlay::show(scene::window(), idle_hint, None);
+                overlay::show(scene::window(), i18n::bi("Control or dictation?", "Управление или диктовка?"), None);
             }
             let pulse=voice::PARTIAL.load(SeqCst);
             if pulse!=partial {
@@ -533,12 +528,6 @@ fn live(
                     dictation::reset();
                     engine.origin = None;
                     engine.local_only = commands_offline || dictate;
-                    let hint = if dictate {
-                        i18n::bi("Dictation · Control OFF", "Диктовка · Управление ВЫКЛ")
-                    } else {
-                        i18n::bi("Control ON · listening for commands", "Управление ВКЛ · слушаю команды")
-                    };
-                    if trial.is_none() { overlay::show(scene::window(), hint, None); }
                     emit(if dictate { READY_DICTATE } else if commands_offline { READY_LOCAL } else { READY_AI }.into());
                     health(format_args!("dictation={dictate} switch_us={}", started.elapsed().as_micros()));
                     #[cfg(feature="desktop-lab")]
@@ -558,12 +547,8 @@ fn live(
                         let prompt = i18n::bi("Control or dictation?", "Управление или диктовка?");
                         overlay::show(scene::window(), prompt, None);
                         engine.nav.respond(prompt);
-                    } else {
-                        overlay::show(scene::window(), crate::i18n::hint(crate::i18n::Key::Listening), None);
+                        badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                     }
-                    // Leave the readiness instruction in the top bubble until its
-                    // normal expiry. An actual command replaces it immediately.
-                    badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                     println!("live ready t={}", began.elapsed().as_millis());
                     emit(
                         if choose {

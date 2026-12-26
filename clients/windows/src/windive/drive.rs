@@ -184,11 +184,21 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
     {
         return None;
     }
-    let rest = ["открой ", "открыть ", "запусти ", "запустить ", "включить ", "включи ", "open ", "launch "]
+    let mut rest = ["открой ", "открыть ", "запусти ", "запустить ", "включить ", "включи ", "open ", "launch "]
         .iter()
         .find_map(|p| clean.strip_prefix(p))?
         .trim();
-    if rest == "браузер" || rest == "browser" {
+    loop {
+        let stripped = ["пожалуйста ", "мне ", "сейчас ", "программу ", "программа ", "приложение ", "окно ", "please ", "the "]
+            .iter()
+            .find_map(|p| rest.strip_prefix(p));
+        match stripped {
+            Some(next) => rest = next.trim(),
+            None => break,
+        }
+    }
+    let rest = rest.trim_end_matches(" пожалуйста").trim();
+    if matches!(rest, "браузер" | "браузеры" | "интернет" | "browser" | "web browser") {
         return Some("браузер");
     }
     crate::apps::alias(rest)
