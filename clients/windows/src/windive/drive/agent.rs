@@ -1315,6 +1315,7 @@ impl Drive {
         let mut veto_retries = 0u8;
         let mut malformed = false;
         let mut fallback = false;
+        let mut done_verified = false;
         let mut completed_steps = 0u32;
         let mut changed_at: Option<u32> = None;
         let mut planner_requests = 0u32;
@@ -1829,6 +1830,11 @@ impl Drive {
                     continue 'observe;
                 }
                 if matches!(kind.as_str(), "done" | "say" | "answer" | "highlight") {
+                    if multi_step && kind == "done" && !guide_only && !done_verified && completed_steps > 0 {
+                        done_verified = true;
+                        last_note = Some(json!({"action":"verify_all","effect":"Before finishing this multi-step task, inspect the current screen and confirm EVERY requested step (including saving, copying, or final state) is complete. Perform any missing step now, or return done again if fully verified."}));
+                        continue 'observe;
+                    }
                     let hint = a.get("highlight").or_else(|| (kind == "highlight").then_some(&a));
                     let mark = hint.filter(|_| guide_only).map(|h| ax.annotation(h)).transpose()?;
                     if !guard.valid() || !scene.current() { continue 'observe; }

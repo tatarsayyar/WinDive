@@ -435,14 +435,17 @@ impl Cascade {
             return;
         }
         add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
-        add(openai,settings::OPENAI,TERRA);
         if direct {
+            // Put fast OpenAI (gpt-6-luna, ~1-2s) ahead of slower spatial Terra (~5s)
+            // so hedge races stay snappy while Terra remains available for complex/spatial steps.
             add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
+            add(openai,settings::OPENAI,TERRA);
             add(google,REST,LIGHT);
             add(google,REST,settings::GOOGLE_MODELS[3]);
             add(google,REST,STRONG);
             add(google,REST,HELIUM);
         } else {
+            add(openai,settings::OPENAI,TERRA);
             add(google,REST,LIGHT);
             add(relay, settings::ROUTER,"google/gemini-helium");
             add(google,REST,STRONG);
