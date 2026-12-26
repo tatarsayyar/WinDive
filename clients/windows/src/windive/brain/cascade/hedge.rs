@@ -33,14 +33,25 @@ impl Reserve {
     // Preserve signed order on transport failure. A high-confidence
     // complexity signal may instead start the configured spatial provider.
     fn next(&self, complex: bool) -> Option<&(usize, Planner)> {
-        let mut ready = self
+        let ready = self
             .0
             .iter()
             .filter(|(_, p)| super::available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model));
         if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
             return Some(hit);
         }
-        ready.next()
+        // When racing a slow primary, prefer a DIFFERENT origin/model over another key
+        // on the same stalled model so an overloaded backend never blocks hedging.
+        if let Some(first) = ready.clone().next() {
+            if let Some(diff) = ready.clone().find(|(_, p)| {
+                super::origin(&p.cfg.endpoint) != super::origin(&first.1.cfg.endpoint)
+                    || p.cfg.model != first.1.cfg.model
+            }) {
+                return Some(diff);
+            }
+            return Some(first);
+        }
+        None
     }
 }
 

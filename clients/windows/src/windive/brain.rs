@@ -1091,7 +1091,7 @@ fn plan_shape(reply: &str) -> String {
     }
     let Some(doc) = reply_object(reply) else { return "not_object".into() };
     match doc.get("steps") {
-        Some(Value::Array(steps)) if steps.len() <= 6 =>
+        Some(Value::Array(steps)) if steps.len() <= 10 =>
             format!("batch:{}", steps.iter().map(tag).collect::<Vec<_>>().join(",")),
         Some(Value::Array(_)) => "too_many".into(),
         Some(_) => "bad_steps".into(),
@@ -1123,7 +1123,7 @@ pub(crate) fn invalid_reason(reply: &str) -> &'static str {
     let Some(doc)=reply_object(reply) else {return "invalid_json"};
     let steps=match doc.get("steps") {
         Some(Value::Array(a)) if a.is_empty()=>return "empty_steps",
-        Some(Value::Array(a)) if a.len()<=6=>a.as_slice(),
+        Some(Value::Array(a)) if a.len()<=10=>a.as_slice(),
         None=>std::slice::from_ref(&doc),
         _=>return "bad_steps",
     };
@@ -1467,7 +1467,7 @@ pub(crate) fn normalize_plan(reply: &str) -> Result<Vec<Value>, String> {
     if doc.get("pre").is_some() || doc.get("expect").is_some(){return Err(INVALID_ACTION.into());}
     if let Some(steps) = doc.get("steps") {
         let arr = steps.as_array().ok_or(INVALID_ACTION)?;
-        if doc.get("action").is_some() || arr.is_empty() || arr.len() > 6 {
+        if doc.get("action").is_some() || arr.is_empty() || arr.len() > 10 {
             return Err(INVALID_ACTION.into());
         }
         let mut out = Vec::with_capacity(arr.len());
@@ -1475,7 +1475,8 @@ pub(crate) fn normalize_plan(reply: &str) -> Result<Vec<Value>, String> {
             let norm = normalize_object(item)?;
             let act = norm["action"].as_str().unwrap_or("");
             if (matches!(act, "focus_window"|"minimize_window"|"maximize_window"|"restore_window"|"close_window"|"list_windows"|"select_text"|"browser_read"|"objects"|"media"|"highlight" | "done" | "error" | "answer" | "say") && arr.len() != 1)
-                || (matches!(act, "open" | "open_url" | "open_path" | "switch" | "wait") && i + 1 != arr.len())
+                || (matches!(act, "open" | "open_url" | "open_path" | "switch") && i + 1 != arr.len())
+                || (act == "wait" && i == 0 && arr.len() > 1)
                 || (norm.get("fact").is_some() && arr.len()!=1)
                 || (norm["finish"]==true && i+1 != arr.len())
                 || item.get("steps").is_some()

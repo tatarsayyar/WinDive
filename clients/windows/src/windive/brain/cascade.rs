@@ -122,8 +122,13 @@ pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
 pub(super) fn record_for(endpoint: &str, key: &str, model: &str, error: Option<&str>) {
     if error.is_some_and(super::is_reset) { return; }
     let endpoint = origin(endpoint);
-    let kh = if key.is_empty() { 0 } else { super::key_pool::key_id(key) };
-    if !key.is_empty() {
+    let model_outage = error.is_some_and(|e| network(e) || e.contains("HTTP 5"));
+    // Per-key quota/auth errors (429/401/403) cool down ONLY that account so the
+    // other 3 Google accounts take over immediately; 5xx/timeout outages cool down
+    // the model across ALL keys (key_id=0) so we jump straight to a different model
+    // or OpenAI instead of burning 45s retrying 4 keys on the same broken model.
+    let kh = if key.is_empty() || model_outage { 0 } else { super::key_pool::key_id(key) };
+    if !key.is_empty() && !model_outage {
         super::key_pool::record(endpoint, key, model, error);
     }
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,7 +142,7 @@ pub(super) fn record_for(endpoint: &str, key: &str, model: &str, error: Option<&
             endpoint: endpoint.into(),
             key_id: kh,
             model: if denied { String::new() } else { model.into() },
-            until: now + backoff(strikes,denied),
+            until: now + if model_outage { Duration::from_secs(25) } else { backoff(strikes,denied) },
             open: denied || strikes > 1 || network(e) || e.contains("HTTP 429") || e.contains("HTTP 5"),
             strikes,
         });
@@ -198,7 +203,8 @@ impl Planner {
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
         self.cfg.provider == Provider::Api && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,m)
-            || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m)))
+            || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m))
+            || (origin(&self.cfg.endpoint) == REST && (role_matches(REST, LIGHT, m) || role_matches(REST, settings::GOOGLE_MODELS[3], m))))
     }
 }
 fn dedup(plans: &mut Vec<Planner>) {
@@ -430,12 +436,14 @@ impl Cascade {
         }
         add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
         add(openai,settings::OPENAI,TERRA);
-        add(google,REST,LIGHT);
         if direct {
-            add(google, REST, settings::GOOGLE_MODELS[3]);
-            add(google, REST, STRONG);
-            add(google, REST, HELIUM);
+            add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
+            add(google,REST,LIGHT);
+            add(google,REST,settings::GOOGLE_MODELS[3]);
+            add(google,REST,STRONG);
+            add(google,REST,HELIUM);
         } else {
+            add(google,REST,LIGHT);
             add(relay, settings::ROUTER,"google/gemini-helium");
             add(google,REST,STRONG);
         }

@@ -1898,7 +1898,12 @@ impl Drive {
                         && guard.valid() =>
                     {
                         stagnant_turns = stagnant_turns.saturating_add(1);
-                        last_note = Some(json!({"action":"pending_focus","effect":"Field focus changed or was not ready during typing. Inspect the latest screenshot, click/double-click the exact target (or Ctrl+L for URL), and continue."}));
+                        let msg = if kind == "type" && field.is_none() {
+                            "No editable text box is focused in this window. Click an input field first, OR for non-text apps (like Calculator/games) use 'press' with individual keys or click buttons directly."
+                        } else {
+                            "Field focus changed or was not ready during typing. Inspect the latest screenshot, click/double-click the exact target (or Ctrl+L for URL), and continue."
+                        };
+                        last_note = Some(json!({"action":"pending_focus","effect":msg}));
                         continue 'observe;
                     }
                     Err(e) if kind == "switch" && matches!(e.as_str(), "fixture_switch_missing"|"fixture_switch_ambiguous"|"fixture_switch_wrong_peer"|"focus change refused") => {

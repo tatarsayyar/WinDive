@@ -151,7 +151,7 @@ impl Graphics {
     }
 
     pub(super) fn waveform(&self, x: f32, y: f32, s: f32, level: f32, phase: f32, ink: u32) -> Option<()> {
-        let halo = if ink & 0x00ff_ffff == 0x00ff_ffff { 0x4800_0000 } else { 0x52ff_ffff };
+        let halo = if ink & 0x00ff_ffff == 0x00ff_ffff { 0x6c00_0000 } else { 0x52ff_ffff };
         for (i, base) in [2.2, 5.2, 8.2, 5.8, 3.2, 6.8, 2.6].into_iter().enumerate() {
             let u = i as f32;
             let h = base * (0.64 + level * (0.58 + 0.42 * (phase * 3. + u * 1.8).sin()));
