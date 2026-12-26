@@ -143,7 +143,7 @@ window.addEventListener('hashchange',readHash,{signal});
 readHash();
 
 // A transparent layer of moving filaments. The original ring remains the
-// fallback for reduced motion, disabled WebGL and lost graphics contexts.
+// fallback for disabled WebGL and lost graphics contexts.
 function nebula(canvas) {
   const gl=canvas.getContext('webgl2',{alpha:true,antialias:false,depth:false,stencil:false});
   if(!gl)return null;
@@ -304,12 +304,12 @@ function setupOrbit() {
   });
   canvas.addEventListener('webglcontextrestored',init,{signal});
   let waiting=!!window.createOrbit?.incoming;
-  let last=0;
+  let last=0, moving=false;
   const image=ring.querySelector('img');
   const glow=ring.querySelector('.core');
   function draw(t) {
     const dt=Math.min(65,t-last);
-    if(dt>=(motion.matches?48:14)) {
+    if(dt>=(motion.matches?30:14)) {
       last=t;
       meter?.draw(t);
       time+=dt*.001;
@@ -323,20 +323,20 @@ function setupOrbit() {
       const breath=.5-.5*Math.cos(time*(motion.matches ? .98:1.15));
       const drive=.8*bass+.2*middle;
       const shine=.35*middle+.65*air;
-      // Reduced motion keeps a slow change of light without zooming or rotation.
-      if(motion.matches){
-        image.style.opacity=(.68+.21*breath+.10*shine).toFixed(3);
-        glow.style.setProperty('--halo',(.12+.28*breath+.35*drive).toFixed(3));
-      } else {
-        if(paint)paint(time*1.38,drive,shine,t);
-        image.style.scale=(.974+.047*breath+.094*drive).toFixed(4);
-        image.style.opacity=((paint ? .66 : .76)+.11*breath+.13*shine+.16*drive).toFixed(3);
-        glow.style.setProperty('--halo',(.12+.18*breath+.72*drive).toFixed(3));
-      }
-      if(!motion.matches&&(active||middle>.008||bass>.008)){
-        for(let i=0;i<6;i++){
-          const strength=i===0||i===5?air:i===1||i===4?middle:bass;
-          const h=Math.min(10,base[i]*(1-.65*middle)+strength*(6.5+1.6*Math.sin(time*3.4+i*1.7)));
+      // Both controls share the same three bands sampled on the playback clock.
+      // Reduce travel on motion-sensitive desktops, retaining the beat and glow.
+      const calm=motion.matches;
+      const pulse=Math.min(1.2,.48*bass+.38*middle+.30*air);
+      if(paint)paint(time*(calm?.45:1.38),drive*(calm?.42:1),shine,t);
+      image.style.scale=(1+(calm?.012:.045)*(breath-.5)+(calm?.051:.113)*pulse).toFixed(4);
+      image.style.opacity=Math.min(1,(paint?.65:.71)+.10*breath+.22*shine+.24*pulse).toFixed(3);
+      glow.style.setProperty('--halo',Math.min(1,.12+.18*breath+.91*pulse).toFixed(3));
+      if(active||middle>.008||bass>.008||air>.008||moving){
+        moving=active||middle>.008||bass>.008||air>.008;
+        const [lo,mid,hi]=[bass,middle,air];
+        const peaks=[hi,.73*mid+.27*hi,lo,.56*lo+.44*mid,mid,.75*hi+.25*mid];
+        for(let i=0;i<base.length;i++){
+          const h=moving?Math.min(10,.75+.17*base[i]+10.7*peaks[i]):base[i];
           const top=(12-h).toFixed(2),bottom=(12+h).toFixed(2);
           for(const group of bars){
             group[i].setAttribute('y1',top);
@@ -353,13 +353,7 @@ function setupOrbit() {
     const run=visible&&!document.hidden;
     ring.classList.toggle('resting',!run);
     if(!run){meter?.reset();return}
-    if(motion.matches){
-      image.style.removeProperty('scale');
-      for(const group of bars)for(const b of group) {
-        b.setAttribute('y1',12-Number(b.dataset.h));
-        b.setAttribute('y2',12+Number(b.dataset.h));
-      }
-    } else if(!waiting&&paint===undefined)init();
+    if(!waiting&&paint===undefined)init();
     last=performance.now();
     frame=requestAnimationFrame(draw);
   }
