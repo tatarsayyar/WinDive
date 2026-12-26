@@ -837,19 +837,35 @@ fn error_code(message: &str) -> &'static str {
     "FAILED"
 }
 
-pub(super) fn command_error(e: &str) -> &'static str {
-    match error_code(e) {
+pub(super) fn command_error(e: &str) -> String {
+    let exact = match error_code(e) {
         "HTTP_429" => bi("AI rate limit reached", "Лимит запросов к ИИ"),
-        "HTTP_401" | "HTTP_403" => bi("Check your API key", "Проверьте ключ API"),
-        "NETWORK" | "LIVE_CONNECTION" => bi("Check your connection", "Проверьте соединение"),
-        "HTTP_5XX" | "TIMEOUT" => bi("No model response", "Нет ответа модели"),
+        "HTTP_401" | "HTTP_403" => bi("Check your API key (or VPN for Google)", "Проверьте ключ API (или VPN для Google)"),
+        "NETWORK" | "LIVE_CONNECTION" => bi("No connection to AI (check internet/VPN)", "Нет связи с ИИ (проверьте интернет/VPN)"),
+        "HTTP_5XX" | "TIMEOUT" => bi("AI did not respond in time", "ИИ не ответил вовремя"),
         _ if e.contains("подключите ИИ") || e.contains("ключа API") || e.contains("No API key") || e.contains("Agent unavailable") || e.contains("CLI ") || e.contains("Офлайн") =>
             bi("Connect AI or an agent in Settings", "Подключите ИИ или агента в настройках"),
         _ if e.contains("защищ") => bi("Protected window", "Окно защищено"),
         _ if e.contains("заблокирован") => bi("Action blocked", "Действие заблокировано"),
         _ if e.contains("прерван") || e.contains("изменил") || e.contains("Сменилось") => bi("Check the active window", "Проверьте активное окно"),
         _ if e.contains("подтверд") || e.contains("подтвержд") => bi("Check the result before retrying", "Проверьте результат перед повтором"),
-        _ => bi("See WinDive for details", "Причина в окне WinDive"),
+        _ => "",
+    };
+    if !exact.is_empty() {
+        return exact.to_owned();
+    }
+    // Never show an empty "See WinDive for details" stub: show the actual readable reason right in the hint.
+    let clean: String = readable_error(e)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect();
+    if clean.is_empty() {
+        bi("Action could not be completed", "Не удалось выполнить команду").to_owned()
+    } else {
+        clean
     }
 }
 
@@ -1674,14 +1690,14 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         }
         if !denied && (job.hotkey || previous == Mode::Download) {
             if previous == Mode::Download { tray::show(hwnd); }
-            // Do not put provider messages, user commands or screen content in a popup.
+            let scrubbed = scrub(&error, &job.key);
             let label = match error_code(&error) {
-                "API_KEY" | "HTTP_401" | "HTTP_403" => i18n::hint(Key::BadKey),
-                "MICROPHONE" => i18n::hint(Key::NoMic),
-                "HTTP_429" => i18n::hint(Key::Quota),
-                _ => bi("See WinDive for details.", "Подробности в окне WinDive."),
+                "API_KEY" | "HTTP_401" | "HTTP_403" => i18n::hint(Key::BadKey).to_owned(),
+                "MICROPHONE" => i18n::hint(Key::NoMic).to_owned(),
+                "HTTP_429" => i18n::hint(Key::Quota).to_owned(),
+                _ => command_error(&scrubbed),
             };
-            crate::overlay::answer(crate::scene::window(), label, None);
+            crate::overlay::answer(crate::scene::window(), &label, None);
         }
     } else if STATUS.with_borrow(|s| s.0 == bi("Starting…", "Запускаю…") || s.0 == bi("Connecting…", "Подключаюсь…")) {
         status(hwnd, i18n::tr(i18n::ui(), Key::Done), false);

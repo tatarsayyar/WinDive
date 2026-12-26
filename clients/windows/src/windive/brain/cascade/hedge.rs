@@ -36,7 +36,7 @@ impl Reserve {
         let mut ready = self
             .0
             .iter()
-            .filter(|(_, p)| super::available(&p.cfg.endpoint, &p.cfg.model));
+            .filter(|(_, p)| super::available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model));
         if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
             return Some(hit);
         }
@@ -50,7 +50,7 @@ fn attempt(p: &Planner, view: &Observation, cancel: &AtomicBool, log: &mut Vec<S
     }
     main_plan(p, view, cancel, &mut |s| log.push(s)).inspect_err(|e| {
         if super::transient(e) && !cancel.load(Ordering::Acquire) {
-            super::record(&p.cfg.endpoint, &p.cfg.model, Some(e));
+            super::record_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model, Some(e));
         }
     })
 }
@@ -126,7 +126,7 @@ impl Cascade {
                     if !super::transient(e) || halt.load(Ordering::Acquire) {
                         break;
                     }
-                    if *n == alternate.load(Ordering::Acquire) || !super::available(&p.cfg.endpoint, &p.cfg.model) {
+                    if *n == alternate.load(Ordering::Acquire) || !super::available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model) {
                         continue;
                     }
                     lines.push(format!("same_frame slot={n}"));

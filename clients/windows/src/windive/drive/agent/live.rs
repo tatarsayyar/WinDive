@@ -352,10 +352,32 @@ impl Session {
         let model = s.model.trim_start_matches("models/").to_string();
         let rules = instructions(lang);
         if google {
+            let lang_code = match lang.unwrap_or_else(crate::i18n::ui) {
+                crate::i18n::Lang::Ru => "ru-RU",
+                crate::i18n::Lang::En => "en-US",
+                crate::i18n::Lang::De => "de-DE",
+                crate::i18n::Lang::Fr => "fr-FR",
+                crate::i18n::Lang::Es => "es-ES",
+                _ => "ru-RU",
+            };
+            let mut gen_cfg = json!({"responseModalities":["AUDIO"]});
+            if model.starts_with("gemini-4") {
+                gen_cfg["speechConfig"] = json!({"languageCode": lang_code});
+            }
             socket.send(json!({"setup":{
-                "model":format!("models/{model}"),"generationConfig":{"responseModalities":["AUDIO"]},
+                "model":format!("models/{model}"),
+                "generationConfig": gen_cfg,
                 "systemInstruction":{"parts":[{"text":rules}]},
-                "inputAudioTranscription":{},"outputAudioTranscription":{},
+                "realtimeInputConfig":{
+                    "automaticActivityDetection":{
+                        "startOfSpeechSensitivity":"START_SENSITIVITY_HIGH",
+                        "prefixPaddingMs":20,
+                        "endOfSpeechSensitivity":"END_SENSITIVITY_LOW",
+                        "silenceDurationMs":750
+                    }
+                },
+                "inputAudioTranscription":{"languageCodes":[lang_code]},
+                "outputAudioTranscription":{},
                 "tools":[{"functionDeclarations":functions(true)}]
             }}))?;
         } else {
@@ -378,23 +400,76 @@ impl Session {
         Err("Live WS не подтвердил подключение.".into())
     }
     fn open(cfg: &Settings, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> ResultOf<Self> {
-        let mut slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
+        let base_slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
             && crate::lab::MEASURE.get().is_some() {
             Slot{protocol:"openai-realtime".into(),url:"wss://api.openai.com/v1/realtime".into(),
                 model:crate::settings::registry::id("live.openai", "gpt-realtime"),key:cfg.key.clone()}
         } else {Routes::load(cfg)?.live.resolved(cfg)?};
-        let now = Instant::now();
-        let live = match Self::setup(&slot, cfg.lang, stop) {
-            Ok(s) => s,
-            Err(e) if slot.protocol=="google-live" && !stop.load(SeqCst) && !e.contains("429") => {
-                let fallback=crate::settings::registry::live_fallback(slot.model.trim_start_matches("models/"))
-                    .ok_or(e)?;
-                crate::health(format_args!("live_backup_started"));
-                slot.model=fallback;
-                Self::setup(&slot, cfg.lang, stop)?
+        let mut candidates: Vec<Slot> = Vec::new();
+        if base_slot.protocol == "google-live" {
+            let keys = crate::brain::key_pool::split_keys(&base_slot.key);
+            let mut models = vec![base_slot.model.trim_start_matches("models/").to_owned()];
+            if let Some(fb) = crate::settings::registry::live_fallback(&models[0]) {
+                let fb = fb.trim_start_matches("models/").to_owned();
+                if !models.contains(&fb) { models.push(fb); }
             }
-            Err(e) => return Err(e),
-        };
+            for model in &models {
+                for key in &keys {
+                    if crate::brain::key_pool::available(crate::settings::routes::REST, key, model) {
+                        candidates.push(Slot {
+                            protocol: base_slot.protocol.clone(),
+                            url: base_slot.url.clone(),
+                            key: key.clone(),
+                            model: model.clone(),
+                        });
+                    }
+                }
+            }
+            // Optional OpenAI Realtime reserve when all Google Live pairs are cooled down or fail.
+            let openai = crate::settings::for_endpoint(crate::settings::OPENAI);
+            let openai_key = crate::brain::key_pool::primary_key(&openai.key);
+            if !openai_key.is_empty() && crate::lab::LIVE_WAV.get().is_none() {
+                candidates.push(Slot {
+                    protocol: "openai-realtime".into(),
+                    url: crate::settings::routes::REALTIME.into(),
+                    key: openai_key,
+                    model: crate::settings::registry::id("live.openai", "gpt-realtime"),
+                });
+            }
+        }
+        if candidates.is_empty() {
+            let mut single = base_slot;
+            single.key = crate::brain::key_pool::primary_key(&single.key);
+            candidates.push(single);
+        }
+        let now = Instant::now();
+        let mut last_err = String::from("Live WS недоступен.");
+        let mut live = None;
+        for (idx, slot) in candidates.into_iter().enumerate() {
+            if stop.load(SeqCst) {
+                return Err("Остановлено".into());
+            }
+            let origin = if slot.protocol == "google-live" {
+                crate::settings::routes::REST
+            } else {
+                crate::settings::OPENAI
+            };
+            match Self::setup(&slot, cfg.lang, stop) {
+                Ok(s) => {
+                    crate::brain::key_pool::record(origin, &slot.key, &slot.model, None);
+                    if idx > 0 {
+                        crate::health(format_args!("live_pool_switched idx={idx} model={}", slot.model));
+                    }
+                    live = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    crate::brain::key_pool::record(origin, &slot.key, &slot.model, Some(&e));
+                    last_err = e;
+                }
+            }
+        }
+        let live = live.ok_or(last_err)?;
         let connected_ms = now.elapsed().as_millis();
         crate::health(format_args!("live_connected http=101 ms={connected_ms}"));
         println!("live connected HTTP 101 ms={connected_ms}");

@@ -330,7 +330,7 @@ pub(super) fn controls(hwnd:HWND,state:u32) {
 fn control_action(x:i32,width:i32)->u32 {
     if !(0..width).contains(&x) { return 0; }
     let x=x*ribbon::WIDTH/width.max(1);
-    if x<ribbon::STOP-21 || x>=300 {crate::ui::RESTORE_MAIN}
+    if x<ribbon::STOP-21 || x>=ribbon::CLOSE+16 {crate::ui::RESTORE_MAIN}
     else if x<(ribbon::STOP+ribbon::CLOSE)/2 {END_SESSION} else {POWER}
 }
 #[test]
@@ -919,7 +919,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             *origin=pair_position(work,*origin,w,dpi,None);
             let origin=*origin;
             if panel.present(0,0,255).is_some() {
-                let hit_w = if over { w } else if wing > 0. { (225.*dpi) as i32 } else { (76.*dpi) as i32 };
+                let hit_w = if over { w } else if wing > 0. { (262.*dpi) as i32 } else { (76.*dpi) as i32 };
                 crate::platform::win::monitor::dictation_panel_rect(origin.x, origin.y, origin.x + hit_w, origin.y + h);
                 VISIBLE_ANCHOR.set(POINT{x:origin.x+(40.*dpi).round() as i32,y:origin.y+(RIBBON_INSET*dpi).round() as i32});
                 strip=Some((work,dpi,origin,w));
@@ -969,7 +969,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 let frame = ((reveal * 255.).round() as u8, tick);
                 if last_frame != Some(frame) {
                     let pulse = 0.5 - 0.5 * (tick as f32 * std::f32::consts::TAU / 12.).cos();
-                    if strip.is_none() || !matches!(s.kind, Kind::Idle | Kind::Listening){
+                    if strip.is_none() || !s.kind.compact() {
                         bar.replace(with_progress(s,reveal,pulse,"",0.,placement));
                     }
                     last_frame = Some(frame);
@@ -977,7 +977,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 let fade = if listening { 1. } else { remaining / 175. };
                 let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
                 let alpha = (255. * ease(progress)) as u8;
-                if strip.is_some() && matches!(s.kind, Kind::Idle | Kind::Listening) {
+                if strip.is_some() && s.kind.compact() {
                     bar.clear();
                     grab.clear();
                 } else {

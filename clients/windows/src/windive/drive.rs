@@ -157,6 +157,11 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         "закрой окно" => "alt+f4",
         "сверни окно" => "win+down",
         "разверни окно" => "win+up",
+        "сверни все программы" | "сверни все окна" | "свернуть все программы" | "свернуть все окна"
+        | "сверни всё" | "сверни все" | "minimize all" | "minimize all windows" => "win+m",
+        "верни все окна" | "верни все программы" | "разверни все окна" | "восстанови все окна"
+        | "restore all" | "restore all windows" => "win+shift+m",
+        "покажи рабочий стол" | "показать рабочий стол" | "на рабочий стол" | "show desktop" => "win+d",
         "ctrl+f" | "ctrl + f" | "control+f" | "нажми ctrl+f" | "нажми ctrl + f"
         | "найти" | "поиск" | "найди на странице" | "поиск на странице" | "открой поиск на странице" => {
             "ctrl+f"
@@ -674,7 +679,7 @@ impl Drive {
             && !e.contains("прервано") {
             // Only fixed local labels. Do not echo provider text or credentials.
             let label = crate::ui::command_error(e);
-            crate::overlay::answer(crate::scene::window(),label,None);
+            crate::overlay::answer(crate::scene::window(), &label, None);
         } else {
             crate::overlay::hide();
         }

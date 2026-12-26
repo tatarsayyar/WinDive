@@ -417,10 +417,12 @@ impl Targets {
         task: &str,
     ) -> Self {
         let browser = browser(guard.window);
-        let deadline = Instant::now() + Duration::from_millis(if browser && opening {1100} else {900});
+        // Vision-first UIA budget: never stall multi-step turns for 1.1s waiting on a huge Chromium tree.
+        let budget_total = if browser && opening { 420 } else { 260 };
+        let deadline = Instant::now() + Duration::from_millis(budget_total);
         let mut nodes = Vec::new();
         let watcher = nav.observer();
-        let budgets=if browser { [480,310,260] } else { [350,230,230] };
+        let budgets = if browser { [220, 140] } else { [180, 90] };
         for (attempt, ms) in budgets.into_iter().enumerate() {
             let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             if remaining == 0 || !guard.valid() || !scene.current() {
@@ -433,7 +435,7 @@ impl Targets {
             }
             let read=watcher.read(ms.min(remaining)).ok().or_else(|| {
                 // Do not enqueue a storm of reads behind a slow Chrome tree build.
-                watcher.cached().filter(|f|browser && f.time>=deadline-Duration::from_millis(if opening {1100}else{900}))
+                watcher.cached().filter(|f|browser && f.time>=deadline-Duration::from_millis(budget_total))
             });
             if let Some(f) = read
                 && f.window == guard.window
@@ -442,12 +444,12 @@ impl Targets {
                 nodes = f.nodes;
                 view.filter(&mut nodes);
                 nodes.retain(|n| n.actionable() && n.rect[0] < n.rect[2] && n.rect[1] < n.rect[3]);
-                if !nodes.is_empty() || !opening && !browser || browser && !opening && attempt>=1 {
+                if !nodes.is_empty() || !opening {
                     break;
                 }
             }
-            if attempt < 2 && guard.valid() {
-                thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
+            if attempt == 0 && guard.valid() {
+                thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
         Self::rank(&mut nodes,task);
@@ -1484,7 +1486,8 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            let decision = if guide_only { None } else { cascade.decision(&history, !ax.nodes.is_empty()) };
+            // Never let single-step advisory `decision` race and truncate multi-step tasks.
+            let decision = if guide_only || multi_step { None } else { cascade.decision(&history, !ax.nodes.is_empty()) };
             let preview = if decision.is_some() { scene.scale(&frame, 768).ok() } else { None };
             let ui = ax.map();
             let ui_count = ui.len();
@@ -1638,8 +1641,11 @@ impl Drive {
                 "steps": summarize_steps(&steps),
             }));
 
-            if !web_authorized && steps.iter().any(needs_web) {
-                return Err("Задача не разрешает открытие браузера. Продолжите в выбранном окне.".into());
+            // Allow web actions when the user is already in a browser OR requested navigation/search;
+            // still block unexpected browser launches inside explicit single-window tasks.
+            let stay_local = request.contains("в текущем окне") || request.contains("current window");
+            if !web_authorized && (!is_browser && stay_local) && steps.iter().any(needs_web) {
+                return Err("Задача просит остаться в текущем окне без открытия браузера.".into());
             }
             let mut missing_fact = false;
             for step in &mut steps {

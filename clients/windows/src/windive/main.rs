@@ -57,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.3.2";
+const VERSION: &str = "5.4.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -533,8 +533,11 @@ fn live(
                     dictation::reset();
                     engine.origin = None;
                     engine.local_only = commands_offline || dictate;
-                    let hint = if dictate { i18n::bi("Dictation", "Диктовка") }
-                        else { i18n::bi("Control", "Управление") };
+                    let hint = if dictate {
+                        i18n::bi("Dictation · Control OFF", "Диктовка · Управление ВЫКЛ")
+                    } else {
+                        i18n::bi("Control ON · listening for commands", "Управление ВКЛ · слушаю команды")
+                    };
                     if trial.is_none() { overlay::show(scene::window(), hint, None); }
                     emit(if dictate { READY_DICTATE } else if commands_offline { READY_LOCAL } else { READY_AI }.into());
                     health(format_args!("dictation={dictate} switch_us={}", started.elapsed().as_micros()));
@@ -831,10 +834,10 @@ fn live(
                                 let hint = ui::command_error(&e);
                                 if trial.is_none() && !engine.redirected {
                                     overlay::answer(scene::window(),
-                                        hint, None);
+                                        &hint, None);
                                     badge.after(Instant::now(), 9500, win::monitor::user_input_count());
                                 }
-                                if !engine.redirected { engine.nav.respond(hint); }
+                                if !engine.redirected { engine.nav.respond(&hint); }
                                 emit(ui::readable_error(&e).into())
                             }
                         }

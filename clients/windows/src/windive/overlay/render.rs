@@ -38,7 +38,7 @@ fn check(status: gp::Status) -> Option<()> {
 // Each native allocation gets its destructor before the next fallible call.
 macro_rules! resource {
     ($name:ident, $ty:ident, $drop:ident) => {
-        struct $name(*mut gp::$ty);
+        pub(super) struct $name(*mut gp::$ty);
         impl Drop for $name {
             fn drop(&mut self) {
                 unsafe {
@@ -259,6 +259,14 @@ pub(super) mod ribbon;
 
 impl Surface {
     fn draw(width: i32, height: i32, paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
+        Self::draw_with_pixels(width, height, |_, _, _| {}, paint)
+    }
+    pub(super) fn draw_with_pixels(
+        width: i32,
+        height: i32,
+        paint_bits: impl FnOnce(&mut [u32], i32, i32),
+        paint: impl FnOnce(&Graphics) -> Option<()>,
+    ) -> Option<Self> {
         if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
             return None;
         }
@@ -291,7 +299,10 @@ impl Surface {
             if bits.is_null() || old.is_invalid() {
                 return None;
             }
-            bits.cast::<u32>().write_bytes(0, (width * height) as usize);
+            let total = (width * height) as usize;
+            let slice = std::slice::from_raw_parts_mut(bits.cast::<u32>(), total);
+            slice.fill(0);
+            paint_bits(slice, width, height);
             let mut image = null_mut();
             const PARGB32: i32 = 0x000e200b;
             check(gp::GdipCreateBitmapFromScan0(
@@ -360,8 +371,8 @@ impl Surface {
         let width = ((38. * s + (body_width - 38. * s) * reveal) + 2. * inset).round() as i32;
         let layout = (body_width - text_left - side).max(s);
         let measured_lines = if answer { measure(lang, text, font, layout)?.1 } else { 1 };
-        let has_more = kind == Kind::Answer && measured_lines > 5;
-        let lines = if has_more { 4 } else { measured_lines.min(5) } as f32;
+        let has_more = kind == Kind::Answer && measured_lines > 8;
+        let lines = if has_more { 7 } else { measured_lines.min(8) } as f32;
         let height = ((62. + (if answer { 4. } else { 0. }
             + (lines - 1.) * 21. + if has_more { 19. } else { 0. }) * reveal) * s).round() as i32;
         let (w,h) = (width as f32 - 2. * inset, height as f32 - 2. * inset);

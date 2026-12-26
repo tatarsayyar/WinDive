@@ -18,6 +18,7 @@ const COOLDOWN: Duration = Duration::from_secs(90);
 
 struct Failure {
     endpoint: String,
+    key_id: u64,
     model: String,
     until: Instant,
     open: bool,
@@ -45,6 +46,7 @@ pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
     slots.retain(|s| s.until + Duration::from_secs(30) > now && !(s.endpoint == endpoint && s.model == model));
     slots.push(Failure {
         endpoint: endpoint.into(),
+        key_id: 0,
         model: model.into(),
         until: now + pause_interval(error,strikes),
         open: true,
@@ -85,14 +87,26 @@ fn origin(endpoint: &str) -> &str {
         other => other,
     }
 }
+#[cfg(test)]
 fn available(endpoint: &str, model: &str) -> bool {
+    available_for(endpoint, "", model)
+}
+fn available_for(endpoint: &str, key: &str, model: &str) -> bool {
     let endpoint = origin(endpoint);
+    let kh = if key.is_empty() { 0 } else { super::key_pool::key_id(key) };
+    if !key.is_empty() && !super::key_pool::available(endpoint, key, model) {
+        return false;
+    }
     let now = Instant::now();
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     slots.retain(|s| s.until + COOLDOWN > now);
-    !slots
-        .iter()
-        .any(|s| s.open && s.until > now && s.endpoint == endpoint && (s.model.is_empty() || s.model == model))
+    !slots.iter().any(|s| {
+        s.open
+            && s.until > now
+            && s.endpoint == endpoint
+            && (s.key_id == 0 || kh == 0 || s.key_id == kh)
+            && (s.model.is_empty() || s.model == model)
+    })
 }
 
 fn transient(e:&str)->bool {
@@ -101,18 +115,27 @@ fn transient(e:&str)->bool {
 fn network(e: &str) -> bool {
     e.contains("WinHTTP") || e.starts_with("Истекло время") || e.contains("HTTP 408")
 }
+#[cfg(test)]
 pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
+    record_for(endpoint, "", model, error);
+}
+pub(super) fn record_for(endpoint: &str, key: &str, model: &str, error: Option<&str>) {
     if error.is_some_and(super::is_reset) { return; }
     let endpoint = origin(endpoint);
+    let kh = if key.is_empty() { 0 } else { super::key_pool::key_id(key) };
+    if !key.is_empty() {
+        super::key_pool::record(endpoint, key, model, error);
+    }
     let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let denied = error.is_some_and(|e| ["HTTP 401","HTTP 403","HTTP 429 key"].iter().any(|code|e.contains(code)));
-    let previous = slots.iter().find(|s| s.endpoint==endpoint && s.model==model && s.until+COOLDOWN>now);
+    let previous = slots.iter().find(|s| s.endpoint==endpoint && s.key_id==kh && s.model==model && s.until+COOLDOWN>now);
     let strikes = previous.map_or(1, |s| s.strikes.saturating_add(1));
-    slots.retain(|s| s.until+COOLDOWN > now && !(s.endpoint == endpoint && (s.model == model || model.is_empty() || denied)));
+    slots.retain(|s| s.until+COOLDOWN > now && !(s.endpoint == endpoint && s.key_id == kh && (s.model == model || model.is_empty() || denied)));
     if let Some(e) = error {
         slots.push(Failure {
             endpoint: endpoint.into(),
+            key_id: kh,
             model: if denied { String::new() } else { model.into() },
             until: now + backoff(strikes,denied),
             open: denied || strikes > 1 || network(e) || e.contains("HTTP 429") || e.contains("HTTP 5"),
@@ -178,9 +201,35 @@ impl Planner {
             || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m)))
     }
 }
-fn dedup(plans:&mut Vec<Planner>){
-    let mut seen=std::collections::BTreeSet::new();
-    plans.retain(|p|seen.insert((origin(&p.cfg.endpoint).to_owned(),p.cfg.model.clone())));
+fn dedup(plans: &mut Vec<Planner>) {
+    let mut seen = std::collections::BTreeSet::new();
+    plans.retain(|p| {
+        let kh = super::key_pool::key_id(&p.cfg.key);
+        seen.insert((origin(&p.cfg.endpoint).to_owned(), kh, p.cfg.model.clone()))
+    });
+}
+/// Expand any multi-key plan (e.g. 4 Google AI Studio accounts stored comma-separated)
+/// into individual per-account plans so each account rotates cleanly on 429/quota.
+fn expand_multi_keys(plans: &mut Vec<Planner>) {
+    let mut expanded = Vec::with_capacity(plans.len());
+    for plan in plans.drain(..) {
+        let keys = super::key_pool::split_keys(&plan.cfg.key);
+        if keys.len() <= 1 {
+            let mut single = plan;
+            if let Some(k) = keys.into_iter().next() {
+                single.cfg.key = k;
+            }
+            expanded.push(single);
+        } else {
+            for k in keys {
+                let mut clone = plan.clone();
+                clone.cfg.key = k;
+                expanded.push(clone);
+            }
+        }
+    }
+    *plans = expanded;
+    dedup(plans);
 }
 
 // The UI has resolved the first available leg. Only later legs of this
@@ -253,7 +302,7 @@ impl Cascade {
         if auto && !crate::ui::hybrid_route() {
             c.plans[0].auto_alias();
         }
-        dedup(&mut c.plans);
+        expand_multi_keys(&mut c.plans);
         Ok(c)
     }
     fn configured(cfg: &Settings) -> Result<Self, String> {
@@ -383,8 +432,9 @@ impl Cascade {
         add(openai,settings::OPENAI,TERRA);
         add(google,REST,LIGHT);
         if direct {
-            add(google,REST,STRONG);
-            add(google,REST,HELIUM);
+            add(google, REST, settings::GOOGLE_MODELS[3]);
+            add(google, REST, STRONG);
+            add(google, REST, HELIUM);
         } else {
             add(relay, settings::ROUTER,"google/gemini-helium");
             add(google,REST,STRONG);
@@ -397,7 +447,7 @@ impl Cascade {
         let mut hosts: Vec<&str> = Vec::with_capacity(2);
         for p in self.plans.iter().skip(self.active) {
             let cfg = &p.cfg;
-            if cfg.provider != Provider::Api || cfg.key.is_empty() || !available(&cfg.endpoint, &cfg.model) {
+            if cfg.provider != Provider::Api || cfg.key.is_empty() || !available_for(&cfg.endpoint, &cfg.key, &cfg.model) {
                 continue;
             }
             let Ok(ep) = super::Endpoint::parse(&cfg.endpoint) else { continue };
@@ -432,10 +482,12 @@ impl Cascade {
 
     pub fn decision(&mut self, history:&[serde_json::Value], has_controls:bool)->Option<Slot>{
         if self.decision_used || !history.is_empty() || !has_controls {return None;}
-        let slot = self.decision.as_ref().filter(|slot| available(&slot.url,&slot.model)
+        let slot = self.decision.as_ref().filter(|slot| available_for(&slot.url, &slot.key, &slot.model)
             && decision_available(&slot.url,&slot.model))?;
         self.decision_used = true;
-        Some(slot.clone())
+        let mut s = slot.clone();
+        s.key = super::key_pool::primary_key(&s.key);
+        Some(s)
     }
     pub fn go_only(&self) -> bool {
         self.plans.iter().all(|p| origin(&p.cfg.endpoint) == settings::GO)
@@ -444,7 +496,7 @@ impl Cascade {
     pub fn hedge(&self, slot: usize) -> Option<hedge::Reserve> {
         if self.go_only() { return None; }
         let next:Vec<_>=self.plans.iter().enumerate().skip(slot+1)
-            .filter(|(i,p)|!self.attempted.contains(i) && available(&p.cfg.endpoint,&p.cfg.model))
+            .filter(|(i,p)|!self.attempted.contains(i) && available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model))
             .map(|(i,p)|(i,p.clone())).collect();
         (!next.is_empty()).then_some(hedge::Reserve(next))
     }
@@ -462,7 +514,7 @@ impl Cascade {
             .find(|(i, p)| {
                 !self.attempted.contains(i)
                     && (*i == self.active || p.cfg.model != STRONG || self.escalate)
-                    && available(&p.cfg.endpoint, &p.cfg.model)
+                    && available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model)
             })
             .map(|(i, p)| (i, p.clone()))
     }
@@ -473,7 +525,7 @@ impl Cascade {
         {
             return false;
         }
-        record(&p.endpoint, &p.model, Some(e));
+        record_for(&p.endpoint, &p.key, &p.model, Some(e));
         self.attempted.push(i);
         self.escalate |= matches!(e, BAD_REPLY | INVALID_ACTION);
         self.pick().is_some()
@@ -496,12 +548,12 @@ impl Cascade {
     pub fn commit(&mut self, i: usize, key: [u8; 32]) {
         self.committed.push((i, key));
         self.active = if i > 0 && self.plans[0].fast()
-            && available(&self.plans[0].cfg.endpoint, &self.plans[0].cfg.model) { 0 } else { i };
+            && available_for(&self.plans[0].cfg.endpoint, &self.plans[0].cfg.key, &self.plans[0].cfg.model) { 0 } else { i };
         self.accepted(i);
     }
     pub fn accepted(&mut self, i: usize) {
         let p = &self.plans[i].cfg;
-        record(&p.endpoint, &p.model, None);
+        record_for(&p.endpoint, &p.key, &p.model, None);
         self.rejected=None;
         self.attempted.clear();
         self.escalate = false;

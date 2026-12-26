@@ -57,6 +57,33 @@ pub(crate) fn resample(pcm: &[i16]) -> [i16; 320] {
 fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
     if pcm.len() == 320 { decoder.accept(pcm) } else { decoder.accept(&resample(pcm)) }
 }
+// Gentle soft-limiter gain applied ONLY to frames fed into GigaAM (never to VAD)
+// so quiet laptop microphones and trailing syllables retain full intelligibility
+// without clipping loud voices.
+fn accept_frame_gain(decoder: &mut Giga, pcm: &[i16], gain: f32) -> Result<(), String> {
+    if (gain - 1.0).abs() < 0.05 {
+        return accept_frame(decoder, pcm);
+    }
+    let boosted;
+    let src = if pcm.len() == 320 {
+        pcm
+    } else {
+        boosted = resample(pcm);
+        &boosted[..]
+    };
+    let mut out = [0i16; 320];
+    for (d, &s) in out.iter_mut().zip(src.iter()) {
+        let v = f32::from(s) * gain;
+        // Soft knee limiter above 24000 so peaks never hard-clip.
+        let lim = if v.abs() > 24000.0 {
+            v.signum() * (24000.0 + (v.abs() - 24000.0) / (1.0 + (v.abs() - 24000.0) / 8000.0))
+        } else {
+            v
+        };
+        *d = lim.clamp(-32767.0, 32767.0) as i16;
+    }
+    decoder.accept(&out)
+}
 
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
@@ -162,17 +189,18 @@ impl VoiceActivity for AdaptiveVad {
         sorted[..n].copy_from_slice(self.levels.make_contiguous());
         sorted[..n].sort_unstable_by(f32::total_cmp);
         let low = sorted[n / 8];
-        // Seed the noise floor conservatively on session start: with early PCM capture
-        // frame 1 can already contain live speech or hotkey click, so never poison the
-        // floor above quiet room noise (~180 RMS).
+        // Seed the noise floor conservatively on session start and FREEZE it during
+        // active speech so continuous steady Russian speech is never absorbed into noise.
         if self.seen == 1 {
             self.noise = level.min(180.0);
-        } else if low < self.noise {
-            self.noise += 0.3 * (low - self.noise);
-        } else if n >= 5 && sorted[n / 2] <= low * 1.45 + 12.0 {
-            self.noise += 0.5 * (low - self.noise);
-        } else if !active && level <= 220.0 {
-            self.noise += 0.15 * (low - self.noise);
+        } else if !active {
+            if low < self.noise {
+                self.noise += 0.3 * (low - self.noise);
+            } else if n >= 5 && sorted[n / 2] <= low * 1.45 + 12.0 {
+                self.noise += 0.5 * (low - self.noise);
+            } else if level <= 220.0 {
+                self.noise += 0.15 * (low - self.noise);
+            }
         }
         // Only guard the very first 80 ms (4 frames) against hotkey mechanical click
         // while letting normal-volume opening speech trigger immediately without clipping.
@@ -306,9 +334,8 @@ impl<V: VoiceActivity> Gate<V> {
             self.wake = None;
         }
         if self.voiced < 2 {
-            // Dictation tolerates a longer onset history than interactive commands.
-            // Preserve the first consonant when the VAD waits for two voiced frames.
-            let history=if decoder.dictation{24}else{10};
+            // Preserve leading Russian consonants (560 ms pre-roll) in both dictation and commands.
+            let history = 28;
             if self.pre.len() >= history {
                 self.pre.pop_front();
             }
@@ -335,20 +362,30 @@ impl<V: VoiceActivity> Gate<V> {
             if self.voiced < 2 {
                 return Ok(None);
             }
+            let gain = if self.utt_peak > 40.0 && self.utt_peak < 1800.0 {
+                (2200.0 / self.utt_peak).clamp(1.0, 3.2)
+            } else {
+                1.0
+            };
             for data in self.pre.drain(..) {
-                accept_frame(decoder, &data)?;
+                accept_frame_gain(decoder, &data, gain)?;
             }
         } else {
             // A 240 ms pause split ordinary dictation. Decode the acoustic
             // tail at 200 ms, then keep intervening frames until speech resumes.
             // The final 160 ms cost no extra encoder calls for trailing silence.
+            let gain = if self.utt_peak > 40.0 && self.utt_peak < 1800.0 {
+                (2200.0 / self.utt_peak).clamp(1.0, 3.2)
+            } else {
+                1.0
+            };
             let defer = !talking && self.quiet >= DRAIN_QUIET
                 && decoder.dictation;
             if defer {
                 self.pre.push_back(frame.to_vec());
             } else {
-                for pending in self.pre.drain(..) { accept_frame(decoder, &pending)?; }
-                accept_frame(decoder, frame)?;
+                for pending in self.pre.drain(..) { accept_frame_gain(decoder, &pending, gain)?; }
+                accept_frame_gain(decoder, frame, gain)?;
             }
             if talking {
                 self.quiet = 0;
