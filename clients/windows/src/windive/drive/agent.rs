@@ -368,6 +368,36 @@ fn transient_uia_never_includes_denials(){
     assert!(transient_uia(scene::BUSY) && transient_uia(STALE));
     assert!(!transient_uia(BLOCKED));
 }
+// Authority comes from the original user request, never from planner history,
+// the newly focused window or a fallback after a failed local operation.
+fn requested_web(task:&str)->bool{
+    let s=task.to_lowercase();
+    s.contains("https://") || s.contains("http://") || s.contains("www.") ||
+    s.split(|c:char|!c.is_alphanumeric()&&c!='.').any(|w|{
+        let word=w.trim_matches('.');
+        matches!(word,"web"|"website"|"browser"|"online"|"internet"|"url"|"веб"|"онлайн") ||
+        ["браузер","сайт","интернет"].iter().any(|p|word.starts_with(p)) ||
+        apps::alias(word).is_some_and(apps::is_browser_exe) ||
+        word.rsplit_once('.').is_some_and(|(host,tld)|!host.is_empty()&&matches!(tld,"org"|"net"|"com"|"ru"|"io"|"dev"|"edu"|"gov"))
+    })
+}
+fn needs_web(a:&Value)->bool{
+    let v=a["value"].as_str().unwrap_or("");
+    match a["action"].as_str(){
+        Some("browser_read"|"open_url")=>true,
+        Some("open"|"switch"|"focus_window")=>apps::is_browser_exe(v) || requested_web(v),
+        _=>false
+    }
+}
+#[test]
+fn local_failure_cannot_grant_web_access(){
+    assert!(!requested_web("Нарисуй портрет в текущем окне"));
+    assert!(!requested_web("Find a number in the file"));
+    assert!(requested_web("Поищи в интернете"));
+    assert!(requested_web("Open https://example.org"));
+    for a in ["browser_read","open_url"]{assert!(needs_web(&json!({"action":a})));}
+    assert!(!needs_web(&json!({"action":"type","value":"a website"})));
+}
 fn browser_shortcut(a:&Value)->bool {
     a["action"]=="press" && matches!(a["value"].as_str().unwrap_or("").to_ascii_lowercase()
         .replace("control","ctrl").replace(' ',"").as_str(),"ctrl+t"|"ctrl+l"|"ctrl+tab"|"alt+left"|"alt+right"|"ctrl+shift+tab")
@@ -1292,6 +1322,7 @@ impl Drive {
 
         let guide_only = super::guidance_only(task) || guidance(task);
         let request = task.to_lowercase();
+        let web_authorized=requested_web(task);
         let multi_step = request.matches(',').count() >= 2
             || ["затем","потом","после этого","and then","экспорт","export","скача","download","сохрани","save","->","→"]
                 .iter().any(|w| request.contains(w));
@@ -1604,6 +1635,9 @@ impl Drive {
                 "steps": summarize_steps(&steps),
             }));
 
+            if !web_authorized && steps.iter().any(needs_web) {
+                return Err("Задача не разрешает открытие браузера. Продолжите в выбранном окне.".into());
+            }
             let mut missing_fact = false;
             for step in &mut steps {
                 if step["action"] == "type_text" {

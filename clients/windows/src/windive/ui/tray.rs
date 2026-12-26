@@ -193,23 +193,13 @@ pub(super) fn claim(class: PCWSTR) -> windows::core::Result<Option<Instance>> {
                     continue;
                 }
                 let _ = AllowSetForegroundWindow(pid);
-                // Preserve the posted request even if the first process is
-                // still loading its profile and has no message pump yet.
-                let launched_installed = super::super::install::installed_here();
-                if let Err(error) = PostMessageW(Some(hwnd), RESTORE, WPARAM(launched_installed as usize), LPARAM(0)) {
-                    // The previous instance may have destroyed its window
-                    // after FindWindowW. Retry ownership, not a stale HWND.
-                    if crate::platform::win::probe::pid_of(hwnd) != pid {
-                        continue;
-                    }
-                    return Err(error);
-                }
-                while Instant::now() < deadline && crate::platform::win::probe::pid_of(hwnd) == pid {
-                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                        return Ok(None);
-                    }
-                    thread::sleep(Duration::from_millis(40));
-                }
+                // Acknowledge the actual restore, even if the user immediately
+                // minimizes again. Never infer delivery from a later visibility poll.
+                let installed = super::super::install::installed_here();
+                let delivered=SendMessageTimeoutW(hwnd, RESTORE, WPARAM(installed as usize),
+                    LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, None);
+                if delivered.0 != 0 { return Ok(None); }
+                if crate::platform::win::probe::pid_of(hwnd) == pid { break; }
             }
             thread::sleep(Duration::from_millis(60));
         }

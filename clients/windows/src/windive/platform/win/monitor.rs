@@ -70,6 +70,17 @@ pub fn interrupt_typing() {
     INPUT.fetch_add(1, SeqCst);
     SPEECH.fetch_add(1, SeqCst);
 }
+// Drawing and dragging are different from ordinary browsing: even motion
+// without a click can irreversibly mark a canvas while we hold the button.
+static PRECISION: AtomicBool = AtomicBool::new(false);
+pub struct Precision;
+pub fn precision() -> Precision {
+    PRECISION.store(true, SeqCst);
+    Precision
+}
+impl Drop for Precision {
+    fn drop(&mut self) { PRECISION.store(false, SeqCst); }
+}
 pub struct Motion;
 pub fn watch_motion() -> Motion {
     if MOTION.fetch_add(1, SeqCst) == 0 {
@@ -154,6 +165,9 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == 0 {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
             let msg = w.0 as u32;
+            if msg == WM_MOUSEMOVE && PRECISION.load(SeqCst) && m.dwExtraInfo != EXTRA_INFO {
+                notify(true);
+            }
             if m.dwExtraInfo != EXTRA_INFO
                 && matches!(
                     msg,

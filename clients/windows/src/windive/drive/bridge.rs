@@ -113,6 +113,7 @@ impl Drive {
                         self.input.release_all()?;
                     }
                     "drag" | "strokes" => {
+                        let _precision = monitor::precision();
                         let lines = if kind == "drag" {
                             json!([[[step["x"], step["y"]], [step["x2"], step["y2"]]]])
                         } else {
@@ -145,8 +146,10 @@ impl Drive {
                             if crate::scene::window() != owner || !hit(owner, a) {
                                 return Err("focus".into());
                             }
+                            if crate::scene::window()!=owner || !hit(owner,a){return Err("focus".into());}
                             self.input.pencil_move(a.x, a.y)?;
-                            self.wait(12)?;
+                            self.wait(20)?;
+                            if crate::scene::window()!=owner || !hit(owner,a){return Err("focus".into());}
                             self.input.post(&[E::MouseDown { button: Button::Left }])?;
                             for pair in path.windows(2) {
                                 let (a, b) = (pair[0], pair[1]);
@@ -168,6 +171,21 @@ impl Drive {
                                 }
                             }
                             self.input.release_all()?;
+                            // Drawing surfaces can sample the current cursor while
+                            // processing button-up. Wait for capture to return before
+                            // moving the pointer to a disconnected stroke.
+                            if kind == "strokes" {
+                                self.wait(24)?;
+                                let mut info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO::default();
+                                info.cbSize = std::mem::size_of_val(&info) as u32;
+                                for _ in 0..12 {
+                                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(0, &mut info) }
+                                        .map_err(|_|"capture")?;
+                                    if info.hwndCapture.is_invalid() { break; }
+                                    self.wait(10)?;
+                                }
+                                if !info.hwndCapture.is_invalid() { return Err("capture".into()); }
+                            }
                         }
                     }
                     _ => return Err("unsupported".into()),
@@ -178,6 +196,6 @@ impl Drive {
         })();
         let released = self.input.release_all().is_ok();
         json!({"dispatched":count,"held":self.input.held().len(),"ok":outcome.is_ok()&&released&&self.input.held().is_empty(),
-               "stopped":self.stop.load(SeqCst),"verify_before_continuing":true})
+               "stopped":self.stop.load(SeqCst),"interrupted":before!=monitor::user_input_count(),"verify_before_continuing":true})
     }
 }

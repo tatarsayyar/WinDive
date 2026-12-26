@@ -16,6 +16,7 @@ mod live_fast;
 mod settings_cmd;
 mod giga;
 mod giga_source;
+#[cfg(feature="desktop-lab")]
 mod hints;
 mod i18n;
 mod install;
@@ -56,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.2.29";
+const VERSION: &str = "5.2.30";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -936,6 +937,7 @@ pub fn work(
         engine.nav.restore_speech();
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);
+        #[cfg(feature="desktop-lab")]
         hints::hide();
         if mode != Listening::Choose {
             feedback::quiet();

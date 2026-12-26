@@ -45,7 +45,7 @@ fn tools() -> Value {
         tool(
             "windive_hint",
             "Show an explanation near a desktop point.",
-            json!({"x":i,"y":i,"text":text,"shape":{"enum":["arrow","ring"]}}),
+            json!({"x":i,"y":i,"text":text,"shape":{"enum":["arrow","ring","drag"]},"x2":i,"y2":i}),
             &["x", "y", "text"]
         ),
         tool(
@@ -102,6 +102,49 @@ pub(crate) fn serve() {
     }
 }
 
+// WGC and the JPEG encoder stay on their owning COM thread during a burst.
+// Only freshly observed frames leave it; release the device after two idle seconds.
+type Shot = (isize, bool, mpsc::Sender<R<(Value, Vec<u8>)>>);
+fn snapshot(owner: isize, grid: bool) -> R<(Value, Vec<u8>)> {
+    static CAMERA: Mutex<Option<mpsc::SyncSender<Shot>>> = Mutex::new(None);
+    let (tx, rx) = mpsc::channel();
+    let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
+    if !slot
+        .as_ref()
+        .is_some_and(|c| c.try_send((owner, grid, tx.clone())).is_ok())
+    {
+        let (sender, requests) = mpsc::sync_channel::<Shot>(1);
+        sender.send((owner, grid, tx)).map_err(|_| "Camera offline")?;
+        std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(_apt) = crate::Apartment::new() else { return };
+                let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
+                    return;
+                };
+                while let Ok((owner, grid, reply)) = requests.recv_timeout(Duration::from_secs(2)) {
+                    let _ = reply.send((|| {
+                        if scene::window() != owner {
+                            return Err("Focus changed".into());
+                        }
+                        let (scene, frame) = crate::panorama::Scene::planner(&mut cap, 0)?;
+                        let bytes = scene.bridge_image(grid)?;
+                        if scene.window != owner || !scene.current() {
+                            return Err("Focus changed".into());
+                        }
+                        Ok((
+                            json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height]}),
+                            bytes,
+                        ))
+                    })());
+                }
+            })
+            .map_err(|_| "Camera unavailable")?;
+        *slot = Some(sender);
+    }
+    rx.recv_timeout(Duration::from_secs(4))
+        .map_err(|_| "Camera unavailable".to_string())?
+}
+
 fn see(a: &Value) -> R<Value> {
     let owner = scene::window();
     if !crate::duplex::bridge_safe(owner) {
@@ -123,13 +166,12 @@ fn see(a: &Value) -> R<Value> {
             nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"rect":n.rect,"kind":n.kind}));
         }
     }
-    let mut cap = crate::platform::win::capture::WinCapture::new()?;
-    let (scene, frame) = crate::panorama::Scene::planner(&mut cap, 0)?;
-    let bytes = scene.bridge_image(a["grid"] == true)?;
-    if scene.window != owner || !scene.current() || !crate::duplex::bridge_safe(owner) {
+    let (mut meta, bytes) = snapshot(owner, a["grid"] == true)?;
+    if !crate::duplex::bridge_safe(owner) {
         return Err("Focus changed".into());
     }
-    let meta = json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height],"windows":crate::drive::bridge::windows(),"uia":nodes});
+    meta["windows"] = crate::drive::bridge::windows();
+    meta["uia"] = Value::Array(nodes);
     Ok(
         json!({"content":[{"type":"text","text":meta.to_string()},{"type":"image","mimeType":"image/jpeg","data":data_encoding::BASE64.encode(&bytes)}]}),
     )
@@ -157,7 +199,9 @@ fn invoke(q: &Value, tray: bool) -> Value {
                         .ok_or("coordinate")
                 };
                 let (x, y) = (n("x")?, n("y")?);
-                let mark = if a["shape"] == "ring" {
+                let mark = if a["shape"] == "drag" {
+                    crate::overlay::Mark::Drag((x, y), (n("x2")?, n("y2")?))
+                } else if a["shape"] == "ring" {
                     crate::overlay::Mark::Ring(x, y)
                 } else {
                     crate::overlay::Mark::Arrow(x, y)
@@ -357,10 +401,10 @@ pub(crate) fn route(d: &mut Drive, mode: u8, task: &str) -> R<String> {
                     let text = if v["item"]["type"] == "agent_message" {
                         v["item"]["text"].as_str()
                     } else {
-                        if v["result"]["denied_actions"].as_array().is_some_and(|a|!a.is_empty()){
+                        if v["result"]["denied_actions"].as_array().is_some_and(|a| !a.is_empty()) {
                             return Err("Агент не разрешил действие. Проверьте разрешения MCP.".into());
                         }
-                        v["result"]["response"].as_str().or_else(||v["result"].as_str())
+                        v["result"]["response"].as_str().or_else(|| v["result"].as_str())
                     };
                     if let Some(s) = text.filter(|s| !s.is_empty() && !crate::drive::private_display(s)) {
                         reply = Some(s.chars().take(900).collect());
