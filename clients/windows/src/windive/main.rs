@@ -639,6 +639,19 @@ fn live(
                         invalid_origin = false;
                         changed_input = false;
                     }
+                    // Also handle harmless clicks/typing when origin is still None or momentarily
+                    // behind an Electron/Chromium UIA tick: never drop into clipboard if a real
+                    // non-password app window is focused right now.
+                    if (invalid_origin || changed_input) && dictate && literal && !ui::coaching() && trial.is_none() {
+                        let hwnd = scene::window();
+                        if !duplex::is_desktop_or_shell(hwnd)
+                            && platform::win::probe::owner_of(platform::win::probe::hwnd(hwnd)).0 != std::process::id()
+                        {
+                            let _ = origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation);
+                            invalid_origin = false;
+                            changed_input = false;
+                        }
+                    }
                     if invalid_origin || changed_input {
                         if dictate && literal && !ui::coaching() && trial.is_none()
                             && duplex::clipboard_safe()

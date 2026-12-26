@@ -681,6 +681,19 @@ impl Giga {
     }
     pub fn profile(pack: &Path, dictation: bool) -> R<Self> {
         let pack = pack.canonicalize().map_err(|_| INVALID)?;
+        // Prune obsolete sibling gigaam-v4-r* pack directories (e.g. old 1.9 GB r2) in background.
+        if let (Some(parent), Some(cur)) = (pack.parent(), pack.file_name().and_then(|s| s.to_str()))
+            && cur.starts_with("gigaam-v4-")
+            && let Ok(entries) = std::fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("gigaam-v4-") && name_str != cur && entry.path().is_dir() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
         let manifest = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(1)

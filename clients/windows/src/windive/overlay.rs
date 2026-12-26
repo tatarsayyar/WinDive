@@ -878,7 +878,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
             last_frame=None;
         }
         let over=state!=0 && (HOVER.get() || pressed);
-        let show=state!=0 && (over || changed.elapsed()<Duration::from_millis(2400));
+        let show=state!=0 && (over || changed.elapsed()<Duration::from_millis(1150));
         let target=if show {1.} else {0.};
         let animate=wing!=target || hover!=over;
         let peek_level=MIC_PEAK.load(Ordering::Relaxed);

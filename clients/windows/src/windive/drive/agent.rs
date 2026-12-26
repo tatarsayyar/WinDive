@@ -1329,7 +1329,13 @@ impl Drive {
             .iter().any(|word| request.contains(word));
         let web_authorized=requested_web(task);
         let multi_step = request.matches(',').count() >= 2
-            || ["затем","потом","после этого","and then","экспорт","export","скача","download","сохрани","save","->","→"]
+            || (request.matches(',').count() >= 1 && [" и ", "чтобы", "два ", "две ", "обе ", "2 ", "3 "].iter().any(|w| request.contains(w)))
+            || [
+                "затем", "потом", "после этого", "далее", "чтобы",
+                "и открой", "и выбер", "и найд", "и скопир", "и встав", "и провер", "и посмотр",
+                "and then", "and open", "and pick", "and select", "two ", "два ", "две ",
+                "экспорт", "export", "скача", "download", "сохрани", "save", "->", "→",
+            ]
                 .iter().any(|w| request.contains(w));
         let max_turns: u32 = std::env::var("WINDIVE_MAX_TURNS")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(64).clamp(16, 120);

@@ -436,9 +436,11 @@ impl Cascade {
         }
         add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
         if direct {
-            // Put fast OpenAI (gpt-6-luna, ~1-2s) ahead of slower spatial Terra (~5s)
-            // so hedge races stay snappy while Terra remains available for complex/spatial steps.
+            // Put fast OpenAI (gpt-6-luna, ~1-2s) and alternate Google backends (gemini-4-helium,
+            // gemini-3.7-flash) ahead of slower spatial Terra so 503 storms on 3.8-flash never stall.
             add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
+            add(google,REST,"gemini-4-helium");
+            add(google,REST,"gemini-3.7-flash");
             add(openai,settings::OPENAI,TERRA);
             add(google,REST,LIGHT);
             add(google,REST,settings::GOOGLE_MODELS[3]);

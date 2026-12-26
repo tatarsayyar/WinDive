@@ -1,5 +1,6 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
+pub(crate) mod cloud;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
@@ -38,19 +39,33 @@ fn prepared(pack: &Path, enhanced: bool) -> Result<Box<Giga>, String> {
 }
 
 // Both paths receive complete 20 ms blocks; each block is exactly 320 samples
-// at the native GigaAM input rate. Area averaging also suppresses high frequencies.
+// at the native GigaAM 16 kHz rate. Clean 3-tap anti-aliased linear decimation
+// preserves crisp Russian consonants (4-7 kHz) instead of smearing them with boxcar.
 pub(crate) fn resample(pcm: &[i16]) -> [i16; 320] {
     let mut output = [0; 320];
     let n = pcm.len();
+    if n == 0 {
+        return output;
+    }
+    if n == 320 {
+        output.copy_from_slice(pcm);
+        return output;
+    }
+    let step = n as f32 / 320.0;
+    let last = n - 1;
+    let filtered = |idx: usize| -> f32 {
+        let l = f32::from(pcm[idx.saturating_sub(1)]);
+        let c = f32::from(pcm[idx]);
+        let r = f32::from(pcm[(idx + 1).min(last)]);
+        0.25 * l + 0.5 * c + 0.25 * r
+    };
     for (i, sample) in output.iter_mut().enumerate() {
-        let a = i * n;
-        let b = a + n;
-        let mut sum = 0;
-        for (j, &source) in pcm.iter().enumerate().take(b.div_ceil(320)).skip(a / 320) {
-            let weight = ((j + 1) * 320).min(b) - (j * 320).max(a);
-            sum += i32::from(source) * weight as i32;
-        }
-        *sample = (sum / n as i32) as i16;
+        let pos = (i as f32 + 0.5) * step - 0.5;
+        let idx = (pos.max(0.0) as usize).min(last);
+        let next = (idx + 1).min(last);
+        let frac = (pos - idx as f32).clamp(0.0, 1.0);
+        let v = filtered(idx) * (1.0 - frac) + filtered(next) * frac;
+        *sample = v.round().clamp(-32768.0, 32767.0) as i16;
     }
     output
 }
@@ -93,11 +108,11 @@ const EOU_TAIL_FRAMES: u32 = 4;
 const DICTATION_EOU_TAIL: u32 = 16;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
 const DRAIN_QUIET: u32 = 11; // 220 ms before speculative tail decode
-const DICTATION_END: u32 = 26; // 520 ms natural end-of-phrase pause in dictation (840 ms with mid-clause EOU)
+const DICTATION_END: u32 = 34; // 680 ms natural end-of-phrase pause in dictation (1000 ms with mid-clause EOU)
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
     assert!(DRAIN_QUIET * 20 >= 200);
-    assert!(DICTATION_END >= 20 && DICTATION_END * 20 <= 520);
+    assert!(DICTATION_END >= 20 && DICTATION_END * 20 <= 700);
     assert!(DICTATION_EOU_TAIL >= EOU_TAIL_FRAMES);
     let flush = DICTATION_END.max(END_FRAMES) + DICTATION_EOU_TAIL.max(EOU_TAIL_FRAMES) + 2;
     assert!(flush > DICTATION_END + DICTATION_EOU_TAIL);
@@ -213,9 +228,9 @@ impl VoiceActivity for AdaptiveVad {
             (self.noise * 2.25).clamp(95., 1600.)
         };
         let above = level > threshold.max(self.noise * if active { 1.12 } else { 1.35 });
-        // Reject broadband white hiss (ZCR ~0.50) on onset while letting Russian
-        // fricatives ("с", "ш", "ч" at ~0.30-0.37) trigger cleanly.
-        if !active && rate >= 0.38 {
+        // Reject broadband white hiss (ZCR ~0.50) on onset while letting bright
+        // Russian fricatives ("с", "ш", "щ", "ч", "ф", "ц" up to ~0.44) trigger cleanly.
+        if !active && rate >= 0.45 {
             return false;
         }
         above
@@ -275,6 +290,11 @@ struct Gate<V = AdaptiveVad> {
     voiced: u32,
     tonal: u32,
     utt_peak: f32,
+    /// Stateful smooth AGC tracker (never jumps 3.2x -> 1.0x mid-word!).
+    speech_rms: f32,
+    smooth_gain: f32,
+    /// Clean 16 kHz utterance buffer for optional cloud live STT refinement (max 15 s).
+    utt_pcm16: Vec<i16>,
     quiet: u32,
     last_voice: Option<Instant>,
 }
@@ -282,11 +302,42 @@ impl Gate {
     fn new(addressed: bool) -> Self {
         Self {
             addressed,
+            smooth_gain: 1.0,
             ..Default::default()
         }
     }
 }
 impl<V: VoiceActivity> Gate<V> {
+    fn next_gain(&mut self, level: f32, voiced: bool) -> f32 {
+        if self.smooth_gain < 0.5 {
+            self.smooth_gain = 1.0;
+        }
+        if voiced && level > 40.0 {
+            if self.speech_rms < 1.0 {
+                self.speech_rms = level;
+            } else {
+                let alpha = if level > self.speech_rms { 0.16 } else { 0.03 };
+                self.speech_rms += alpha * (level - self.speech_rms);
+            }
+        }
+        let target = if self.speech_rms > 40.0 && self.speech_rms < 1800.0 {
+            (2000.0 / self.speech_rms).clamp(1.0, 2.8)
+        } else {
+            1.0
+        };
+        // Max ±0.08 gain slew per 20 ms frame -> smooth envelope, zero log-mel discontinuity.
+        self.smooth_gain = (self.smooth_gain + (target - self.smooth_gain).clamp(-0.08, 0.08)).clamp(1.0, 2.8);
+        self.smooth_gain
+    }
+    fn push_utt_pcm(&mut self, frame: &[i16]) {
+        if self.utt_pcm16.len() < 16_000 * 15 {
+            if frame.len() == 320 {
+                self.utt_pcm16.extend_from_slice(frame);
+            } else {
+                self.utt_pcm16.extend_from_slice(&resample(frame));
+            }
+        }
+    }
     // Only the isolated stop prefix is held. Ordinary prose is never delayed.
     // Join across a brief acoustic boundary, never across a change of focus.
     fn flush_prefix(&mut self) -> Option<(String, Instant)> {
@@ -362,29 +413,29 @@ impl<V: VoiceActivity> Gate<V> {
             if self.voiced < 2 {
                 return Ok(None);
             }
-            let gain = if self.utt_peak > 40.0 && self.utt_peak < 1800.0 {
-                (2200.0 / self.utt_peak).clamp(1.0, 3.2)
-            } else {
-                1.0
-            };
-            for data in self.pre.drain(..) {
+            let gain = self.next_gain(level, true);
+            self.utt_pcm16.clear();
+            let pre_frames: Vec<Vec<i16>> = self.pre.drain(..).collect();
+            for data in pre_frames {
+                if decoder.dictation { self.push_utt_pcm(&data); }
                 accept_frame_gain(decoder, &data, gain)?;
             }
         } else {
             // A 240 ms pause split ordinary dictation. Decode the acoustic
             // tail at 200 ms, then keep intervening frames until speech resumes.
             // The final 160 ms cost no extra encoder calls for trailing silence.
-            let gain = if self.utt_peak > 40.0 && self.utt_peak < 1800.0 {
-                (2200.0 / self.utt_peak).clamp(1.0, 3.2)
-            } else {
-                1.0
-            };
+            let gain = self.next_gain(level, talking);
             let defer = !talking && self.quiet >= DRAIN_QUIET
                 && decoder.dictation;
             if defer {
                 self.pre.push_back(frame.to_vec());
             } else {
-                for pending in self.pre.drain(..) { accept_frame_gain(decoder, &pending, gain)?; }
+                let pend: Vec<Vec<i16>> = self.pre.drain(..).collect();
+                for pending in pend {
+                    if decoder.dictation { self.push_utt_pcm(&pending); }
+                    accept_frame_gain(decoder, &pending, gain)?;
+                }
+                if decoder.dictation { self.push_utt_pcm(frame); }
                 accept_frame_gain(decoder, frame, gain)?;
             }
             if talking {
@@ -427,6 +478,7 @@ impl<V: VoiceActivity> Gate<V> {
         self.tonal = 0;
         self.utt_peak = 0.0;
         self.quiet = 0;
+        let utt_pcm16 = std::mem::take(&mut self.utt_pcm16);
         // Do not flush an extra neural inference for an impulse that the
         // minimum utterance rule would unconditionally discard.
         if !keep && !short_reply {
@@ -434,7 +486,31 @@ impl<V: VoiceActivity> Gate<V> {
             decoder.reset();
             return Ok(None);
         }
-        let text = decoder.finish_after_quiet(quiet_ms)?;
+        let mut text = decoder.finish_after_quiet(quiet_ms)?;
+        // Optional hybrid cloud STT refinement for dictation utterances when online & Google keys configured:
+        // uses dedicated `gemini-3.5-transcribe-live` (4-key pool, 2.2s hard budget), falling back
+        // instantaneously to local GigaAM if offline, no key, control word, or slow.
+        #[cfg(not(test))]
+        if decoder.dictation
+            && self.hotkey
+            && keep
+            && utt_pcm16.len() >= 8000
+            && !crate::ui::offline_mode()
+            && cloud::configured()
+            && crate::addressed::control(&text).is_none()
+            && !crate::addressed::bare_stop(&text)
+        {
+            let never_stop = AtomicBool::new(false);
+            if let Ok(refined) = cloud::transcribe_pcm16(&utt_pcm16, &never_stop, Duration::from_millis(2200))
+                && !refined.is_empty()
+                && !rnnt_noise_hallucination(&refined, voiced_frames, utt_peak, 150.0)
+            {
+                super::health(format_args!("cloud_stt_used len={}", refined.chars().count()));
+                text = refined;
+            }
+        }
+        #[cfg(test)]
+        let _ = utt_pcm16;
         super::health(format_args!("segment kept={keep} empty={}", text.is_empty()));
         if rnnt_noise_hallucination(&text, voiced_frames, utt_peak, 150.0) {
             return Ok(None);

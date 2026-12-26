@@ -34,16 +34,26 @@ const MAX: usize = 4 * 1024 * 1024;
 pub(crate) struct OwnedBrowser {
     child: Child,
     job: Option<std::os::windows::io::OwnedHandle>,
-    _run: Run,
+    keep_open: bool,
+    _run: Option<Run>,
 }
 impl OwnedBrowser {
+    #[cfg(feature = "desktop-lab")]
     pub(crate) fn new(child: Child, run: Run) -> Result<Self> {
+        Self::with_mode(child, run, false)
+    }
+    pub(crate) fn with_mode(child: Child, run: Run, keep_open: bool) -> Result<Self> {
         use std::os::windows::io::FromRawHandle;
         let mut owned = Self {
             child,
             job: None,
-            _run: run,
+            keep_open,
+            _run: Some(run),
         };
+        if keep_open {
+            // Visible user browser: do NOT bind to a KILL_ON_JOB_CLOSE job so opened tabs survive after task completion.
+            return Ok(owned);
+        }
         // SAFETY: only the child spawned with our own fresh profile is assigned.
         // The job is non-inheritable and the last handle also closes on abnormal exit.
         unsafe {
@@ -72,6 +82,11 @@ impl OwnedBrowser {
 }
 impl Drop for OwnedBrowser {
     fn drop(&mut self) {
+        if self.keep_open {
+            // Leave the visible user browser and its profile intact; stale temp dirs are cleaned on next startup.
+            std::mem::forget(self._run.take());
+            return;
+        }
         self.job.take();
         if !self.exited() {
             let _ = self.child.kill();
@@ -137,7 +152,7 @@ fn spawn(visible: bool) -> Result<OwnedBrowser> {
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|_| BAD)?;
-    OwnedBrowser::new(child, run)
+    OwnedBrowser::with_mode(child, run, visible)
 }
 fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -188,7 +203,7 @@ fn explicit(port: u16) -> Result<String> {
     Err(BAD.into())
 }
 fn started(child: &OwnedBrowser, check: &mut Check) -> Result<(u16, String)> {
-    let path = child._run.path().join("profile/DevToolsActivePort");
+    let path = child._run.as_ref().ok_or(BAD)?.path().join("profile/DevToolsActivePort");
     let limit = Instant::now() + Duration::from_secs(12);
     while !child.exited() && Instant::now() < limit {
         check()?;
@@ -210,10 +225,16 @@ struct Tab {
     serial: u64,
     context: Option<String>,
     owned: Option<OwnedBrowser>,
+    keep_open: bool,
     others: Vec<String>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
+        if self.keep_open {
+            // Persistent user browser tabs stay open cleanly after detaching CDP.
+            let _ = self.ws.close(None);
+            return;
+        }
         // Disposing this one browser context also closes its target. An attached
         // browser is never shut down. disposeOnDetach covers reset and disconnect.
         if let Some(id) = self.context.take() {
@@ -245,6 +266,7 @@ impl Tab {
         Self::launch(port, false, check)
     }
     fn launch(port: Option<u16>, visible: bool, check: &mut Check) -> Result<Self> {
+        let keep_open = visible && port.is_none();
         let (port, url, owned) = if let Some(p) = port {
             (p, explicit(p)?, None)
         } else {
@@ -266,18 +288,21 @@ impl Tab {
             serial: 0,
             context: None,
             owned,
+            keep_open,
             others: Vec::new(),
         };
-        let id = t.call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
-            .as_str()
-            .ok_or(BAD)?
-            .to_owned();
-        t.context = Some(id);
-        t.call(
-            "Browser.setDownloadBehavior",
-            json!({"behavior":"deny","browserContextId":t.context}),
-            check,
-        )?;
+        if !keep_open {
+            let id = t.call("Target.createBrowserContext", json!({"disposeOnDetach":true}), check)?["browserContextId"]
+                .as_str()
+                .ok_or(BAD)?
+                .to_owned();
+            t.context = Some(id);
+            t.call(
+                "Browser.setDownloadBehavior",
+                json!({"behavior":"deny","browserContextId":t.context}),
+                check,
+            )?;
+        }
         t.add(check)?;
         Ok(t)
     }
@@ -289,11 +314,12 @@ impl Tab {
             self.others.push(s)
         }
         let t = self;
-        let target = t.call(
-            "Target.createTarget",
-            json!({"url":"about:blank","browserContextId":t.context}),
-            check,
-        )?;
+        let params = if let Some(ctx) = &t.context {
+            json!({"url":"about:blank","browserContextId":ctx})
+        } else {
+            json!({"url":"about:blank"})
+        };
+        let target = t.call("Target.createTarget", params, check)?;
         let id = target["targetId"].as_str().ok_or(BAD)?;
         let link = t.call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), check)?;
         t.session = Some(link["sessionId"].as_str().ok_or(BAD)?.to_owned());
@@ -443,7 +469,19 @@ const READ: &str = r#"(()=>{
  const editors=authors.filter(e=>e.querySelector('.editor')&&visible(e.querySelector('.editor')));
  const pub=document.querySelector('dd.published time, .published time, time[itemprop="datePublished"], dd.published');
  const date=pub&&visible(pub)?text(pub):'';
- return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre),authors:authors.length,editors:editors.length};
+ const seen=new Set();
+ const links=[];
+ for(const a of document.querySelectorAll('a[href]')){
+   if(links.length>=25)break;
+   if(!visible(a))continue;
+   const href=a.href||'';
+   if(!href.startsWith('https://')||seen.has(href))continue;
+   const label=(a.textContent||'').replace(/\s+/g,' ').trim().slice(0,80);
+   if(label.length<2)continue;
+   seen.add(href);
+   links.push(label+' => '+href);
+ }
+ return {ready:true,visible:document.visibilityState==='visible',date,title:title.slice(0,240),body:text(document.body),pre:text(pre),links:links.join('\n'),authors:authors.length,editors:editors.length};
 })()"#;
 const SAFE_SCREEN: &str = "!document.querySelector('input[type=password],textarea,[contenteditable],iframe,object,input[autocomplete^=cc-],input[autocomplete=one-time-code]')";
 const SEARCH: &str = r#"(()=>{
@@ -605,7 +643,11 @@ fn respond(
     let reply = match op {
         "title" | "reload" => title,
         "pre" => text("pre", 1000),
-        "text" => text("body", 1000),
+        "text" => {
+            let body = text("body", 800);
+            let links = text("links", 900);
+            if links.is_empty() { body } else { format!("{body}\nLINKS: {links}") }
+        }
         "screenshot" => {
             let jpeg = tab.screenshot(&mut check)?;
             format!("JPEG · {} байт · {}", jpeg.len(), title)
@@ -708,7 +750,7 @@ mod tests {
     fn browser_escape_releases_its_profile() {
         let mut drive = crate::drive::Drive::new(Default::default()).unwrap();
         let mut tab = Tab::open(None, &mut || drive.check(true)).unwrap();
-        let path = tab.owned.as_ref().unwrap()._run.path().to_owned();
+        let path = tab.owned.as_ref().unwrap()._run.as_ref().unwrap().path().to_owned();
         assert!(path.join("profile/DevToolsActivePort").exists());
         let before = crate::platform::win::monitor::user_input_count();
         crate::platform::win::monitor::exercise_escape();
@@ -723,7 +765,7 @@ mod tests {
     #[ignore = "local integration: requires Chromium"]
     fn explicit_port_never_closes_existing_browser() {
         let browser = spawn(false).unwrap();
-        let profile = browser._run.path().to_owned();
+        let profile = browser._run.as_ref().unwrap().path().to_owned();
         let (port, _) = started(&browser, &mut || Ok(())).unwrap();
         let mut tab = Tab::open(Some(port), &mut || Ok(())).unwrap();
         assert!(tab.owned.is_none());

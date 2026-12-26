@@ -293,9 +293,27 @@ fn realtime_vad_collision_consumes_only_our_create_once() {
     assert_ne!(creates.next().unwrap()["event_id"], request["event_id"]);
 }
 
+struct LiveContinuity {
+    handle: Option<String>,
+    summary: std::collections::VecDeque<String>,
+}
+impl LiveContinuity {
+    fn note(&mut self, role: &str, text: &str) {
+        let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+        if clean.is_empty() { return; }
+        if self.summary.len() >= 4 { self.summary.pop_front(); }
+        self.summary.push_back(format!("{role}: {clean}"));
+    }
+    fn context_brief(&self) -> Option<String> {
+        (!self.summary.is_empty()).then(|| self.summary.iter().cloned().collect::<Vec<_>>().join(" | "))
+    }
+}
+
 struct Session {
     socket: Socket,
     google: bool,
+    key: String,
+    model: String,
     creates: std::sync::Mutex<Creates>,
 }
 fn provider_error(msg: &Value) -> ResultOf<()> {
@@ -316,9 +334,6 @@ fn provider_error(msg: &Value) -> ResultOf<()> {
     }
     if msg["type"] == "response.done" && msg["response"]["status"] == "failed" {
         return Err("Live WS response_failed".into());
-    }
-    if msg.get("goAway").is_some() {
-        return Err("Сервер Live завершает сеанс.".into());
     }
     Ok(())
 }
@@ -342,7 +357,13 @@ fn realtime_requests_stop_transcripts_and_barge_in() {
     assert_eq!(input["format"]["rate"],24000);
 }
 impl Session {
-    fn setup(s: &Slot, lang: Option<crate::i18n::Lang>, stop: &AtomicBool) -> ResultOf<Self> {
+    fn setup(
+        s: &Slot,
+        lang: Option<crate::i18n::Lang>,
+        stop: &AtomicBool,
+        resume_handle: Option<&str>,
+        continuity_brief: Option<&str>,
+    ) -> ResultOf<Self> {
         let connecting=Instant::now();
         let socket = Socket::connect(s)?;
         if crate::lab::LIVE_WAV.get().is_some() {
@@ -350,7 +371,11 @@ impl Session {
         }
         let google = s.protocol == "google-live";
         let model = s.model.trim_start_matches("models/").to_string();
-        let rules = instructions(lang);
+        let mut rules = instructions(lang);
+        if let Some(brief) = continuity_brief {
+            rules.push_str(" Continue seamlessly from prior session summary: ");
+            rules.push_str(brief);
+        }
         if google {
             let lang_code = match lang.unwrap_or_else(crate::i18n::ui) {
                 crate::i18n::Lang::Ru => "ru-RU",
@@ -364,10 +389,16 @@ impl Session {
             if model.starts_with("gemini-4") {
                 gen_cfg["speechConfig"] = json!({"languageCode": lang_code});
             }
+            let resumption = match resume_handle {
+                Some(h) if !h.is_empty() => json!({"handle": h}),
+                _ => json!({}),
+            };
             socket.send(json!({"setup":{
                 "model":format!("models/{model}"),
                 "generationConfig": gen_cfg,
                 "systemInstruction":{"parts":[{"text":rules}]},
+                "contextWindowCompression":{"slidingWindow":{}},
+                "sessionResumption": resumption,
                 "realtimeInputConfig":{
                     "automaticActivityDetection":{
                         "startOfSpeechSensitivity":"START_SENSITIVITY_HIGH",
@@ -390,7 +421,7 @@ impl Session {
                     let reply = reply?;
                     provider_error(&reply)?;
                     if reply.get("setupComplete").is_some() || reply["type"] == "session.updated" {
-                        return Ok(Self { socket, google, creates: Default::default() });
+                        return Ok(Self { socket, google, key: s.key.clone(), model, creates: Default::default() });
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -399,7 +430,14 @@ impl Session {
         }
         Err("Live WS не подтвердил подключение.".into())
     }
-    fn open(cfg: &Settings, stop: &AtomicBool, emit: &mut impl FnMut(String)) -> ResultOf<Self> {
+    fn open(
+        cfg: &Settings,
+        stop: &AtomicBool,
+        emit: &mut impl FnMut(String),
+        resume_handle: Option<&str>,
+        continuity_brief: Option<&str>,
+        prefer_other_key: Option<&str>,
+    ) -> ResultOf<Self> {
         let base_slot = if crate::lab::LIVE_WAV.get().is_some() && cfg.endpoint==crate::settings::OPENAI
             && crate::lab::MEASURE.get().is_some() {
             Slot{protocol:"openai-realtime".into(),url:"wss://api.openai.com/v1/realtime".into(),
@@ -407,7 +445,14 @@ impl Session {
         } else {Routes::load(cfg)?.live.resolved(cfg)?};
         let mut candidates: Vec<Slot> = Vec::new();
         if base_slot.protocol == "google-live" {
-            let keys = crate::brain::key_pool::split_keys(&base_slot.key);
+            let mut keys = crate::brain::key_pool::split_keys(&base_slot.key);
+            // When rotating after 429/GoAway, move the previously used key to the back of the rotation.
+            if let Some(prev) = prefer_other_key && keys.len() > 1 {
+                let n = keys.len();
+                if let Some(pos) = keys.iter().position(|k| k == prev) {
+                    keys.rotate_left((pos + 1) % n);
+                }
+            }
             let mut models = vec![base_slot.model.trim_start_matches("models/").to_owned()];
             if let Some(fb) = crate::settings::registry::live_fallback(&models[0]) {
                 let fb = fb.trim_start_matches("models/").to_owned();
@@ -454,11 +499,15 @@ impl Session {
             } else {
                 crate::settings::OPENAI
             };
-            match Self::setup(&slot, cfg.lang, stop) {
+            // Only pass sessionResumption handle when reconnecting with the same Google key;
+            // on a different key pass the concise local continuity summary instead.
+            let use_handle = resume_handle.filter(|_| prefer_other_key.is_some_and(|k| k == slot.key));
+            let use_brief = if use_handle.is_some() { None } else { continuity_brief };
+            match Self::setup(&slot, cfg.lang, stop, use_handle, use_brief) {
                 Ok(s) => {
                     crate::brain::key_pool::record(origin, &slot.key, &slot.model, None);
-                    if idx > 0 {
-                        crate::health(format_args!("live_pool_switched idx={idx} model={}", slot.model));
+                    if idx > 0 || continuity_brief.is_some() || use_handle.is_some() {
+                        crate::health(format_args!("live_pool_switched idx={idx} model={} resumed={}", slot.model, use_handle.is_some()));
                     }
                     live = Some(s);
                     break;
@@ -527,7 +576,7 @@ impl Session {
 }
 #[cfg(feature="desktop-lab")]
 pub(crate) fn probe(cfg: &Settings) -> ResultOf<()> {
-    let session = Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}"))?;
+    let session = Session::open(cfg, &AtomicBool::new(false), &mut |s| println!("{s}"), None, None, None)?;
     drop(session);
     Ok(())
 }
@@ -1122,6 +1171,7 @@ fn loop_io(
     turn: &AtomicU64,
     quit: &AtomicBool,
     events: mpsc::SyncSender<Event>,
+    continuity: &std::sync::Mutex<LiveContinuity>,
 ) -> ResultOf<&'static str> {
     let _com = crate::Apartment::new()?;
     let mut out = feedback::Stream::default();
@@ -1165,6 +1215,15 @@ fn loop_io(
             continue;
         }
         provider_error(&msg)?;
+        if let Some(h) = msg.pointer("/sessionResumptionUpdate/newHandle").and_then(Value::as_str)
+            && !h.is_empty()
+            && let Ok(mut c) = continuity.lock()
+        {
+            c.handle = Some(h.to_owned());
+        }
+        if msg.get("goAway").is_some() {
+            return Ok("reconnect_go_away");
+        }
         let content = &msg["serverContent"];
         let kind = msg["type"].as_str().unwrap_or("");
         if !live.google && kind=="response.created" {
@@ -1260,7 +1319,11 @@ fn loop_io(
             }
         }
         if (content["turnComplete"] == true || kind == "response.done") && !transcript.is_empty() {
-            send(Event::Text(format!("Ответ · {}", std::mem::take(&mut transcript))))?;
+            let reply = std::mem::take(&mut transcript);
+            if let Ok(mut c) = continuity.lock() {
+                c.note("assistant", &reply);
+            }
+            send(Event::Text(format!("Ответ · {reply}")))?;
         }
         if !live.google && kind=="response.done" {
             let has_calls = realtime_calls(&msg).next().is_some();
@@ -1358,78 +1421,121 @@ impl Drive {
             // Enumerate the endpoint while negotiating the connection. No
             // capture or screen upload until both checks have succeeded.
             let checking = Instant::now();
-            let check = (task.is_none() && crate::lab::LIVE_WAV.get().is_none())
+            let mut check = (task.is_none() && crate::lab::LIVE_WAV.get().is_none())
                 .then(voice::begin_input_check).transpose()?;
-            let live = Session::open(cfg, &self.stop, emit)?;
-            if let Some(rx) = check {
-                voice::await_input(&self.stop, rx, Duration::from_secs(4).saturating_sub(checking.elapsed()))?;
-            }
-            stage = "connected";
-            self.active()?;
-            let (tx, rx) = mpsc::sync_channel(24);
-            let epoch = AtomicU64::new(0);
-            let quit = AtomicBool::new(false);
-            let stop = self.stop.clone();
-            let turn = AtomicU64::new(0);
-            let (events, commands) = mpsc::sync_channel(16);
-            thread::scope(|scope| {
-                let mic = if task.is_none() {
-                    Some(scope.spawn(|| voice::live_audio(&stop, &quit, &epoch, tx)))
-                } else {
-                    None
-                };
-                struct Finish<'a>(&'a AtomicBool);
-                impl Drop for Finish<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(true, SeqCst);
-                    }
+            let continuity = std::sync::Mutex::new(LiveContinuity {
+                handle: None,
+                summary: std::collections::VecDeque::new(),
+            });
+            let mut prev_key: Option<String> = None;
+            let mut attempts = 0u8;
+            loop {
+                let (resume_handle, brief) = continuity
+                    .lock()
+                    .ok()
+                    .map(|c| (c.handle.clone(), c.context_brief()))
+                    .unwrap_or((None, None));
+                let live = Session::open(
+                    cfg,
+                    &self.stop,
+                    emit,
+                    resume_handle.as_deref(),
+                    brief.as_deref(),
+                    prev_key.as_deref(),
+                )?;
+                if let Some(rx) = check.take() {
+                    voice::await_input(&self.stop, rx, Duration::from_secs(4).saturating_sub(checking.elapsed()))?;
                 }
-                let finish = Finish(&quit);
-                let (notice, notices) = mpsc::sync_channel(4);
-                let upload = task.is_none().then(|| {
-                    let (epoch, quit, live, turn) = (&epoch, &quit, &live, &turn);
-                    scope.spawn(move || {
-                        let pause = || {
-                            turn.fetch_add(1, SeqCst);
-                            notice.try_send(Ok(MicNotice::Paused)).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
-                        };
-                        let trace = crate::lab::LIVE_WAV.get().is_some();
-                        let mut notified = false;
-                        let mut upload = |s: &[i16]| {
-                            live.pcm(s)?;
-                            if !notified { notified = notice.try_send(Ok(MicNotice::Ready)).is_ok(); }
-                            Ok(())
-                        };
-                        if let Err(e) = upload_audio(rx, epoch, quit, trace, &mut upload, pause) {
-                            let _ = notice.try_send(Err(e));
+                let used_key = live.key.clone();
+                let used_model = live.model.clone();
+                let used_google = live.google;
+                stage = "connected";
+                self.active()?;
+                let (tx, rx) = mpsc::sync_channel(24);
+                let epoch = AtomicU64::new(0);
+                let quit = AtomicBool::new(false);
+                let stop = self.stop.clone();
+                let turn = AtomicU64::new(0);
+                let (events, commands) = mpsc::sync_channel(16);
+                let pass = thread::scope(|scope| {
+                    let mic = if task.is_none() {
+                        Some(scope.spawn(|| voice::live_audio(&stop, &quit, &epoch, tx)))
+                    } else {
+                        None
+                    };
+                    struct Finish<'a>(&'a AtomicBool);
+                    impl Drop for Finish<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(true, SeqCst);
                         }
-                    })
+                    }
+                    let finish = Finish(&quit);
+                    let (notice, notices) = mpsc::sync_channel(4);
+                    let upload = task.is_none().then(|| {
+                        let (epoch, quit, live, turn) = (&epoch, &quit, &live, &turn);
+                        scope.spawn(move || {
+                            let pause = || {
+                                turn.fetch_add(1, SeqCst);
+                                notice.try_send(Ok(MicNotice::Paused)).map_err(|_| "Live WS · очередь команд недоступна.".to_string())
+                            };
+                            let trace = crate::lab::LIVE_WAV.get().is_some();
+                            let mut notified = false;
+                            let mut upload = |s: &[i16]| {
+                                live.pcm(s)?;
+                                if !notified { notified = notice.try_send(Ok(MicNotice::Ready)).is_ok(); }
+                                Ok(())
+                            };
+                            if let Err(e) = upload_audio(rx, epoch, quit, trace, &mut upload, pause) {
+                                let _ = notice.try_send(Err(e));
+                            }
+                        })
+                    });
+                    let audio = scope.spawn(|| {
+                        let result = loop_io(&live, task, notices, &turn, &quit, events, &continuity);
+                        quit.store(true, SeqCst);
+                        turn.fetch_add(1, SeqCst);
+                        result
+                    });
+                    let result = desktop(self, &live, task, commands, &turn, emit);
+                    drop(finish);
+                    let audio = audio.join().map_err(|_| "Сбой аудиопотока Live")?;
+                    if let Some(upload) = upload {
+                        upload.join().map_err(|_| "Сбой отправки Live")?;
+                    }
+                    let mic = match mic {
+                        Some(mic) => mic.join().map_err(|_| "Сбой микрофона Live")?,
+                        None => Ok(()),
+                    };
+                    stage = match result.as_ref() {
+                        Err(_) => "desktop",
+                        _ if mic.is_err() => "mic",
+                        Ok(&"io_finished") => "audio",
+                        _ if audio.is_err() => "audio",
+                        _ => "desktop",
+                    };
+                    finished(result, audio, mic)
                 });
-                let audio = scope.spawn(|| {
-                    let result = loop_io(&live, task, notices, &turn, &quit, events);
-                    quit.store(true, SeqCst);
-                    turn.fetch_add(1, SeqCst);
-                    result
-                });
-                let result = desktop(self, &live, task, commands, &turn, emit);
-                drop(finish);
-                let audio = audio.join().map_err(|_| "Сбой аудиопотока Live")?;
-                if let Some(upload) = upload {
-                    upload.join().map_err(|_| "Сбой отправки Live")?;
+                let reconnect = match &pass {
+                    Ok("reconnect_go_away") => true,
+                    Err(e) if task.is_none()
+                        && !self.stop.load(SeqCst)
+                        && (e.contains("429") || e.contains("лимит") || e.contains("Live WS разорван") || e.contains("server_error")) =>
+                    {
+                        let origin = if used_google { crate::settings::routes::REST } else { crate::settings::OPENAI };
+                        crate::brain::key_pool::record(origin, &used_key, &used_model, Some(e));
+                        true
+                    }
+                    _ => false,
+                };
+                if reconnect && attempts < 3 && !self.stop.load(SeqCst) {
+                    attempts += 1;
+                    prev_key = Some(used_key);
+                    crate::health(format_args!("live_reconnect attempt={attempts}"));
+                    emit(crate::i18n::bi("Reconnecting Live…", "Переподключаю Live…").into());
+                    continue;
                 }
-                let mic = match mic {
-                    Some(mic) => mic.join().map_err(|_| "Сбой микрофона Live")?,
-                    None => Ok(()),
-                };
-                stage = match result.as_ref() {
-                    Err(_) => "desktop",
-                    _ if mic.is_err() => "mic",
-                    Ok(&"io_finished") => "audio",
-                    _ if audio.is_err() => "audio",
-                    _ => "desktop",
-                };
-                finished(result, audio, mic)
-            })
+                break pass;
+            }
         })();
         self.remote = false;
         crate::overlay::hide();

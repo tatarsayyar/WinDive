@@ -16,6 +16,7 @@ pub(crate) fn coaching()->bool {
 use modes::{HOME_MODE, PREF_MODE, OFFLINE_TOGGLE, GO_TAB, GOOGLE_TAB, OPENAI_TAB, ROUTER_TAB};
 pub(crate) fn hybrid_route() -> bool { modes::hybrid() }
 pub(crate) fn manual_route() -> bool { modes::manual() }
+pub(crate) fn offline_mode() -> bool { modes::offline() }
 mod setup;
 mod tips;
 mod tour;

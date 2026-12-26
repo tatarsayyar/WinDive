@@ -790,6 +790,7 @@ pub(super) struct Session {
     active: bool,
     recipient: Option<Recipient>,
     anchor: Option<CaretAnchor>,
+    pending: std::collections::VecDeque<String>,
     pub(super) clipboard: crate::clipboard::Pending,
 }
 impl Session {
@@ -890,10 +891,23 @@ impl Session {
         self.recipient = None;
     }
     pub fn cancel(&mut self) {
+        self.pending.clear();
         self.suspend();
         self.anchor = None;
         self.active = false;
         self.clipboard = Default::default();
+    }
+    fn enqueue_pending(&mut self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() || crate::drive::private_text(text) || crate::drive::sensitive(text) {
+            return Err(CHANGED.into());
+        }
+        if self.pending.len() >= 8 {
+            if let Some(old) = self.pending.pop_front() && clipboard_safe() {
+                let _ = self.clipboard.append(&old);
+            }
+        }
+        self.pending.push_back(text.to_owned());
+        Ok(())
     }
     fn pause_reason(&self) -> &'static str {
         if let Some(r) = &self.recipient
@@ -950,38 +964,50 @@ impl Session {
                 if !refreshed {
                     self.suspend();
                     if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
+                        // Queue once in RAM instead of flashing "Верните курсор" on a momentary focus hop;
+                        // only fall back to clipboard if desktop/no-window persists across phrases.
+                        if self.pending.is_empty() {
+                            return self.enqueue_pending(text);
+                        }
+                        let mut batch: Vec<String> = self.pending.drain(..).collect();
+                        batch.push(text.to_owned());
                         crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
                             "Return cursor to a field · text in clipboard (Ctrl+V)",
                             "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
-                        return self.clipboard.append(text);
+                        return self.clipboard.append(&batch.join(" "));
                     }
                     return Err(CHANGED.into());
                 }
             }
         }
         // A click or Alt+Tab invalidates the old lease, not the dictation session.
-        // Try binding the current focused editor first (never stay permanently stuck
-        // in clipboard mode once the user clicks back into a real text field).
+        // Patiently rebind the focused editor (surviving brief Chromium/Electron UIA flickers)
+        // instead of dropping a phrase into clipboard and flashing a false error.
         if self.recipient.as_ref().is_some_and(|r| !r.live()) {
             self.suspend();
         }
         if self.recipient.is_none() {
-            let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
-            // A foreground window alone is not an editor. Once a caret is
-            // known, require a verified edit before replacing or resuming it.
-            let anchor_hwnd = origin.hotkey.then(|| self.anchor.as_ref().map(|a| a.hwnd)).flatten();
-            let mut bound = Recipient::bind_field(origin, anchor_hwnd);
-            if bound.is_none() && origin.hotkey && self.restore_caret(&mut engine.origin) {
+            let is_hotkey = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?.hotkey;
+            let anchor_hwnd = is_hotkey.then(|| self.anchor.as_ref().map(|a| a.hwnd)).flatten();
+            let mut bound = engine.origin.as_ref().and_then(|o| Recipient::bind_field(o, anchor_hwnd));
+            if bound.is_none() && is_hotkey && self.restore_caret(&mut engine.origin) {
                 if let Some(ref o) = engine.origin {
                     bound = Recipient::bind_field(o, anchor_hwnd);
                 }
             }
-            if bound.is_none() && engine.origin.as_ref().is_some_and(|o| o.hotkey && o.valid()) {
-                std::thread::sleep(Duration::from_millis(35));
-                engine.check(false)?;
-                let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
-                if origin.valid() {
-                    bound = Recipient::bind_field(origin, anchor_hwnd);
+            if bound.is_none() && is_hotkey {
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    engine.check(false)?;
+                    let _ = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation);
+                    let Some(ref o) = engine.origin else { break };
+                    bound = Recipient::bind_field(o, anchor_hwnd)
+                        .or_else(|| {
+                            let hwnd = crate::scene::window();
+                            let pid = probe::owner_of(probe::hwnd(hwnd)).0;
+                            Field::bind_dictation(hwnd, pid).and_then(|_| Recipient::bind_field(o, None))
+                        });
+                    if bound.is_some() { break; }
                 }
             }
             let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
@@ -990,15 +1016,20 @@ impl Session {
                     return Err(LEASE_CHANGED.into());
                 }
                 if origin.hotkey && clipboard_safe() {
+                    if self.pending.is_empty() {
+                        return self.enqueue_pending(text);
+                    }
+                    let mut batch: Vec<String> = self.pending.drain(..).collect();
+                    batch.push(text.to_owned());
                     crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
                         "Return cursor to a field · text in clipboard (Ctrl+V)",
                         "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
-                    return self.clipboard.append(text);
+                    return self.clipboard.append(&batch.join(" "));
                 }
                 if !origin.valid() { return Err(CHANGED.into()); }
                 return Err(FIELD_UNAVAILABLE.into());
             };
-            if recipient.stream.idle >= end { return Err(LEASE_CHANGED.into()); }
+            if recipient.stream.idle >= end && !origin.hotkey { return Err(LEASE_CHANGED.into()); }
             if origin.hotkey {
                 crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
@@ -1008,10 +1039,19 @@ impl Session {
                     a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth);
                 self.remember_anchor(&recipient);
             }
-            recipient.stream.last = started.max(recipient.stream.idle);
+            recipient.stream.last = started.max(recipient.stream.idle).min(end.checked_sub(Duration::from_millis(1)).unwrap_or(end));
             self.recipient = Some(recipient);
             self.active = true;
             self.typing.store(true, SeqCst);
+        }
+        // Flush any queued RAM phrases in exact order before typing the current phrase (each inserted once).
+        if !self.pending.is_empty() {
+            let mut combined = self.pending.drain(..).collect::<Vec<_>>().join(" ");
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(text);
+            return self.insert(engine, &combined, end);
         }
         self.insert(engine, text, end)
     }
@@ -1019,19 +1059,28 @@ impl Session {
         let Some(recipient) = self.recipient.as_mut() else {
             return Err(CHANGED.into());
         };
-        if dictation::idle_since() != Some(recipient.stream.idle) {
+        let bound = recipient.hotkey;
+        if !bound && dictation::idle_since() != Some(recipient.stream.idle) {
             self.suspend();
             return Err(LEASE_CHANGED.into());
         }
-        let bound = recipient.hotkey;
+        if bound && dictation::idle_since() != Some(recipient.stream.idle) {
+            // Harmless click/key inside the same live editor: refresh idle lease without dropping text.
+            if let Some(now_idle) = dictation::idle_since() && recipient.field.current(recipient.pid) {
+                recipient.stream.idle = now_idle;
+            } else {
+                self.suspend();
+                if clipboard_safe() {
+                    return self.enqueue_pending(text);
+                }
+                return Err(LEASE_CHANGED.into());
+            }
+        }
         if !recipient.current() {
             let reason = self.pause_reason();
             self.suspend();
             if bound && clipboard_safe() {
-                crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                    "Return cursor to a field · text in clipboard (Ctrl+V)",
-                    "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
-                return self.clipboard.append(text);
+                return self.enqueue_pending(text);
             }
             return Err(reason.into());
         }
@@ -1072,11 +1121,8 @@ impl Session {
         if outcome.is_err() {
             self.suspend();
             // If typing was rejected before any character was sent (e.g. momentary
-            // mouse click or focus loss), preserve the full phrase in clipboard.
-            if bound && !engine.sent_text && clipboard_safe() && self.clipboard.append(text).is_ok() {
-                crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                    "Return cursor to a field · text in clipboard (Ctrl+V)",
-                    "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
+            // focus hop), queue once in RAM instead of losing text or flashing a false error.
+            if bound && !engine.sent_text && clipboard_safe() && self.enqueue_pending(text).is_ok() {
                 return Ok(());
             }
         }

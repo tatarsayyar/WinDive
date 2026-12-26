@@ -34,8 +34,8 @@ JSON {"memo":"done+next","steps":[{"action":"type_text","text":"hello","finish":
 ax id @N op activate|focus|toggle, value empty unless typing. wait_for after trigger: field=focused input, change=end.
 Alone: list_windows; focus_window/minimize_window/maximize_window/restore_window/close_window with finish and exact hwnd/exe from windows.
 press value key/chord (multiply/add/divide), finish=true for final caret/selection. Undo alone ONCE. End on enter/dialog/window change. Tray crop: expand hidden icons as needed. Click center once, inspect popup in place. Image x,y 0..1000 click/double_click/right_click/move; drag add x2,y2; stroke points [x1,y1,..] curves.
-value: scroll ±1..30(+up); smooth_scroll ±1..120(+up,-down,24/screen) with finish; scroll_to text + direction up|down. wait ms once; switch/open app; open_url http(s); open_path folder/Downloads.
-Alone: browser_read URL/empty; objects Excel; media exact path.
+value: scroll ±1..30(+up); smooth_scroll ±1..120(+up,-down,24/screen) with finish; scroll_to text + direction up|down. wait ms once; switch/open app; open_url http(s) tab; open_path folder.
+Alone: browser_read URL/empty (links); objects Excel; media exact path.
 Alone: answer; say; done; error. Verify outcome, not hover/memo. UIA *=focus. Never replay a submission.
 Guidance: no input. highlight shape arrow/ring/rect with id or x,y (rect add x2,y2), value caption."#;
 
