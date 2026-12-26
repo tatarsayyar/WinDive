@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.3.2 · 2026-12-26
+
+[6d1f782](https://github.com/tatarsayyar/WinDive/commit/6d1f782fda36a438e52210b53bb16bcec3ecbab0)
+
+- **Eliminated Dictation Clipping (`voice.rs`):**
+- **Fixed `Ctrl+Win` final-phrase cutoff drop:** raised `cutoff` & WAV flush loops from `26` to `44` silent frames (`DICTATION_END + DICTATION_EOU_TAIL + 2`) so stopping dictation mid-sentence never discards the last spoken words.
+- **Fixed cold Frame-1 VAD noise-floor poisoning:** capped initial Frame-1 noise floor at `180.0` RMS (instead of `600.0`) and tightened the hotkey-click settle window to `80 ms` (`4` frames), preventing early cold speech from raising the VAD threshold to `1470+` and clipping opening words.
+
+WinDive.exe SHA-256 `705950D0E02E8F2DFD7628658082DE8F27CDA99097A6912AFDF055F188549782`
+
 ## 5.2.19 · 2026-12-25
 
 [00138a2](https://github.com/tatarsayyar/WinDive/commit/00138a2a2ae6ae3604f195fc6abc2552c9c870dc)
