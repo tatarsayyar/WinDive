@@ -152,7 +152,7 @@ pub(super) fn update_label(hwnd: HWND) {
 }
 pub(super) fn labels(hwnd: HWND) {
     update_label(hwnd);
-    set(child(hwnd, PREF_MODE), &hotkey::caption());
+    if !PREFS.get() { return; }
     set(
         child(hwnd, OFFLINE_TOGGLE),
         if offline() {
@@ -161,9 +161,6 @@ pub(super) fn labels(hwnd: HWND) {
             bi("AI enabled", "ИИ разрешён")
         },
     );
-    if !PREFS.get() {
-        return;
-    }
     let cfg = settings(hwnd);
     TAB_ID.set(0);
     let saved_map = KEYS_CACHE

@@ -932,9 +932,6 @@ fn status(hwnd: HWND, message: &str, error: bool) {
     let area = rect([0, 519, WIDTH, HEIGHT - 519]);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), Some(&area), false);
-        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = UpdateWindow(hwnd);
-        }
     }
 }
 
@@ -1199,9 +1196,10 @@ fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
 
 fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
+    // Batch captions and visibility together. WM_PAINT coalesces the page and its status.
+    unsafe { SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None); }
     modes::labels(hwnd);
-    setup::labels(hwnd);
-    refresh_setting_controls(hwnd);
+    if prefs { refresh_setting_controls(hwnd); } else { setup::labels(hwnd); }
     set(
         child(hwnd, SETUP_BTN),
         if SETUP.get() {
@@ -1212,10 +1210,15 @@ fn render_page(hwnd: HWND, prefs: bool) {
     );
     set(child(hwnd, TAB), if prefs { i18n::tr(i18n::ui(), Key::Back) } else { i18n::tr(i18n::ui(), Key::Settings) });
     unsafe {
-        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None);
         for &(id, _, _) in CONTROLS {
-            let _ = ShowWindow(child(hwnd, id), if visible(id, prefs) { SW_SHOW } else { SW_HIDE });
+            let control = child(hwnd, id);
+            let show = visible(id, prefs);
+            // IsWindowVisible includes the parent, currently suspended for redraw.
+            if (GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != show {
+                let _ = ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
+            }
         }
+        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
         let _ = SetFocus(Some(child(
             hwnd,
             if tour::active() {
@@ -1230,7 +1233,6 @@ fn render_page(hwnd: HWND, prefs: bool) {
                 TASK
             },
         )));
-        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
