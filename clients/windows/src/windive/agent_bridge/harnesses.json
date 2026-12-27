@@ -33,9 +33,15 @@
   },
   {
     "id": "opencode",
-    "name": "OpenCode (CLI + Desktop · DeepSeek/Qwen/Kimi)",
-    "cli": ["opencode.exe", "%USERPROFILE%\\.opencode\\bin\\opencode.exe"],
-    "cli_mcp": ["mcp", "add", "windive", "--", "{exe}", "--mcp"],
+    "name": "OpenCode (App + CLI · Free DeepSeek/Muse)",
+    "cli": [
+      "%LOCALAPPDATA%\\Programs\\ai.opencode.desktop\\opencode-cli.exe",
+      "%APPDATA%\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe",
+      "%APPDATA%\\npm\\node_modules\\@opencode\\cli\\node_modules\\@opencode\\cli-windows-x64\\bin\\opencode.exe",
+      "%USERPROFILE%\\.opencode\\bin\\opencode.exe",
+      "opencode.exe"
+    ],
+    "cli_mcp": ["mcp", "add", "--global", "windive", "--", "{exe}", "--mcp"],
     "configs": [
       {"path": "%USERPROFILE%\\.config\\opencode\\opencode.json", "format": "json_opencode"},
       {"path": "%APPDATA%\\opencode\\opencode.json", "format": "json_opencode"}

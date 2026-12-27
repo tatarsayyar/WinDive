@@ -357,7 +357,7 @@ fn mission_scope_preserves_the_shared_thread() {
 }
 
 fn record(harness_id: &str, path: &std::path::Path, state: &mut Value, event: &Value) -> std::io::Result<()> {
-    let Some(id) = ["conversation_id", "thread_id", "session_id"].into_iter()
+    let Some(id) = ["conversation_id", "thread_id", "session_id", "sessionID"].into_iter()
         .find_map(|name| event[name].as_str().filter(|s| valid_id(s))) else { return Ok(()) };
     if state[harness_id] != id {
         let mut updated = state.clone();
@@ -435,7 +435,7 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
     let _reset = Reset;
     let mut child = cmd
         .current_dir(&dir)
-        .stdin(Stdio::piped())
+        .stdin(if line.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -485,6 +485,8 @@ pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
                     }
                     let text = if v["item"]["type"] == "agent_message" {
                         v["item"]["text"].as_str()
+                    } else if v["type"] == "text" {
+                        v["part"]["text"].as_str()
                     } else if v["type"] == "assistant" {
                         v["message"]["content"]
                             .as_array()

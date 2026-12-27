@@ -218,6 +218,8 @@ fn split_agent_prefix(task: &str) -> (Option<String>, &str) {
     for (prefix, preferred) in [
         ("антигравити", Some("antigravity")),
         ("antigravity", Some("antigravity")),
+        ("опенкод", Some("opencode")),
+        ("opencode", Some("opencode")),
         ("кодекс", Some("codex")),
         ("codex", Some("codex")),
         ("агент", None),
@@ -270,7 +272,9 @@ fn auto_long_horizon_harness(cfg: &Settings, task: &str) -> Option<String> {
         return None;
     }
     let detected = crate::agent_bridge::harnesses::detect_all();
-    ["codex", "antigravity", "claude", "opencode"]
+    // In Free Google Auto mode ($0), prioritize no-subscription free harnesses (OpenCode Free DeepSeek/Muse,
+    // Antigravity Free) before paid CLI subscriptions.
+    ["opencode", "antigravity", "codex", "claude"]
         .into_iter()
         .find_map(|id| detected.iter().find(|d| d.harness.id == id && d.bidirectional()).map(|d| d.harness.id.clone()))
 }

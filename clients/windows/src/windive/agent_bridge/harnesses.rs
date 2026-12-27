@@ -241,7 +241,7 @@ fn merge_json_config(path: &Path, format: &str, exe: &str) -> Result<(), String>
                 if let Some(so) = servers.as_object_mut() {
                     so.insert(
                         "windive".into(),
-                        json!({"type": "local", "command": [exe, "--mcp"], "disabled": false}),
+                        json!({"type": "local", "command": [exe, "--mcp"], "enabled": true}),
                     );
                 }
             }
@@ -294,7 +294,7 @@ fn register_detected(det: &Detected, exe: &str) -> Result<bool, String> {
         && !det.harness.cli_mcp.is_empty()
     {
         for (path, _) in &det.config_paths { backup_file(path)?; }
-        let mut cmd = Command::new(cli);
+        let mut cmd = Command::new(&cli);
         cmd.creation_flags(CREATE_NO_WINDOW);
         for arg in &det.harness.cli_mcp {
             cmd.arg(if arg == "{exe}" { exe } else { arg });
@@ -378,7 +378,7 @@ pub(crate) fn build_runner(
     let cli = det
         .cli_path
         .ok_or_else(|| format!("CLI {} не найден. Установите или подключите его.", det.harness.name))?;
-    let mut cmd = Command::new(cli);
+    let mut cmd = Command::new(&cli);
     cmd.creation_flags(CREATE_NO_WINDOW);
     let stdin_line = match det.harness.runner.as_str() {
         "antigravity" => {
@@ -425,7 +425,10 @@ pub(crate) fn build_runner(
             prompt.to_owned()
         }
         "opencode" => {
-            cmd.args(["run", "--format", "json"]);
+            cmd.args(["run", "--standalone", "--format", "json", "--auto", "--title", "WinDive"]);
+            if let Some(model) = best_opencode_free_model(&cli, prompt) {
+                cmd.args(["-m", &model]);
+            }
             if let Some(id) = session_id {
                 cmd.args(["--session", id]);
             }
@@ -452,6 +455,95 @@ pub(crate) fn build_runner(
     Ok((cmd, stdin_line))
 }
 
+/// Dynamically discover and rank free no-subscription OpenCode models (`opencode/*-free`,
+/// never paid `opencode-go/*`), preferring latest free DeepSeek or Muse on demand.
+fn rank_opencode_free(models: &[String], prompt: &str) -> Option<String> {
+    let mut free: Vec<&str> = models
+        .iter()
+        .map(String::as_str)
+        .filter(|id| id.starts_with("opencode/") && (id.ends_with("-free") || *id == "opencode/big-pickle"))
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    // Sort descending lexicographically so newer versions (e.g. v4.2 > v4.1) win within each family.
+    free.sort_unstable();
+    free.reverse();
+    let lower = prompt.to_lowercase();
+    let want_muse = lower.contains("muse") || lower.contains("мьюз") || lower.contains("муза");
+    let want_vl = lower.contains("-vl") || lower.contains("nemotron");
+    let picks: &[fn(&str) -> bool] = if want_muse {
+        &[
+            |m| m.contains("muse-") && m.ends_with("-free"),
+            |m| m.contains("deepseek-") && m.ends_with("-free"),
+            |m| m.ends_with("-vl-free"),
+            |m| m.ends_with("-free"),
+        ]
+    } else if want_vl {
+        &[
+            |m| m.ends_with("-vl-free"),
+            |m| m.contains("deepseek-") && m.ends_with("-free"),
+            |m| m.contains("muse-") && m.ends_with("-free"),
+            |m| m.ends_with("-free"),
+        ]
+    } else {
+        &[
+            |m| m.contains("deepseek-") && m.ends_with("-free"),
+            |m| m.contains("muse-") && m.ends_with("-free"),
+            |m| m.ends_with("-vl-free"),
+            |m| m.ends_with("-free"),
+        ]
+    };
+    for pred in picks {
+        if let Some(&hit) = free.iter().find(|&&m| pred(m)) {
+            return Some(hit.to_owned());
+        }
+    }
+    free.first().map(|&s| s.to_owned())
+}
+
+fn best_opencode_free_model(cli: &Path, prompt: &str) -> Option<String> {
+    use std::{
+        process::Stdio,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static CACHE: Mutex<Option<(PathBuf, Instant, Vec<String>)>> = Mutex::new(None);
+    let models = {
+        let cached = CACHE.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(p, at, list)| p == cli && at.elapsed() < Duration::from_secs(900) && !list.is_empty())
+                .map(|(_, _, list)| list.clone())
+        });
+        if let Some(list) = cached {
+            list
+        } else {
+            let out = Command::new(cli)
+                .arg("models")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| s.starts_with("opencode/"))
+                .map(str::to_owned)
+                .collect();
+            if let Ok(mut g) = CACHE.lock()
+                && !list.is_empty()
+            {
+                *g = Some((cli.to_path_buf(), Instant::now(), list.clone()));
+            }
+            list
+        }
+    };
+    rank_opencode_free(&models, prompt)
+}
+
 #[test]
 fn builtin_harness_catalog_is_valid_and_covers_dual_clients() {
     let list = catalog();
@@ -464,4 +556,17 @@ fn builtin_harness_catalog_is_valid_and_covers_dual_clients() {
     let opencode = list.iter().find(|h| h.id == "opencode").unwrap();
     assert!(opencode.configs.len() >= 2); // XDG CLI + AppData Desktop
     assert!(mcp_snippet().contains("--mcp"));
+    let sample: Vec<String> = [
+        "opencode-go/deepseek-v4-pro",
+        "opencode/big-pickle",
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/muse-ember-1.1-free",
+        "opencode/nemotron-3.5-super-vl-free",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(rank_opencode_free(&sample, "открой две статьи").as_deref(), Some("opencode/deepseek-v4.1-flash-free"));
+    assert_eq!(rank_opencode_free(&sample, "через muse запомни слово").as_deref(), Some("opencode/muse-ember-1.1-free"));
+    assert!(!rank_opencode_free(&sample, "тест").unwrap().starts_with("opencode-go/"));
 }
