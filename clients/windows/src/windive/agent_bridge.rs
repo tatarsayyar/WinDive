@@ -341,7 +341,7 @@ pub(crate) fn register_harness(id: &str) -> R<()> {
     harnesses::register_by_id(id)
 }
 fn valid_id(v: &str) -> bool {
-    (8..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    (8..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 fn isolated_mission(task: &str, isolated: bool) -> bool {
     let lower = task.trim_start().to_lowercase();
@@ -375,10 +375,11 @@ fn shared_threads_survive_a_reload_per_runner() {
     let mut state = json!({});
     record("one",&path,&mut state,&json!({"thread_id":"01234567"})).unwrap();
     record("two",&path,&mut state,&json!({"conversation_id":"abcdefgh"})).unwrap();
+    record("opencode",&path,&mut state,&json!({"sessionID":"ses_d48cc3a2cffes1YxRLnGOqLUbT"})).unwrap();
     record("one",&path,&mut state,&json!({"session_id":"invalid/id"})).unwrap();
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert_eq!(saved,json!({"one":"01234567","two":"abcdefgh"}));
+    assert_eq!(saved,json!({"one":"01234567","two":"abcdefgh","opencode":"ses_d48cc3a2cffes1YxRLnGOqLUbT"}));
 }
 pub(crate) fn route(d: &mut Drive, harness_id: &str, task: &str) -> R<String> {
     if harness_id == "inbox" {
