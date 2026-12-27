@@ -6,6 +6,14 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.4 · 2026-12-27
+
+- **OpenCode App + CLI без подписки (`$0,00`) с динамическим выбором лучших бесплатных моделей:** автоматическое обнаружение `opencode-cli.exe` внутри OpenCode Desktop App и глобального npm CLI (`@opencode/cli`), глобальная регистрация MCP (`windive --mcp`), динамический выбор лучших бесплатных `opencode/*-free` моделей из `opencode models` без хардкода — по умолчанию последний бесплатный **DeepSeek** (`opencode/deepseek-v4.1-flash-free`), по запросу `muse` / `мьюз` — последний бесплатный **Muse** (`opencode/muse-ember-1.1-free`), никогда платный `opencode-go/*`.
+- **Постоянная память чата OpenCode (`ses_...`):** добавлена поддержка `sessionID` и символа `_` в `valid_id()`, закрытие `stdin` (`Stdio::null()`), парсинг `type="text"` → `part.text` и передача `--session ses_...` (общая память между WinDive, OpenCode CLI и OpenCode Desktop App).
+- **100% бесплатный контур (`0 ₽`, без карты):** в режиме Google Авто (`agent_mode=0`) сложные многошаговые задачи (веб-вкладки, игры, рисование) автоматически уходят сначала в бесплатный **OpenCode Free** → **Antigravity Free** (`$0,00` подтверждено вживую: 2/2 статьи на Space.com, Muse MCP `8,1 с`, память `ses_...`, `0` вызовов `opencode-go/*` и OpenAI).
+
+WinDive.exe SHA-256 `8EAEE8FF4723ECE5A03D9CCD01D993F1598B3BA153511B865954CDF4E4FA2984`
+
 ## 5.6.3 · 2026-12-27
 
 - **Чистый режим «Google Авто · Бесплатно» (0 ₽, без OpenCode Go и без OpenAI):** при выборе Google AI Studio работают только 4 быстрые бесплатные модели × до 4 ключей = 16 бесплатных слотов (`gemini-3.5-flash-lite → gemini-flash-lite-latest → gemini-3.1-flash-lite → gemini-3-flash-preview`, `level="none"`), полностью убраны утечки в OpenAI/RouterAI как из vision-каскада, так и из `google-live` (подтверждено вживую в смешанном профиле: `0` вызовов OpenAI и OpenCode Go).
