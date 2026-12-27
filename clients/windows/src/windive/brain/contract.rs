@@ -239,6 +239,7 @@ fn strict_envelope_rejects_ambiguous_tools_even_if_provider_accepts_them() {
     assert!(validate(&json!({"steps":[{"action":"type_text","text":"hello","value":"other"}]})).is_err());
     assert!(validate(&json!({"steps":[{"action":"focus_window","hwnd":"42"}]})).is_err());
     assert!(validate(&json!({"action":"click","steps":[{"action":"done","value":"ok"}]})).is_err());
+    assert!(canonical(r#"{"steps":[{"action":"answer","text":"Привет","finish":true}]}"#).is_ok());
 }
 
 // A native read or focus invalidates all subsequent targets. Replan from its receipt.
@@ -266,7 +267,24 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     a.insert("text".into(), val);
                 }
             }
+            Some("answer" | "say" | "error") => {
+                a.remove("finish");
+                if !a.contains_key("value")
+                    && let Some(val) = a.remove("text")
+                {
+                    a.insert("value".into(), val);
+                }
+                if let Some(v) = a.get("value") && v.is_number() {
+                    let s = v.to_string();
+                    a.insert("value".into(), json!(s));
+                }
+                a.entry("value").or_insert(json!(""));
+            }
+            Some("open" | "open_path" | "open_url" | "switch" | "wait_for" | "browser_read" | "media" | "objects") => {
+                a.remove("finish");
+            }
             Some("ax" | "done" | "highlight" | "list_windows") => {
+                a.remove("finish");
                 if a["action"] == "list_windows" {
                     if a.get("value").is_some_and(|v| v == "") {
                         a.remove("value");
@@ -373,7 +391,7 @@ pub(super) fn canonical(reply: &str) -> Result<String, &'static str> {
                     }
                 }
             }
-            Some("press" | "scroll" | "smooth_scroll" | "answer") if a.get("value").is_some_and(Value::is_number) => {
+            Some("press" | "scroll" | "smooth_scroll") if a.get("value").is_some_and(Value::is_number) => {
                 let value = a["value"].to_string();
                 a.insert("value".into(), json!(value));
             }

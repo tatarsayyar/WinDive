@@ -470,17 +470,6 @@ impl Session {
                     }
                 }
             }
-            // Optional OpenAI Realtime reserve when all Google Live pairs are cooled down or fail.
-            let openai = crate::settings::for_endpoint(crate::settings::OPENAI);
-            let openai_key = crate::brain::key_pool::primary_key(&openai.key);
-            if !openai_key.is_empty() && crate::lab::LIVE_WAV.get().is_none() {
-                candidates.push(Slot {
-                    protocol: "openai-realtime".into(),
-                    url: crate::settings::routes::REALTIME.into(),
-                    key: openai_key,
-                    model: crate::settings::registry::id("live.openai", "gpt-realtime"),
-                });
-            }
         }
         if candidates.is_empty() {
             let mut single = base_slot;
@@ -544,6 +533,14 @@ impl Session {
             json!({"realtimeInput":{"audio":{"data":data,"mimeType":"audio/pcm;rate=16000"}}})
         } else {
             json!({"type":"input_audio_buffer.append","audio":data})
+        })
+    }
+    fn image_sync(&self, bytes: &[u8]) -> ResultOf<()> {
+        let data = BASE64.encode(bytes);
+        self.send(if self.google {
+            json!({"realtimeInput":{"video":{"data":data,"mimeType":"image/jpeg"}}})
+        } else {
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":format!("data:image/jpeg;base64,{data}")}]}})
         })
     }
     fn image(&self, bytes: &[u8]) -> ResultOf<()> {
@@ -732,7 +729,11 @@ impl Snapshot {
         if !guard.valid() || !scene.current() {
             return Err(STALE.into());
         }
-        live.image(&jpeg)?;
+        if force {
+            live.image_sync(&jpeg)?;
+        } else {
+            live.image(&jpeg)?;
+        }
         let revision = old.map_or(1, |s| {
             s.revision + u32::from(s.hash != hash || !s.scene.current() || s.targets.nodes != targets.nodes)
         });
@@ -999,15 +1000,13 @@ fn desktop(
                 "observe_ui" => {
                     observed_in_batch = true;
                     allow = None;
-                    if !(snapshot.sent.elapsed()<Duration::from_millis(450) && snapshot.guard.valid() && snapshot.scene.current()) {
-                        match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
-                            Ok(Some(new))=>snapshot=new,
-                            _=>{
-                                d.active()?;
-                                if d.trace {println!("live_event=observation_unavailable");}
-                                live.reply(id,name,json!({"error":"Observation unavailable. Call observe_ui again."}))?;
-                                continue;
-                            }
+                    match Snapshot::read(d, &mut cap, live, Some(&snapshot), true) {
+                        Ok(Some(new))=>snapshot=new,
+                        _=>{
+                            d.active()?;
+                            if d.trace {println!("live_event=observation_unavailable");}
+                            live.reply(id,name,json!({"error":"Observation unavailable. Call observe_ui again."}))?;
+                            continue;
                         }
                     }
                     last=Instant::now();
