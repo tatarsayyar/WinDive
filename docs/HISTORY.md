@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.2 · 2026-12-27
+
+- **Бесплатный режим без банковской карты (`Google Gemini · Бесплатно (AI Studio)`):** убран `HTTP 400` (`responseJsonSchema` overflow) в `brain/google.rs` (**26/26 `HTTP 200`** вживую), собрана проверенная бесплатная цепочка `gemini-3.5-flash-lite` (`1,29 с`/ход, Блокнот `51/51` за `9,1 с`) → `gemini-3-flash-preview` (`2,59 с`/ход, Блокнот `57/57`) → `gemini-3.1-flash-lite` с ротацией 1–4 бесплатных ключей через запятую + бесплатный голосовой `gemini-4-live` (`606 мс`, `exit=0` по `Esc × 2`).
+- **OpenCode Go (`$10/мес`) с `deepseek-v4.1-flash` + `kimi-k3.2-flash`:** добавлена мультимодальная `kimi-k3.2-flash` в `GO_MODELS` и чистый Go-каскад без автоматического слива в платный OpenAI (по живому A/B: `deepseek-v4.1-flash` медиана `1,90 с` и `0` отклонённых планов; `kimi-k3.2-flash` `2,96 с`, обе `HTTP 200`).
+- **Долгосрочные «мозги» по префиксу (`агент, ...` / `кодекс, ...` / `антигравити, ...`):** прямой запуск встроенного `agent_bridge` (MCP `windive_see` / `windive_act` / `windive_wait_change`) даже при `agent_mode=0`, с `--trust` и `--approve-for-me` для `codex exec` (подтверждено вживую `PASS`, `exit=0`).
+- **Микрофон RDP без ложных пауз:** удалён 800-мс триггер `interrupted_pcm` в `voice/capture.rs` — **0** ложных «Пауза. Жду восстановления микрофона.» при паузах речи на RDP.
+- **Саморасширяющееся интерактивное окно ответа:** убраны 7-строчный потолок и надпись «Полный ответ в WinDive», ширина расширяется до `720px`, высота до `72%` экрана с авто-переворотом вверх при нехватке места снизу, быстрый ревил `90 мс` без 70% паузы.
+
+WinDive.exe SHA-256 `85E69285158199DDCC24894272FC3C67496CC3FD7FA832EE5B6C7A5B035E26B3`
+
 ## 5.6.1 · 2026-12-27
 
 - **Честная многоходовка без раннего `FALSE_DONE`:** в резервном каскаде (`brain/cascade.rs`) пространственные планировщики (`gpt-6.1-terra`, `gemini-4-helium`, `gemini-3.7-flash`) подняты выше быстрого zero-reasoning `gpt-6-luna`; при проверке завершения (`done_verified`) на многошаговых задачах включается авто-эскалация и контроль реально выполненных действий (Блокнот `48/48`, MIT News `2/2` вкладки, MS Paint 4 элемента zero-shot подтверждены вживую на видимом столе `Default`).
