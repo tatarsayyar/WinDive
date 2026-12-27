@@ -421,7 +421,13 @@ impl Cascade {
             let mut p=Planner{
                 cfg:Settings{model:model.into(),..cfg.clone()},
                 native:endpoint==REST,
-                level:if endpoint==REST || model.starts_with("google/") {"low"}else{"none"}.into(),
+                level:if endpoint==REST {
+                    if super::google::fast(model) {"none"} else {"low"}
+                } else if model.starts_with("google/") {
+                    "low"
+                } else {
+                    "none"
+                }.into(),
             };
             p.auto_alias();
             if !self.plans.iter().any(|other| origin(&other.cfg.endpoint)==endpoint && other.cfg.model==p.cfg.model){
@@ -447,21 +453,15 @@ impl Cascade {
             }
             return;
         }
-        add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
         if direct {
-            // Put accurate spatial/multi-step planners (gpt-6.1-terra ~2s when OpenAI key exists)
-            // and proven HTTP-200 free Google AI Studio models (3.5-flash-lite 1.3s, 3-flash-preview 2.6s)
-            // ahead of zero-reasoning gpt-6-luna and 429/slow models.
-            add(openai,settings::OPENAI,TERRA);
+            // Pure Free Google AI Studio mode (zero OpenCode Go, zero paid OpenAI/RouterAI):
+            // 4 proven fast HTTP-200 models x up to 4 Google keys = up to 16 free slots.
             add(google,REST,LIGHT);
-            add(google,REST,"gemini-3-flash-preview");
+            add(google,REST,"gemini-flash-lite-latest");
             add(google,REST,"gemini-3.1-flash-lite");
-            add(google,REST,"gemini-4-helium");
-            add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
-            add(google,REST,settings::GOOGLE_MODELS[3]);
-            add(google,REST,STRONG);
-            add(google,REST,HELIUM);
+            add(google,REST,"gemini-3-flash-preview");
         } else {
+            add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
             add(openai,settings::OPENAI,TERRA);
             add(google,REST,LIGHT);
             add(relay, settings::ROUTER,"google/gemini-helium");

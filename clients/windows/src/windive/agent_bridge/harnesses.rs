@@ -384,6 +384,9 @@ pub(crate) fn build_runner(
         "antigravity" => {
             cmd.args([
                 "--print=",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
                 "--input-format",
                 "stream-json",
                 "--output-format",

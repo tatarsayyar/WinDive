@@ -1449,7 +1449,8 @@ impl Drive {
                 summary: std::collections::VecDeque::new(),
             });
             let mut prev_key: Option<String> = None;
-            let mut attempts = 0u8;
+            let mut go_away_hops = 0u8;
+            let mut err_attempts = 0u8;
             loop {
                 let (resume_handle, brief) = continuity
                     .lock()
@@ -1537,22 +1538,32 @@ impl Drive {
                     };
                     finished(result, audio, mic)
                 });
-                let reconnect = match &pass {
-                    Ok("reconnect_go_away") => true,
+                let (reconnect, is_go_away) = match &pass {
+                    Ok("reconnect_go_away") => (true, true),
                     Err(e) if task.is_none()
                         && !self.stop.load(SeqCst)
                         && (e.contains("429") || e.contains("лимит") || e.contains("Live WS разорван") || e.contains("server_error")) =>
                     {
                         let origin = if used_google { crate::settings::routes::REST } else { crate::settings::OPENAI };
                         crate::brain::key_pool::record(origin, &used_key, &used_model, Some(e));
-                        true
+                        (true, false)
                     }
-                    _ => false,
+                    _ => (false, false),
                 };
-                if reconnect && attempts < 3 && !self.stop.load(SeqCst) {
-                    attempts += 1;
+                let allowed = if is_go_away {
+                    go_away_hops < 24
+                } else {
+                    err_attempts < 4
+                };
+                if reconnect && allowed && !self.stop.load(SeqCst) {
+                    if is_go_away {
+                        go_away_hops += 1;
+                        err_attempts = 0;
+                    } else {
+                        err_attempts += 1;
+                    }
                     prev_key = Some(used_key);
-                    crate::health(format_args!("live_reconnect attempt={attempts}"));
+                    crate::health(format_args!("live_reconnect go_away={is_go_away} hops={go_away_hops} errs={err_attempts}"));
                     emit(crate::i18n::bi("Reconnecting Live…", "Переподключаю Live…").into());
                     continue;
                 }

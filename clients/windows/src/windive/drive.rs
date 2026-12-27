@@ -245,6 +245,36 @@ fn split_agent_prefix(task: &str) -> (Option<String>, &str) {
     (None, trimmed)
 }
 
+/// Generic complexity classifier for Free Google Auto mode:
+/// Fast single-window / editor / Q&A tasks stay on the 1.3s free Google 4-key pool;
+/// long-horizon multi-tab research, full games, or multi-element creative missions auto-route
+/// to an installed persistent companion chat (Codex / Antigravity) via MCP.
+fn auto_long_horizon_harness(cfg: &Settings, task: &str) -> Option<String> {
+    #[cfg(feature = "desktop-lab")]
+    if crate::lab::MEASURE.get().is_some() {
+        return None;
+    }
+    if !cfg.endpoint.trim_end_matches('/').starts_with("https://generativelanguage.googleapis.com") {
+        return None;
+    }
+    let lower = task.to_lowercase();
+    let long_horizon = [
+        "вкладках", "отдельных вкладках", "разные статьи", "две статьи", "несколько статей",
+        "two articles", "separate tabs", "multiple tabs",
+        "победи", "выиграй", "сыграй партию", "сыграй со мной", "play a full game", "win the game",
+        "нарисуй", "рисунок", "draw ", "paint ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !long_horizon || guidance_only(task) {
+        return None;
+    }
+    let detected = crate::agent_bridge::harnesses::detect_all();
+    ["codex", "antigravity", "claude", "opencode"]
+        .into_iter()
+        .find_map(|id| detected.iter().find(|d| d.harness.id == id && d.bidirectional()).map(|d| d.harness.id.clone()))
+}
+
 #[test]
 fn quick_open_app_handles_single_launches_only() {
     assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
@@ -765,11 +795,15 @@ impl Drive {
         let audio = settings::audio();
         let (explicit_harness, routed_task) = split_agent_prefix(task);
         let resolved_harness = explicit_harness
-            .or_else(|| (!audio.active_harness().is_empty()).then(|| audio.active_harness().to_owned()));
+            .or_else(|| (!audio.active_harness().is_empty()).then(|| audio.active_harness().to_owned()))
+            .or_else(|| auto_long_horizon_harness(cfg, routed_task));
         if let Some(harness) = resolved_harness.as_deref()
             && password.is_none()
             && !own_command(routed_task)
         {
+            if self.trace {
+                println!("auto_route_harness={harness}");
+            }
             let _ = self.leave_window();
             let result = crate::agent_bridge::route(self, harness, routed_task)?;
             crate::overlay::answer(crate::scene::window(), &result, None);
