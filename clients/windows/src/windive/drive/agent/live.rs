@@ -912,6 +912,9 @@ fn desktop(
         live.text(task)?;
     }
     loop {
+        if task.is_none() && d.stop.load(SeqCst) {
+            return Ok("canceled");
+        }
         d.active()?;
         if task.is_some() && start.elapsed() > Duration::from_secs(65) {
             return Err("Live WS · время проверки вышло.".into());

@@ -392,3 +392,16 @@ fn reading_time_counts_characters_and_coach_waits_for_the_user() {
     assert_eq!(Kind::Answer.lifetime("Привет"), 5360);
     assert_eq!(Kind::Answer.lifetime(&"字".repeat(320)), 14000);
 }
+
+#[test]
+fn long_answer_expands_without_seven_line_cap() {
+    let _runtime = render::Runtime::start().unwrap();
+    let long = (1..=12)
+        .map(|i| format!("{i}. Подробное описание элемента интерфейса окна номер {i} с его положением и состоянием."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let short = Surface::progress_bubble("Короткий ответ.", Kind::Answer, Lang::Ru, 1.25, 1498, 820, 1., 0., "", 0.).unwrap();
+    let tall = Surface::progress_bubble(&long, Kind::Answer, Lang::Ru, 1.25, 1498, 820, 1., 0., "", 0.).unwrap();
+    assert!(tall.size.cx > 680 && tall.size.cx <= 1498, "width={}", tall.size.cx);
+    assert!(tall.size.cy > short.size.cy * 3 && tall.size.cy <= 860, "height={} short={}", tall.size.cy, short.size.cy);
+}

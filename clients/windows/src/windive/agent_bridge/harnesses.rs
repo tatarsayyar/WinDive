@@ -397,11 +397,21 @@ pub(crate) fn build_runner(
             json!({"event":"user","message":{"role":"user","text":prompt,"content":prompt}}).to_string()
         }
         "codex" => {
-            cmd.args(["--disable", "computer_use", "exec"]);
+            cmd.args([
+                "-c",
+                "plugins.\"computer-use@openai-bundled\".enabled=false",
+                "-c",
+                "plugins.\"unified-computer-use@openai-bundled\".enabled=false",
+                "-c",
+                "approval_policy=\"never\"",
+                "exec",
+            ]);
             if let Some(id) = session_id {
                 cmd.args(["resume", id]);
+            } else {
+                cmd.arg("--trust");
             }
-            cmd.args(["--json", "--skip-git-repo-check", "-"]);
+            cmd.args(["--approve-for-me", "--json", "--skip-git-repo-check", "-"]);
             prompt.to_owned()
         }
         "claude" => {

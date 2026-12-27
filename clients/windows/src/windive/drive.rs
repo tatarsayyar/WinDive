@@ -772,6 +772,7 @@ impl Drive {
         {
             let _ = self.leave_window();
             let result = crate::agent_bridge::route(self, harness, routed_task)?;
+            crate::overlay::answer(crate::scene::window(), &result, None);
             self.result = Some(result.clone());
             emit(result);
             return Ok(());
