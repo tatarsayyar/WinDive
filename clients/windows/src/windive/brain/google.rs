@@ -8,7 +8,7 @@ pub(super) fn fast(model: &str) -> bool {
     let name = model.strip_prefix("google/").unwrap_or(model);
     matches!(
         name,
-        "gemini-helium" | "gemini-4-helium" | "gemini-3.5-flash-lite" | "gemini-3.8-flash" | "gemini-3.7-flash"
+        "gemini-helium" | "gemini-4-helium" | "gemini-3.5-flash-lite" | "gemini-3-flash-preview" | "gemini-3.8-flash" | "gemini-3.7-flash"
     ) || name.contains("flash-lite")
 }
 

@@ -370,6 +370,8 @@ impl Cascade {
                 settings::go_effort(&cfg.model).unwrap_or("low").into()
             } else if relay && role_matches(settings::ROUTER,settings::DEFAULT_MODEL,&cfg.model) {
                 "none".into()
+            } else if direct && super::google::fast(&cfg.model) {
+                "none".into()
             } else {
                 profile.level
             },
@@ -447,13 +449,15 @@ impl Cascade {
         }
         add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
         if direct {
-            // Put accurate spatial/multi-step planners (gpt-6.1-terra ~2s, gemini-4-helium low)
-            // ahead of zero-reasoning gpt-6-luna so hedge races never rubber-stamp false Done.
+            // Put accurate spatial/multi-step planners (gpt-6.1-terra ~2s when OpenAI key exists)
+            // and proven HTTP-200 free Google AI Studio models (3.5-flash-lite 1.3s, 3-flash-preview 2.6s)
+            // ahead of zero-reasoning gpt-6-luna and 429/slow models.
             add(openai,settings::OPENAI,TERRA);
-            add(google,REST,"gemini-4-helium");
-            add(google,REST,"gemini-3.7-flash");
-            add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
             add(google,REST,LIGHT);
+            add(google,REST,"gemini-3-flash-preview");
+            add(google,REST,"gemini-3.1-flash-lite");
+            add(google,REST,"gemini-4-helium");
+            add(openai,settings::OPENAI,settings::FAST_OPENAI[0]);
             add(google,REST,settings::GOOGLE_MODELS[3]);
             add(google,REST,STRONG);
             add(google,REST,HELIUM);
