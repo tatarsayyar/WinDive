@@ -6,6 +6,14 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.3 · 2026-12-27
+
+- **Чистый режим «Google Авто · Бесплатно» (0 ₽, без OpenCode Go и без OpenAI):** при выборе Google AI Studio работают только 4 быстрые бесплатные модели × до 4 ключей = 16 бесплатных слотов (`gemini-3.5-flash-lite → gemini-flash-lite-latest → gemini-3.1-flash-lite → gemini-3-flash-preview`, `level="none"`), полностью убраны утечки в OpenAI/RouterAI как из vision-каскада, так и из `google-live` (подтверждено вживую в смешанном профиле: `0` вызовов OpenAI и OpenCode Go).
+- **Авто-маршрутизация по типу запроса + постоянные чаты `Antigravity` и `Codex`:** простые команды и вопросы экрана идут на быстрый бесплатный Google (`1,1–1,4 с`/ход, нормализация `answer.text → value` в `contract.rs`), а сложные многошаговые задачи (много вкладок/статей, игры на победу, рисование) автоматически передаются в постоянный чат `Codex` / `Antigravity` через MCP (добавлены `--mode auto --dangerously-skip-permissions` для `agy.exe`; подтверждено вживую: память постоянного чата Antigravity + авто-передача веба `2/2` статей на Smithsonian Magazine без префикса).
+- **Выносливость `Gemini 4 Live` на 10–20 минут:** разделены счётчики `GoAway` (до 24 бесшовных переподключений по `sessionResumption` + 4 ключам) и ошибок; подтверждён непрерывный **10-минутный** живой прогон `600,0 с` (`HTTP 101` за `660 мс`, RAM ровно `76,5–78,1 МиБ`, `0` ложных пауз микрофона, `Esc × 2 → exit=0`).
+
+WinDive.exe SHA-256 `8BBFE343EFA2208A1D7D0964B3637BD8A171201AC5D3EE6CA03D1BA4A381CD28`
+
 ## 5.6.2 · 2026-12-27
 
 - **Бесплатный режим без банковской карты (`Google Gemini · Бесплатно (AI Studio)`):** убран `HTTP 400` (`responseJsonSchema` overflow) в `brain/google.rs` (**26/26 `HTTP 200`** вживую), собрана проверенная бесплатная цепочка `gemini-3.5-flash-lite` (`1,29 с`/ход, Блокнот `51/51` за `9,1 с`) → `gemini-3-flash-preview` (`2,59 с`/ход, Блокнот `57/57`) → `gemini-3.1-flash-lite` с ротацией 1–4 бесплатных ключей через запятую + бесплатный голосовой `gemini-4-live` (`606 мс`, `exit=0` по `Esc × 2`).
