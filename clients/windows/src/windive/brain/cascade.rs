@@ -177,7 +177,7 @@ const GO_ROLES:[&str;6]=[
 ];
 fn planner_id(endpoint:&str,default:&str)->String {
     let role=match (origin(endpoint),default) {
-        (settings::GO,m)=>settings::GO_MODELS.iter().position(|&id|m==id).map(|i|GO_ROLES[i]),
+        (settings::GO,m)=>settings::GO_MODELS.iter().position(|&id|m==id).and_then(|i|GO_ROLES.get(i).copied()),
         (settings::ROUTER,settings::DEFAULT_MODEL)=>Some("planner.fast_fallback"),
         (settings::OPENAI,TERRA)=>Some("planner.spatial"),
         (REST,LIGHT)=>Some("planner.google"),
@@ -204,6 +204,7 @@ impl Planner {
         let m = self.cfg.model.as_str();
         self.cfg.provider == Provider::Api && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,m)
             || settings::GO_MODELS[..2].iter().any(|id|role_matches(settings::GO,id,m))
+            || (origin(&self.cfg.endpoint) == settings::GO && m == "kimi-k3.2-flash")
             || (origin(&self.cfg.endpoint) == REST && (role_matches(REST, LIGHT, m) || role_matches(REST, settings::GOOGLE_MODELS[3], m))))
     }
 }
@@ -426,7 +427,17 @@ impl Cascade {
             }
         };
         if go && let Some(first)=primary {
+            // Keep OpenCode Go subscription models first before spilling to paid OpenAI/RouterAI.
+            if first.model != settings::GO_MODELS[0] {
+                add(&first, settings::GO, settings::GO_AUTO);
+                add(&first, settings::GO, "kimi-k3.2-flash");
+                add(&first, settings::GO, settings::GO_MODELS[3]);
+                add(&first, settings::GO, settings::GO_MODELS[2]);
+            }
             for (host,id) in registry::chain("planner") {
+                if first.model != settings::GO_MODELS[0] && host == settings::GO && id == settings::GO_MODELS[0] {
+                    continue;
+                }
                 let profile=match host {
                     settings::GO=>&first,settings::OPENAI=>openai,settings::ROUTER=>relay,REST=>google,_=>continue
                 };

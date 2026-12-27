@@ -59,7 +59,7 @@ resource!(Format, GpStringFormat, GdipDeleteStringFormat);
 
 pub(super) const BUBBLE_INSET: f32 = 12.;
 pub(super) const PANEL_RADIUS: f32 = 19.;
-pub(super) const MAX_MESSAGE_WIDTH: f32 = 500.;
+pub(super) const MAX_MESSAGE_WIDTH: f32 = 720.;
 
 pub(super) const FLIGHT_MS:u32=142;
 const STROKE_MS: u32 = 192;
@@ -336,7 +336,7 @@ impl Surface {
 
     #[cfg(test)]
     pub(super) fn bubble(text:&str,kind:Kind,lang:Lang,s:f32,max_width:i32,reveal:f32,pulse:f32)->Option<Self>{
-        Self::progress_bubble(text,kind,lang,s,max_width,reveal,pulse,"",0.)
+        Self::progress_bubble(text,kind,lang,s,max_width,(760.*s).round() as i32,reveal,pulse,"",0.)
     }
     pub(super) fn progress_bubble(
         text: &str,
@@ -344,6 +344,7 @@ impl Surface {
         lang: Lang,
         s: f32,
         max_width: i32,
+        max_height: i32,
         reveal: f32,
         pulse: f32,
         line:&str,fade:f32,
@@ -355,26 +356,36 @@ impl Surface {
         let topic = false;
         let compact = kind.compact();
         let decorated = answer || topic;
-        let font = if topic { 14. } else { 15.5 } * s;
         let inset = BUBBLE_INSET * s;
         let side = 14. * s;
         let text_left = if decorated { 43. * s } else { side };
-        let extent = if compact { 0. } else { measure(lang, text, font, 16384.)?.0 };
-        let cap = if answer { MAX_MESSAGE_WIDTH } else { 380. } * s;
-        let body_width = if compact {
-            38. * s
-        } else {
-            // The drawing rectangle is rounded to a device pixel after measuring.
-            // Leave room for the last glyph's overhang at fractional DPI.
-            (extent + text_left + side + 7.*s).clamp(86. * s, cap)
-        }.min(max_width as f32 - 2. * inset);
+        let cap = if answer { MAX_MESSAGE_WIDTH } else { 420. } * s;
+        let avail_h = (max_height as f32).max(220. * s);
+        let mut font = if topic { 14. } else { 15.5 } * s;
+        let mut line_step = 21. * s;
+        let mut body_width = 38. * s;
+        let mut lines = 1f32;
+        if !compact {
+            for (pt, step) in [(if topic { 14. } else { 15.5 }, 21.), (13.5, 18.5), (12., 16.5)] {
+                font = pt * s;
+                line_step = step * s;
+                let extent = measure(lang, text, font, 16384.)?.0;
+                body_width = (extent + text_left + side + 7. * s)
+                    .clamp(86. * s, cap)
+                    .min(max_width as f32 - 2. * inset);
+                let layout = (body_width - text_left - side).max(s);
+                let measured = if answer { measure(lang, text, font, layout)?.1 } else { 1 };
+                lines = measured.max(1) as f32;
+                let est_h = (62. + if answer { 4. } else { 0. }) * s + (lines - 1.) * line_step;
+                if !answer || est_h <= avail_h {
+                    break;
+                }
+            }
+        }
+        let max_lines = (((avail_h - 66. * s) / line_step).floor() + 1.).max(4.);
+        let lines = lines.min(max_lines);
         let width = ((38. * s + (body_width - 38. * s) * reveal) + 2. * inset).round() as i32;
-        let layout = (body_width - text_left - side).max(s);
-        let measured_lines = if answer { measure(lang, text, font, layout)?.1 } else { 1 };
-        let has_more = kind == Kind::Answer && measured_lines > 8;
-        let lines = if has_more { 7 } else { measured_lines.min(8) } as f32;
-        let height = ((62. + (if answer { 4. } else { 0. }
-            + (lines - 1.) * 21. + if has_more { 19. } else { 0. }) * reveal) * s).round() as i32;
+        let height = ((62. * s + (if answer { 4. * s } else { 0. } + (lines - 1.) * line_step) * reveal)).round() as i32;
         let (w,h) = (width as f32 - 2. * inset, height as f32 - 2. * inset);
         if w < 30. * s {
             return None;
@@ -414,11 +425,11 @@ impl Surface {
                 Kind::Thinking => return dots(cx,cy),
                 Kind::Idle => return dot(cx,cy,3.5,0xffd1d2d4),
                 #[cfg(test)]
-                Kind::Topic(_) if reveal < 0.70 => return dots(cx,cy),
-                _ if reveal < 0.70 => return dot(cx,cy,3.5,0xffd1d2d4),
+                Kind::Topic(_) if reveal < 0.20 => return dots(cx,cy),
+                _ if reveal < 0.15 => return dot(cx,cy,3.5,0xffd1d2d4),
                 _ => (),
             }
-            let alpha = (((reveal - 0.70) / 0.30).clamp(0.,1.) * 255.).round() as u32;
+            let alpha = (((reveal - 0.15) / 0.45).clamp(0.,1.) * 255.).round() as u32;
             let text_width = (w - text_left - side).max(s);
             if decorated && w > text_left + side {
                 let at = x + 22. * s;
@@ -427,14 +438,9 @@ impl Surface {
                     g.waveform(at/icon_scale,(y+22.*s)/icon_scale,icon_scale,0.55,0.6,0xffff4149)?; }
             }
             let text_y = if answer { y + 10.*s } else { y };
-            let text_h = (y+h-text_y - if has_more {23.*s} else {0.} - if answer {7.*s} else {0.}).max(s);
+            let text_h = (y+h-text_y - if answer {7.*s} else {0.}).max(s);
             g.typeset(lang,text,gp::RectF{X:x+text_left,Y:text_y,Width:text_width,Height:text_h},
                 font,Some(alpha),answer)?;
-            if has_more && reveal > 0.94 {
-                let hint = if lang == Lang::Ru { "Полный ответ в WinDive" } else { "Full answer in WinDive" };
-                g.typeset(lang,hint,gp::RectF{X:x+text_left,Y:y+h-24.*s,Width:text_width,Height:21.*s},
-                    11.*s,Some(170),true)?;
-            }
             Some(())
         })
     }

@@ -210,6 +210,41 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
     crate::apps::alias(rest)
 }
 
+/// Optional voice/text prefix routing long-horizon missions ("агент, ...", "кодекс, ...", "антигравити, ...")
+/// directly to an installed bidirectional external harness without disabling fast OpenCode Go for daily commands.
+fn split_agent_prefix(task: &str) -> (Option<String>, &str) {
+    let trimmed = task.trim();
+    let lower = trimmed.to_lowercase();
+    for (prefix, preferred) in [
+        ("антигравити", Some("antigravity")),
+        ("antigravity", Some("antigravity")),
+        ("кодекс", Some("codex")),
+        ("codex", Some("codex")),
+        ("агент", None),
+        ("agent", None),
+    ] {
+        let Some(after) = lower.strip_prefix(prefix) else { continue };
+        let sep = after.chars().next();
+        if !matches!(sep, Some(' ' | ',' | ':' | '—' | '-')) {
+            continue;
+        }
+        let byte_start = trimmed.len().saturating_sub(after.len());
+        let body = trimmed[byte_start..].trim_start_matches([' ', ',', ':', '—', '-']).trim();
+        if body.is_empty() {
+            continue;
+        }
+        let detected = crate::agent_bridge::harnesses::detect_all();
+        let chosen = preferred
+            .and_then(|id| detected.iter().find(|d| d.harness.id == id && d.bidirectional()))
+            .or_else(|| detected.iter().find(|d| d.bidirectional()))
+            .map(|d| d.harness.id.clone());
+        if chosen.is_some() {
+            return (chosen, body);
+        }
+    }
+    (None, trimmed)
+}
+
 #[test]
 fn quick_open_app_handles_single_launches_only() {
     assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
@@ -728,10 +763,15 @@ impl Drive {
             return Err("Конфиденциальные данные не отправлены. Для локального ввода выберите поле пароля.".into());
         }
         let audio = settings::audio();
-        let harness = audio.active_harness();
-        if !harness.is_empty() && password.is_none() && !own_command(task) {
+        let (explicit_harness, routed_task) = split_agent_prefix(task);
+        let resolved_harness = explicit_harness
+            .or_else(|| (!audio.active_harness().is_empty()).then(|| audio.active_harness().to_owned()));
+        if let Some(harness) = resolved_harness.as_deref()
+            && password.is_none()
+            && !own_command(routed_task)
+        {
             let _ = self.leave_window();
-            let result = crate::agent_bridge::route(self, harness, task)?;
+            let result = crate::agent_bridge::route(self, harness, routed_task)?;
             self.result = Some(result.clone());
             emit(result);
             return Ok(());

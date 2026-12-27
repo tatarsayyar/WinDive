@@ -24,7 +24,7 @@ struct Counts {
 // These are accounting lanes, NOT the task-dependent planner slot order.
 // Only literal, public identifiers can leave this module. An arbitrary custom
 // endpoint/model may contain user information and is never interpolated.
-const LABELS: [(&str,&str); 16] = [
+const LABELS: [(&str,&str); 17] = [
     ("google", settings::DECISION),
     ("opencode_go", settings::GO_MODELS[0]), ("opencode_go", settings::GO_MODELS[1]),
     ("opencode_go", settings::GO_MODELS[2]), ("opencode_go", settings::GO_MODELS[3]),
@@ -33,6 +33,7 @@ const LABELS: [(&str,&str); 16] = [
     ("google","other"), ("custom","other"), ("openai","gpt-6-luna"),
     ("custom","decision"), ("google","other_decision"),
     ("opencode_go","researcher"),("opencode_go","media"),
+    ("opencode_go", settings::GO_MODELS[6]),
 ];
 pub(super) fn label(i:usize)->&'static str { LABELS[i].1 }
 static COUNTS: Mutex<[Counts; LABELS.len()]> = Mutex::new([Counts {
@@ -47,7 +48,7 @@ pub(super) fn lane(endpoint:&str, model: &str, decision: bool) -> usize {
     }
     if google {return 9;}
     if ep.go() {
-        return settings::GO_MODELS.iter().position(|m|*m==model).map_or(10,|i| i+1);
+        return settings::GO_MODELS.iter().position(|m|*m==model).map_or(10,|i| if i < 6 { i+1 } else { 16 });
     }
     if super::is_router(endpoint) && model==settings::DEFAULT_MODEL {return 8;}
     if ep.responses(model) {

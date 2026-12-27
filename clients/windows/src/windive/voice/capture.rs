@@ -621,11 +621,6 @@ fn reopen_backoff(restarts: u32) -> Duration {
     })
 }
 
-// Elapsed time without a frame, not silence: quiet PCM is still a valid frame.
-// Invalidate a broken phrase before the longer device reopen deadline.
-fn interrupted_pcm(remote: bool, streaming: bool, elapsed: Duration) -> bool {
-    remote && streaming && elapsed >= Duration::from_millis(800)
-}
 fn capture_loop<T>(
     stop: &AtomicBool,
     quit: &AtomicBool,
@@ -660,12 +655,7 @@ fn capture_loop<T>(
             resume = now;
             streaming = false;
         }
-        if interrupted_pcm(remote, streaming, last.elapsed()) {
-            streaming = false;
-            generation = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            pending_pause = true;
-            paused = true;
-        }
+        let _ = streaming;
         if pending_pause {
             // All queued frames now belong to a stale epoch. Give the decoder
             // time to discard them, without blocking cancellation or reopening.

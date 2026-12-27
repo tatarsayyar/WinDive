@@ -52,7 +52,7 @@ pub(crate) fn draw(path: &std::path::Path) -> Option<()> {
                     }
                     _=>{
                         for (j,caption,progress) in [(0,"Ищу на Wikipedia…","Шаг 2 · Ищу статью"),(1,"Уточняю через Terra…","Шаг 3 · Проверяю ответ")] {
-                            let frame=Surface::progress_bubble(caption,Kind::Topic(Instant::now()),Lang::Ru,1.5,438,1.,0.5,progress,1.)?;
+                            let frame=Surface::progress_bubble(caption,Kind::Topic(Instant::now()),Lang::Ru,1.5,438,600,1.,0.5,progress,1.)?;
                             blit(&frame,x+(440-frame.size.cx)/2,y+20+j*150)?;
                         }
                     }
@@ -92,7 +92,7 @@ pub(crate) fn live(path:&std::path::Path, percent:i32)->Option<()> {
                 let frame=Surface::floating(state,lang,s,6,0.35,if i==0 {0.}else{1.},i>=2,!is_ru)?;
                 center_frame(&frame,56.+74.*i as f32)?;
             }
-            let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),1.,0.65,"",0.);
+            let bubble=|text,kind|Surface::progress_bubble(text,kind,lang,s,px(540.),px(760.),1.,0.65,"",0.);
             center_frame(&bubble("",Kind::Thinking)?,369.)?;
             center_frame(&bubble(local("Проверил расписание.","I checked the schedule."),Kind::Answer)?,447.)?;
             center_frame(&bubble(local("Ответ подтверждён по двум источникам.\nДанные в обоих совпадают.",

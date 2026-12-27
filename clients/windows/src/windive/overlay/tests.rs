@@ -377,7 +377,7 @@ fn mixed_dpi_drag_progress_and_negative_origin() {
         assert_eq!(pos.x+img.size.cx/2,-505);
         assert_eq!(pos.y+img.size.cy/2,-200);
         for opacity in [0.,0.5,1.] {
-            let bubble=Surface::progress_bubble("Проверяю",Kind::Topic(Instant::now()),Lang::Ru,scale,720,1.,0.5,"Шаг 2 · Ищу статью",opacity).unwrap();
+            let bubble=Surface::progress_bubble("Проверяю",Kind::Topic(Instant::now()),Lang::Ru,scale,720,600,1.,0.5,"Шаг 2 · Ищу статью",opacity).unwrap();
             assert!(bubble.size.cx<=720);
             assert!(bubble.bytes().chunks_exact(4).all(|p|p[..3].iter().all(|&v|v<=p[3])));
         }

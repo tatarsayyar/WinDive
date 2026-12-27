@@ -692,7 +692,8 @@ fn with_progress(s:&Status,reveal:f32,pulse:f32,line:&str,fade:f32,(work,dpi):(R
         s.kind,
         i18n::hints(),
         dpi,
-        work.right - work.left,
+        ((work.right - work.left) as f32 * 0.78).round() as i32,
+        ((work.bottom - work.top) as f32 * 0.72).round() as i32,
         reveal,
         pulse,
         line, fade,
@@ -963,7 +964,7 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     p * p * (3. - 2. * p)
                 };
                 let reveal = if s.kind.compact() { 0. }
-                    else { ease((age as f32 / 165.).min(remaining / 175.)) };
+                    else { ease((age as f32 / 90.).min(remaining / 130.)) };
                 // Static while idle. Only active planning animates the dots.
                 let tick = if s.kind == Kind::Thinking && age < 1500 { (age / 125) % 12 } else { 0 };
                 let frame = ((reveal * 255.).round() as u8, tick);
@@ -974,8 +975,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     }
                     last_frame = Some(frame);
                 }
-                let fade = if listening { 1. } else { remaining / 175. };
-                let progress = (since.elapsed().as_millis() as f32 / 130.).min(fade);
+                let fade = if listening { 1. } else { remaining / 130. };
+                let progress = (since.elapsed().as_millis() as f32 / 80.).min(fade);
                 let alpha = (255. * ease(progress)) as u8;
                 if strip.is_some() && s.kind.compact() {
                     bar.clear();
@@ -984,7 +985,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                     if let Some((pos,image))=bar.frame.as_mut() {
                         let (w,h)=(image.size.cx,image.size.cy);
                         if let Some((work,dpi,origin,strip_width))=strip {
-                            *pos=message_position(work,origin,strip_width,w,dpi);
+                            let mut p=message_position(work,origin,strip_width,w,dpi);
+                            if p.y + h > work.bottom {
+                                let above = origin.y + (RIBBON_INSET*dpi).round() as i32
+                                    - (RIBBON_GAP*dpi).round() as i32 - h + (render::BUBBLE_INSET*dpi).round() as i32;
+                                p.y = if above >= work.top { above } else { (work.bottom - h).max(work.top) };
+                            }
+                            *pos=p;
                         } else {
                             let inset=(render::BUBBLE_INSET*dpi).round() as i32;
                             let point=pinned.unwrap_or(POINT{x:(work.left+work.right)/2,y:work.top+(10.*dpi) as i32+inset});
@@ -1017,8 +1024,8 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         // Wake IMMEDIATELY on any Win32 click/drag/thread message (0ms lag!),
         // and sleep cleanly at adaptive pace (<=1% CPU active, 0% idle).
         if !had_event {
-            let wait_ms = if animate {
-                33
+            let wait_ms = if animate || active.as_ref().is_some_and(|s| !s.kind.compact() && s.at.elapsed().as_millis() < 120) {
+                16
             } else if PRESS.get().is_some() {
                 16
             } else if active.is_some() || indicator.is_some() {

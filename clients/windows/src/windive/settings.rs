@@ -434,14 +434,14 @@ fn encode(s: &Settings) -> Result<Vec<u8>, String> {
 }
 // Go subscription only. Console without /go/ is billed separately.
 pub const GO: &str = "https://opencode.ai/inference/go/openai/v1";
-pub const GO_MODELS: [&str; 6] = [
+pub const GO_MODELS: [&str; 7] = [
     "deepseek-v4.1-flash-fast", "deepseek-v4.1-flash", "glm-5.3-flash",
-    "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1",
+    "kimi-k3.1-pro", "gpt-6-luna", "muse-ember-1.1", "kimi-k3.2-flash",
 ];
 // OpenCode Go publishes Flash 1214 under this ID. Fast is a distinct quota.
 pub const GO_AUTO: &str = GO_MODELS[1];
 pub fn go_effort(model: &str) -> Option<&'static str> {
-    registry::effort(GO, model)
+    registry::effort(GO, model).or_else(|| (model == "kimi-k3.2-flash").then_some("none"))
 }
 pub const FAST_OPENAI: [&str; 2] = ["gpt-6-luna", "gpt-6.1-terra"];
 pub const OPENAI: &str = "https://api.openai.com/v1";
