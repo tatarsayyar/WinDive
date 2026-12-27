@@ -1,6 +1,6 @@
 **English**　/　[Русский](docs/README.ru.md)　·　[WinDive website](https://windive.sayyar.space/en/)　·　[User guide](clients/windows/PORTABLE.en.md)　·　[Release notes](https://github.com/tatarsayyar/WinDive/releases/latest)
 
-[![WinDive 5.3 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
+[![WinDive 5.6 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
 
 <a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="docs/github/en-download.png" width="277" alt="Download WinDive.exe for Windows x64"></a> <a href="https://windive.sayyar.space/en/#guide"><img src="docs/github/en-guide.png" width="209" alt="How WinDive works — interactive tutorial"></a>
 
@@ -8,7 +8,7 @@
 
 Control any Windows application, browser tab, spreadsheet, code editor or drawing canvas by voice or text — with **zero app-specific hardcode**. Move data across windows (`Excel → PowerPoint`, `Chrome → Notepad`), draw smooth curves, dictate in Russian offline with **GigaAM v4**, and hear spoken replies locally via **GigaEdge TTS**.
 
-**[Download WinDive 5.6.4 (`WinDive.exe`, 7.2 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
+**[Download WinDive 5.6.4 (`WinDive.exe`, 7.6 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
 
 SHA-256 (`WinDive.exe`): `8EAEE8FF4723ECE5A03D9CCD01D993F1598B3BA153511B865954CDF4E4FA2984` · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
 
