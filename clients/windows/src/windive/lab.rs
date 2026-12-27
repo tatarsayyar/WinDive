@@ -567,7 +567,9 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                         return Err("Unknown Go model or effort".into());
                     }
                     settings::GO
-                } else if settings::GOOGLE_MODELS.contains(&model) && matches!(level, "minimal" | "low") {
+                } else if (settings::GOOGLE_MODELS.contains(&model)
+                    || matches!(model, "gemini-4-helium" | "gemini-3.7-flash"))
+                    && matches!(level, "none" | "minimal" | "low") {
                     settings::GOOGLE
                 } else if level == "low" && model.strip_prefix("google/").is_some_and(|id|settings::GOOGLE_MODELS.contains(&id)) {
                     settings::ROUTER

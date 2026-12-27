@@ -1559,6 +1559,10 @@ impl Drive {
                 break pass;
             }
         })();
+        let result = match result {
+            Err(e) if task.is_none() && e == "Действие прервано" => Ok("canceled"),
+            other => other,
+        };
         self.remote = false;
         crate::overlay::hide();
         let release = self.input.release_all();
