@@ -462,7 +462,7 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("OpenAI", OPENAI, FAST_OPENAI[0]),
     ("OpenCode Go · API", GO, GO_AUTO),
     ("OpenRouter", OPENROUTER, "openai/gpt-6.3-astra"),
-    ("Google Gemini", GOOGLE, GOOGLE_MODELS[0]),
+    ("Google Gemini · Бесплатно (AI Studio)", GOOGLE, GOOGLE_MODELS[0]),
     ("DeepSeek", DEEPSEEK, "deepseek-chat"),
     ("Kimi · Moonshot AI", KIMI, "kimi-k2.5"),
     ("LM Studio", "http://127.0.0.1:1234/v1", ""),

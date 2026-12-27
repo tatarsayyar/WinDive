@@ -6,12 +6,17 @@ use std::sync::atomic::AtomicBool;
 
 pub(super) fn fast(model: &str) -> bool {
     let name = model.strip_prefix("google/").unwrap_or(model);
-    matches!(name, "gemini-helium" | "gemini-3.5-flash-lite")
+    matches!(
+        name,
+        "gemini-helium" | "gemini-4-helium" | "gemini-3.5-flash-lite" | "gemini-3.8-flash" | "gemini-3.7-flash"
+    ) || name.contains("flash-lite")
 }
 
 pub(super) fn thinking<'a>(model: &str, level: &'a str) -> &'a str {
     if level == "minimal" && !fast(model) {
         "low"
+    } else if level == "none" {
+        if fast(model) { "minimal" } else { "low" }
     } else {
         level
     }
@@ -60,19 +65,20 @@ pub(super) fn generate(
     }
     let caps=crate::settings::registry::capabilities(&cfg.endpoint,model);
     let encoded=image.data();
+    let mut gen_cfg = json!({"maxOutputTokens":image.tokens(caps.tokens,false)});
+    if level != "none" {
+        gen_cfg["thinkingConfig"] = json!({"thinkingLevel":thinking(model,level)});
+    }
     let mut body = json!({
         "systemInstruction":{"parts":[{"text":instruction}]},
         "contents":[{"role":"user","parts":[{"text":prompt},{"inlineData":{"mimeType":"image/jpeg","data":encoded.strip_prefix("data:image/jpeg;base64,").unwrap_or_default()}}]}],
-        "generationConfig":{"maxOutputTokens":image.tokens(caps.tokens,false),"thinkingConfig":{"thinkingLevel":thinking(model,level)}}
+        "generationConfig":gen_cfg
     });
     if image.jpeg.is_none(){
         body["contents"][0]["parts"]=json!([{"text":prompt}]);
     }
     if image.auxiliary.is_some() || instruction.starts_with(super::RULES) && crate::settings::registry::json_mode(&cfg.endpoint, model)!=Some(false) {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
-        if caps.schema && image.auxiliary.is_none(){
-            body["generationConfig"]["responseJsonSchema"]=super::contract::schema().clone();
-        }
     }
     let result = post(
         &beta(&cfg.endpoint),

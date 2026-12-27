@@ -127,6 +127,15 @@ pub(super) fn select(hwnd: HWND, id: i32) {
             clear_key(hwnd);
             set(child(hwnd,KEY),&key);
             status(hwnd,bi("Found the key from WinDive 5.1. Test and save it.","Нашёл ключ из WinDive 5.1. Проверьте подключение и сохраните."),false);
+        } else if id == GOOGLE_TAB {
+            status(
+                hwnd,
+                bi(
+                    "Free mode (no card): paste 1–4 Google AI Studio keys separated by commas. Live voice is free too.",
+                    "Бесплатный режим (без карты): вставьте 1–4 ключа Google AI Studio через запятую. Живой разговор тоже бесплатный.",
+                ),
+                false,
+            );
         }
         unsafe {
             let _ = SetFocus(Some(child(hwnd, KEY)));

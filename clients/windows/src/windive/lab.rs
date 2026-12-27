@@ -568,7 +568,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                     }
                     settings::GO
                 } else if (settings::GOOGLE_MODELS.contains(&model)
-                    || matches!(model, "gemini-4-helium" | "gemini-3.7-flash"))
+                    || model.starts_with("gemini-"))
                     && matches!(level, "none" | "minimal" | "low") {
                     settings::GOOGLE
                 } else if level == "low" && model.strip_prefix("google/").is_some_and(|id|settings::GOOGLE_MODELS.contains(&id)) {
@@ -605,6 +605,13 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
         }
         (Some("--live-probe"), []) => drive::agent::live::probe(&load())?,
+        (Some("--list-google"), []) => {
+            let cfg = settings::for_endpoint(settings::GOOGLE);
+            let key = crate::brain::key_pool::split_keys(&cfg.key).into_iter().next().ok_or("Нет ключа Google")?;
+            for id in crate::brain::list_models(settings::GOOGLE, &key, &false.into())? {
+                println!("{id}");
+            }
+        }
         (Some("--profiles"), []) => {
             for (name, url) in settings::providers() {
                 if matches!(url.as_str(), settings::ROUTER | settings::GO | settings::GOOGLE | settings::OPENAI) {
