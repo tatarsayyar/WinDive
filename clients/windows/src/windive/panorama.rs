@@ -446,8 +446,8 @@ impl Scene {
         if let Some(raw) = &self.raw { return Ok((&raw.pixels.data, 4)); }
         Ok((self.pixels()?, 3))
     }
-    pub(crate) fn bridge_image(&self,grid:bool)->Result<Vec<u8>,String>{
-        let mut image=self.reduced(32768)?;
+    pub(crate) fn bridge_pixels(&self) -> Result<std::sync::Arc<Bgra>, String> { self.reduced(32768) }
+    pub(crate) fn bridge_image(mut image: std::sync::Arc<Bgra>, grid: bool) -> Result<Vec<u8>, String> {
         if grid && image.width != 0 {
             let b = std::sync::Arc::make_mut(&mut image);
             for (y, row) in b.data.chunks_exact_mut(4 * b.width as usize).enumerate() {
@@ -462,8 +462,7 @@ impl Scene {
     /// Lightweight luma grid sample inside an optional desktop-coordinate rectangle
     /// `[x, y, w, h]` (or the full captured window when None). Used by `windive_wait_change`
     /// to watch e.g. a chessboard region without being fooled by ticking clocks outside it.
-    pub(crate) fn region_luma(&self, region: Option<[i32; 4]>) -> Option<Vec<u8>> {
-        let img = self.reduced(32768).ok()?;
+    pub(crate) fn region_luma(&self, img: &Bgra, region: Option<[i32; 4]>) -> Option<Vec<u8>> {
         let [ox, oy, ow, oh] = self.image_bounds;
         if ow <= 0. || oh <= 0. || img.width == 0 || img.height == 0 {
             return None;
