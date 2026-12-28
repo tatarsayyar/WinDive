@@ -490,8 +490,25 @@ impl Gate {
     }
 }
 
-// No timeout during capture. Drop native sessions after a short pause between jobs.
+// Only after listening, retain the reset decoder across short pauses when
+// Windows has headroom. No microphone, audio, or initial background load.
 pub(super) const MODEL_IDLE: Duration = Duration::from_secs(45);
+const SPEECH_IDLE: Duration = Duration::from_secs(300);
+
+fn spare_memory() -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the OS fills the initialized, correctly sized stack record.
+    unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok()
+        && m.dwMemoryLoad < 80 && m.ullAvailPhys >= 2 << 30 && m.ullAvailPageFile >= 1 << 30
+}
+
+fn idle_wait(elapsed: Duration, listened: bool, spare: impl FnOnce() -> bool) -> Duration {
+    if elapsed < MODEL_IDLE { return MODEL_IDLE - elapsed; }
+    if !listened || elapsed >= SPEECH_IDLE || !spare() { return Duration::ZERO; }
+    (SPEECH_IDLE - elapsed).min(Duration::from_secs(15))
+}
+
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -718,7 +735,17 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     let missing = Path::new("");
     assert_eq!(transcribe_segment(missing, &[0], &true.into()).unwrap_err(), "Остановлено");
     assert!(transcribe_segment(missing, &vec![0; 240_001], &false.into()).is_err());
-    assert!(MODEL_IDLE <= Duration::from_secs(60));
+}
+
+#[test]
+fn decoder_wait_is_bounded_and_yields_under_pressure() {
+    let wait = |s, live, free| idle_wait(Duration::from_secs(s), live, || free).as_secs();
+    assert_eq!(wait(0, false, true), 45);
+    assert_eq!(wait(45, false, true), 0);
+    assert_eq!(wait(45, true, true), 15);
+    assert_eq!(wait(60, true, false), 0);
+    assert_eq!(wait(299, true, true), 1);
+    assert_eq!(wait(300, true, true), 0);
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -983,27 +1010,36 @@ fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate
 // Warm-up cannot open a microphone. A cancelled request cannot start a late session.
 fn owner(rx: mpsc::Receiver<Request>) {
     let mut cached: Option<(PathBuf, bool, Box<Giga>)> = None;
+    let mut listened = false;
     loop {
-        let req = match rx.recv_timeout(MODEL_IDLE) {
-            Ok(r) => r,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let idle = Instant::now();
+        let req = loop {
+            if cached.is_none() {
+                let Ok(req) = rx.recv() else { return };
+                break req;
+            }
+            let wait = idle_wait(idle.elapsed(), listened, spare_memory);
+            if wait.is_zero() {
                 cached = None;
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            match rx.recv_timeout(wait) {
+                Ok(req) => break req,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         };
         if req.job.cancelled() {
             continue;
         }
+        listened = matches!(&req.job, Job::Listen(_));
         // Share the same installed RNN-T weights between commands,
         // dictation and media. CTC remains available for light packs.
         let enhanced = req.pack.join("dictation").is_dir();
-        if cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced)) {
+        let cold = cached.as_ref().is_none_or(|(path, mode,_)| !reusable_model(path == &req.pack, *mode, enhanced));
+        let loading = Instant::now();
+        if cold {
             cached = None;
-            // Keep model warm-up at NORMAL priority so an immediately following
-            // Ctrl+Win Listen request is never stuck behind a BELOW_NORMAL load.
-            #[cfg(any(feature = "desktop-lab", test))]
-            let loading = Instant::now();
             let loaded = prepared(&req.pack, enhanced);
             #[cfg(any(feature = "desktop-lab", test))]
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {
@@ -1047,6 +1083,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
             }
             Job::Listen(live) => live,
         };
+        super::health(format_args!("asr_ready cold={cold} wait_ms={}", loading.elapsed().as_millis()));
         LISTENING.store(true, Ordering::Release);
         let _lease = MicLease;
         decoder.dictation = live.dictate.load(Ordering::Acquire);
