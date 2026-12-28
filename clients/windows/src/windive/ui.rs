@@ -1212,8 +1212,9 @@ fn save_ui_settings(hwnd: HWND) -> Result<String, String> {
 
 fn render_page(hwnd: HWND, prefs: bool) {
     PREFS.set(prefs);
-    // Batch captions and visibility together. WM_PAINT coalesces the page and its status.
-    unsafe { SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None); }
+    // DefWindowProc adds WS_VISIBLE when redraw is re-enabled, even for a hidden window.
+    let batch = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if batch { unsafe { SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None); } }
     modes::labels(hwnd);
     if prefs { refresh_setting_controls(hwnd); } else { setup::labels(hwnd); }
     set(
@@ -1229,12 +1230,11 @@ fn render_page(hwnd: HWND, prefs: bool) {
         for &(id, _, _) in CONTROLS {
             let control = child(hwnd, id);
             let show = visible(id, prefs);
-            // IsWindowVisible includes the parent, currently suspended for redraw.
             if (GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != show {
                 let _ = ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
             }
         }
-        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
+        if batch { SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None); }
         let _ = SetFocus(Some(child(
             hwnd,
             if tour::active() {
