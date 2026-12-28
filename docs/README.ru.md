@@ -8,9 +8,9 @@
 
 Управляйте любыми окнами Windows, вкладками браузера, таблицами, редакторами кода и холстами голосом или текстом — **без прикладного хардкода под конкретные программы**. Переносите данные между окнами (`Excel → PowerPoint`, `Chrome → Блокнот`), рисуйте плавные кривые, диктуйте по-русски офлайн с **GigaAM v4** и слушайте голосовые ответы локально через **GigaEdge TTS**.
 
-**[Скачать WinDive 5.6.5 (`WinDive.exe`, 7,5 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
+**[Скачать WinDive 5.6.6 (`WinDive.exe`, 7,5 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
 
-SHA-256 (`WinDive.exe`): `F4A5F3F563749A716957C57E1D894CF0548B88B3DD636F650BAF66C5C7AD8B57` · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
+SHA-256 (`WinDive.exe`): `061F5A2C4DD628198782AE44942783FDC207FF46EFB6B37A415C43D8D6247FF7` · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
 ## Что нового в WinDive 5.2
 

@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.6 · 2026-12-28
+
+[734401d](https://github.com/tatarsayyar/WinDive/commit/734401db53104ee41b8f5c734ca0b4712fb812cf)
+
+- Dictation now checks a replacement at the actual selection instead of subsequently requiring an append. The same input is never retried. Focus, password and stop guards are unchanged.
+- GigaAM keeps the full-precision streaming encoder. Only this graph uses a parallel pool. Frontend, decoder and joint run on their caller thread.
+- Adaptive input gain for quiet speech, a noise-dependent onset floor and shared 16 kHz frames. A positive end-of-utterance signal can now finish dictation after 540 ms of quiet. Uncertain pauses retain the longer window.
+
+WinDive.exe SHA-256 `061F5A2C4DD628198782AE44942783FDC207FF46EFB6B37A415C43D8D6247FF7`
+
 ## 5.6.5 · 2026-12-28
 
 [77fdedf](https://github.com/tatarsayyar/WinDive/commit/77fdedfeb023a0ab3bd278341913ff65911a4d68)
