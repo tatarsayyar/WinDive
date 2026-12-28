@@ -8,9 +8,9 @@
 
 Control any Windows application, browser tab, spreadsheet, code editor or drawing canvas by voice or text — with **zero app-specific hardcode**. Move data across windows (`Excel → PowerPoint`, `Chrome → Notepad`), draw smooth curves, dictate in Russian offline with **GigaAM v4**, and hear spoken replies locally via **GigaEdge TTS**.
 
-**[Download WinDive 5.6.4 (`WinDive.exe`, 7.6 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
+**[Download WinDive 5.6.5 (`WinDive.exe`, 7.5 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
 
-SHA-256 (`WinDive.exe`): `8EAEE8FF4723ECE5A03D9CCD01D993F1598B3BA153511B865954CDF4E4FA2984` · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
+SHA-256 (`WinDive.exe`): `F4A5F3F563749A716957C57E1D894CF0548B88B3DD636F650BAF66C5C7AD8B57` · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
 
 **На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция на русском](docs/README.ru.md)
 

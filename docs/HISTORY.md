@@ -6,6 +6,14 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.5 · 2026-12-28
+
+[77fdedf](https://github.com/tatarsayyar/WinDive/commit/77fdedfeb023a0ab3bd278341913ff65911a4d68)
+
+- Signed stable release WinDive 5.6.5 (`WinDive.exe`, 7.5 MB).
+
+WinDive.exe SHA-256 `F4A5F3F563749A716957C57E1D894CF0548B88B3DD636F650BAF66C5C7AD8B57`
+
 ## 5.6.4 · 2026-12-27
 
 - **OpenCode App + CLI без подписки (`$0,00`) с динамическим выбором лучших бесплатных моделей:** автоматическое обнаружение `opencode-cli.exe` внутри OpenCode Desktop App и глобального npm CLI (`@opencode/cli`), глобальная регистрация MCP (`windive --mcp`), динамический выбор лучших бесплатных `opencode/*-free` моделей из `opencode models` без хардкода — по умолчанию последний бесплатный **DeepSeek** (`opencode/deepseek-v4.1-flash-free`), по запросу `muse` / `мьюз` — последний бесплатный **Muse** (`opencode/muse-ember-1.1-free`), никогда платный `opencode-go/*`.
