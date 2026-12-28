@@ -728,12 +728,14 @@ impl Giga {
         let env = Obj(p, a.clone(), 92);
         ort!(a, 6, (P), env.0);
         let (threads, optimization) = ort_config(rnnt);
-        let opts = session_options(&a, threads, optimization)?;
+        // These graphs run serially. Only the encoder has work for a pool.
+        let opts = session_options(&a, 1, optimization)?;
         let session = |name: &str| -> R<Session> {
             let full = pack.join(name);
             if name == encoder {
                 let (hash, size) = registry.file(name)?;
-                return Session::from_encoder(&env, &opts, &full, hash, size);
+                let parallel = session_options(&a, threads, optimization)?;
+                return Session::from_encoder(&env, &parallel, &full, hash, size);
             }
             let lock = lock_file(name, registry::GRAPH_LIMIT)?;
             let _parents = stamp::pin_parents(&full, &lock).ok_or(INVALID)?;
@@ -797,12 +799,12 @@ impl Giga {
         self.reset();
         Ok(())
     }
-    pub(crate) fn phrase_ended(&mut self, pcm:&[i16]) -> Option<bool> {
+    pub(crate) fn phrase_ended(&mut self, pcm:&[i16;320]) -> Option<bool> {
         if self.endpoint.is_none() {
             self.endpoint=Some(endpoint::Detector::load(&self.env).ok());
         }
         let detector=self.endpoint.as_mut()?.as_mut()?;
-        match detector.feed(&crate::voice::resample(pcm)) {
+        match detector.feed(pcm) {
             Ok(status)=>status,
             Err(_)=>{self.endpoint=Some(None);None}
         }

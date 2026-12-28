@@ -68,23 +68,9 @@ pub(crate) fn resample(pcm: &[i16]) -> [i16; 320] {
     }
     output
 }
-fn accept_frame(decoder: &mut Giga, pcm: &[i16]) -> Result<(), String> {
-    if pcm.len() == 320 { decoder.accept(pcm) } else { decoder.accept(&resample(pcm)) }
-}
-// Gentle soft-limiter gain applied ONLY to frames fed into GigaAM (never to VAD)
-// so quiet laptop microphones and trailing syllables retain full intelligibility
-// without clipping loud voices.
-fn accept_frame_gain(decoder: &mut Giga, pcm: &[i16], gain: f32) -> Result<(), String> {
-    if (gain - 1.0).abs() < 0.05 {
-        return accept_frame(decoder, pcm);
-    }
-    let boosted;
-    let src = if pcm.len() == 320 {
-        pcm
-    } else {
-        boosted = resample(pcm);
-        &boosted[..]
-    };
+// The endpoint and recognizer share one 16 kHz block. Only ASR receives gain.
+fn accept_frame_gain(decoder: &mut Giga, src: &[i16; 320], gain: f32) -> Result<(), String> {
+    if (gain - 1.0).abs() < 0.05 { return decoder.accept(src); }
     let mut out = [0i16; 320];
     for (d, &s) in out.iter_mut().zip(src.iter()) {
         let v = f32::from(s) * gain;
@@ -102,7 +88,7 @@ fn accept_frame_gain(decoder: &mut Giga, pcm: &[i16], gain: f32) -> Result<(), S
 const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
 // An undecided endpoint may extend VAD by at most 80 ms for commands, or 320 ms
-// for natural mid-sentence dictation pauses (up to 840 ms total when EOU says mid-clause).
+// for natural mid-sentence dictation pauses (up to 1000 ms total).
 const EOU_TAIL_FRAMES: u32 = 4;
 const DICTATION_EOU_TAIL: u32 = 16;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
@@ -118,12 +104,6 @@ fn quiet_tail_overlaps_the_pause_guard() {
 }
 // Prevent continuous background noise from holding GigaAM open indefinitely.
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
-
-// One input frame per call. A future signed Silero backend can resample
-// and buffer consecutive frames here, without changing the speech gate.
-trait VoiceActivity {
-    fn voiced(&mut self, frame: &[i16], active: bool) -> bool;
-}
 
 // Compute RMS after a 1st-order ~230 Hz high-pass filter (at 24 kHz) so DC bias,
 // laptop desk thumps, key clicks, breath puffs, and AGC ramps do not fake speech
@@ -185,14 +165,15 @@ struct AdaptiveVad {
     hp_y: f32,
     levels: VecDeque<f32>,
 }
-impl VoiceActivity for AdaptiveVad {
+impl AdaptiveVad {
     fn voiced(&mut self, frame: &[i16], active: bool) -> bool {
-        let raw = rms(frame);
+        self.detect(frame, active, rms(frame), zcr(frame))
+    }
+    fn detect(&mut self, frame: &[i16], active: bool, raw: f32, rate: f32) -> bool {
         let band = speech_band_rms(frame, &mut self.hp_x, &mut self.hp_y);
         // Use speech-band energy on onset to block low-freq breath/thumps/AGC ramps;
         // once active, allow soft consonant/vowel tails via raw/band max.
         let level = if active { band.max(raw * 0.6) } else { band };
-        let rate = zcr(frame);
         self.seen = self.seen.saturating_add(1);
         if self.levels.len() == 40 {
             self.levels.pop_front();
@@ -221,12 +202,16 @@ impl VoiceActivity for AdaptiveVad {
         if self.seen < 4 && !active {
             return level > (self.noise * 2.6).max(450.0) && rate < 0.36;
         }
+        // A quiet digital input can have peaks below the fixed onset floor.
+        // Lower it only after observing a quiet background, never for room noise.
+        let floor = if n >= 5 { (self.noise / 18.0).clamp(0.25, 1.0) } else { 1.0 };
         let threshold = if active {
-            (self.noise * 1.35).clamp(45., 1400.)
+            (self.noise * 1.35).clamp(45. * floor, 1400.)
         } else {
-            (self.noise * 2.25).clamp(95., 1600.)
+            (self.noise * 2.25).clamp(95. * floor, 1600.)
         };
-        let above = level > threshold.max(self.noise * if active { 1.12 } else { 1.35 });
+        // A high-pass tail alone cannot start speech or extend digital silence.
+        let above = raw > 0.0 && level > threshold.max(self.noise * if active { 1.12 } else { 1.35 });
         // Reject broadband white hiss (ZCR ~0.50) on onset while letting bright
         // Russian fricatives ("с", "ш", "щ", "ч", "ф", "ц" up to ~0.44) trigger cleanly.
         if !active && rate >= 0.45 {
@@ -275,17 +260,17 @@ fn voice_detection_respects_pauses_and_silence() {
 }
 
 #[derive(Default)]
-struct Gate<V = AdaptiveVad> {
+struct Gate {
     hotkey: bool,
     pending_stop: Option<(String, Instant, super::addressed::Focus)>,
-    vad: V,
+    vad: AdaptiveVad,
     addressed: bool,
     wake: Option<super::addressed::Wake>,
     onset: Option<super::addressed::Focus>,
     frames: u32,
     peak_rms: u32,
     voiced_frames: u32,
-    pre: VecDeque<Vec<i16>>,
+    pre: VecDeque<[i16; 320]>,
     voiced: u32,
     tonal: u32,
     utt_peak: f32,
@@ -303,8 +288,7 @@ impl Gate {
             ..Default::default()
         }
     }
-}
-impl<V: VoiceActivity> Gate<V> {
+
     fn next_gain(&mut self, level: f32, voiced: bool) -> f32 {
         if self.smooth_gain < 0.5 {
             self.smooth_gain = 1.0;
@@ -317,13 +301,14 @@ impl<V: VoiceActivity> Gate<V> {
                 self.speech_rms += alpha * (level - self.speech_rms);
             }
         }
+        // Raise quiet syllables gradually. A normal or loud peak releases the
+        // extra boost; the soft limiter still protects sudden volume changes.
+        let limit = if self.voiced >= 10 && self.utt_peak < 650.0 { 8.0 } else { 2.8 };
         let target = if self.speech_rms > 40.0 && self.speech_rms < 1800.0 {
-            (2000.0 / self.speech_rms).clamp(1.0, 2.8)
-        } else {
-            1.0
-        };
-        // Max ±0.08 gain slew per 20 ms frame -> smooth envelope, zero log-mel discontinuity.
-        self.smooth_gain = (self.smooth_gain + (target - self.smooth_gain).clamp(-0.08, 0.08)).clamp(1.0, 2.8);
+            (2000.0 / self.speech_rms).clamp(1.0, limit)
+        } else { 1.0 };
+        let delta = if self.smooth_gain > 2.8 || limit > 2.8 { 0.36 } else { 0.08 };
+        self.smooth_gain += (target - self.smooth_gain).clamp(-delta, delta);
         self.smooth_gain
     }
     // Only the isolated stop prefix is held. Ordinary prose is never delayed.
@@ -353,7 +338,9 @@ impl<V: VoiceActivity> Gate<V> {
         at: Instant,
     ) -> Result<Option<(String, Instant)>, String> {
         let level = rms(frame);
-        let talking = self.vad.voiced(frame, self.voiced >= 2);
+        let rate = zcr(frame);
+        let talking = self.vad.detect(frame, self.voiced >= 2, level, rate);
+        let audio = resample(frame);
         self.frames += 1;
         self.peak_rms = self.peak_rms.max(level as u32);
         self.voiced_frames += u32::from(talking);
@@ -378,7 +365,7 @@ impl<V: VoiceActivity> Gate<V> {
             if self.pre.len() >= history {
                 self.pre.pop_front();
             }
-            self.pre.push_back(frame.to_vec());
+            self.pre.push_back(audio);
             if !talking {
                 self.voiced = 0;
                 self.tonal = 0;
@@ -395,15 +382,14 @@ impl<V: VoiceActivity> Gate<V> {
             }
             self.voiced += 1;
             self.utt_peak = self.utt_peak.max(level);
-            if zcr(frame) < 0.33 {
+            if rate < 0.33 {
                 self.tonal = self.tonal.saturating_add(1);
             }
             if self.voiced < 2 {
                 return Ok(None);
             }
             let gain = self.next_gain(level, true);
-            let pre_frames: Vec<Vec<i16>> = self.pre.drain(..).collect();
-            for data in pre_frames {
+            for data in self.pre.drain(..) {
                 accept_frame_gain(decoder, &data, gain)?;
             }
         } else {
@@ -414,19 +400,18 @@ impl<V: VoiceActivity> Gate<V> {
             let defer = !talking && self.quiet >= DRAIN_QUIET
                 && decoder.dictation;
             if defer {
-                self.pre.push_back(frame.to_vec());
+                self.pre.push_back(audio);
             } else {
-                let pend: Vec<Vec<i16>> = self.pre.drain(..).collect();
-                for pending in pend {
+                for pending in self.pre.drain(..) {
                     accept_frame_gain(decoder, &pending, gain)?;
                 }
-                accept_frame_gain(decoder, frame, gain)?;
+                accept_frame_gain(decoder, &audio, gain)?;
             }
             if talking {
                 self.quiet = 0;
                 self.voiced = self.voiced.saturating_add(1);
                 self.utt_peak = self.utt_peak.max(level);
-                if zcr(frame) < 0.33 {
+                if rate < 0.33 {
                     self.tonal = self.tonal.saturating_add(1);
                 }
             } else {
@@ -439,9 +424,13 @@ impl<V: VoiceActivity> Gate<V> {
         } else { END_FRAMES };
         // EOU is advisory within a bounded silence window. A missing or
         // invalid model retains the established VAD behavior.
-        let endpoint = (self.voiced >= 2).then(||decoder.phrase_ended(frame)).flatten();
+        let endpoint = decoder.phrase_ended(&audio);
         let extra = if decoder.dictation { DICTATION_EOU_TAIL } else { EOU_TAIL_FRAMES };
-        let silence_limit = end_frames + if endpoint == Some(false) { extra } else { 0 };
+        let silence_limit = match endpoint {
+            Some(true) if decoder.dictation => 27, // 540 ms, only on confirmed end of speech
+            Some(false) => end_frames + extra,
+            _ => end_frames,
+        };
         if self.quiet < silence_limit && self.voiced < MAX_UTTERANCE_FRAMES {
             return Ok(None);
         }

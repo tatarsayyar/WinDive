@@ -605,7 +605,6 @@ struct Tail {
 }
 impl Tail {
     fn ended(&mut self, samples: &Samples) -> bool {
-        use super::VoiceActivity;
         self.quiet = if self.vad.voiced(samples, true) { 0 } else { self.quiet + 1 };
         self.quiet >= super::END_FRAMES
     }

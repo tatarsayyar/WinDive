@@ -600,8 +600,7 @@ impl Field {
         }
         None
     }
-    // Query equality on this one UIA element. The provider compares the proposed
-    // value. We never request the field contents through ValuePattern.
+    // Equality on the bound, focused, non-password Edit only.
     fn equals(&self, text: &str) -> bool {
         use windows::Win32::{
             System::Variant::VARIANT,
@@ -723,9 +722,8 @@ struct Recipient {
     stream: Stream,
     pid: u32,
     birth: u64,
-    // Only a short prefix dictated here into an initially empty field. Dropped
-    // immediately on a mismatch, command boundary, suspension or session end.
-    prefix: Option<String>,
+    // Only our own prefix and the empty editor’s original line terminator.
+    prefix: Option<(String, &'static str)>,
     field: Field,
 }
 impl Recipient {
@@ -765,7 +763,7 @@ impl Recipient {
             },
             pid,
             birth,
-            prefix: (field.equals("") || field.equals("\n")).then(String::new),
+            prefix: ["", "\n", "\r\n"].into_iter().find(|v| field.equals(v)).map(|v| (String::new(), v)),
             field,
         };
         (origin.valid() && recipient.current()).then_some(recipient)
@@ -1038,9 +1036,7 @@ impl Session {
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
             }
             if !matches!(recipient.field, Field::Window(_)) {
-                let already_nonempty = recipient.prefix.is_none()
-                    && !recipient.field.equals("")
-                    && !recipient.field.equals("\n");
+                let already_nonempty = recipient.prefix.is_none();
                 recipient.stream.append = already_nonempty
                     || (self.active && self.anchor.as_ref().is_some_and(|a|
                         a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth));
@@ -1098,32 +1094,35 @@ impl Session {
             self.suspend();
             return Err(CHANGED.into());
         };
-        let expected = recipient.prefix.take().and_then(|mut prefix| {
-            if prefix.len() + literal.len() > 2048
-                || !(recipient.field.equals(&prefix) || prefix.is_empty() && recipient.field.equals("\n")) {
+        let mut expected = recipient.prefix.take().and_then(|(mut prefix, suffix)| {
+            if prefix.len() + literal.len() > 8192 || !recipient.field.equals(&format!("{prefix}{suffix}")) {
                 return None;
             }
             prefix.push_str(&literal);
-            Some(prefix)
+            Some((prefix, suffix))
         });
         let outcome = if bound {
-            // Reuse the positively verified edit. Do not open a second UIA
-            // client or retarget a different field while the hotkey drains.
-            let proof = TextWitness::bound(recipient, &literal);
+            let proof = TextWitness::bound(recipient, &literal, &mut expected);
             engine.insert_bound(&literal, &proof)
         } else {
             engine.insert_literal(&literal)
         };
-        if outcome.is_ok() && let Some(expected) = expected {
-            let confirmed = confirm_prefix(
+        if outcome.is_ok() && let Some((expected, suffix)) = expected {
+            // A provider may keep the empty paragraph terminator or remove it on first input.
+            // Require two identical whole-field receipts, never trim arbitrary whitespace.
+            let marked = format!("{expected}{suffix}");
+            let matches = || {
+                if recipient.field.equals(&expected) { Some("") }
+                else if !suffix.is_empty() && recipient.field.equals(&marked) { Some(suffix) }
+                else { None }
+            };
+            let seen = std::cell::Cell::new(None);
+            engine.verified_note = confirm_prefix(
                 || !engine.stop.load(SeqCst) && recipient.current(),
-                || recipient.field.equals(&expected),
-                if bound && !engine.verified_note { Duration::from_millis(250) } else { Duration::ZERO },
+                || matches().is_some_and(|end| seen.replace(Some(end)).is_none_or(|old| old == end)),
+                if bound { Duration::from_millis(250) } else { Duration::ZERO },
             );
-            engine.verified_note = confirmed;
-            if confirmed {
-                recipient.prefix = Some(expected);
-            }
+            if engine.verified_note { recipient.prefix = seen.get().map(|end| (expected, end)); }
         }
         if outcome.is_err() {
             self.suspend();

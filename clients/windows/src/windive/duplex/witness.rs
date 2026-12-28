@@ -1,5 +1,4 @@
-//! Read-only proof of an edit. Compare only the inserted range in memory.
-//! Never request WM_GETTEXT, the clipboard, or IUIAutomationValuePattern::CurrentValue.
+//! Read-only proof by exact range or a bounded Edit digest. No clipboard or WM_GETTEXT.
 use super::{Field, addressed, dictation, probe};
 use std::time::{Duration, Instant};
 use windows::{
@@ -159,15 +158,10 @@ fn chromium_offsets_are_relative_to_the_editor() {
 }
 fn place(el: &IUIAutomationElement) -> Option<Place> {
     let p = pattern(el)?;
-    // Chrome can return no selection in an empty edit, or update the
-    // selection later than the text. At end of field we can use the range
-    // itself as proof, without requiring a second caret notification.
+    // Chromium can publish the new text before its selection.
     unsafe {
         let doc = p.DocumentRange().ok();
-        if doc
-            .as_ref()
-            .is_some_and(|d| d.CompareEndpoints(START, d, END).ok() == Some(0))
-        {
+        if doc.as_ref().is_some_and(|d| d.CompareEndpoints(START, d, END).ok() == Some(0)) {
             return Some(Place::Append(0));
         }
         let r = selection(&p)?;
@@ -305,7 +299,6 @@ fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant
     }
     let count = i32::try_from(text.chars().count()).ok()?;
     let p = pattern(el)?;
-    // SAFETY: only transient provider ranges are modified. Selection is never changed.
     unsafe {
         let r = match before {
             Place::Append(prefix) => {
@@ -338,11 +331,9 @@ fn inserted(el: &IUIAutomationElement, before: Place, text: &str, until: Instant
         {
             return Some(true);
         }
-        // Providers can support ranges but lack FindText. Check that the range is
-        // exactly the expected size before comparing it. No surrounding content,
-        // no document-wide ValuePattern and no string retained in the session.
+        // Without FindText compare just the exact inserted range, even for long speech.
         if Instant::now() >= until
-            || count > 96
+            || count > 4096
             || el.CurrentIsPassword().ok()?.as_bool()
             || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
         {
@@ -389,17 +380,17 @@ fn value_projection(el: &IUIAutomationElement, text: &str) -> Option<[u8;32]> {
         if full != original && full.strip_suffix('\n') != Some(&original) {
             return None;
         }
-        let base = offset(&doc)?;
-        let start = usize::try_from(offset(&selected)?.checked_sub(base)?).ok()?;
-        let end = selected.Clone().ok()?;
-        end.MoveEndpointByRange(START, &selected, END).ok()?;
-        let end = usize::try_from(offset(&end)?.checked_sub(base)?).ok()?;
-        let index = |n| original.char_indices().nth(n).map(|p|p.0)
-            .or_else(||(original.chars().count()==n).then_some(original.len()));
-        let low = index(start)?;
-        let high = index(end)?;
-        if high < low || low == high && text.is_empty() {return None;}
-        crate::settings::digest(format!("{}{text}{}", &original[..low], &original[high..]).as_bytes()).ok()
+        // Derive both sides from the editor, never from page-wide character
+        // offsets (which also disagree with UTF-16 at emoji boundaries).
+        if doc.CompareEndpoints(START, &selected, START).ok()? > 0
+            || doc.CompareEndpoints(END, &selected, END).ok()? < 0 { return None; }
+        let left = doc.Clone().ok()?;
+        left.MoveEndpointByRange(END, &selected, START).ok()?;
+        let prefix = left.GetText(2049).ok()?.to_string();
+        let replaced = selected.GetText(2049).ok()?.to_string();
+        let rest = original.strip_prefix(&prefix)?.strip_prefix(&replaced)?;
+        if text == replaced { return None; }
+        crate::settings::digest(format!("{prefix}{text}{rest}").as_bytes()).ok()
     }
 }
 
@@ -416,9 +407,7 @@ impl Expectation {
     fn new(field: &Field, text: &str) -> Self {
         match field {
             Field::Native(h) => Range::native(*h).and_then(|v| v.after(text)).map(Self::Native),
-            // Chromium search suggestions can rebase the document range.
-            // Verify the entire value only when this same Edit was empty.
-            // equals performs a provider-side comparison, without fetching text.
+            // Chromium can rebase the document range after suggestions.
             Field::Automation(..) if field.equals("") => Some(Self::EmptyEdit),
             Field::Automation(_, el, _) => {
                 let (position, value) = (place(el), value_projection(el,text));
@@ -443,14 +432,24 @@ impl TextWitness {
     // Emitted exclusively before dispatch. A failed postcondition must never
     // prompt the planner to insert the same URL again.
     pub(crate) const ADDRESS_BUSY: &'static str = "Адресная строка занята. Адрес не введён.";
-    pub(super) fn bound(r: &super::Recipient, text: &str) -> Self {
+    pub(super) fn bound(r: &super::Recipient, text: &str, prefix: &mut Option<(String, &'static str)>) -> Self {
+        let mut expected = Expectation::new(&r.field, text);
+        if prefix.is_some() {
+            // A real selection takes precedence over an assumed append. Otherwise
+            // the caller alone verifies the known whole prefix twice after dispatch.
+            if matches!(expected, Expectation::Automation(Some(Place::Caret(_)), _)) {
+                *prefix = None;
+            } else {
+                expected = Expectation::Unsupported;
+            }
+        }
         Self {
             focus: r.focus,
             lease: Some(r.stream.idle),
             pid: r.pid,
             birth: r.birth,
             field: r.field.clone(),
-            expected: Expectation::new(&r.field, text),
+            expected,
         }
     }
     pub fn begin(text: &str, address: bool) -> Result<Self, String> {
@@ -602,7 +601,7 @@ impl TextWitness {
         if matches!(self.expected, Expectation::Unsupported) {
             return None;
         }
-        let until = Instant::now() + LIMIT;
+        let until = Instant::now() + if self.lease.is_some() { Duration::from_millis(250) } else { LIMIT };
         loop {
             if !self.valid() {
                 return None;
