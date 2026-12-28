@@ -159,7 +159,7 @@ pub(super) fn isolated() -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetThreadDesktop(tid: u32) -> HANDLE;
-        fn GetUserObjectInformationW(h: HANDLE, index: i32, dst: *mut c_void, n: u32, used: *mut u32) -> i32;
+        fn GetUserObjectInformationW(h: HANDLE, index: i32, dst: *mut std::ffi::c_void, n: u32, used: *mut u32) -> i32;
     }
     let mut name = [0u16; 64];
     let mut used = 0;

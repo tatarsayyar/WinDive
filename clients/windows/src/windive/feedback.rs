@@ -352,6 +352,7 @@ impl Audio {
     }
 }
 pub(super) struct Voice;
+#[cfg(any(test,feature="desktop-lab"))]
 pub fn screen_reply(number: usize) -> String {
     match number {
         0 => "Автовыбор экрана".into(),

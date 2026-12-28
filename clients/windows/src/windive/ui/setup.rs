@@ -1,7 +1,6 @@
 //! First run, local installation and Windows notification-area preferences.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
 
 static MIC: AtomicBool = AtomicBool::new(false);
 static BROWSER: AtomicU8 = AtomicU8::new(0); // 0=None, 1=Chrome, 2=Edge

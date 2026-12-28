@@ -20,9 +20,11 @@ fn speech_pulse_excludes_noise(){
 use super::giga::Giga;
 #[cfg(feature="desktop-lab")]
 use std::io::Read;
+#[cfg(any(test,feature="desktop-lab"))]
+use std::path::PathBuf;
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -93,10 +95,14 @@ const RATE: u32 = 24_000;
 const FRAME: usize = RATE as usize / 50; // 20 ms
 // An undecided endpoint may extend VAD by at most 80 ms for commands, or 320 ms
 // for natural mid-sentence dictation pauses (up to 1000 ms total).
+#[cfg(any(test,feature="desktop-lab"))]
 const EOU_TAIL_FRAMES: u32 = 4;
+#[cfg(any(test,feature="desktop-lab"))]
 const DICTATION_EOU_TAIL: u32 = 16;
 const END_FRAMES: u32 = 21; // 420 ms for a command, including short pauses.
+#[cfg(any(test,feature="desktop-lab"))]
 const DRAIN_QUIET: u32 = 11; // 220 ms before speculative tail decode
+#[cfg(any(test,feature="desktop-lab"))]
 const DICTATION_END: u32 = 34; // 680 ms natural end-of-phrase pause in dictation (1000 ms with mid-clause EOU)
 #[test]
 fn quiet_tail_overlaps_the_pause_guard() {
@@ -107,6 +113,7 @@ fn quiet_tail_overlaps_the_pause_guard() {
     assert!(flush > DICTATION_END + DICTATION_EOU_TAIL);
 }
 // Prevent continuous background noise from holding GigaAM open indefinitely.
+#[cfg(any(test,feature="desktop-lab"))]
 const MAX_UTTERANCE_FRAMES: u32 = 750; // 15 s at 20 ms/frame
 
 // Compute RMS after a 1st-order ~230 Hz high-pass filter (at 24 kHz) so DC bias,
@@ -149,6 +156,7 @@ fn zcr(frame: &[i16]) -> f32 {
 // short isolated English backchannels ("Okay.", "Mm-hmm.") on brief low-SNR
 // breaths/AGC ramps. Reject only isolated ASCII filler tokens on short/weak clips;
 // real Russian words or full English sentences pass untouched.
+#[cfg(any(test,feature="desktop-lab"))]
 fn rnnt_noise_hallucination(text: &str, voiced_frames: u32, peak_rms: f32, noise_floor: f32) -> bool {
     let clean = text
         .trim()
@@ -271,16 +279,25 @@ struct Gate {
     addressed: bool,
     wake: Option<super::addressed::Wake>,
     onset: Option<super::addressed::Focus>,
+    #[cfg(any(test,feature="desktop-lab"))]
     frames: u32,
+    #[cfg(any(test,feature="desktop-lab"))]
     peak_rms: u32,
+    #[cfg(any(test,feature="desktop-lab"))]
     voiced_frames: u32,
+    #[cfg(any(test,feature="desktop-lab"))]
     pre: VecDeque<[i16; 320]>,
     voiced: u32,
+    #[cfg(any(test,feature="desktop-lab"))]
     tonal: u32,
+    #[cfg(any(test,feature="desktop-lab"))]
     utt_peak: f32,
     /// Stateful smooth AGC tracker (never jumps 3.2x -> 1.0x mid-word!).
+    #[cfg(any(test,feature="desktop-lab"))]
     speech_rms: f32,
+    #[cfg(any(test,feature="desktop-lab"))]
     smooth_gain: f32,
+    #[cfg(any(test,feature="desktop-lab"))]
     quiet: u32,
     last_voice: Option<Instant>,
 }
@@ -288,11 +305,13 @@ impl Gate {
     fn new(addressed: bool) -> Self {
         Self {
             addressed,
+            #[cfg(any(test,feature="desktop-lab"))]
             smooth_gain: 1.0,
             ..Default::default()
         }
     }
 
+    #[cfg(any(test,feature="desktop-lab"))]
     fn next_gain(&mut self, level: f32, voiced: bool) -> f32 {
         if self.smooth_gain < 0.5 {
             self.smooth_gain = 1.0;
@@ -501,6 +520,7 @@ impl Gate {
 // Only after listening, retain the reset decoder across short pauses when
 // Windows has headroom. No microphone, audio, or initial background load.
 pub(super) const MODEL_IDLE: Duration = Duration::from_secs(45);
+#[cfg(any(test,feature="desktop-lab"))]
 const SPEECH_IDLE: Duration = Duration::from_secs(300);
 
 #[cfg(feature="desktop-lab")]

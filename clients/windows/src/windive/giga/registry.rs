@@ -2,14 +2,17 @@
 //! Both signatures cover the same bytes. RSA pins the delegated Ed25519 key.
 use super::{INVALID, R, Value};
 use crate::update;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(any(test,feature="desktop-lab"))]
 use std::{
     io::Read,
     os::windows::fs::OpenOptionsExt,
     path::Path,
     sync::atomic::AtomicBool,
-    time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(test,feature="desktop-lab"))]
 const BUNDLED: &[u8] = include_bytes!("models.json");
+#[cfg(any(test,feature="desktop-lab"))]
 const FEED: &str = "/tatarsayyar/WinDive/releases/latest/download/models.json";
 const LIMIT: usize = 2 * 1024 * 1024;
 // ORT still decodes protobuf lengths internally. Keep all lengths below i32::MAX.
@@ -24,7 +27,9 @@ const SIGNATURE: &str = "Подпись реестра GigaAM недействи
 #[derive(Clone)]
 pub(crate) struct Registry {
     pub data: Value,
+    #[cfg(any(test,feature="desktop-lab"))]
     pub envelope: Vec<u8>,
+    #[cfg(any(test,feature="desktop-lab"))]
     pub legacy: bool,
 }
 fn field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
@@ -107,7 +112,9 @@ impl Registry {
         normalize_hashes(&mut data);
         let r = Self {
             data,
+            #[cfg(any(test,feature="desktop-lab"))]
             envelope: bytes.to_vec(),
+            #[cfg(any(test,feature="desktop-lab"))]
             legacy: false,
         };
         r.validate()?;
@@ -281,12 +288,14 @@ impl Registry {
         };
         Ok((field(f, "sha256")?, f["size"].as_u64().ok_or(INVALID)?))
     }
+    #[cfg(any(test,feature="desktop-lab"))]
     pub(crate) fn bundled() -> R<Self> {
         static CACHE: std::sync::OnceLock<R<Registry>> = std::sync::OnceLock::new();
         CACHE.get_or_init(|| Self::parse(BUNDLED)).clone()
     }
     // The installer's offline fallback is safe to install, but is not proof
     // that the local package is the latest one published.
+    #[cfg(any(test,feature="desktop-lab"))]
     pub(crate) fn online(stop: &AtomicBool) -> R<Option<Self>> {
         let base = Self::bundled()?;
         match update::get(FEED, LIMIT, stop) {
@@ -303,9 +312,11 @@ impl Registry {
             _ => Ok(None),
         }
     }
+    #[cfg(any(test,feature="desktop-lab"))]
     pub fn for_install(stop: &AtomicBool) -> R<Self> {
         Self::online(stop)?.map_or_else(Self::bundled, Ok)
     }
+    #[cfg(any(test,feature="desktop-lab"))]
     pub fn installed(path: &Path) -> R<Self> {
         let manifest = path.join("manifest.json");
         let meta_key = std::fs::metadata(&manifest)

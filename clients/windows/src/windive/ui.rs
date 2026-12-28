@@ -24,7 +24,6 @@ use crate::i18n::{self, Key, Lang, bi};
 use super::{Settings, load, settings::Provider};
 use std::{
     cell::{Cell, RefCell},
-    ffi::c_void,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -43,7 +42,6 @@ use windows::{
             Gdi::*,
         },
         System::{
-            Com::CoTaskMemFree,
             LibraryLoader::GetModuleHandleW,
             Ole::{OleInitialize, OleUninitialize},
         },
@@ -1978,23 +1976,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
     {
         finish(hwnd, Err(bi("Could not start the session.", "Не удалось запустить сеанс.").into()));
     }
-}
-
-#[repr(C)]
-struct BrowseInfo {
-    owner: HWND,
-    root: *mut c_void,
-    display: *mut u16,
-    title: *const u16,
-    flags: u32,
-    callback: *const c_void,
-    data: isize,
-    image: i32,
-}
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
-    fn SHGetPathFromIDListW(id: *mut c_void, path: *mut u16) -> i32;
 }
 
 fn toggle_voice(hwnd: HWND) {

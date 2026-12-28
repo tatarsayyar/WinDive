@@ -103,6 +103,9 @@ pub(super) fn stream(
     let mut renew = false;
     let mut recovered = false;
     let mut quiet = 0u32;
+    // Recover very low digital levels before both endpoint detection and
+    // transmission. A loud frame reduces gain immediately, even mid-word.
+    let mut envelope = 0.0_f32;
     loop {
         if l.cancel.load(Ordering::Acquire) {
             return Ok(());
@@ -118,6 +121,9 @@ pub(super) fn stream(
             (dictate, addressed) = mode();
             gate = Gate::new(addressed);
             gate.hotkey = dictate;
+            tail = 0;
+            peak = 0.;
+            envelope = 0.;
             packet.clear();
             final_text.clear();
             quiet = 0;
@@ -177,10 +183,12 @@ pub(super) fn stream(
         }
         // Provider finals are pieces, not permission to type. Keep them together
         // across short breaths and let only a settled utterance reach dispatch.
-        let settled = quiet >= 21 || (flushing.is_some() && last.elapsed() >= Duration::from_millis(120));
+        let unfinished = dictate && !final_text.ends_with(['.', '!', '?', '…']);
+        let pause = if unfinished { 52 } else { END_FRAMES };
+        let settled = quiet >= pause || (flushing.is_some() && last.elapsed() >= Duration::from_millis(120));
         if !final_text.is_empty()
             && !pending
-            && (settled || gate.voiced == 0 && last.elapsed() >= Duration::from_millis(600))
+            && (settled || gate.voiced == 0 && last.elapsed() >= Duration::from_millis(if unfinished { 1040 } else { 600 }))
         {
             if mode() != (dictate, addressed) || !can_flush(&l.cancel, &l.epoch, generation) {
                 return Ok(());
@@ -243,11 +251,25 @@ pub(super) fn stream(
         }
         let cut = l.cutoff.as_ref().and_then(|c| c.get());
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Ok((g, Some((at, pcm)))) if cut.is_none_or(|t| at <= *t) => {
+            Ok((g, Some((at, mut pcm)))) if cut.is_none_or(|t| at <= *t) => {
                 if g != generation || l.cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 let muted = crate::feedback::suppress(at, remote, &pcm);
+                if gate.voiced < 2 && gate.wake.is_some_and(|w| w.expired(at)) {
+                    gate.wake = None;
+                }
+                let raw = rms(&pcm);
+                envelope = raw.max(envelope * 0.94);
+                if !muted && raw > 0. && envelope < 180. && gate.vad.noise < 18. {
+                    let max = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+                    let gain = (180. / envelope).min(8.).min(32000. / f32::from(max));
+                    if gain > 1. {
+                        for sample in &mut pcm {
+                            *sample = (f32::from(*sample) * gain) as i16;
+                        }
+                    }
+                }
                 let speaking = !muted && gate.vad.voiced(&pcm, gate.voiced > 1);
                 quiet = if speaking { 0 } else { quiet.saturating_add(1) };
                 if speaking {

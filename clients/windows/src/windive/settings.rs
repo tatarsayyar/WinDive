@@ -118,6 +118,7 @@ impl TtsVoice {
             Self::Male => "voice_2",
         }
     }
+    #[cfg(any(test,feature="desktop-lab"))]
     pub(crate) fn speaker(self) -> i32 {
         match self {
             Self::Female => 0,
@@ -788,9 +789,11 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)
 }
 // A speech-only change must not validate or replace any provider's key.
+#[cfg(any(test,feature="desktop-lab"))]
 pub fn save_speech(pack: &Path) -> Result<(), String> {
     save_speech_at(&local()?, pack)
 }
+#[cfg(any(test,feature="desktop-lab"))]
 fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
     let dest = root.join(r"WinDive\active-v2.dpapi");
     let mut state = active_checked(root)?.unwrap_or_else(|| load_at(root));
