@@ -164,26 +164,21 @@ fn find_cli(candidates: &[String]) -> Option<PathBuf> {
     None
 }
 
+fn detect(harness: Harness) -> Detected {
+    let cli_path = find_cli(&harness.cli);
+    let mut config_paths = Vec::new();
+    for spec in &harness.configs {
+        for cand in expand_glob(&spec.path) {
+            if cand.is_file() || cand.parent().is_some_and(|p| p.is_dir()) {
+                config_paths.push((cand, spec.format.clone()));
+            }
+        }
+    }
+    Detected { harness, cli_path, config_paths }
+}
+
 pub(crate) fn detect_all() -> Vec<Detected> {
-    catalog()
-        .into_iter()
-        .map(|harness| {
-            let cli_path = find_cli(&harness.cli);
-            let mut config_paths = Vec::new();
-            for spec in &harness.configs {
-                for cand in expand_glob(&spec.path) {
-                    if cand.is_file() || cand.parent().is_some_and(|p| p.is_dir()) {
-                        config_paths.push((cand, spec.format.clone()));
-                    }
-                }
-            }
-            Detected {
-                harness,
-                cli_path,
-                config_paths,
-            }
-        })
-        .collect()
+    catalog().into_iter().map(detect).collect()
 }
 
 fn backup_file(path: &Path) -> Result<(), String> {
@@ -339,9 +334,9 @@ pub(crate) fn register_by_id(id: &str) -> Result<(), String> {
         .map_err(|_| "Не найден путь WinDive.exe.".to_owned())?
         .to_string_lossy()
         .into_owned();
-    let det = detect_all()
-        .into_iter()
-        .find(|d| d.harness.id == id && d.present())
+    let det = catalog().into_iter().filter(|h| h.id == id)
+        .map(detect)
+        .find(Detected::present)
         .ok_or_else(|| "Харнесс не найден на компьютере.".to_owned())?;
     if register_detected(&det, &exe)? {
         Ok(())
@@ -371,9 +366,9 @@ pub(crate) fn build_runner(
     prompt: &str,
     session_id: Option<&str>,
 ) -> Result<(Command, String), String> {
-    let det = detect_all()
-        .into_iter()
-        .find(|d| d.harness.id == harness_id)
+    let det = catalog().into_iter()
+        .find(|h| h.id == harness_id)
+        .map(detect)
         .ok_or_else(|| "Неизвестный агентский харнесс.".to_owned())?;
     let cli = det
         .cli_path
