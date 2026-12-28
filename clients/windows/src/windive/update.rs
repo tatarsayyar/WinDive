@@ -433,8 +433,8 @@ pub fn apply_machine() -> Result<(), String> {
 
 pub fn on_exit(requested: bool) -> Result<bool, String> {
     if crate::STORE { return Ok(false); }
-    // A restart can happen before the first timer fires.
-    if let Some(dir) = profile() {
+    // Ordinary machine exits never install. Leave the signed cache for an explicit restart.
+    if (requested || !super::install::machine_here()) && let Some(dir) = profile() {
         restore(&dir, super::VERSION);
     }
     let Some(p) = PENDING.lock().map_err(|_| INVALID)?.take() else {
