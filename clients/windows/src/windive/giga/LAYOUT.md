@@ -40,3 +40,21 @@ The installer compares all 13 files before making the folder available to Live.
 The integration test speech_setup::tests::install_from_official_sources is opt-in.
 It downloads about 486 MB into an isolated temporary directory, opens the
 resulting native runtime and checks reinstallation and cleanup.
+
+## Prepared RNN-T encoder
+
+`rnnt.encoder` is an XPRESS_HUFF-compressed ONNX graph (662118 bytes unpacked,
+SHA-256 `937b2cc55eeb9982d5cfe1e7a2baef9157c47bc988d1faebcae95264bd45c6f2`).
+It contains no replacement model weights. It is usable only with the pinned
+1.23.2 x64 CPU runtime and the verified v4 RNN-T streaming encoder. Other
+file versions and unsupported directory encodings use the native path loader.
+
+To regenerate, save the CPU encoder as optimized ONNX using OrtApi
+SetOptimizedModelFilePath, graph level 2 and the regular encoder options.
+For each learned initializer, match its raw bytes to the original ONNX
+TensorProto.raw_data range. Replace the bytes with ONNX EXTERNAL location
+(the original basename), offset and length. Include scalar parameters.
+Only constant graph literals may remain. Check every reference against the
+original tensor boundaries, then compress using Windows algorithm 4.
+The 366 references can share ranges. Keep the source handle and its parent
+leases until ORT has resolved them. No sidecar is created on user devices.

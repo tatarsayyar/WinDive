@@ -54,6 +54,10 @@ fn unpack(rnnt: bool, recipe: &serde_json::Value) -> R<Vec<u8>> {
             (LAYOUT, RAW_SIZE)
         }
     };
+    expand(source, size)
+}
+
+pub(super) fn expand(source: &[u8], size: usize) -> R<Vec<u8>> {
     let mut out = vec![0u8; size];
     let mut used = 0;
     let mut handle = std::ptr::null_mut();

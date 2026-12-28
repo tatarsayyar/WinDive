@@ -14,13 +14,9 @@ use std::{
     ptr::null_mut,
     rc::Rc,
 };
-use windows::{
-    Win32::Security::Cryptography::{
-        BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
-        BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
-        BCryptOpenAlgorithmProvider,
-    },
-    core::PCWSTR,
+use windows::Win32::Security::Cryptography::{
+    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
+    BCryptFinishHash, BCryptHashData,
 };
 
 pub(crate) mod registry;
@@ -38,90 +34,46 @@ unsafe extern "system" {
 
 }
 
-// Stream-hash large ONNX/DLL files in 64 KiB chunks while holding a FILE_SHARE_READ
-// lock so we verify SHA-256 without allocating a ~542 MiB Vec<u8> copy in RAM
-// (which previously caused ~1.5 GB spikes and Windows RADAR_PRE_LEAK_64 warnings).
+fn locked(path: &Path, max: u64) -> R<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).map_err(|_| INVALID)?;
+    if file.metadata().map_err(|_| INVALID)?.len() > max { return Err(INVALID.into()); }
+    Ok(file)
+}
+
 pub(super) fn verified_file(path: &Path, expected: &str, max: u64) -> R<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(path)
-        .map_err(|_| INVALID)?;
-    if file.metadata().map_err(|_| INVALID)?.len() > max {
-        return Err(INVALID.into());
-    }
+    let file = locked(path, max)?;
     verify_digest(&file, expected)?;
     Ok(file)
 }
 
 fn verify_digest(mut file: &std::fs::File, expected: &str) -> R<()> {
+    struct Hash(BCRYPT_HASH_HANDLE);
+    impl Drop for Hash {
+        fn drop(&mut self) { unsafe { let _ = BCryptDestroyHash(self.0); } }
+    }
     let mut digest = [0u8; 32];
-    // SAFETY: standard CNG SHA-256 streaming hash; handles always released before return.
+    let mut handle = BCRYPT_HASH_HANDLE::default();
+    // Windows 10+ SHA-256 pseudo-handle is borrowed. Only the hash needs closing.
     unsafe {
-        let mut alg = BCRYPT_ALG_HANDLE::default();
-        BCryptOpenAlgorithmProvider(
-            &mut alg,
-            BCRYPT_SHA256_ALGORITHM,
-            PCWSTR::null(),
-            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
-        )
-        .ok()
-        .map_err(|_| INVALID)?;
-        struct AlgGuard(BCRYPT_ALG_HANDLE);
-        impl Drop for AlgGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-                }
-            }
-        }
-        let _alg = AlgGuard(alg);
-
-        let mut hash = BCRYPT_HASH_HANDLE::default();
-        BCryptCreateHash(alg, &mut hash, None, None, 0)
-            .ok()
-            .map_err(|_| INVALID)?;
-        struct HashGuard(BCRYPT_HASH_HANDLE);
-        impl Drop for HashGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = BCryptDestroyHash(self.0);
-                }
-            }
-        }
-        let _hash = HashGuard(hash);
-
+        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0).ok().map_err(|_| INVALID)?;
+        let hash = Hash(handle);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut buf).map_err(|_| INVALID)?;
-            if n == 0 {
-                break;
-            }
-            BCryptHashData(hash, &buf[..n], 0).ok().map_err(|_| INVALID)?;
+            if n == 0 { break; }
+            BCryptHashData(hash.0, &buf[..n], 0).ok().map_err(|_| INVALID)?;
         }
-        BCryptFinishHash(hash, &mut digest, 0).ok().map_err(|_| INVALID)?;
+        BCryptFinishHash(hash.0, &mut digest, 0).ok().map_err(|_| INVALID)?;
     }
-    if !HEXLOWER.encode(&digest).eq_ignore_ascii_case(expected) {
-        return Err(INVALID.into());
-    }
+    if !HEXLOWER.encode(&digest).eq_ignore_ascii_case(expected) { return Err(INVALID.into()); }
     Ok(())
 }
 
-// Lock a small file (JSON/NPY) for reading while verifying its SHA-256 in memory.
 fn verified(path: &Path, expected: &str, max: u64) -> R<(std::fs::File, Vec<u8>)> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(path)
-        .map_err(|_| INVALID)?;
-    if file.metadata().map_err(|_| INVALID)?.len() > max {
-        return Err(INVALID.into());
-    }
+    let mut file = locked(path, max)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf).map_err(|_| INVALID)?;
-    if !super::sha256(&buf)?.eq_ignore_ascii_case(expected) {
-        return Err(INVALID.into());
-    }
+    if !super::sha256(&buf)?.eq_ignore_ascii_case(expected) { return Err(INVALID.into()); }
     Ok((file, buf))
 }
 
@@ -374,13 +326,9 @@ impl Session {
     // Hash a receipt miss through the same FILE_SHARE_READ handle. Pin every
     // ancestor and recheck physical identity before ORT reopens the path.
     // No second full-size mapping or 948 MB array on either path.
-    fn from_encoder(env: &Obj, options: &Obj, path: &Path, hash: &str, size: u64) -> R<Self> {
+    fn from_encoder(env: &Obj, options: &Obj, path: &Path, hash: &str, size: u64, plan: bool) -> R<Self> {
         let started = std::time::Instant::now();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(path)
-            .map_err(|_| INVALID)?;
+        let file = locked(path, size)?;
         if !(1..=registry::GRAPH_LIMIT).contains(&size) || file.metadata().map_err(|_| INVALID)?.len() != size {
             return Err(INVALID.into());
         }
@@ -393,26 +341,38 @@ impl Session {
         let trace = std::env::args_os().nth(1).is_some_and(|s| s=="--test-dictation-wav" || s=="--test-asr");
         if trace { println!("encoder_verified_ms={} verified_stamp={hit}", started.elapsed().as_millis()); }
         let inference = std::time::Instant::now();
-        let loaded = Self::from_path(env, options, path)?;
+        // External tensor offsets are valid only for this exact read-locked encoder.
+        let planned = plan && hash == "528dd4e7228cf08418d2ac24967c4dee2e1085a8cd346c82c80ff870f65d6c56"
+            && path.file_name().is_some_and(|n| n == "v4_rnnt_160ms_stream_step.onnx");
+        let compiled = planned.then(|| Self::from_plan(env, path).ok()).flatten();
+        let used_plan = compiled.is_some();
+        let loaded = match compiled {
+            Some(session) => session,
+            None => Self::from_path(env, options, path)?,
+        };
         if !hit && let Some(r) = receipt { r.publish(); }
-        if trace { println!("encoder_init_ms={} native_path=true", inference.elapsed().as_millis()); }
+        if trace { println!("encoder_init_ms={} compiled_plan={used_plan}", inference.elapsed().as_millis()); }
         Ok(loaded)
+    }
+    fn from_plan(env: &Obj, path: &Path) -> R<Self> {
+        // ORT takes a narrow directory here. Fall back to its wide path API on ambiguity.
+        let dir = path.parent().and_then(Path::to_str).filter(|s| s.is_ascii()).ok_or(INVALID)?;
+        let dir = CString::new(dir).map_err(|_| INVALID)?;
+        let graph = materialize::expand(include_bytes!("giga/rnnt.encoder"), 662_118)?;
+        let a = &env.1;
+        let opts = session_options(a, 2, 0)?;
+        ort!(a, 130, (P, *const i8, *const i8), opts.0,
+            c"session.model_external_initializers_file_folder_path".as_ptr(), dir.as_ptr());
+        let mut p = null_mut();
+        // CreateSessionFromArray parses ONNX synchronously. No weight cache on disk.
+        ort!(a, 8, (P, *const u8, usize, P, *mut P), env.0, graph.as_ptr(), graph.len(), opts.0, &mut p);
+        Self::describe(a, p)
     }
     fn from_path(env: &Obj, options: &Obj, path: &Path) -> R<Self> {
         let a = &env.1;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut p = null_mut();
-        // OrtApi slot 7: CreateSession(env, const wchar_t* model_path, options, &session).
-        // Loads directly from the read-locked file without copying 542 MiB into Rust heap.
-        ort!(
-            a,
-            7,
-            (P, *const u16, P, *mut P),
-            env.0,
-            wide.as_ptr(),
-            options.0,
-            &mut p
-        );
+        ort!(a, 7, (P, *const u16, P, *mut P), env.0, wide.as_ptr(), options.0, &mut p);
         Self::describe(a, p)
     }
     fn describe(a: &Rc<Api>, p: P) -> R<Self> {
@@ -729,7 +689,9 @@ impl Giga {
             if name == encoder {
                 let (hash, size) = registry.file(name)?;
                 let parallel = session_options(&a, threads, optimization)?;
-                return Session::from_encoder(&env, &parallel, &full, hash, size);
+                let plan = rnnt && (threads, optimization) == (2, 2)
+                    && registry.file(dll)?.0 == super::giga_source::ORT_SHA256;
+                return Session::from_encoder(&env, &parallel, &full, hash, size, plan);
             }
             let lock = lock_file(name, registry::GRAPH_LIMIT)?;
             let _parents = stamp::pin_parents(&full, &lock).ok_or(INVALID)?;

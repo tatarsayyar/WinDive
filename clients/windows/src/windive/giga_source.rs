@@ -36,10 +36,11 @@ const RUNTIME: Source = Source {
     size: 13_470_276,
     digest: "1f9cc0a55349c584f083c1c076e611a7c35d5b867d5d6e6d6c823bf821978088",
 };
+pub(super) const ORT_SHA256: &str = "c23ac24e40ef4f94201d2b9265482ec211a28dfbf2c480273de35db97a38adbb";
 // Only native binaries, their license and accompanying notices. No Python code.
 #[rustfmt::skip]
 const MEMBERS: &[(&str, u64, &str)] = &[
-    ("onnxruntime/capi/onnxruntime.dll", 15_709_728, "c23ac24e40ef4f94201d2b9265482ec211a28dfbf2c480273de35db97a38adbb"),
+    ("onnxruntime/capi/onnxruntime.dll", 15_709_728, ORT_SHA256),
     ("onnxruntime/capi/onnxruntime_providers_shared.dll", 22_048, "bc86bd4cb1bb500d0b081150aaba714d329378a4d02b0388bff112675dfb89bc"),
     ("onnxruntime/LICENSE", 1_094, "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"),
     ("onnxruntime/ThirdPartyNotices.txt", 333_022, "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6"),
