@@ -1,7 +1,7 @@
 //! Local, bounded MCP adapter & Mission Runner. The tray owns desktop actions and audio.
 pub(crate) mod harnesses;
 mod ipc;
-use crate::{drive::Drive, scene};
+use crate::{drive::Drive, panorama::Scene, platform::frame::Bgra, scene};
 pub(crate) use ipc::listen;
 use serde_json::{Value, json};
 use std::{
@@ -114,41 +114,40 @@ pub(crate) fn serve() {
     }
 }
 
-// WGC and the JPEG encoder stay on their owning COM thread during a burst.
-// Only freshly observed frames leave it; release the device after two idle seconds.
-type Shot = (isize, bool, bool, Option<[i32; 4]>, mpsc::Sender<R<(Value, Vec<u8>, Option<Vec<u8>>)>>);
-fn snapshot_with_luma(owner: isize, grid: bool, tray: bool, region: Option<[i32; 4]>) -> R<(Value, Vec<u8>, Option<Vec<u8>>)> {
+// Only masked pixels leave WGC. The receiving COM thread encodes the final frame once.
+type Observation = (Value, Arc<Bgra>, Option<Vec<u8>>);
+type Shot = (isize, bool, Option<[i32; 4]>, mpsc::Sender<R<Observation>>);
+fn snapshot_with_luma(owner: isize, tray: bool, region: Option<[i32; 4]>) -> R<Observation> {
     static CAMERA: Mutex<Option<mpsc::SyncSender<Shot>>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel();
     let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
     if !slot
         .as_ref()
-        .is_some_and(|c| c.try_send((owner, grid, tray, region, tx.clone())).is_ok())
+        .is_some_and(|c| c.try_send((owner, tray, region, tx.clone())).is_ok())
     {
         let (sender, requests) = mpsc::sync_channel::<Shot>(1);
-        sender.send((owner, grid, tray, region, tx)).map_err(|_| "Camera offline")?;
+        sender.send((owner, tray, region, tx)).map_err(|_| "Camera offline")?;
         std::thread::Builder::new()
             .spawn(move || {
                 let Ok(_apt) = crate::Apartment::new() else { return };
                 let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
                     return;
                 };
-                while let Ok((owner, grid, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(3)) {
+                while let Ok((owner, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(3)) {
                     let _ = reply.send((|| {
                         if scene::window() != owner {
                             return Err("Focus changed".into());
                         }
                         let (scene, frame) = if tray { crate::panorama::Scene::tray(&mut cap)? }
                             else { crate::panorama::Scene::planner(&mut cap, 0)? };
-                        let luma = scene.region_luma(region);
-                        let bytes = scene.bridge_image(grid)?;
+                        let pixels = scene.bridge_pixels()?;
+                        let luma = scene.region_luma(&pixels, region);
                         if scene.window != owner || !scene.current() {
                             return Err("Focus changed".into());
                         }
                         Ok((
                             json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height],"tray_target":scene.tray.map(|v|v.0)}),
-                            bytes,
-                            luma,
+                            pixels, luma,
                         ))
                     })());
                 }
@@ -161,9 +160,7 @@ fn snapshot_with_luma(owner: isize, grid: bool, tray: bool, region: Option<[i32;
 }
 
 fn luma_diff_pct(a: &[u8], b: &[u8]) -> f64 {
-    if a.is_empty() || a.len() != b.len() {
-        return 100.0;
-    }
+    if a.is_empty() || a.len() != b.len() { return 100.0; }
     let changed = a
         .iter()
         .zip(b.iter())
@@ -198,7 +195,7 @@ fn wait_change(a: &Value) -> R<Value> {
     let grid = a["grid"] == true;
     let before_input = crate::platform::win::monitor::user_input_count();
     let started = Instant::now();
-    let (mut last_meta, mut last_bytes, baseline) = snapshot_with_luma(owner, grid, false, region)?;
+    let (mut last_meta, mut pixels, baseline) = snapshot_with_luma(owner, false, region)?;
     let baseline = baseline.ok_or("Empty watch region")?;
     let mut changed = false;
     let mut interrupted = false;
@@ -212,20 +209,23 @@ fn wait_change(a: &Value) -> R<Value> {
             interrupted = true;
             break;
         }
-        if let Ok((meta, bytes, Some(now_luma))) = snapshot_with_luma(owner, grid, false, region) {
+        if let Ok((meta, next, Some(now_luma))) = snapshot_with_luma(owner, false, region) {
             delta_pct = luma_diff_pct(&baseline, &now_luma);
             last_meta = meta;
-            last_bytes = bytes;
+            pixels = next;
             if delta_pct >= min_pct {
                 changed = true;
                 break;
             }
         }
     }
-    last_meta["changed"] = json!(changed);
-    last_meta["interrupted"] = json!(interrupted);
+    let last_bytes = Scene::bridge_image(pixels, grid)?;
+    let safe = crate::duplex::bridge_safe(owner);
+    last_meta["changed"] = json!(safe && changed);
+    last_meta["interrupted"] = json!(interrupted || !safe);
     last_meta["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
     last_meta["changed_pct"] = json!((delta_pct * 100.0).round() / 100.0);
+    if !safe { return Ok(content(last_meta)); }
     Ok(json!({
         "content": [
             {"type": "text", "text": last_meta.to_string()},
@@ -256,7 +256,8 @@ fn see(a: &Value) -> R<Value> {
             nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"rect":n.rect,"kind":n.kind}));
         }
     }
-    let (mut meta, bytes, _) = snapshot_with_luma(owner, a["grid"] == true, tray, None)?;
+    let (mut meta, pixels, _) = snapshot_with_luma(owner, tray, None)?;
+    let bytes = Scene::bridge_image(pixels, a["grid"] == true)?;
     if !crate::duplex::bridge_safe(owner) {
         return Err("Focus changed".into());
     }
