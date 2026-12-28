@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.10 · 2026-12-28
+
+[0cfc33e](https://github.com/tatarsayyar/WinDive/commit/0cfc33e1240092217546b52a6e7fbf7a76ee0c93)
+
+- Ctrl + Win и голосовые команды используют Gemini Transcribe Live. Диктовка объединяет части фразы до паузы. Соединение обновляется в тишине.
+- Озвучка через Gemini TTS с голосами Kore и Puck. Расшифровка файлов через Gemini Transcribe.
+- Для речи больше не нужны локальные пакеты и загрузка модели в память. Старая установка может сохранить файлы предыдущей версии. Базовые текстовые команды остаются доступными без интернета.
+
+WinDive.exe SHA-256 `1CBDB548C0AE524E4775446CBA477B455770BB07C6C048286ABC82C77ED0E001`
+
 ## 5.6.9 · 2026-12-28
 
 [1007742](https://github.com/tatarsayyar/WinDive/commit/10077422ae35135111a20490baf0f49c7238c8fe)
