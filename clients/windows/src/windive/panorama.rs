@@ -448,12 +448,12 @@ impl Scene {
     }
     pub(crate) fn bridge_image(&self,grid:bool)->Result<Vec<u8>,String>{
         let mut image=self.reduced(32768)?;
-        if grid{
-            let b=std::sync::Arc::make_mut(&mut image);
-            let w=b.width as usize;
-            for (i,p) in b.data.chunks_exact_mut(4).enumerate(){
-                if i%w%100==0 || i/w%100==0 {
-                    for c in &mut p[..3] {*c=(*c/2)+105;}
+        if grid && image.width != 0 {
+            let b = std::sync::Arc::make_mut(&mut image);
+            for (y, row) in b.data.chunks_exact_mut(4 * b.width as usize).enumerate() {
+                let step = if y % 100 == 0 { 1 } else { 100 };
+                for pixel in row.chunks_exact_mut(4).step_by(step) {
+                    for c in &mut pixel[..3] { *c = *c / 2 + 105; }
                 }
             }
         }
