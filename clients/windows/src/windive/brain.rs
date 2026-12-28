@@ -2049,6 +2049,44 @@ fn quota_scope(go: bool, body: &[u8]) -> &'static str {
     }
 }
 
+/// Only send a selected file segment when the user has enabled cloud speech.
+pub(crate) fn google_file(pcm:&[i16],stop:&AtomicBool)->Result<String,String>{
+    settings::require_speech()?;
+    let mut wav=b"RIFF".to_vec();
+    let bytes=pcm.len() as u32*2;
+    wav.extend((bytes+36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(32000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(bytes.to_le_bytes());
+    wav.extend(pcm.iter().flat_map(|v|v.to_le_bytes()));
+    let body=json!({"contents":[{"parts":[{"inlineData":{"mimeType":"audio/wav","data":data_encoding::BASE64.encode(&wav)}}]}]});
+    let cfg=settings::for_endpoint(settings::GOOGLE);
+    let raw=request(&Endpoint::parse(settings::routes::REST)?,"/v1beta/models/gemini-transcribe-1:generateContent",&cfg.key,Some(body.to_string().as_bytes()),stop,true,false)?;
+    let obj:Value=serde_json::from_slice(&raw).map_err(|_|BAD_REPLY)?;
+    let c=&obj["candidates"][0];
+    if c["finishReason"]!="STOP"{return Err(BAD_REPLY.into())}
+    Ok(c["content"]["parts"].as_array().ok_or(BAD_REPLY)?.iter().filter_map(|v|v["text"].as_str()).collect::<Vec<_>>().join(" "))
+}
+pub(crate) fn google_tts(text:&str,voice:settings::TtsVoice)->Result<Vec<i16>,String>{
+    let cfg=settings::for_endpoint(settings::GOOGLE);
+    if cfg.key.is_empty() || text.is_empty() || text.chars().count()>500 {return Err(BAD_REPLY.into())}
+    let name=match voice {settings::TtsVoice::Female=>"Kore",settings::TtsVoice::Male=>"Puck"};
+    let body=json!({"contents":[{"parts":[{"text":format!("Прочитай дословно по-русски: «{text}»")}]}],
+        "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}}}});
+    let data=request(&Endpoint::parse(settings::routes::REST)?,"/v1beta/models/gemini-3.8-flash-lite-tts:generateContent",&cfg.key,Some(body.to_string().as_bytes()),&false.into(),true,false)?;
+    let result:Value=serde_json::from_slice(&data).map_err(|_|BAD_REPLY)?;
+    let blob=&result["candidates"][0]["content"]["parts"][0]["inlineData"];
+    let decoded=data_encoding::BASE64.decode(blob["data"].as_str().ok_or(BAD_REPLY)?.as_bytes()).map_err(|_|BAD_REPLY)?;
+    let mime=blob["mimeType"].as_str().ok_or(BAD_REPLY)?.to_ascii_lowercase();
+    let (hz,pcm)=if mime.starts_with("audio/wav"){crate::voice::wave(&decoded)?}
+        else if (mime.starts_with("audio/pcm")||mime.starts_with("audio/l16")) && mime.contains("rate=24000") && decoded.len()%2==0 && !decoded.is_empty(){(24000,decoded.as_slice())}
+        else{return Err(BAD_REPLY.into())};
+    if hz!=24000{return Err(BAD_REPLY.into())}
+    Ok(pcm.chunks_exact(2).map(|v|i16::from_le_bytes([v[0],v[1]])).collect())
+}
+
 fn request(ep:&Endpoint<'_>, path:&str,key:&str,body:Option<&[u8]>,stop:&AtomicBool,google_auth:bool,quick:bool)->Result<Vec<u8>,String>{
     request_inner(ep,path,key,body,stop,google_auth,if quick {HttpBudget::Quick} else {HttpBudget::Standard},false)
 }

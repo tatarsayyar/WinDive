@@ -14,26 +14,26 @@
 
 | Goal | In WinDive | Requires |
 | --- | --- | --- |
-| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | GigaAM v4 |
-| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | GigaAM v4 for Russian |
-| [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | GigaEdge TTS |
+| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | Gemini Transcribe Live |
+| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | Gemini Transcribe Live |
+| [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | Gemini TTS |
 | [Get a visual hint](https://windive.sayyar.space/en/#guide-key) | Under **Text command**, enter “Show me where to search without clicking” and click **Run**. | A vision model |
 | [Discuss your screen in English](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
 
 **To stop a task**, press **Esc** twice. Minimizing can leave the microphone active. Press **Ctrl + Q** inside WinDive to quit.
 
-## Offline Russian speech from Sber
+## Google speech
 
-Download these optional packs inside WinDive. The links below are model descriptions.
+Save a [Google AI Studio key](https://aistudio.google.com/apikey) in **Settings**. Allow Google speech under **Sound and shortcuts** or at the first dictation prompt. Focus a text field and press **Ctrl + Win**.
 
-- **Speech recognition → Download · 486 MB** — [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) turns Russian speech into text and commands on your computer. Allow about 2 GB for setup.
-- **Spoken replies → Download · 201 MB** — [GigaEdge TTS](https://huggingface.co/ai-sage/GigaEdge-Models) reads replies aloud in Russian. Skip this if you only need dictation.
+Google receives microphone audio during a session, the audio you ask to transcribe and text for spoken replies. Free tier data may be used to improve Google services. Avoid sensitive content. Revoke access from the same menu.
+Speech requires internet access. Basic keyboard commands work offline. [Limits](https://aistudio.google.com/docs/rate-limits) apply per Google project.
 
 If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) from [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) and reopen WinDive.
 
 ## Connect an API key
 
-An API key lets WinDive call a cloud AI model. Offline dictation (`GigaAM v4`) and spoken replies (`GigaEdge TTS`) need no key.
+Other model providers use their own credentials.
 
 WinDive natively accepts **OpenCode Go** (`deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`), **RouterAI** (Russian bank cards / SBP), **DeepSeek**, **OpenRouter**, **Google Gemini**, **OpenAI**, and local **LM Studio** keys. Users in Russia can pay for OpenCode Go, DeepSeek, Kimi, and OpenRouter directly via major Russian retail bank apps. Every key is encrypted locally with **Windows DPAPI** separately per provider.
 
@@ -51,7 +51,7 @@ For a live discussion, choose **Settings → Conversation → Google Gemini** or
 
 ## Files and audio
 
-Enter a command and a full path to a local file in **Text command**, for example `/trim "D:\Audio\Interview.wav"`. WinDive detects long pauses and saves a separate result next to the original. Use `/transcribe` with GigaAM for Russian transcription.
+Enter a command and a full path to a local file in **Text command**, for example `/trim "D:\Audio\Interview.wav"`. WinDive detects long pauses and saves a separate result next to the original. Use `/transcribe` with Gemini Transcribe for Russian transcription.
 
 ## Use the keyboard and tray
 
@@ -85,11 +85,11 @@ Use a blank draft to practice editing. The examples below are spoken in Russian.
 | Navigate | “Прокрути вниз”, “В начало документа”, “Переключись на Excel” | Check the foreground window after each command. |
 | Recall feedback | “Проверь результат” | Repeats the last control feedback without checking the window again. |
 
-### Offline dictation
+### Dictation
 
 In a normal text field say “Компьютер, включи диктовку”. Wait for confirmation and dictate. To return to commands say “Компьютер, режим команд”. In dictation, the single word “стоп” is text. To finish say “Компьютер, остановись”. Changing fields can pause input. Focus the new field and enable dictation again. Password input is blocked.
 
-For dictation alone, select **Dictate text** and focus the field where your words should appear. After the GigaAM v4 download, dictation runs locally without an API key.
+For dictation alone, select **Dictate text** and focus the field where your words should appear.
 
 ### Desktop Excel
 

@@ -1,7 +1,7 @@
-//! Opt-in speech via GigaEdge TTS. The ONNX session never leaves its worker.
+//! Google speech, gated by the audio privacy setting.
 //! Only short status messages are accepted. Never interpret phrases as XML.
 mod resample;
-use super::{giga::edge, settings::{self, TtsVoice}};
+use super::{settings::{self, TtsVoice}};
 use std::{
     collections::VecDeque,
     sync::{
@@ -62,7 +62,7 @@ fn late_copy(item: Interval, end: Instant, words: u128) -> bool {
         && item.includes(end, Duration::from_secs(3))
 }
 
-// Half-duplex is local to GigaEdge, not Gemini Live. Compare capture time
+// Half-duplex is local to Google, not Gemini Live. Compare capture time
 // against actual WASAPI playback, never the time at which ASR finishes.
 pub(super) fn playing(at: Instant, remote: bool) -> bool {
     let tail = if remote { REMOTE_TAIL } else { TAIL };
@@ -147,7 +147,7 @@ impl Playback {
         }
         let (start, end) = (self.started?, self.ended?);
         if start < self.requested || end < start {
-            return Some(Err("Недостоверное время GigaEdge".into()));
+            return Some(Err("Недостоверное время Google".into()));
         }
         Some(Ok((start.duration_since(reference), end.duration_since(reference))))
     }
@@ -255,8 +255,8 @@ impl Audio {
                 let rate = (*mix).nSamplesPerSec;
                 CoTaskMemFree(Some(mix.cast()));
                 rate
-            }).unwrap_or(edge::RATE);
-            let rate = if (8000..=192000).contains(&rate) {rate} else {edge::RATE};
+            }).unwrap_or(24_000u32);
+            let rate = if (8000..=192000).contains(&rate) {rate} else {24_000u32};
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 1,
@@ -285,7 +285,7 @@ impl Audio {
                 sent: 0,
                 started: false,
                 confirmed: false,
-                resampler: resample::Sinc::new(edge::RATE,rate),
+                resampler: resample::Sinc::new(24_000u32,rate),
             })
         }
     }
@@ -305,7 +305,7 @@ impl Audio {
         if FAST.load(Ordering::Acquire) && let Ok(mut tape)=RENDER.lock() {
             // Echo correlation uses the original 24 kHz stream.
             tape.extend(data);
-            let excess=tape.len().saturating_sub(edge::RATE as usize);
+            let excess=tape.len().saturating_sub(24_000u32 as usize);
             tape.drain(..excess);
         }
         if let Some(resampler)=self.resampler.as_mut() {
@@ -351,18 +351,7 @@ impl Audio {
         Ok(())
     }
 }
-pub(super) struct Voice {
-    engine: edge::Edge,
-    cache: VecDeque<(TtsVoice, String, Vec<i16>)>,
-    pinned: usize,
-}
-// Keep frequent acknowledgements ready even after a run of distinct dynamic replies.
-const PINNED: [&str; 4] = [
-    edge::ENABLE,
-    "Ввод подтверждён",
-    "Подсказки скрыты",
-    "Фокус подтверждён",
-];
+pub(super) struct Voice;
 pub fn screen_reply(number: usize) -> String {
     match number {
         0 => "Автовыбор экрана".into(),
@@ -372,28 +361,8 @@ pub fn screen_reply(number: usize) -> String {
 
 impl Voice {
     pub(super) fn new() -> Result<Self, String> {
-        let engine = edge::Edge::new()?;
-        let voice = settings::audio().tts_voice;
-        let mut cache = VecDeque::new();
-        for phrase in PINNED {
-            cache.push_back((voice, phrase.to_owned(), engine.render_with_voice(phrase, voice)?));
-        }
-        // Synthesize connected display names before listening. Do not run the
-        // neural model on the command path for a known display.
-        let displays = unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
-            GetSystemMetrics(SM_CMONITORS).clamp(1, 8) as usize
-        };
-        for number in 0..=displays {
-            let text = screen_reply(number);
-            let pcm = engine.render_with_voice(&text, voice)?;
-            cache.push_back((voice, text, pcm));
-        }
-        Ok(Self {
-            engine,
-            pinned: cache.len(),
-            cache,
-        })
+        settings::require_speech()?;
+        Ok(Self)
     }
     #[cfg(feature = "desktop-lab")]
     pub(super) fn synthesize(
@@ -410,24 +379,9 @@ impl Voice {
         voice: TtsVoice,
         mut emit: impl FnMut(&[i16]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        if let Some((_, _, pcm)) = self.cache.iter().find(|(id, text, _)| *id == voice && text == message) {
-            emit(pcm)?;
-        } else {
-            let mut pcm = vec![];
-            self.engine
-                .stream_with_speaker(message, voice.speaker(), |chunk| {
-                    emit(chunk).map_err(str::to_owned)?;
-                    pcm.extend_from_slice(chunk);
-                    Ok(())
-                })
-                .map_err(|_| FAILED)?;
-            // Bound memory and evict only dynamic messages.
-            if self.cache.len() >= self.pinned + 6 {
-                self.cache.remove(self.pinned);
-            }
-            self.cache.push_back((voice, message.to_owned(), pcm));
-        }
-        Ok(())
+        settings::require_speech().map_err(|_|FAILED)?;
+        let pcm=crate::brain::google_tts(message,voice).map_err(|_|FAILED)?;
+        emit(&pcm)
     }
     fn play(&mut self, req: &Request, previous: &mut Option<Held>) -> Result<Audio, &'static str> {
         valid(req)?;
@@ -440,7 +394,7 @@ impl Voice {
         })?;
         // Padding reaches zero when the mixer *reads* our final frame, before
         // the endpoint has played it. Drain a short silent tail before Stop.
-        output.write(&[0; (edge::RATE / 12) as usize], req)?;
+        output.write(&[0; (24_000u32 / 12) as usize], req)?;
         while output.pending(req)? > 0 {
             thread::sleep(Duration::from_millis(5))
         }
@@ -530,12 +484,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
         let Some(v) = voice.as_mut() else { continue };
         match job {
             Job::Warm(tx) => {
-                let mut sample = Vec::new();
-                let result = v.synthesize_with_voice(edge::ENABLE, settings::audio().tts_voice, |pcm| {
-                    sample.extend_from_slice(pcm);
-                    Ok(())
-                });
-                let _ = tx.send(result.map(|()| sample).map_err(str::to_owned));
+                let _=tx.send(settings::require_speech().map(|_|Vec::new()));
             }
             Job::Say(mut req) => {
                 if req.streaming { req.issued = Instant::now(); }
@@ -576,7 +525,7 @@ fn submit(mut job: Job) -> Result<(), String> {
     }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("WinDive GigaEdge".into())
+        .name("WinDive Google".into())
         .spawn(move || worker(rx))
         .map_err(|e| e.to_string())?;
     tx.send(job).map_err(|_| FAILED)?;
@@ -593,7 +542,7 @@ pub fn prepare(stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
             Err(_) => break,
         }
     }
-    Err("GigaEdge не готов".into())
+    Err("Google не готов".into())
 }
 pub fn warm() -> Result<mpsc::Receiver<Result<Vec<i16>, String>>, String> {
     let (tx, rx) = mpsc::channel();
@@ -621,7 +570,7 @@ pub(crate) fn narrate(message: &str, canceled: &std::sync::atomic::AtomicBool) -
 
 fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: Duration) -> Result<(), String> {
     REQUESTED.set(None);
-    let start_budget = if READY.load(Ordering::Acquire) {
+    let start_budget = if start_budget > Duration::from_secs(8) {
         start_budget
     } else {
         Duration::from_secs(8)
@@ -851,9 +800,7 @@ pub(crate) fn user_speaking(){
 // currently playing sentence and any older preview waiting on a cold model.
 pub(crate) fn preview_voice(message: &str) -> Result<(), String> {
     let queue = Sentences::new();
-    if !edge::present() {
-        return Err("Установите GigaEdge в настройках речи.".into());
-    }
+    settings::require_speech()?;
     queue.push(message)
 }
 

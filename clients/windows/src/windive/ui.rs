@@ -144,8 +144,8 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (GUIDE_BTN, "?", [378, 19, 32, 38]),
     (THEME_BTN, "◐", [416, 19, 41, 38]),
     (TAB, "Настройки", [465, 19, 101, 38]),
-    (HOME_DOWNLOAD, "Скачать · 486 МБ", [366, 113, 200, 42]),
-    (VOICE, "Скачать · 201 МБ", [366, 171, 200, 42]),
+    (HOME_DOWNLOAD, "Подключить Google", [366, 113, 200, 42]),
+    (VOICE, "Прослушать", [366, 171, 200, 42]),
     (LIVE, "Управлять голосом", [32, 238, 291, 46]),
     (DICTATE, "Диктовать текст", [333, 238, 233, 46]),
     (TASK, "", [32, 373, 388, 42]),
@@ -174,15 +174,15 @@ const CONTROLS: &[(i32, &str, Area)] = &[
     (PREVIOUS, "Назад", [32, 456, 131, 40]),
     (NEXT, "Далее", [435, 456, 131, 40]),
     (SPEECH, "", [32, 393, 250, 38]),
-    (SPEECH_FOLDER, "Речь и диктовка · папка", [32, 390, 262, 38]),
-    (VOICE_FOLDER, "Голосовые ответы · папка", [304, 390, 262, 38]),
+    (SPEECH_FOLDER, "Ключ Google API", [32, 390, 262, 38]),
+    (VOICE_FOLDER, "Прослушать голос", [304, 390, 262, 38]),
     (PROBE, "Проверить модель", [32, 463, 182, 43]),
     (UPDATE, "Проверить сейчас", [224, 463, 181, 43]),
     (SAVE, "Сохранить", [415, 463, 151, 43]),
     (INSTALL, "Установить для меня", [32, 151, 263, 43]),
     (OPEN_HOME, "Продолжить без установки", [305, 151, 261, 43]),
-    (DOWNLOAD, "Скачать GigaAM · 486 МБ", [32, 292, 263, 43]),
-    (SPEECH_DIR, "Выбрать папку речи…", [305, 292, 261, 43]),
+    (DOWNLOAD, "Ключ Google API", [32, 292, 263, 43]),
+    (SPEECH_DIR, "Подключить речь…", [305, 292, 261, 43]),
     (TRAY_SETTINGS, "Показать в трее", [32, 442, 178, 43]),
     (SETUP_TOOLS, "Среды и ключи ▾", [218, 442, 200, 43]),
     (QUIT, "Выйти", [426, 442, 140, 43]),
@@ -490,7 +490,7 @@ fn paint_button(item: &DrawItem) {
     } else if is_active_tab {
         (p.active_tint, p.ink, p.red)
     } else if matches!(id, LIVE | SAVE | tour::FORWARD)
-        || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && setup::needs_giga()
+        || matches!(id, HOME_DOWNLOAD | DOWNLOAD) && !setup::speech_ready()
         || id == INSTALL && !setup::installed()
     {
         (p.red, p.on_red, p.red)
@@ -704,8 +704,8 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
         } else {
             line([32, 73, 534, 30], bi("Voice control", "Голосовое управление компьютером"), 2, p.ink);
             for (y, title, desc) in [
-                (109, bi("Speech recognition", "Распознавание речи"), bi("GigaAM v4 · Russian commands and dictation", "GigaAM v4 (Сбер) · команды и диктовка")),
-                (167, bi("Spoken replies", "Голосовые ответы"), bi("GigaEdge TTS · Russian voice", "GigaEdge TTS (Сбер) · озвучка действий")),
+                (109, bi("Speech recognition", "Распознавание речи"), bi("Google · Transcribe Live", "Google · Transcribe Live")),
+                (167, bi("Spoken replies", "Голосовые ответы"), bi("Google · Flash-Lite TTS", "Google · Flash-Lite TTS")),
             ] {
                 line([32, y, 326, 25], title, 1, p.ink);
                 line([32, y + 24, 326, 23], desc, 0, p.muted);
@@ -715,7 +715,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 (32, 291, if CLOUD.get() {
                     bi("Keep giving commands", "Можно давать команды подряд")
                 } else { bi("Local commands only", "Только локальные команды") }),
-                (333, 233, bi("Offline dictation", "Диктовка без интернета")),
+                (333, 233, bi("Google dictation", "Диктовка Google")),
             ] {
                 label(
                     dc,
@@ -736,7 +736,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                     bi("Press Ctrl + Shift + Space to stop.", "Остановить — Ctrl + Shift + Пробел или «Компьютер, остановись».")
                 }
             } else if !setup::speech_ready() {
-                bi("Type a task below. Download GigaAM to use your voice.", "Введите задачу ниже. Для голоса скачайте GigaAM.")
+                bi("Type a task below. Connect Google for speech.", "Введите задачу ниже. Для речи подключите Google.")
             } else {
                 &shortcut_hint
             };
@@ -746,8 +746,8 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
             } else { bi("What should I do or show?", "Что сделать или показать?") }, 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
             let detail = if modes::offline() {
-                bi("Use local commands and dictation. For on-screen guidance, enable AI in Settings.",
-                    "Работают локальные команды и диктовка. Для подсказок включите ИИ в настройках.")
+                bi("Keyboard commands only. Speech needs an internet connection.",
+                    "Только команды с клавиатуры. Для речи нужен интернет.")
             } else if CLOUD.get() {
                 bi("AI can see the active screen. Move the mouse to take over or press Esc twice to stop.",
                     "ИИ видит экран. Двигайте мышью для перехвата. Дважды нажмите Esc для остановки.")
@@ -1018,7 +1018,7 @@ fn refresh_setting_controls(hwnd: HWND) {
         crate::settings::TtsVoice::Female => bi("Female", "Женский"),
         crate::settings::TtsVoice::Male => bi("Male", "Мужской"),
     };
-    set(child(hwnd, TTS_VOICE), &format!("GigaEdge · {voice}  ▾"));
+    set(child(hwnd, TTS_VOICE), &format!("Google · {voice}  ▾"));
     set(child(hwnd, PREF_MODE), &hotkey::caption());
 }
 
@@ -1034,8 +1034,8 @@ fn voice_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide(&label).as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(wide(bi(
-            "Six extra Russian voices require SaluteSpeech. Local voices work offline.",
-            "Ещё шесть русских голосов требуют SaluteSpeech. Локальные голоса работают офлайн.",
+            "Google speech requires an internet connection.",
+            "Для озвучки Google нужен интернет.",
         )).as_ptr()));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, TTS_VOICE), &mut r);
@@ -1625,26 +1625,6 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
         command(hwnd, next_voice);
         return;
     }
-    if job.downloading {
-        if result.is_ok() && !VOICE_DOWNLOAD.get() {
-            let cfg = load();
-            set(child(hwnd, SPEECH), &cfg.speech);
-        }
-        setup::labels(hwnd);
-    }
-    if job.downloading && result.is_ok() {
-        status(
-            hwnd,
-            if VOICE_DOWNLOAD.get() {
-                bi("GigaEdge TTS is ready for Russian speech.", "GigaEdge TTS готова. Для озвучки скажите «Компьютер, включи озвучку».")
-            } else if setup::editing() {
-                bi("GigaAM is ready. Save your connection settings.", "GigaAM готова. Сохраните настройки подключения.")
-            } else {
-                bi("Speech recognition is ready. Select Voice control.", "Модель распознавания готова. Нажмите «Управлять голосом».")
-            },
-            false,
-        );
-    }
     if result.is_ok() {
         let report = STATUS
             .with_borrow(|s| s.0.starts_with("WAV · 5/5 · ").then(|| s.0.clone()));
@@ -1665,13 +1645,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     {
         status(
             hwnd,
-            if job.downloading {
-                if VOICE_DOWNLOAD.get() {
-                    bi("GigaEdge TTS download canceled.", "Загрузка GigaEdge TTS отменена.")
-                } else {
-                    bi("GigaAM installation canceled.", "Установка GigaAM отменена.")
-                }
-            } else {
+            {
                 bi("Session stopped.", "Сеанс остановлен.")
             },
             false,
@@ -1876,9 +1850,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         cfg.key.clear();
         cfg.endpoint.clear();
     }
-    if next == Mode::Download && task != "::voice" {
-        cfg.speech = setup::giga_path().unwrap_or_default().to_string_lossy().into_owned();
-    }
     let desktop = next.controls_desktop();
     if next == Mode::Probe
         && cfg.provider == Provider::Api
@@ -1897,14 +1868,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, why, true);
         return;
     }
-    if next == Mode::Live && task != "::conversation" && !is_pack(std::path::Path::new(&cfg.speech)) {
-        status(
-            hwnd,
-            bi("GigaAM v4 missing. Select Download or choose the speech folder.", "Нет пакета GigaAM v4. Нажмите «Скачать» у распознавания речи или выберите папку в установке."),
-            true,
-        );
-        return;
-    }
+    if next==Mode::Live && task!="::conversation" && !setup::authorize(hwnd){return}
     unsafe {
         if desktop && !shortcut(hwnd, BACKUP.get()) {
             if shortcut(hwnd, !BACKUP.get()) {
@@ -1971,7 +1935,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         }
     } else if next == Mode::Live {
         status(hwnd, if local_only && task.is_empty() {
-            bi("Loading speech. Local only. Set up AI in Settings.", "Загружаю речь. Только локальные команды. ИИ можно подключить в настройках.")
+            bi("Connecting to Google speech. Local commands only.", "Подключаю речь Google. Доступны локальные команды.")
         } else { loading_hint() }, false);
         tray::wait_for_audio(hwnd, DICTATION_EDIT.get().is_none());
     } else if next == Mode::Task && !crate::drive::own_command(&task) {
@@ -2005,10 +1969,6 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 models.map(|ids| {
                     let _ = tx.send(Event::Models(ids));
                 })
-            } else if next == Mode::Download && task == "::voice" {
-                super::speech_setup::voice(&stop, &mut emit)
-            } else if next == Mode::Download {
-                super::speech_setup::prepare(std::path::Path::new(&cfg.speech), &stop, &mut emit)
             } else {
                 super::work(cfg, task, stop, local_only, &mut emit)
             };
@@ -2035,65 +1995,6 @@ struct BrowseInfo {
 unsafe extern "system" {
     fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
     fn SHGetPathFromIDListW(id: *mut c_void, path: *mut u16) -> i32;
-}
-
-fn is_pack(path: &std::path::Path) -> bool {
-    setup::giga_present(path)
-}
-
-fn select_pack(hwnd: HWND, path: &std::path::Path) {
-    if !is_pack(path) {
-        status(
-            hwnd,
-            bi("Choose a GigaAM v4 folder with the model and ONNX Runtime.", "Выберите папку GigaAM v4 с файлами модели и библиотекой ONNX Runtime."),
-            true,
-        );
-        return;
-    }
-    if SETUP.get() {
-        if let Err(error) = super::settings::save_speech(path) {
-            status(hwnd, &error, true);
-            return;
-        }
-        set(child(hwnd, SPEECH), &path.to_string_lossy());
-        setup::labels(hwnd);
-        status(hwnd, bi("Speech folder selected. You can now use voice control.", "Папка речи выбрана. Теперь можно перейти к командам."), false);
-        return;
-    }
-    set(child(hwnd, SPEECH), &path.to_string_lossy());
-    let name="GigaAM v4";
-    status(hwnd, &if i18n::ui() == Lang::Ru { format!("Выбран {name}. Нажмите «Сохранить».") } else { format!("{name} selected. Click Save.") }, false);
-}
-
-fn pick(hwnd: HWND) {
-    // SAFETY: OleInitialize wraps the UI loop. The shell owns the picker,
-    // while the returned item list must be freed with CoTaskMemFree.
-    unsafe {
-        let mut display = [0u16; 260];
-        let mut info = BrowseInfo {
-            owner: hwnd,
-            root: std::ptr::null_mut(),
-            display: display.as_mut_ptr(),
-            title: if i18n::ui() == Lang::Ru { w!("Выберите папку GigaAM v4 с manifest.json и каталогами network и runtime") } else { w!("Select the GigaAM v4 folder with manifest.json, network and runtime") }.as_ptr(),
-            flags: 0x51,
-            callback: std::ptr::null(),
-            data: 0,
-            image: 0,
-        };
-        let id = SHBrowseForFolderW(&mut info);
-        if id.is_null() {
-            return;
-        }
-        let mut path = [0u16; 260];
-        let ok = SHGetPathFromIDListW(id, path.as_mut_ptr()) != 0;
-        CoTaskMemFree(Some(id));
-        if ok {
-            let value = String::from_utf16_lossy(&path[..path.iter().position(|&c| c == 0).unwrap_or(path.len())]);
-            select_pack(hwnd, std::path::Path::new(&value));
-        } else {
-            status(hwnd, bi("Could not open folder.", "Не удаётся открыть папку."), true);
-        }
-    }
 }
 
 fn toggle_voice(hwnd: HWND) {
@@ -2271,7 +2172,7 @@ fn command(hwnd: HWND, id: i32) {
             status(hwnd, bi("Enable AI before contacting a provider.", "Разрешите ИИ перед подключением к провайдеру."), true);
         }
         MODELS => start(hwnd, Mode::Catalog, String::new()),
-        SPEECH_DIR => pick(hwnd),
+        SPEECH_DIR => {setup::authorize(hwnd);},
         TRAY_SETTINGS => setup::taskbar(hwnd),
         SETUP_TOOLS => setup::components_menu(hwnd, SETUP_TOOLS),
         QUIT => quit(hwnd),
@@ -2432,7 +2333,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TIMER if wp.0 == 1 => receive(hwnd),
             WM_TIMER if wp.0 == 2 && matches!(MODE.get(), Mode::Idle | Mode::Live) => {
                 super::update::background();
-                setup::model_tick(hwnd);
+
                 modes::update_label(hwnd);
             }
             WM_DPICHANGED => {
@@ -2558,8 +2459,8 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         LANGUAGE => bi("Language    ▾", "Язык    ▾"),
         SETUP_BTN => bi("Setup", "Установка"),
         TAB => i18n::tr(i18n::ui(), Key::Settings),
-        HOME_DOWNLOAD => bi("Download · 486 MB", "Скачать · 486 МБ"),
-        VOICE => bi("Download · 201 MB", "Скачать · 201 МБ"),
+        HOME_DOWNLOAD => bi("Connect Google", "Подключить Google"),
+        VOICE => bi("Preview voice", "Прослушать"),
         LIVE => i18n::tr(i18n::ui(), Key::Start),
         DICTATE => i18n::tr(i18n::ui(), Key::Dictate),
         RUN => i18n::tr(i18n::ui(), Key::Run),
@@ -2571,15 +2472,15 @@ fn caption_for(id: i32, original: &'static str) -> &'static str {
         MODELS => i18n::tr(i18n::ui(), Key::Find),
         PREVIOUS => i18n::tr(i18n::ui(), Key::Back),
         NEXT => i18n::tr(i18n::ui(), Key::Next),
-        SPEECH_FOLDER => bi("Speech and dictation folder", "Речь и диктовка · папка"),
-        VOICE_FOLDER => bi("Spoken replies folder", "Голосовые ответы · папка"),
+        SPEECH_FOLDER => bi("Google API key", "Ключ Google API"),
+        VOICE_FOLDER => bi("Preview voice", "Прослушать голос"),
         PROBE => i18n::tr(i18n::ui(), Key::Test),
         UPDATE => i18n::tr(i18n::ui(), Key::Update),
         SAVE => i18n::tr(i18n::ui(), Key::Save),
         INSTALL => bi("Install for me", "Установить для меня"),
         OPEN_HOME => bi("Continue without installing", "Продолжить без установки"),
-        DOWNLOAD => bi("Download GigaAM · 486 MB", "Скачать GigaAM · 486 МБ"),
-        SPEECH_DIR => bi("Choose speech folder…", "Выбрать папку речи…"),
+        DOWNLOAD => bi("Google API key", "Ключ Google API"),
+        SPEECH_DIR => bi("Connect speech…", "Подключить речь…"),
         TRAY_SETTINGS => bi("Show in tray", "Показать в трее"),
         SETUP_TOOLS => bi("Runtimes & keys  ▾", "Среды и ключи  ▾"),
         QUIT => i18n::tr(i18n::ui(), Key::Exit),

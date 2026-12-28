@@ -317,6 +317,7 @@ fn keep_codex_focus_without_typing() {
 }
 
 #[cfg(feature = "desktop-lab")]
+#[cfg(feature="desktop-lab")]
 #[test]
 #[ignore = "requires an explicitly selected empty Codex test draft and a synthetic GigaEdge WAV"]
 fn verify_codex_dictation_without_submit() {

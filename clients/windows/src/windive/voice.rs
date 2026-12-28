@@ -1,5 +1,6 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
+pub(crate) mod transcribe;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
@@ -15,8 +16,9 @@ fn speech_pulse_excludes_noise(){
     assert!(!meaningful("  э-э ммм компьютер "));
     assert!(meaningful("открой") && meaningful("find the"));
 }
+#[cfg(feature="desktop-lab")]
 use super::giga::Giga;
-#[cfg(any(feature="desktop-lab", test))]
+#[cfg(feature="desktop-lab")]
 use std::io::Read;
 use std::{
     collections::VecDeque,
@@ -31,6 +33,7 @@ use std::{
 };
 // Only the speech worker owns ORT sessions. A single dry step primes
 // inference before acquiring the microphone, with no transcript or tail.
+#[cfg(feature="desktop-lab")]
 fn prepared(pack: &Path, enhanced: bool) -> Result<Box<Giga>, String> {
     let mut model = Box::new(Giga::profile(pack, enhanced)?);
     model.prime()?;
@@ -69,6 +72,7 @@ pub(crate) fn resample(pcm: &[i16]) -> [i16; 320] {
     output
 }
 // The endpoint and recognizer share one 16 kHz block. Only ASR receives gain.
+#[cfg(feature="desktop-lab")]
 fn accept_frame_gain(decoder: &mut Giga, src: &[i16; 320], gain: f32) -> Result<(), String> {
     if (gain - 1.0).abs() < 0.05 { return decoder.accept(src); }
     let mut out = [0i16; 320];
@@ -331,6 +335,7 @@ impl Gate {
         Some((text,end))
     }
     // Keep short leading consonants and require a complete utterance before dispatch.
+    #[cfg(feature="desktop-lab")]
     fn feed(
         &mut self,
         decoder: &mut Giga,
@@ -463,30 +468,33 @@ impl Gate {
         if rnnt_noise_hallucination(&text, voiced_frames, utt_peak, 150.0) {
             return Ok(None);
         }
+        Ok(self.recognized(text,end,keep,short_reply,decoder.dictation))
+    }
+    fn recognized(&mut self,text:String,end:Instant,keep:bool,short_reply:bool,dictation:bool)->Option<(String,Instant)>{
         // Dictation is literal, including a standalone "Компьютер".
         // Only the mode controller may interpret the explicit stop chord.
-        if decoder.dictation {
+        if dictation {
             if keep && !text.is_empty() && self.hotkey {
-                return Ok(self.dictate_segment(text,end));
+                return self.dictate_segment(text,end);
             }
-            return Ok((keep && !text.is_empty()).then_some((text, end)));
+            return (keep && !text.is_empty()).then_some((text, end));
         }
         let wake = self.wake.take();
         if keep && self.addressed && super::addressed::name_only(&text) {
             self.wake = self.onset.map(|focus| super::addressed::Wake::new(end, focus));
             super::health(format_args!("wake_only"));
-            return Ok(None);
+            return None;
         }
         if short_reply && (super::addressed::stop_word(&text) || super::addressed::stop_request(&text)) {
-            return Ok(Some(("Компьютер, стоп".into(), end)));
+            return Some(("Компьютер, стоп".into(), end));
         }
         if !keep || text.is_empty() {
-            return Ok(None);
+            return None;
         }
         if wake.is_some_and(|name| name.current(self.onset)) && super::addressed::addressed(&text).is_none() {
-            return Ok(Some((format!("Компьютер, {text}"), end)));
+            return Some((format!("Компьютер, {text}"), end));
         }
-        Ok(Some((text, end)))
+        Some((text, end))
     }
 }
 
@@ -495,6 +503,7 @@ impl Gate {
 pub(super) const MODEL_IDLE: Duration = Duration::from_secs(45);
 const SPEECH_IDLE: Duration = Duration::from_secs(300);
 
+#[cfg(feature="desktop-lab")]
 fn spare_memory() -> bool {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -503,6 +512,7 @@ fn spare_memory() -> bool {
         && m.dwMemoryLoad < 80 && m.ullAvailPhys >= 2 << 30 && m.ullAvailPageFile >= 1 << 30
 }
 
+#[cfg(feature="desktop-lab")]
 fn idle_wait(elapsed: Duration, listened: bool, spare: impl FnOnce() -> bool) -> Duration {
     if elapsed < MODEL_IDLE { return MODEL_IDLE - elapsed; }
     if !listened || elapsed >= SPEECH_IDLE || !spare() { return Duration::ZERO; }
@@ -658,13 +668,15 @@ struct Listening {
     cancel: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     events: mpsc::Sender<VoiceEvent>,
-    #[cfg(any(feature = "desktop-lab", test))]
+    #[cfg(feature = "desktop-lab")]
     playback: Option<(Vec<std::ffi::OsString>, mpsc::Receiver<()>)>,
 }
+#[cfg(feature="desktop-lab")]
 struct Request {
     pack: PathBuf,
     job: Job,
 }
+#[cfg(feature="desktop-lab")]
 enum Job {
     #[cfg(feature = "desktop-lab")]
     Warm,
@@ -676,6 +688,7 @@ enum Job {
     },
 }
 
+#[cfg(feature="desktop-lab")]
 impl Job {
     fn cancelled(&self) -> bool {
         match self {
@@ -709,25 +722,8 @@ pub(super) fn transcribe_segment(pack: &Path, pcm: &[i16], stop: &AtomicBool) ->
     if LISTENING.load(Ordering::Acquire) {
         return Err(BUSY.into());
     }
-    let (reply, receiver) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    submit(Request {
-        pack: pack.to_owned(),
-        job: Job::Segment { pcm: pcm.to_vec(), cancel: cancel.clone(), reply },
-    })?;
-    loop {
-        match receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(result) => return result,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NO_WORKER.into()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let busy = LISTENING.load(Ordering::Acquire);
-                if busy || stop.load(Ordering::Acquire) {
-                    cancel.store(true, Ordering::Release);
-                    return Err(if busy { BUSY } else { "Остановлено" }.into());
-                }
-            }
-        }
-    }
+    let _=pack;
+    crate::brain::google_file(pcm,stop)
 }
 
 #[test]
@@ -738,6 +734,7 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
 }
 
 #[test]
+#[cfg(feature="desktop-lab")]
 fn decoder_wait_is_bounded_and_yields_under_pressure() {
     let wait = |s, live, free| idle_wait(Duration::from_secs(s), live, || free).as_secs();
     assert_eq!(wait(0, false, true), 45);
@@ -748,6 +745,7 @@ fn decoder_wait_is_bounded_and_yields_under_pressure() {
     assert_eq!(wait(300, true, true), 0);
 }
 
+#[cfg(feature="desktop-lab")]
 fn submit(request: Request) -> Result<(), String> {
     static OWNER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
     let mut sender = OWNER.lock().map_err(|_| NO_WORKER)?;
@@ -771,11 +769,13 @@ fn submit(request: Request) -> Result<(), String> {
 
 // A primed RNN-T can decode commands with the command VAD and punctuation
 // rules. The reverse is not true: CTC must not replace enhanced dictation.
+#[cfg(feature="desktop-lab")]
 fn reusable_model(same_pack: bool, enhanced: bool, want_enhanced: bool) -> bool {
     same_pack && (enhanced || !want_enhanced)
 }
 
 #[test]
+#[cfg(feature="desktop-lab")]
 fn mode_switch_reuses_only_compatible_weights() {
     assert!(reusable_model(true, true, false));
     assert!(reusable_model(true, true, true));
@@ -786,6 +786,7 @@ fn mode_switch_reuses_only_compatible_weights() {
 #[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
+#[cfg(feature="desktop-lab")]
 fn synthesized_named_stops() {
     let _apt = crate::Apartment::new().unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -816,6 +817,7 @@ fn synthesized_named_stops() {
 #[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "regression test for ORT streaming speed and natural 420ms mid-sentence pauses"]
+#[cfg(feature="desktop-lab")]
 fn bench_asr_speed_and_pauses() {
     let _apt = crate::Apartment::new().unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -859,6 +861,7 @@ fn bench_asr_speed_and_pauses() {
 #[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "diagnostic probe for GigaAM RNN-T hallucinations and pauses"]
+#[cfg(feature="desktop-lab")]
 fn probe_rnnt_hallucinations() {
     let _apt = crate::Apartment::new().unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -965,6 +968,7 @@ fn probe_rnnt_hallucinations() {
 #[cfg(feature = "desktop-lab")]
 #[test]
 #[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
+#[cfg(feature="desktop-lab")]
 fn warm_command_round_trip() {
     let _apt = crate::Apartment::new().unwrap();
     let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
@@ -981,6 +985,7 @@ fn warm_command_round_trip() {
 }
 
 #[cfg(all(test, feature = "desktop-lab"))]
+#[cfg(feature="desktop-lab")]
 fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate: bool, words: &str) -> (Vec<String>, u128) {
     let mut pcm=Vec::new();
     for part in words.split('|') {
@@ -1008,6 +1013,7 @@ fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate
 
 // Only this thread owns the cached speech model and its native handles.
 // Warm-up cannot open a microphone. A cancelled request cannot start a late session.
+#[cfg(feature="desktop-lab")]
 fn owner(rx: mpsc::Receiver<Request>) {
     let mut cached: Option<(PathBuf, bool, Box<Giga>)> = None;
     let mut listened = false;
@@ -1041,7 +1047,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         if cold {
             cached = None;
             let loaded = prepared(&req.pack, enhanced);
-            #[cfg(any(feature = "desktop-lab", test))]
+            #[cfg(feature = "desktop-lab")]
             if matches!(&req.job, Job::Listen(l) if l.playback.is_some()) {
                 println!("{}", serde_json::json!({"load_ms":loading.elapsed().as_millis()}));
             }
@@ -1103,46 +1109,35 @@ fn owner(rx: mpsc::Receiver<Request>) {
     }
 }
 
-fn listen_with(decoder: &mut Giga, live: &mut Listening) -> Result<(),String> {
-    #[cfg(any(feature = "desktop-lab", test))]
-    if let Some((paths, ack)) = &live.playback {
-        let addressed = live.wake.load(Ordering::SeqCst);
-        return play_frames(
-            decoder,
-            paths,
-            &live.cancel,
-            addressed,
-            live.dictate.load(Ordering::Acquire),
-            |file, text, end, focus| {
-                live.events
-                    .send(Ok((file as u64, text.to_owned(), end, focus, addressed, None)))
-                    .map_err(|_| NO_WORKER)?;
-                ack.recv().map_err(|_| NO_WORKER.to_string())
-            },
-        );
-    }
+#[cfg(feature="desktop-lab")]
+fn listen_with(decoder: &mut Giga, live: &mut Listening) -> Result<(),String>{
+    let (paths,ack)=live.playback.as_ref().ok_or(NO_WORKER)?;
+    let addressed=live.wake.load(Ordering::SeqCst);
+    play_frames(decoder,paths,&live.cancel,addressed,live.dictate.load(Ordering::Acquire),
+        |file,text,end,focus|{
+            live.events.send(Ok((file as u64,text.to_owned(),end,focus,addressed,None))).map_err(|_|NO_WORKER)?;
+            ack.recv().map_err(|_|NO_WORKER.to_string())
+        })
+}
+
+fn listen_cloud(live:&mut Listening)->Result<(),String>{
+    if LISTENING.swap(true,Ordering::AcqRel){return Err("Микрофон занят".into())}
+    let _lease=MicLease;
     let mut mic = live.mic.take().ok_or(NO_WORKER)?;
-    let result = stream(
-        decoder,
-        &mic.frames,
-        &live.cancel,
-        &live.epoch,
-        &live.wake,
-        &live.dictate,
-        live.cutoff.as_deref(),
-        |generation, text, end, focus, addressed| {
+    let emit=|generation, text:String, end, focus, addressed| {
             let pending = (live.dictate.load(Ordering::Acquire) && !text.trim().is_empty()).then(|| mic.delivery.upgrade()).flatten();
             if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
                 live.cancel.store(true, Ordering::Release)
             }
-        },
-    );
+        };
+    let result=transcribe::stream(live,&mic.frames,emit);
     mic.quit.store(true,Ordering::Release);
     let capture = mic.reader.take().ok_or(NO_WORKER)?.join().map_err(|_| "Ошибка потока захвата.")?;
     result.and(capture)
 }
 
 #[cfg(feature = "desktop-lab")]
+#[cfg(feature="desktop-lab")]
 pub fn warm(pack: &Path) {
     if pack.join("network/streaming.json").is_file() {
         let _ = submit(Request {
@@ -1283,24 +1278,22 @@ pub fn timed_with_wake(
     if let Some(end) = &cutoff {
         *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(end);
     }
-    submit(Request {
-        pack: pack.to_owned(),
-        job: Job::Listen(Listening {
-            mic: Some(Microphone::start(cancel.clone(),epoch.clone(),events.clone())?),
-            dictate: dictate.clone(),
-            wake: wake.clone(),
-            cutoff: cutoff.clone(),
-            #[cfg(any(feature = "desktop-lab", test))]
-            playback: None,
-            cancel,
-            events,
-            epoch: epoch.clone(),
-        }),
-    })?;
+    let _=pack;
+    super::settings::require_speech()?;
+    let mut live=Listening{
+        mic: Some(Microphone::start(cancel.clone(),epoch.clone(),events.clone())?),
+        dictate: dictate.clone(),wake:wake.clone(),cutoff:cutoff.clone(),
+        #[cfg(feature="desktop-lab")]
+        playback:None,
+        cancel,events,epoch:epoch.clone(),
+    };
+    thread::Builder::new().name("WinDive-Transcribe".into()).spawn(move||{
+        if let Err(e)=listen_cloud(&mut live){let _=live.events.send(Err(e));}
+    }).map_err(|_|NO_WORKER)?;
     loop {
         if stop.load(Ordering::Acquire) {
             guard.0.store(true, Ordering::Release);
-            // A queued warm-up or stalled driver must not block the UI's Stop.
+
             // The single owner serializes capture and observes this cancel token.
             return Ok(());
         }
@@ -1334,164 +1327,6 @@ pub fn timed_with_wake(
     }
 }
 
-// A mode transition can occur while the previous phrase is in ASR or
-// while older frames still wait in the bounded capture queue. Never treat
-// a trailing fragment as the start of a command, especially on disarm.
-#[derive(Default)]
-struct ModeSwitch {
-    changed: Option<Instant>,
-    quiet_needed: u32,
-}
-impl ModeSwitch {
-    fn change(&mut self, in_phrase: bool, at: Instant) {
-        self.changed = Some(at);
-        if in_phrase {
-            self.quiet_needed = END_FRAMES
-        }
-    }
-    fn discard(&mut self, gate: &mut Gate, frame: &[i16], at: Instant) -> bool {
-        let Some(limit) = self.changed else { return false };
-        if at > limit && self.quiet_needed == 0 {
-            self.changed = None;
-            return false;
-        }
-        if gate.vad.voiced(frame, gate.voiced >= 2) {
-            self.quiet_needed = END_FRAMES
-        } else {
-            self.quiet_needed = self.quiet_needed.saturating_sub(1)
-        }
-        true
-    }
-}
-
-fn stream(
-    decoder: &mut Giga,
-    recv: &Frames,
-    stop: &AtomicBool,
-    epoch: &AtomicU64,
-    wake: &AtomicBool,
-    dictate: &AtomicBool,
-    cutoff: Option<&Cutoff>,
-    mut emit: impl FnMut(u64, String, Instant, Option<super::addressed::Focus>, bool),
-) -> Result<(), String> {
-    if stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let mut gate = Gate::new(wake.load(Ordering::SeqCst));
-    let mut pulse=None::<Instant>;
-    let remote = session_rdp();
-    let mut muted = false;
-    let mut switch = ModeSwitch::default();
-    {
-        let mut current = None;
-        loop {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let (generation, pcm) = match recv.recv_timeout(Duration::from_millis(20)) {
-                Ok((_, Some((at, _)))) if cutoff.and_then(Cutoff::get).is_some_and(|end| at > *end) => break,
-                Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) if cutoff.and_then(Cutoff::get).is_some_and(|end| end.elapsed() >= Duration::from_millis(140)) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            if generation != epoch.load(Ordering::Acquire) {
-                continue;
-            }
-            let Some((at, pcm)) = pcm else {
-                // A single space signals microphone handoff; no recognized sentence
-                // can consist solely of whitespace.
-                emit(
-                    generation,
-                    " ".to_string(),
-                    std::time::Instant::now(),
-                    None,
-                    gate.addressed,
-                );
-                continue;
-            };
-            #[cfg(feature = "desktop-lab")]
-            super::lab::acoustic::frame(at, &pcm);
-            #[cfg(feature = "desktop-lab")]
-            if crate::ui::coach::active() { crate::ui::coach::frame(&pcm); }
-            if current != Some(generation) {
-                if current.is_some() {
-                    gate = Gate::new(wake.load(Ordering::SeqCst));
-                    switch = ModeSwitch::default();
-                    decoder.reset();
-                }
-                if current.is_some() || generation != 0 {
-                    emit(generation, String::new(), at, None, gate.addressed);
-                }
-                current = Some(generation);
-            }
-            let required = wake.load(Ordering::SeqCst);
-            let hotkey = dictate.load(Ordering::Acquire);
-            if required != gate.addressed || hotkey != decoder.dictation {
-                decoder.dictation = hotkey;
-                switch.change(gate.voiced > 0 || gate.wake.is_some(), Instant::now());
-                // Reset only the utterance. Do not recycle the model or microphone.
-                gate = Gate::new(required);
-                decoder.reset();
-            }
-            // Drop actual speaker frames before recognition. No microphone
-            // restart and no timer running from the start of synthesis.
-            if super::feedback::suppress(at, remote, &pcm) {
-                if !muted {
-                    gate = Gate::new(required);
-                    decoder.reset();
-                    pulse = None;
-                    muted = true;
-                }
-                continue;
-            }
-            muted = false;
-            if switch.discard(&mut gate, &pcm, at) {
-                continue;
-            }
-            gate.hotkey = hotkey;
-            let Some((text, last_voice)) = gate.feed(decoder, &pcm, at)? else {
-                if !gate.addressed
-                    && pulse.is_none_or(|p|p.elapsed()>=Duration::from_millis(550)) && meaningful(decoder.partial()) {
-                    crate::feedback::user_speaking();
-                    PARTIAL.fetch_add(1,Ordering::Release);
-                    pulse=Some(Instant::now());
-                }
-                continue;
-            };
-            pulse=None;
-            if generation == epoch.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                if gate.addressed == wake.load(Ordering::SeqCst) {
-                    emit(generation, text, last_voice, gate.onset, gate.addressed);
-                }
-            }
-        }
-        // Flush only the already-started phrase. Synthetic quiet drives the
-        // usual decoder endpoint; no post-toggle speech enters recognition.
-        if let Some(end) = cutoff.and_then(Cutoff::get)
-            && let Some(generation) = current
-        {
-            let flush_frames = DICTATION_END.max(END_FRAMES) + DICTATION_EOU_TAIL.max(EOU_TAIL_FRAMES) + 2;
-            for _ in 0..flush_frames {
-                if gate.voiced < 2 || !can_flush(stop, epoch, generation) { break; }
-                if let Some((text, last_voice)) = gate.feed(decoder, &[0; FRAME], *end)? {
-                    if can_flush(stop, epoch, generation) {
-                        emit(generation, text, last_voice, gate.onset, gate.addressed);
-                    }
-                    break;
-                }
-            }
-            if can_flush(stop,epoch,generation) && let Some((text,last_voice))=gate.flush_prefix() {
-                emit(generation,text,last_voice,gate.onset,gate.addressed);
-            }
-        }
-        Ok(())
-    }
-}
-
 fn can_flush(stop: &AtomicBool, epoch: &AtomicU64, generation: u64) -> bool {
     !stop.load(Ordering::Acquire) && epoch.load(Ordering::Acquire) == generation
 }
@@ -1506,8 +1341,7 @@ fn hotkey_finish_never_overrides_cancel_or_mic_handoff() {
     assert!(!can_flush(&stop, &epoch, 1));
 }
 
-#[cfg(any(feature = "desktop-lab", test))]
-fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
+pub(crate) fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
     const ERROR: &str = "Нужен WAV PCM 16 бит, один канал, 16–48 кГц.";
     if buf.len() < 12 || &buf[..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
         return Err(ERROR.into());
@@ -1590,7 +1424,7 @@ pub(super) fn trial_audio(
     })
 }
 
-#[cfg(any(feature = "desktop-lab", test))]
+#[cfg(feature = "desktop-lab")]
 fn monitored_replay(
     pack: &Path,
     paths: &[std::ffi::OsString],
@@ -1678,7 +1512,7 @@ pub fn check_address(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> 
     Ok(())
 }
 
-#[cfg(any(feature = "desktop-lab", test))]
+#[cfg(feature = "desktop-lab")]
 pub fn replay_dictation(
     pack: &Path,
     paths: &[std::ffi::OsString],
@@ -1688,7 +1522,7 @@ pub fn replay_dictation(
     monitored_replay(pack, paths, stop, true, accept)
 }
 
-#[cfg(any(feature = "desktop-lab", test))]
+#[cfg(feature = "desktop-lab")]
 fn playback(
     pack: &Path,
     paths: &[std::ffi::OsString],
@@ -1748,7 +1582,7 @@ fn playback(
         }
     }
 }
-#[cfg(any(feature = "desktop-lab", test))]
+#[cfg(feature = "desktop-lab")]
 fn play_frames(
     decoder: &mut Giga,
     paths: &[std::ffi::OsString],

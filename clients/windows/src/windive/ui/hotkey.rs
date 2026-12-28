@@ -653,6 +653,7 @@ pub(super) fn choose(hwnd: HWND) {
             let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(title).as_ptr()));
         };
         let divider = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
+        item(14, pref.google_speech, bi("Google cloud · send microphone audio and spoken replies", "Облако Google · передавать звук микрофона и текст озвучки"));
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
         item(13, crate::settings::autostart_enabled(), bi("Start with Windows", "Запускать с Windows"));
         divider();
@@ -706,6 +707,17 @@ pub(super) fn choose(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         if result == 0 {
             return;
+        }
+        if result == 14 {
+            if MODE.get()!=Mode::Idle {return status(hwnd,bi("Stop the session first.", "Сначала остановите сеанс."),true);}
+            if !pref.google_speech {setup::authorize(hwnd); return}
+            let mut a=crate::settings::audio();
+            a.google_speech=false;
+            if let Err(e)=crate::settings::save_audio(&a){return status(hwnd,&e,true)}
+            crate::feedback::quiet();
+            setup::labels(hwnd);
+            status(hwnd,bi("Cloud speech disabled", "Передача речи отключена"),false);
+            return
         }
         if result == 33 {return edit(hwnd,true);}
         if result == 12 { return setup::privacy(hwnd); }

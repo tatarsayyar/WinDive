@@ -53,8 +53,8 @@ fn lesson(index: usize) -> Lesson {
                 )
             } else {
                 bi(
-                    "For dictation, first download GigaAM under Speech recognition. The tour does not use your mic.",
-                    "Для диктовки скачайте GigaAM в разделе «Распознавание речи». В уроке микрофон выключен.",
+                    "For dictation, first set up Google under Speech recognition. The tour does not use your mic.",
+                    "Для диктовки настройте Google в разделе «Распознавание речи». В уроке микрофон выключен.",
                 )
             },
             match hotkey::shortcut().as_deref() {
@@ -156,7 +156,7 @@ fn narrate(hwnd: HWND, l: Lesson) {
         let Ok(_apt) = crate::Apartment::new() else {
             return unavailable(owner, id);
         };
-        let spoken = crate::giga::edge::present()
+        let spoken = crate::settings::audio().google_speech
             && crate::feedback::prepare(&stop).is_ok()
             && crate::feedback::narrate(l.narration, &stop).is_ok();
         if !spoken && !stop.load(Ordering::Acquire) {
@@ -180,8 +180,8 @@ pub(super) fn failed(hwnd: HWND, id: usize) {
         status(
             hwnd,
             bi(
-                "Russian narration unavailable. Install GigaEdge or continue reading.",
-                "Озвучка недоступна. Можно продолжить по тексту или установить GigaEdge.",
+                "Russian narration unavailable. Set up Google or continue reading.",
+                "Озвучка недоступна. Можно продолжить по тексту или настроить Google.",
             ),
             false,
         );
@@ -281,6 +281,7 @@ fn every_russian_lesson_is_speakable_offline() {
     }
 }
 
+#[cfg(feature="desktop-lab")]
 #[test]
 #[ignore = "requires an installed GigaEdge pack, no playback"]
 fn synthesize_tour_locally() {

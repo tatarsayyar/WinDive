@@ -605,6 +605,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
         }
         (Some("--live-probe"), []) => drive::agent::live::probe(&load())?,
+        (Some("--test-google-wav"), paths) if !paths.is_empty()=>voice::transcribe::bench(paths)?,
         (Some("--list-google"), []) => {
             let cfg = settings::for_endpoint(settings::GOOGLE);
             let key = crate::brain::key_pool::split_keys(&cfg.key).into_iter().next().ok_or("Нет ключа Google")?;

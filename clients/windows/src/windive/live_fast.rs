@@ -1,4 +1,4 @@
-//! A GigaAM conversation that never turns LLM text into an executable plan.
+//! A Google conversation that never turns LLM text into an executable plan.
 //! Only the original utterance may enter the ordinary desktop executor.
 use crate::{
     Settings, brain,
@@ -70,7 +70,7 @@ impl Answer {
 
 impl Session {
     pub(crate) fn new(fast: bool) -> Self {
-        let audio = fast && crate::giga::edge::present();
+        let audio = fast && crate::settings::audio().google_speech;
         if fast {
             feedback::fast_session(true);
             if audio {
@@ -223,7 +223,7 @@ impl Session {
         let message = if audio {
             reply.to_owned()
         } else {
-            format!("Голос GigaEdge недоступен · {reply}")
+            format!("Голос Google недоступен · {reply}")
         };
         crate::overlay::answer(crate::scene::window(), &message, None);
         engine.result = Some(format!("{} · {message}", crate::i18n::bi("Answer", "Ответ")));

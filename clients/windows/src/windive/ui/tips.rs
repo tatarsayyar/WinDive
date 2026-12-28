@@ -36,8 +36,8 @@ fn description(id: i32) -> String {
     if id == ROUTES {
         return format!("{} · {}", i18n::tr(lang, Key::Live), i18n::tr(lang, Key::Share));
     }
-    if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE) && MODE.get() != Mode::Download {
-        return setup::model_status(id).into();
+    if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE){
+        return bi("Google speech uses your API key and an internet connection.", "Для речи нужен ключ Google API и доступ к сети.").into();
     }
     if matches!(id, GO_TAB | GOOGLE_TAB | OPENAI_TAB | ROUTER_TAB | PREF_MODE | OFFLINE_TOGGLE | HOME_MODE) {
         return match id {
@@ -99,10 +99,10 @@ fn description(id: i32) -> String {
             "Отменить загрузку. Установленные модели останутся на месте."
         }
         HOME_DOWNLOAD | DOWNLOAD => {
-            "GigaAM v4 преобразует речь в текст на этом компьютере. Загрузка около 486 МБ. Повторное нажатие проверяет файлы и обновляет совместимую версию."
+            "Google Transcribe Live преобразует речь в текст через интернет."
         }
         VOICE => {
-            "GigaEdge TTS произносит ответы без интернета. Модели около 201 МБ. После установки скажите «Компьютер, включи озвучку»."
+            "Прослушать голос Google. Для озвучки нужен интернет."
         }
         LIVE if MODE.get() != Mode::Idle => {
             "Завершить текущую операцию. Чтобы выключить микрофон, скажите «Компьютер, остановись»."
@@ -132,14 +132,14 @@ fn description(id: i32) -> String {
         SEARCH => "Введите часть имени модели или издателя. Несколько слов можно разделить пробелами.",
         PREVIOUS => "Предыдущие модели.",
         NEXT => "Следующие модели.",
-        SPEECH => "Папка локальной модели распознавания. Ключи API и модели хранятся отдельно от программы.",
+        SPEECH => "Голосовой ввод через Google.",
         SPEECH_FOLDER => {
-            "Открыть папку GigaAM v4 (Сбер). Она одна для распознавания голосовых команд и диктовки. Сменить её можно в разделе «Установка и значок»."
+            "Настроить ключ Google API для речи."
         }
         VOICE_FOLDER => {
-            "Открыть папку GigaEdge TTS (Сбер). Сюда можно положить готовый пакет для озвучки действий. Затем проверьте файлы на главном экране."
+            "Прослушать голос Google."
         }
-        SPEECH_DIR => "Выбрать папку уже загруженного пакета GigaAM v4.",
+        SPEECH_DIR => "Подключить речь через Google.",
         PROBE => {
             "Отправить выбранной модели тестовую картинку с четырьмя цифрами. Рабочий стол не снимается. Провайдер может учитывать запрос в тарифе."
         }

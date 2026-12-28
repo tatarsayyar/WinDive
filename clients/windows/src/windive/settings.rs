@@ -141,6 +141,7 @@ pub(crate) const DEFAULT_CONTROL_WORD: &str = "Ракомакафо";
 
 #[derive(Clone)]
 pub(crate) struct AudioPrefs {
+    pub google_speech: bool,
     pub spoken: bool,
     pub spoken_explicit: bool,
     pub hints: bool,
@@ -159,6 +160,7 @@ pub(crate) struct AudioPrefs {
 impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
+            google_speech: false,
             spoken: false,
             spoken_explicit: false,
             hints: false,
@@ -250,6 +252,7 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
     AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
+        google_speech: parsed["google_speech"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
         agent_mode,
         harness_id,
@@ -284,6 +287,7 @@ pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
 
 fn audio_json(p: &AudioPrefs) -> Value {
     json!({
+        "google_speech": p.google_speech,
         "spoken": p.spoken,
         "spoken_explicit": p.spoken_explicit,
         "mic": p.mic,
@@ -384,6 +388,15 @@ fn audio_prefs_migrate_without_resetting_other_values() {
     assert_eq!(audio_from_json(&json!({"tts_voice":"unknown"})).tts_voice, TtsVoice::Female);
 }
 
+pub(crate) fn require_speech()->Result<(),String>{
+    if ui_route()==4 {return Err("Для речи через Google разрешите доступ к сети.".into())}
+    if !audio().google_speech {return Err("Разрешите передачу речи в Google в меню «Звук и клавиши».".into())}
+    if for_endpoint(GOOGLE).key.is_empty(){return Err("Сохраните ключ Google в настройках.".into())}
+    Ok(())
+}
+#[cfg(not(feature="desktop-lab"))]
+fn speech()->PathBuf{PathBuf::new()}
+#[cfg(feature="desktop-lab")]
 fn speech() -> PathBuf {
     let near = env::current_exe().unwrap_or_default().with_file_name("speech");
     if let Ok(appdata) = local() {

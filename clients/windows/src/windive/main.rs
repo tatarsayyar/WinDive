@@ -14,7 +14,17 @@ mod excel;
 mod feedback;
 mod live_fast;
 mod settings_cmd;
+#[cfg(feature="desktop-lab")]
 mod giga;
+#[cfg(not(feature="desktop-lab"))]
+mod giga {
+    use serde_json::Value;
+    const INVALID:&str="Неверный реестр моделей.";
+    type R<T>=Result<T,String>;
+    pub(crate) mod registry;
+    include!("media/fft.rs");
+}
+#[cfg(feature="desktop-lab")]
 mod giga_source;
 #[cfg(feature="desktop-lab")]
 mod hints;
@@ -35,6 +45,7 @@ mod agent_bridge;
 mod panorama;
 mod scene;
 mod settings;
+#[cfg(feature="desktop-lab")]
 mod speech_setup;
 mod ui;
 mod update;
@@ -57,7 +68,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.6.9";
+const VERSION: &str = "5.6.10";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";

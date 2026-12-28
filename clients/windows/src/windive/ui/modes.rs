@@ -257,15 +257,15 @@ pub(super) fn set_offline(hwnd: HWND, offline_mode: bool) -> Result<&'static str
     labels(hwnd);
     Ok(if offline() {
             bi(
-                "Offline commands and dictation only.",
-                "Работают только локальные команды и диктовка.",
+                "Offline text commands only.",
+                "Только локальные текстовые команды. Микрофон отключён.",
             )
         } else if MODE.get() == Mode::Live && OFFLINE.get() {
             bi("AI enabled for the next session.", "ИИ разрешён для следующего сеанса.")
         } else {
             bi(
-                "AI enabled for commands. Dictation stays offline.",
-                "ИИ разрешён для команд. Диктовка остаётся локальной.",
+                "AI enabled for commands. Google speech is available.",
+                "ИИ разрешён для команд. Доступна речь через Google.",
             )
         })
 }
@@ -324,7 +324,7 @@ pub(super) fn conversation(hwnd: HWND) {
             let title = format!("{name} · {}", service(url, saved));
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(wide(&title).as_ptr()));
         }
-        let title=wide(bi("Fast cascade · GigaAM + AI + GigaEdge","Быстрый каскад · GigaAM + ИИ + GigaEdge"));
+        let title=wide(bi("Fast cascade · Google + AI","Быстрый каскад · Google + ИИ"));
         let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(title.as_ptr()));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, ROUTES), &mut r);

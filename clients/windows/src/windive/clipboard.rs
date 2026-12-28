@@ -255,6 +255,7 @@ fn private_station_paste() {
     }
 }
 
+#[cfg(feature="desktop-lab")]
 #[test]
 #[ignore = "requires an explicitly bound non-editable window and a synthetic Russian WAV"]
 fn recognized_speech_without_caret() {

@@ -126,15 +126,6 @@ pub(super) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync:
 pub(super) type Trial<'a> = &'a std::convert::Infallible;
 pub(crate) const fn baseline()->bool { false }
 pub(crate) const fn bound_pid()->Option<u32>{None}
-#[cfg(test)]
-pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> {
-    let path = Path::new(&cfg.speech);
-    if !super::speech_setup::selected(path) {
-        return Err("Выберите автономный пакет GigaAM v4 в настройках речи.".into());
-    }
-    Ok(path.to_path_buf())
-}
-
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}

@@ -116,8 +116,8 @@ pub(crate) fn parse(raw: &str) -> Option<Action> {
 
 pub(crate) fn voice_label(voice: TtsVoice) -> &'static str {
     match voice {
-        TtsVoice::Female => bi("Female · GigaEdge", "Женский · GigaEdge"),
-        TtsVoice::Male => bi("Male · GigaEdge", "Мужской · GigaEdge"),
+        TtsVoice::Female => bi("Female · Google", "Женский · Google"),
+        TtsVoice::Male => bi("Male · Google", "Мужской · Google"),
     }
 }
 fn voice_phrase(voice: TtsVoice) -> &'static str {
@@ -161,8 +161,8 @@ pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
             prefs.spoken_explicit = true;
             save = true;
             if !value { crate::feedback::quiet(); }
-            if *value && !crate::giga::edge::present() {
-                bi("Spoken replies on. Install GigaEdge to hear them.", "Голосовые ответы включены. Для озвучки установите GigaEdge.")
+            if *value && !crate::settings::audio().google_speech {
+                bi("Spoken replies on. Enable Google speech to hear them.", "Голосовые ответы включены. Для озвучки разрешите речь через Google.")
             } else if *value { bi("Spoken replies on.", "Голосовые ответы включены.") }
             else { bi("Spoken replies off.", "Голосовые ответы выключены.") }.into()
         }
@@ -237,7 +237,7 @@ pub(crate) fn preference(action: &Action) -> Option<Result<String, String>> {
         if save { settings::save_audio(&prefs)?; }
         if let Some(phrase) = preview {
             if crate::feedback::preview_voice(phrase).is_err() {
-                return Ok(format!("{message} · {}", bi("GigaEdge playback is unavailable.", "Озвучка GigaEdge недоступна.")));
+                return Ok(format!("{message} · {}", bi("Google playback is unavailable.", "Озвучка Google недоступна.")));
             }
             Ok(message)
         } else { confirm(&message, prefs.spoken) }

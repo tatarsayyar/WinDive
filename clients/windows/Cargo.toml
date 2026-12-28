@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 # Keep the optional desktop fixtures out of the regular executable.
-desktop-lab = []
+desktop-lab = ["dep:gigaedge-sys"]
 # A separate binary. Only Windows may install, update or remove it.
 microsoft-store = []
 
@@ -18,7 +18,7 @@ name = "WinDive"
 path = "src/windive/main.rs"
 
 [dependencies]
-gigaedge-sys = { path = "gigaedge-sys" }
+gigaedge-sys = { path = "gigaedge-sys", optional = true }
 serde_json.workspace = true
 tungstenite.workspace = true
 data-encoding = "=2.11.1"
