@@ -57,13 +57,14 @@ struct Events {
 
 impl Events {
     fn push(&mut self, packet: &[u8], emit: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+        let pending = self.line.len();
         self.line.extend_from_slice(packet);
         let mut consumed = 0;
-        while let Some(len) = self.line[consumed..].iter().position(|b| *b == b'\n') {
-            let line = std::str::from_utf8(&self.line[consumed..consumed + len])
-                .map_err(|_| BAD_REPLY)?
-                .trim();
-            consumed += len + 1;
+        for (i, &byte) in packet.iter().enumerate() {
+            if byte != b'\n' { continue; }
+            let end = pending + i;
+            let line = std::str::from_utf8(&self.line[consumed..end]).map_err(|_| BAD_REPLY)?.trim();
+            consumed = end + 1;
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
@@ -105,9 +106,7 @@ impl Events {
             }
         }
         self.line.drain(..consumed);
-        if self.line.len() > 256 * 1024 {
-            return Err(BAD_REPLY.into());
-        }
+        if self.line.len() > 256 * 1024 { return Err(BAD_REPLY.into()); }
         Ok(())
     }
 }
@@ -203,7 +202,7 @@ fn fragmented_utf8_and_dual_protocols() {
         r#"{"choices":[{"delta":{"content":"Привет"}}]}"#,
         r#"{"type":"response.output_text.delta","delta":"Привет"}"#,
     ] {
-        let raw = format!("data: {line}\r\n\r\ndata: [DONE]\r\n");
+        let raw = format!("data: {line}\r\n\r\ndata: {line}\ndata: [DONE]\r\n");
         for i in 0..raw.len() {
             let mut events = Events::default();
             let mut answer = String::new();
@@ -215,7 +214,7 @@ fn fragmented_utf8_and_dual_protocols() {
                     })
                     .unwrap();
             }
-            assert_eq!(answer, "Привет");
+            assert_eq!(answer, "ПриветПривет");
             assert!(events.done);
         }
     }
