@@ -131,8 +131,8 @@ pub(super) fn select(hwnd: HWND, id: i32) {
             status(
                 hwnd,
                 bi(
-                    "Free mode (no card): paste 1–4 Google AI Studio keys separated by commas. Live voice is free too.",
-                    "Бесплатный режим (без карты): вставьте 1–4 ключа Google AI Studio через запятую. Живой разговор тоже бесплатный.",
+                    "Enter 1–4 Google AI Studio keys separated by commas. Model quotas depend on your account.",
+                    "Вставьте 1–4 ключа Google AI Studio через запятую. Лимиты моделей зависят от аккаунта.",
                 ),
                 false,
             );

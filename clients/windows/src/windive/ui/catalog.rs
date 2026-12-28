@@ -22,7 +22,7 @@ pub fn show(hwnd: HWND, models: Vec<String>) {
     render_page(hwnd, true);
     status(
         hwnd,
-        bi("Includes models with unknown image support. Test your choice.", "Показаны модели с изображениями и модели без данных о поддержке. Проверьте выбранную модель."),
+        bi("Choose a model for screen control. Test access before saving.", "Выберите модель для управления экраном. Перед сохранением проверьте доступ."),
         false,
     );
 }

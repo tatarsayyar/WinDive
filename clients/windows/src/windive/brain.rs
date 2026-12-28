@@ -1896,49 +1896,46 @@ pub fn list_models(endpoint: &str, key: &str, stop: &AtomicBool) -> Result<Vec<S
     if key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("Проверьте формат ключа API.".into());
     }
-    if ep.go() {
-        return Ok(settings::registry::models(settings::GO,&settings::GO_MODELS));
-    }
+    if ep.go() { return Ok(cascade::catalog(settings::GO).unwrap_or_default()); }
     let raw = request(&ep, "/models", key, None, stop, false, false)?;
     let value: Value = serde_json::from_slice(&raw).map_err(|_| BAD_REPLY)?;
-    let data = value["data"]
-        .as_array()
-        .or_else(|| value.as_array())
-        .ok_or("Сервер не вернул список моделей. ID можно ввести вручную.")?;
-    let mut ids = std::collections::BTreeMap::new();
+    catalog_ids(endpoint, &value)
+}
+
+fn catalog_ids(endpoint: &str, value: &Value) -> Result<Vec<String>, String> {
+    let data = value["data"].as_array().or_else(|| value.as_array()).ok_or(BAD_REPLY)?;
+    let known = cascade::catalog(endpoint);
+    let mut ids = std::collections::BTreeSet::new();
     for m in data.iter().take(20000) {
         let Some(id) = m["id"].as_str() else { continue };
-        if id.is_empty()
-            || id.len() > 128
-            || id.contains("..")
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-        {
-            continue;
-        }
-        let modes = m["architecture"]["input_modalities"]
-            .as_array()
-            .or_else(|| m["input_modalities"].as_array());
-        if modes.is_some_and(|items| !items.iter().any(|x| x == "image")) {
-            continue;
-        }
-        ids.insert(id.to_owned(), modes.is_some());
+        let id = settings::model_id(endpoint, id);
+        let inputs = m["architecture"]["input_modalities"].as_array().or_else(|| m["input_modalities"].as_array());
+        let outputs = m["architecture"]["output_modalities"].as_array().or_else(|| m["output_modalities"].as_array());
+        if inputs.map_or(known.is_some(), |items| items.iter().any(|x| x == "image"))
+            && outputs.is_none_or(|items| items.iter().any(|x| x == "text"))
+            && !id.is_empty() && id.len() <= 128 && !id.contains("..")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        { ids.insert(id); }
     }
-    let mut ids: Vec<_> = ids.into_iter().collect();
-    ids.sort_by_key(|(_, image)| !*image);
-    if ids.is_empty() {
-        return Err("Подходящих моделей в списке нет. Укажите ID вручную.".into());
-    }
-    if endpoint.trim_end_matches('/') == settings::GOOGLE {
-        // Only advertise fallback models the current account actually lists.
-        let known=settings::registry::models(settings::GOOGLE,&settings::GOOGLE_MODELS);
-        ids.sort_by_key(|(id, _)| {
-            known
-                .iter()
-                .position(|v| id.trim_start_matches("models/") == v.as_str())
-                .unwrap_or(usize::MAX)
-        });
-    }
-    Ok(ids.into_iter().map(|(id, _)| id).collect())
+    let result: Vec<_> = match known {
+        Some(list) => list.into_iter().filter(|id| ids.contains(id.as_str())).collect(),
+        None => ids.into_iter().map(str::to_owned).collect(),
+    };
+    if result.is_empty() { return Err("Подходящих моделей в списке нет. Укажите ID вручную.".into()); }
+    Ok(result)
+}
+
+#[test]
+fn picker_intersects_account_with_planners_and_preserves_custom_ids() {
+    let data = json!({"data":[{"id":"models/gemini-3.1-flash-lite"},{"id":"gemini-3.1-flash-lite"},
+        {"id":"gemini-decision-2"},{"id":"gemini-4-live"},{"id":"gemini-helium"},
+        {"id":"gemini-3-flash-preview","output_modalities":["audio"]},
+        {"id":"gemini-flash-lite-latest","input_modalities":["text"]},
+        {"id":"custom/image","input_modalities":["image"]}]});
+    assert_eq!(settings::model_id(settings::ROUTER, "models/custom"), "models/custom");
+    assert_eq!(catalog_ids(settings::GOOGLE, &data).unwrap(), ["gemini-3.1-flash-lite"]);
+    assert!(catalog_ids(settings::OPENAI, &data).is_err());
+    assert_eq!(catalog_ids("http://localhost/v1", &data).unwrap(), ["custom/image"]);
 }
 // WinHTTP retains the body and the pending read buffer after a cancelled
 // operation. HANDLE_CLOSING is the last callback, after all others returned.

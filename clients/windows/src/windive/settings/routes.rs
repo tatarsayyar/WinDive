@@ -155,7 +155,7 @@ impl Routes {
                     model: registry::id("live.google","gemini-4-live"),
                 },
                 native: google && (registry::protocol(endpoint, &cfg.model) == Some("google-native")
-                    || GOOGLE_MODELS.contains(&cfg.model.as_str())),
+                    || GOOGLE_MODELS.contains(&cfg.model.as_str()) || GOOGLE_FREE.contains(&cfg.model.as_str())),
                 level: if crate::brain::is_go(endpoint) {
                     go_effort(&cfg.model).unwrap_or("low")
                 } else if cfg.provider == Provider::Api && let Some(level) = registry::effort(endpoint, &cfg.model) {

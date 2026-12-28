@@ -352,26 +352,6 @@ pub(crate) fn protocol(endpoint: &str, model: &str) -> Option<&'static str> {
 pub(crate) fn json_mode(endpoint: &str, model: &str) -> Option<bool> {
     state().route(endpoint, model)?["json_mode"].as_bool()
 }
-pub(crate) fn models(endpoint: &str, known: &[&str]) -> Vec<String> {
-    let url = origin(endpoint);
-    let s = state();
-    let mut ids = Vec::new();
-    for (i, &(role, host, _)) in ROLES.iter().enumerate() {
-        let a = s.current(i);
-        if host == url && role.starts_with("planner.") && a["deprecated"] != true
-            && let Some(name) = a["model_id"].as_str()
-        {
-            ids.push(name.to_owned());
-        }
-    }
-    // Built-in model IDs still work for explicitly selected legacy profiles.
-    for &id in known {
-        if !ids.iter().any(|s| s == id) && s.route(endpoint, id).is_none_or(|a| a["deprecated"] != true) {
-            ids.push(id.to_owned());
-        }
-    }
-    ids
-}
 #[derive(Clone, Copy)]
 enum Outcome { Success, NotFound, Malformed }
 pub(crate) fn observe<T>(endpoint: &str, model: &str, result: &Result<T, String>) {
@@ -383,7 +363,7 @@ pub(crate) fn observe<T>(endpoint: &str, model: &str, result: &Result<T, String>
     };
     state().observe(origin(endpoint), model, outcome);
 }
-pub(super) fn deprecated(endpoint: &str, model: &str) -> bool {
+pub(crate) fn deprecated(endpoint: &str, model: &str) -> bool {
     let s = state();
     s.route(endpoint, model).is_some_and(|a| a["deprecated"] == true)
         || s.active["deprecated"].as_array()

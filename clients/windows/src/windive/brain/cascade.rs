@@ -188,6 +188,22 @@ fn planner_id(endpoint:&str,default:&str)->String {
     };
     role.map_or_else(||default.to_owned(),|name|registry::id(name,default))
 }
+// Use the same planner IDs and signed aliases as the execution path.
+pub(super) fn catalog(endpoint: &str) -> Option<Vec<String>> {
+    let ids: &[&str] = match origin(endpoint) {
+        settings::GO => &settings::GO_MODELS,
+        REST => &settings::GOOGLE_FREE,
+        settings::OPENAI => &settings::FAST_OPENAI,
+        settings::ROUTER => &[settings::DEFAULT_MODEL],
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let name = planner_id(endpoint, id);
+        if !out.contains(&name) && !registry::deprecated(endpoint, &name) { out.push(name); }
+    }
+    Some(out)
+}
 fn role_matches(endpoint:&str,default:&str,actual:&str)->bool {
     default==actual || planner_id(endpoint,default)==actual
 }
@@ -380,7 +396,7 @@ impl Cascade {
             let openai = settings::for_endpoint(settings::OPENAI);
             let relay = settings::for_endpoint(settings::ROUTER);
             c.reserves(&settings::for_endpoint(settings::GOOGLE), &relay, &openai, false);
-        } else if direct && settings::GOOGLE_MODELS.iter().any(|m|role_matches(REST,m,&cfg.model)) {
+        } else if direct && settings::GOOGLE_MODELS.iter().chain(&settings::GOOGLE_FREE).any(|m|role_matches(REST,m,&cfg.model)) {
             let backup = settings::for_endpoint(settings::ROUTER);
             c.reserves(cfg, &backup, &settings::for_endpoint(settings::OPENAI), true);
         } else if relay
@@ -454,12 +470,7 @@ impl Cascade {
             return;
         }
         if direct {
-            // Pure Free Google AI Studio mode (zero OpenCode Go, zero paid OpenAI/RouterAI):
-            // 4 proven fast HTTP-200 models x up to 4 Google keys = up to 16 free slots.
-            add(google,REST,LIGHT);
-            add(google,REST,"gemini-flash-lite-latest");
-            add(google,REST,"gemini-3.1-flash-lite");
-            add(google,REST,"gemini-3-flash-preview");
+            for id in settings::GOOGLE_FREE { add(google,REST,id); }
         } else {
             add(relay,settings::ROUTER,settings::DEFAULT_MODEL);
             add(openai,settings::OPENAI,TERRA);

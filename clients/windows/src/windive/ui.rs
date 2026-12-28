@@ -1314,15 +1314,15 @@ fn mode(hwnd: HWND, next: Mode) {
 }
 fn settings(hwnd: HWND) -> Settings {
     let field = |id| text(child(hwnd, id)).trim().to_owned();
+    let endpoint = field(ENDPOINT);
     Settings {
         provider: Provider::Api,
         opencode_model: String::new(),
         light: LIGHT_MODE.get(),
         lang: i18n::preferred(),
         ui_lang: i18n::interface(),
-        endpoint: field(ENDPOINT),
-        key: field(KEY),
-        model: field(MODEL),
+        model: crate::settings::model_id(&endpoint, &field(MODEL)).to_owned(),
+        endpoint, key: field(KEY),
         speech: field(SPEECH),
     }
 }
@@ -2425,13 +2425,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 ACTION.set(if dictate { "dictate" } else { "voice" });
                 mode(hwnd, Mode::Live);
                 crate::overlay::controls(hwnd, if dictate {2} else {3});
-            }
-            hotkey::WARM => {
-                if MODE.get() == Mode::Idle {
-                    let pack = settings(hwnd).speech;
-                    let _ = thread::Builder::new().name("WinDive-Warm".into()).spawn(move ||
-                        crate::voice::warm(std::path::Path::new(&pack)));
-                }
             }
             hotkey::TOGGLE => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),

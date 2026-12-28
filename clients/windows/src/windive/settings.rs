@@ -406,10 +406,10 @@ fn decode(data: &[u8]) -> Result<Settings, String> {
         return Err("Неверный профиль".into());
     }
     let field = |k: &str| obj[k].as_str().unwrap_or("").to_owned();
+    let endpoint = field("endpoint");
+    let model = model_id(&endpoint, &field("model")).to_owned();
     Ok(Settings {
-        endpoint: field("endpoint"),
-        key: field("key"),
-        model: field("model"),
+        endpoint, key: field("key"), model,
         speech: field("speech"),
         provider: if obj["opencode"] == true {
             Provider::OpenCode
@@ -454,6 +454,15 @@ pub const GOOGLE_MODELS: [&str; 4] = [
     "gemini-4-hydrogen",
     "gemini-helium",
     "gemini-3.8-flash",
+];
+pub(crate) fn model_id<'a>(endpoint: &str, id: &'a str) -> &'a str {
+    match endpoint.trim_end_matches('/') {
+        GOOGLE | routes::REST => id.strip_prefix("models/").unwrap_or(id),
+        _ => id,
+    }
+}
+pub const GOOGLE_FREE: [&str; 4] = [
+    GOOGLE_MODELS[0], "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3-flash-preview",
 ];
 pub const DECISION: &str = "gemini-decision-2";
 const PRESETS: &[(&str, &str, &str)] = &[

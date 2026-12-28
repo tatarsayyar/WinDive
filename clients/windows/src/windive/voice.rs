@@ -501,10 +501,8 @@ impl<V: VoiceActivity> Gate<V> {
     }
 }
 
-// Keep speech models warm across an active work session (5 minutes),
-// then drop weights cleanly so idle RAM returns to ~15–25 MiB without
-// paging out WinDive's own UI pages.
-pub(super) const MODEL_IDLE: Duration = Duration::from_secs(300);
+// No timeout during capture. Drop native sessions after a short pause between jobs.
+pub(super) const MODEL_IDLE: Duration = Duration::from_secs(45);
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -673,6 +671,7 @@ struct Request {
     job: Job,
 }
 enum Job {
+    #[cfg(feature = "desktop-lab")]
     Warm,
     Listen(Listening),
     Segment {
@@ -685,6 +684,7 @@ enum Job {
 impl Job {
     fn cancelled(&self) -> bool {
         match self {
+            #[cfg(feature = "desktop-lab")]
             Self::Warm => false,
             Self::Listen(l) => l.cancel.load(Ordering::Acquire),
             Self::Segment { cancel, .. } => cancel.load(Ordering::Acquire),
@@ -740,7 +740,7 @@ fn media_checks_bounds_and_cancellation_before_loading_weights() {
     let missing = Path::new("");
     assert_eq!(transcribe_segment(missing, &[0], &true.into()).unwrap_err(), "Остановлено");
     assert!(transcribe_segment(missing, &vec![0; 240_001], &false.into()).is_err());
-    assert_eq!(MODEL_IDLE, Duration::from_secs(300));
+    assert!(MODEL_IDLE <= Duration::from_secs(60));
 }
 
 fn submit(request: Request) -> Result<(), String> {
@@ -1037,6 +1037,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
                     match req.job {
                         Job::Listen(l) => { let _ = l.events.send(Err(error)); }
                         Job::Segment { reply, .. } => { let _ = reply.send(Err(error)); }
+                        #[cfg(feature = "desktop-lab")]
                         Job::Warm => {}
                     }
                     continue;
@@ -1049,6 +1050,7 @@ fn owner(rx: mpsc::Receiver<Request>) {
         let Some((_, _, weights)) = cached.as_mut() else { continue };
         let decoder = weights.as_mut();
         let mut live = match req.job {
+            #[cfg(feature = "desktop-lab")]
             Job::Warm => continue,
             Job::Segment { pcm, cancel, reply } => {
                 decoder.dictation = true;
@@ -1125,6 +1127,7 @@ fn listen_with(decoder: &mut Giga, live: &mut Listening) -> Result<(),String> {
     result.and(capture)
 }
 
+#[cfg(feature = "desktop-lab")]
 pub fn warm(pack: &Path) {
     if pack.join("network/streaming.json").is_file() {
         let _ = submit(Request {
