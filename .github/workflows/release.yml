@@ -32,6 +32,10 @@ jobs:
           if (!$env:RELEASE_TAG.StartsWith('v1.')) { $assets += @('-p', 'models.json', '-p', 'models-routes.json') }
           gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY -D release-assets @assets
           if ($LASTEXITCODE) { throw 'Missing release files' }
+          if (@(Get-Content -LiteralPath 'release-assets/SHA256SUMS.txt').Count -eq 7) {
+            gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY -D release-assets -p 'PORTABLE.en.md' -p 'PORTABLE.ru.md' -p "WinDive-$($env:RELEASE_TAG.Substring(1))-x64.zip"
+            if ($LASTEXITCODE) { throw 'Missing portable files' }
+          }
       - name: Authenticate the exact Windows x64 release before starting it
         run: |
           $ErrorActionPreference = 'Stop'
@@ -47,6 +51,9 @@ jobs:
           $checks = @(Get-Content -LiteralPath "$dir\SHA256SUMS.txt")
           $expected = @('WinDive.exe')
           if ($withModels) { $expected += @('WinDive-Rust.json', 'models.json', 'models-routes.json') }
+          if ($withModels -and $checks.Count -eq 7) {
+            $expected += @('PORTABLE.en.md', 'PORTABLE.ru.md', "WinDive-$($tag.Substring(1))-x64.zip")
+          }
           if ($checks.Count -ne $expected.Count) { throw 'Unexpected checksum count' }
           foreach ($name in $expected) {
             $digest = (Get-FileHash -LiteralPath "$dir\$name" -Algorithm SHA256).Hash
