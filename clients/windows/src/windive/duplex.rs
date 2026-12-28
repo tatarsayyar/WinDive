@@ -278,17 +278,15 @@ pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
 }
 
 // Never copy when focus sits inside a password or protected input.
-// Outside protected edits, clipboard preservation is always allowed so switching
-// windows (Alt+Tab), clicking away, or closing a popup never loses dictated prose.
 pub(super) fn clipboard_safe()->bool {
     let owner=unsafe{GetForegroundWindow()};
     let pid=probe::pid_of(owner);
-    if pid==0 {return true;}
+    if pid==0 {return false;}
     if native_edit(pid).is_err() {return false;}
-    let Some(api)=focus_api() else{return true;};
+    let Some(api)=focus_api() else{return false;};
     unsafe {
-        let Ok(el)=api.GetFocusedElement() else{return true;};
-        !el.CurrentIsPassword().is_ok_and(|pw| pw.as_bool())
+        let Ok(el)=api.GetFocusedElement() else{return false;};
+        el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool()) && GetForegroundWindow()==owner
     }
 }
 
@@ -565,41 +563,6 @@ impl Field {
         let _el=Self::canvas_focus(&api,hwnd,pid)?;
         Some(Self::Window((hwnd,Some(api))))
     }
-    /// Hotkey dictation binder: strictly enforces password protection (Hard Safety Core)
-    /// and skips Desktop/Taskbar/WinDive, but NEVER rejects a real foreground application
-    /// just because its Electron/Chromium/WebView UIA tree doesn't expose Edit/ValuePattern.
-    fn bind_dictation(hwnd: isize, pid: u32) -> Option<Self> {
-        if hwnd == 0 || pid == 0 || pid == std::process::id() || is_desktop_or_shell(hwnd) {
-            return None;
-        }
-        // Hard Safety Core: native ES_PASSWORD / EM_GETPASSWORDCHAR -> immediate block.
-        match native_edit(pid) {
-            Err(()) => return None,
-            Ok(Some(h)) => return Some(Self::Native(h)),
-            Ok(None) => {}
-        }
-        // Hard Safety Core: UIA IsPassword -> immediate block.
-        let api = focus_api();
-        if let Some(ref uia) = api {
-            if unsafe {
-                uia.GetFocusedElement()
-                    .ok()
-                    .is_some_and(|el| el.CurrentIsPassword().is_ok_and(|v| v.as_bool()))
-            } {
-                return None;
-            }
-            if let Some(el) = Self::focused(uia, pid, true) {
-                return Some(Self::Automation(uia.clone(), el, true));
-            }
-            // Do not blindly type into non-editable windows (e.g. Calculator buttons);
-            // only allow Window fallback when UIA confirms a non-button canvas/pane/editor surface.
-            if Self::canvas_focus(uia, hwnd, pid).is_some() {
-                return Some(Self::Window((hwnd, api)));
-            }
-            return None;
-        }
-        None
-    }
     // Equality on the bound, focused, non-password Edit only.
     fn equals(&self, text: &str) -> bool {
         use windows::Win32::{
@@ -734,22 +697,12 @@ impl Recipient {
         let focus = super::voice::speech_focus(origin.hotkey);
         let idle = dictation::idle_since()?;
         let pid = probe::owner_of(probe::hwnd(focus.0)).0;
-        if pid == 0 || pid == std::process::id() || !origin.valid() {
+        if pid == 0 || pid == std::process::id() || !origin.valid() || is_desktop_or_shell(focus.0) {
             return None;
         }
         let birth = probe::start_time(pid)?;
-        // When an anchor is known in ANOTHER window (e.g. focus drifted to Paint/Calculator),
-        // require a strict verified edit so Smart Caret-Lock pulls focus back to the real editor.
-        // Inside the SAME anchored window, allow bind_dictation fallback so Chromium/Electron UIA
-        // hiccups never drop phrase #2 into the clipboard.
-        let field = if let Some(anchor) = anchor_hwnd {
-            if focus.0 == anchor && origin.hotkey {
-                Field::bind(pid, true).or_else(|| Field::bind_dictation(focus.0, pid))?
-            } else {
-                Field::bind(pid, true)?
-            }
-        } else if origin.hotkey {
-            Field::bind_dictation(focus.0, pid)?
+        let field = if origin.hotkey && anchor_hwnd == Some(focus.0) {
+            Field::bind(pid, true)?
         } else {
             Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?
         };
@@ -781,7 +734,26 @@ impl Recipient {
     }
 }
 
+// Poll only the read-only binding. Never put a packet sender inside this loop.
+fn await_field<T>(hotkey: bool, mut probe: impl FnMut() -> Result<Option<T>, String>) -> Result<Option<T>, String> {
+    let until = Instant::now() + Duration::from_millis(950);
+    loop {
+        let field = probe()?;
+        if field.is_some() || !hotkey || Instant::now() >= until { return Ok(field); }
+        std::thread::sleep(Duration::from_millis(32));
+    }
+}
+
+#[test]
+fn lost_first_focus_recovers_before_dispatch_and_stop_ends_wait() {
+    let mut probes = 0;
+    let field = await_field(true, || { probes += 1; Ok((probes == 2).then_some(7)) }).unwrap();
+    assert_eq!((field, probes), (Some(7), 2));
+    assert!(await_field::<()>(true, || Err(CHANGED.into())).is_err());
+}
+
 struct CaretAnchor {
+    input: u64,
     edit: Field,
     hwnd: isize,
     pid: u32,
@@ -794,65 +766,40 @@ pub(super) struct Session {
     active: bool,
     recipient: Option<Recipient>,
     anchor: Option<CaretAnchor>,
-    pending: std::collections::VecDeque<String>,
     pub(super) clipboard: crate::clipboard::Pending,
 }
 impl Session {
+    // Bind before the first segment, not after the first successful insertion.
+    pub fn arm(&mut self) {
+        let (hwnd, input) = crate::voice::speech_focus(true);
+        let pid = probe::owner_of(probe::hwnd(hwnd)).0;
+        if pid == 0 || pid == std::process::id() || is_desktop_or_shell(hwnd) { return; }
+        if let Some(birth) = probe::start_time(pid)
+            && let Some(edit) = Field::bind(pid, false)
+            && addressed::valid_focus((hwnd, input), crate::voice::speech_focus(true)) {
+            self.anchor = Some(CaretAnchor { input, edit, hwnd, pid, birth });
+        }
+    }
     fn remember_anchor(&mut self, recipient: &Recipient) {
         let mut edit = recipient.field.clone();
         if let Field::Automation(_,_,continuous) = &mut edit { *continuous = false; }
         self.anchor = Some(CaretAnchor {
-            hwnd: recipient.focus.0, pid: recipient.pid, birth: recipient.birth, edit,
+            input: recipient.focus.1, hwnd: recipient.focus.0, pid: recipient.pid, birth: recipient.birth, edit,
         });
     }
 
-    /// Smart Caret-Lock: if focus drifted to Desktop/Taskbar/Toast/WinDive (not a
-    /// password field and not another intentional text editor), automatically
-    /// restore focus back to the remembered editable window so the user doesn't
-    /// have to manually click back onto the blinking caret.
-    pub fn restore_caret(&mut self, origin: &mut Option<Origin>) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+    // Restore a transiently lost caret only inside the original foreground window.
+    // Never activate another window or override deliberate physical input.
+    fn restore_caret(&self, origin: &mut Option<Origin>) -> bool {
         let Some(anchor) = self.anchor.as_ref() else { return false };
-        // Never yank focus away from a password field (Hard Safety Core).
-        if !clipboard_safe() {
-            return false;
-        }
+        let before = anchor.input;
         let target = probe::hwnd(anchor.hwnd);
-        let alive = unsafe {
-            IsWindow(Some(target)).as_bool()
-                && IsWindowVisible(target).as_bool()
-                && !IsIconic(target).as_bool()
-        };
-        if !alive
+        if !addressed::valid_focus((anchor.hwnd, before), crate::voice::speech_focus(true))
+            || !origin.as_ref().is_some_and(|o| o.hotkey && o.same_window())
             || probe::owner_of(target).0 != anchor.pid
             || probe::start_time(anchor.pid) != Some(anchor.birth)
-        {
-            self.anchor = None;
-            return false;
-        }
-        // Only auto-refocus when the current foreground is NOT already a valid
-        // non-shell app window with a live text field (respect intentional window switches).
-        let cur = crate::scene::window();
-        if cur == anchor.hwnd && Field::bind(anchor.pid,true).is_some() {
-            return origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd));
-        }
-        let cur_pid = probe::owner_of(probe::hwnd(cur)).0;
-        let cur_is_real_app = cur != 0
-            && cur_pid != 0
-            && cur_pid != std::process::id()
-            && !is_desktop_or_shell(cur);
-        if cur_is_real_app && Field::bind(cur_pid, true).is_some() {
-            return false;
-        }
-        let before = crate::voice::speech_input(true);
-        crate::platform::win::input::activate_window(target);
-        let deadline = Instant::now() + Duration::from_millis(90);
-        while crate::scene::window() != anchor.hwnd && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        if crate::scene::window() != anchor.hwnd || !clipboard_safe() { return false; }
-        // Activation may select a default button or panel. Keep the original
-        // element in this apartment only, then verify live focus independently.
+            || !clipboard_safe() { return false; }
+        // Keep the original element in this apartment and verify focus independently.
         if !anchor.edit.current(anchor.pid) {
             if Field::bind(anchor.pid,true).is_some() || before != crate::voice::speech_input(true) {
                 return false;
@@ -887,7 +834,7 @@ impl Session {
             if Instant::now() >= until { return false; }
             std::thread::sleep(Duration::from_millis(6));
         }
-        origin.as_mut().is_some_and(|o| o.retarget_dictation(anchor.hwnd))
+        origin.as_mut().is_some_and(|o| o.refresh_for_dictation())
     }
 
     pub fn suspend(&mut self) {
@@ -895,22 +842,18 @@ impl Session {
         self.recipient = None;
     }
     pub fn cancel(&mut self) {
-        self.pending.clear();
         self.suspend();
         self.anchor = None;
         self.active = false;
         self.clipboard = Default::default();
     }
-    fn enqueue_pending(&mut self, text: &str) -> Result<(), String> {
-        if text.trim().is_empty() || crate::drive::private_text(text) || crate::drive::sensitive(text) {
-            return Err(CHANGED.into());
-        }
-        if self.pending.len() >= 8 {
-            if let Some(old) = self.pending.pop_front() && clipboard_safe() {
-                let _ = self.clipboard.append(&old);
-            }
-        }
-        self.pending.push_back(text.to_owned());
+    // Only a known, pre-dispatch failure is eligible. The clipboard is committed
+    // on normal finish, never on cancellation or in a protected field.
+    fn undelivered(&mut self, text: &str) -> Result<(), String> {
+        self.suspend();
+        if !clipboard_safe() || crate::drive::sensitive(text) { return Err(FIELD_UNAVAILABLE.into()); }
+        self.clipboard.append(text)?;
+        crate::health(format_args!("dictation_field verified=false queued_for_finish=true"));
         Ok(())
     }
     fn pause_reason(&self) -> &'static str {
@@ -946,90 +889,47 @@ impl Session {
     pub fn dictate(&mut self, engine: &mut Drive, text: &str, end: Instant, started: Instant) -> Result<(), String> {
         engine.sent_text = false;
         engine.verified_note = false;
-        // Drain the release of the hotkey before executing. If focus moved or no
-        // edit field is active (Alt+Tab, click away, closed popup), preserve the
-        // dictated phrase in the clipboard buffer unless focus is a password field.
-        if engine.origin.as_ref().is_some_and(|origin| origin.hotkey) {
+        let hotkey = engine.origin.as_ref().ok_or(CHANGED)?.hotkey;
+        if hotkey {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU};
-            let held = || [VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU].iter()
-                .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0);
             let deadline = Instant::now() + Duration::from_millis(650);
-            while held() {
+            while [VK_CONTROL, VK_LWIN, VK_RWIN, VK_MENU].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) {
                 engine.check(false)?;
-                if Instant::now() >= deadline {
-                    return Err("Отпустите горячие клавиши и повторите фразу.".into());
-                }
+                if Instant::now() >= deadline { return Err("Отпустите горячие клавиши и повторите фразу.".into()); }
                 std::thread::sleep(Duration::from_millis(8));
             }
-            engine.check(false)?;
-            if !engine.origin.as_ref().is_some_and(Origin::valid) {
-                let refreshed = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation)
-                    || self.restore_caret(&mut engine.origin);
-                if !refreshed {
-                    self.suspend();
-                    if dictation::idle_since().is_some_and(|idle| idle < end) && clipboard_safe() {
-                        // Queue once in RAM instead of flashing "Верните курсор" on a momentary focus hop;
-                        // only fall back to clipboard if desktop/no-window persists across phrases.
-                        if self.pending.is_empty() {
-                            return self.enqueue_pending(text);
-                        }
-                        let mut batch: Vec<String> = self.pending.drain(..).collect();
-                        batch.push(text.to_owned());
-                        crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                            "Return cursor to a field · text in clipboard (Ctrl+V)",
-                            "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
-                        return self.clipboard.append(&batch.join(" "));
-                    }
-                    return Err(CHANGED.into());
-                }
-            }
         }
-        // A click or Alt+Tab invalidates the old lease, not the dictation session.
-        // Patiently rebind the focused editor (surviving brief Chromium/Electron UIA flickers)
-        // instead of dropping a phrase into clipboard and flashing a false error.
-        if self.recipient.as_ref().is_some_and(|r| !r.live()) {
+        // The witness and editor must refer to the same physical input epoch.
+        if self.recipient.as_ref().is_some_and(|r| !r.current()
+            || !addressed::valid_focus(r.focus, crate::voice::speech_focus(hotkey))
+            || !engine.origin.as_ref().is_some_and(Origin::valid)) {
             self.suspend();
         }
         if self.recipient.is_none() {
-            let is_hotkey = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?.hotkey;
-            let anchor_hwnd = is_hotkey.then(|| self.anchor.as_ref().map(|a| a.hwnd)).flatten();
-            let mut bound = engine.origin.as_ref().and_then(|o| Recipient::bind_field(o, anchor_hwnd));
-            if bound.is_none() && is_hotkey && self.restore_caret(&mut engine.origin) {
-                if let Some(ref o) = engine.origin {
-                    bound = Recipient::bind_field(o, anchor_hwnd);
+            let anchor = self.anchor.as_ref().map(|a| a.hwnd);
+            let mut restored = false;
+            let bound = await_field(hotkey, || {
+                engine.check(false)?;
+                let o = engine.origin.as_mut().ok_or(CHANGED)?;
+                if hotkey && !o.valid() && !o.refresh_for_dictation() {
+                    return Ok(None);
                 }
-            }
-            if bound.is_none() && is_hotkey {
-                for _ in 0..4 {
-                    std::thread::sleep(Duration::from_millis(40));
-                    engine.check(false)?;
-                    let _ = engine.origin.as_mut().is_some_and(Origin::refresh_for_dictation);
-                    let Some(ref o) = engine.origin else { break };
-                    bound = Recipient::bind_field(o, anchor_hwnd);
-                    if bound.is_some() { break; }
+                let got = Recipient::bind_field(o, anchor);
+                if hotkey && got.is_none() && !restored && anchor.is_some() {
+                    restored = true;
+                    self.restore_caret(&mut engine.origin);
                 }
-            }
-            let origin = engine.origin.as_ref().ok_or_else(|| CHANGED.to_owned())?;
+                Ok(got)
+            })?;
             let Some(mut recipient) = bound else {
-                if dictation::idle_since().is_none_or(|idle| idle >= end) && !origin.hotkey {
-                    return Err(LEASE_CHANGED.into());
+                engine.check(false)?;
+                if hotkey && dictation::idle_since().is_some()
+                    && engine.origin.as_ref().is_some_and(Origin::same_window) {
+                    return self.undelivered(text);
                 }
-                if origin.hotkey && clipboard_safe() {
-                    // Never lose phrase #1 into a non-editor window (e.g. Calculator): hold in RAM
-                    // queue so all phrases flush in order once focus returns to a real editor.
-                    if self.pending.len() < 3 {
-                        return self.enqueue_pending(text);
-                    }
-                    let mut batch: Vec<String> = self.pending.drain(..).collect();
-                    batch.push(text.to_owned());
-                    crate::overlay::answer(crate::scene::window(), crate::i18n::bi(
-                        "Return cursor to a field · text in clipboard (Ctrl+V)",
-                        "Верните курсор в поле · текст в буфере (Ctrl+V)"), None);
-                    return self.clipboard.append(&batch.join(" "));
-                }
-                if !origin.valid() { return Err(CHANGED.into()); }
                 return Err(FIELD_UNAVAILABLE.into());
             };
+            let origin = engine.origin.as_ref().ok_or(CHANGED)?;
             if recipient.stream.idle >= end && !origin.hotkey { return Err(LEASE_CHANGED.into()); }
             if origin.hotkey {
                 crate::diagnostic::step("dictate", if self.active { "field_rebound" } else { "field_bound" });
@@ -1047,15 +947,6 @@ impl Session {
             self.active = true;
             self.typing.store(true, SeqCst);
         }
-        // Flush any queued RAM phrases in exact order before typing the current phrase (each inserted once).
-        if !self.pending.is_empty() {
-            let mut combined = self.pending.drain(..).collect::<Vec<_>>().join(" ");
-            if !combined.is_empty() {
-                combined.push(' ');
-            }
-            combined.push_str(text);
-            return self.insert(engine, &combined, end);
-        }
         self.insert(engine, text, end)
     }
     pub fn insert(&mut self, engine: &mut Drive, text: &str, end: Instant) -> Result<(), String> {
@@ -1067,24 +958,12 @@ impl Session {
             self.suspend();
             return Err(LEASE_CHANGED.into());
         }
-        if bound && dictation::idle_since() != Some(recipient.stream.idle) {
-            // Harmless click/key inside the same live editor: refresh idle lease without dropping text.
-            if let Some(now_idle) = dictation::idle_since() && recipient.field.current(recipient.pid) {
-                recipient.stream.idle = now_idle;
-            } else {
-                self.suspend();
-                if clipboard_safe() {
-                    return self.enqueue_pending(text);
-                }
-                return Err(LEASE_CHANGED.into());
-            }
-        }
         if !recipient.current() {
+            if bound && engine.origin.as_ref().is_some_and(Origin::same_window) {
+                return self.undelivered(text);
+            }
             let reason = self.pause_reason();
             self.suspend();
-            if bound && clipboard_safe() {
-                return self.enqueue_pending(text);
-            }
             return Err(reason.into());
         }
         let Some(literal) = recipient
@@ -1126,11 +1005,7 @@ impl Session {
         }
         if outcome.is_err() {
             self.suspend();
-            // If typing was rejected before any character was sent (e.g. momentary
-            // focus hop), queue once in RAM instead of losing text or flashing a false error.
-            if bound && !engine.sent_text && clipboard_safe() && self.enqueue_pending(text).is_ok() {
-                return Ok(());
-            }
+            // A packet may already have been delivered. Never replay it.
         }
         outcome
     }

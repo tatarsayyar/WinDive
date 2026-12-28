@@ -57,7 +57,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.6.6";
+const VERSION: &str = "5.6.7";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -539,6 +539,7 @@ fn live(
                         resumes += 1;
                     }
                     heard_pcm = true;
+                    if dictate && trial.is_none() && !ui::coaching() { duplex.arm(); }
                     paused = false;
                     #[cfg(feature = "desktop-lab")]
                     lab::signal("ready");
@@ -611,48 +612,12 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    let mut invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
-                    let mut changed_input = physical != voice::speech_input(dictate);
-                    // During hotkey dictation, minor clicks/scrolls or transient focus loss
-                    // (toast/popup/desktop/WinDive) must not break typing: refresh to the new
-                    // editable window OR let Smart Caret-Lock restore focus back to the caret.
-                    if (invalid_origin || changed_input)
-                        && dictate && literal && !ui::coaching() && trial.is_none()
-                        && (origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation)
-                            || duplex.restore_caret(&mut origin))
-                    {
-                        invalid_origin = false;
-                        changed_input = false;
-                    }
-                    // Also handle harmless clicks/typing when origin is still None or momentarily
-                    // behind an Electron/Chromium UIA tick: never drop into clipboard if a real
-                    // non-password app window is focused right now.
-                    if (invalid_origin || changed_input) && dictate && literal && !ui::coaching() && trial.is_none() {
-                        let hwnd = scene::window();
-                        if !duplex::is_desktop_or_shell(hwnd)
-                            && platform::win::probe::owner_of(platform::win::probe::hwnd(hwnd)).0 != std::process::id()
-                        {
-                            let _ = origin.as_mut().is_some_and(voice::Origin::refresh_for_dictation);
-                            invalid_origin = false;
-                            changed_input = false;
-                        }
-                    }
-                    if invalid_origin || changed_input {
-                        if dictate && literal && !ui::coaching() && trial.is_none()
-                            && duplex::clipboard_safe()
-                            && duplex.clipboard.append(&task).is_ok()
-                        {
-                            duplex.suspend();
-                            health(format_args!("dictation_clipboard_fallback input={changed_input} origin={invalid_origin}"));
-                            let caption = i18n::bi(
-                                "Return cursor to a field · text in clipboard (Ctrl+V)",
-                                "Верните курсор в поле · текст в буфере (Ctrl+V)",
-                            );
-                            overlay::answer(scene::window(), caption, None);
-                            badge.after(Instant::now(), 9500, win::monitor::user_input_count());
-                            emit(caption.into());
-                            continue;
-                        }
+                    let invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
+                    let changed_input = physical != voice::speech_input(dictate);
+                    // Only live local dictation may wait for its original editor to return.
+                    let recoverable = dictate && literal && !ui::coaching() && trial.is_none()
+                        && origin.as_ref().is_some_and(|o| o.hotkey);
+                    if (invalid_origin || changed_input) && !recoverable {
                         errors += 1;
                         missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
@@ -743,8 +708,8 @@ fn live(
                             if dictate && !engine.sent_text && duplex.clipboard.active() {
                                 if ui::coaching() { break Err("coach_no_field".into()); }
                                 let caption = i18n::bi(
-                                    "Return cursor to a field · text in clipboard (Ctrl+V)",
-                                    "Верните курсор в поле · текст в буфере (Ctrl+V)",
+                                    "Field unavailable. Copying on stop.",
+                                    "Нет поля ввода. При остановке текст попадёт в буфер.",
                                 );
                                 overlay::show(scene::window(), caption, None);
                                 emit(caption.into());
@@ -856,7 +821,9 @@ fn live(
         overlay::hide();
         let copied = !ui::coaching() && (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
             && outcome.is_ok() && duplex.clipboard.active();
-        let published=if copied {duplex.clipboard.publish()}else{Ok(())};
+        let published = if !copied { Ok(()) }
+            else if duplex::clipboard_safe() { duplex.clipboard.publish() }
+            else { Err(duplex::FIELD_UNAVAILABLE.to_owned()) };
         duplex.cancel();
         engine.nav.cancel();
         released?;

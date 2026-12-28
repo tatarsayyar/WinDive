@@ -547,20 +547,10 @@ impl Origin {
             && self.focus.0 == crate::scene::window()
     }
 
-    /// While hotkey dictation is active, moving the mouse, scrolling, clicking,
-    /// or moving focus into another normal application window must not drop the
-    /// spoken phrase. Refresh to the current live non-WinDive foreground window
-    /// while keeping the audio generation check intact.
+    // Never adopt a different foreground window during an utterance.
     pub(super) fn refresh_for_dictation(&mut self) -> bool {
-        self.retarget_dictation(crate::scene::window())
-    }
-
-    /// Retarget hotkey dictation to a specific verified non-WinDive, non-shell HWND
-    /// (used both for current foreground and after Smart Caret-Lock refocus).
-    pub(super) fn retarget_dictation(&mut self, hwnd: isize) -> bool {
-        if !self.hotkey || self.epoch.load(Ordering::Acquire) != self.generation {
-            return false;
-        }
+        let hwnd = self.focus.0;
+        if !self.hotkey || !self.same_window() { return false; }
         if hwnd == 0 || crate::duplex::is_desktop_or_shell(hwnd) {
             return false;
         }
@@ -572,7 +562,6 @@ impl Origin {
         if now == u64::MAX {
             return false;
         }
-        self.focus.0 = hwnd;
         self.focus.1 = now;
         true
     }

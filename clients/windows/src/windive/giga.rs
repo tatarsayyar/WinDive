@@ -585,6 +585,7 @@ const E2E: &str = r#" !"%&'+,-./0123456789:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi
 // (99) is *not* a thread count. Passing it to slot 24 creates 98 workers
 // per session, including each of the four RNN-T graphs.
 fn session_options(a: &Rc<Api>, threads: i32, optimization: i32) -> R<Obj> {
+    const DISABLE_CPU_MEM_ARENA: usize = 19;
     const SET_GRAPH_OPTIMIZATION: usize = 23;
     const SET_INTRA_OP_THREADS: usize = 24;
     const SET_INTER_OP_THREADS: usize = 25;
@@ -594,6 +595,7 @@ fn session_options(a: &Rc<Api>, threads: i32, optimization: i32) -> R<Obj> {
     let mut p = null_mut();
     ort!(a, 10, (*mut P), &mut p);
     let opts = Obj(p, a.clone(), 100);
+    if threads > 1 { ort!(a, DISABLE_CPU_MEM_ARENA, (P), opts.0); }
     ort!(a, SET_GRAPH_OPTIMIZATION, (P, i32), opts.0, optimization);
     ort!(a, SET_INTRA_OP_THREADS, (P, i32), opts.0, threads);
     ort!(a, SET_INTER_OP_THREADS, (P, i32), opts.0, 1);
@@ -612,14 +614,8 @@ fn ort_config(rnnt: bool) -> (i32, i32) {
     if !rnnt {
         return (1, 2);
     }
-    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-    let threads = if cores >= 8 {
-        4
-    } else if cores >= 4 {
-        3
-    } else {
-        2
-    };
+    // One encoder helper. The decoder and frontend remain single-threaded.
+    let threads = 2;
     // A/B overrides apply only to explicit file-based diagnostics, never to Live.
     if std::env::args_os()
         .nth(1)
@@ -634,8 +630,6 @@ fn ort_config(rnnt: bool) -> (i32, i32) {
             .filter(|n|matches!(n, 0 | 1 | 2 | 99)).unwrap_or(2);
         return (threads, opt);
     }
-    // Benchmarked on GigaAM v4 RNN-T (904 MiB): 4 intra-op threads + ORT_ENABLE_EXTENDED (2)
-    // cuts streaming inference RTF by ~25% while also minimizing cold load latency.
     (threads, 2)
 }
 
@@ -666,7 +660,7 @@ pub struct Giga {
     env: Obj,
     pcm: Vec<i16>,
     fft: Fft320,
-    mel: Vec<f32>,
+    mel: Vec<(u8, u8, f32)>,
     cfg: Value,
     vocab: Vec<String>,
     text: String,
@@ -743,6 +737,9 @@ impl Giga {
         };
         let window = npy(&load(&format!("{prefix}/window.npy"), 4096)?.1, 320)?;
         let mel = npy(&load(&format!("{prefix}/mel.npy"), 65536)?.1, 161 * 64)?;
+        // Keep the original accumulation order. The signed filter bank is mostly zero.
+        let mel = mel.into_iter().enumerate().filter(|&(_, w)| w != 0.0)
+            .map(|(i, w)| ((i / 64) as u8, (i % 64) as u8, w)).collect();
         let fft = Fft320::new(&window)?;
         let cfg: Value =
             serde_json::from_slice(&load(&format!("{prefix}/streaming.json"), 65536)?.1).map_err(|_| INVALID)?;
@@ -913,10 +910,8 @@ impl Giga {
             let audio = &self.pcm[index * 160..][..320];
             self.fft.power(audio, &mut power);
             let mut bands = [0f32; 64];
-            for (&p, filters) in power.iter().zip(self.mel.chunks_exact(64)) {
-                for (band, f) in bands.iter_mut().zip(filters) {
-                    *band += f * p;
-                }
+            for &(bin, band, weight) in &self.mel {
+                bands[band as usize] += weight * power[bin as usize];
             }
             for (i, b) in bands.iter().enumerate() {
                 out[i * self.chunk + index] = b.clamp(1e-9, 1e9).ln();
