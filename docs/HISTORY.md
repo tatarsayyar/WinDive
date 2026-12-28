@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.7 · 2026-12-28
+
+[cc6fd4f](https://github.com/tatarsayyar/WinDive/commit/cc6fd4fa633c95050d31c13f73dd7bc13cf348be)
+
+- При старте диктовки WinDive запоминает поле ввода. При краткой потере фокуса он ждёт его восстановления в исходном окне до 950 мс. Если отправка уже началась, программа не вводит фразу повторно.
+- Когда поле недоступно, WinDive предупреждает о резервном копировании при обычной остановке. Защищённые поля и отмена исключены.
+- У GigaAM v4 RNN-T остались те же веса FP32. На 16 записях Google FLEURS все расшифровки совпали с 5.6.6. В фоновом тесте на MOEX-WIN медиана частной памяти снизилась с 1005 до 978 МиБ, число потоков с 9 до 7, время CPU со 111,6 до 94,2 с. Медианная задержка после речи составила 654,5 мс против 652,5 мс. Результаты относятся к отдельному процессу проверки речи.
+
+WinDive.exe SHA-256 `927DB0BEC87F0A347D76DFD2ED38C9277EF1297F76D36A34070C08C922CEB0C9`
+
 ## 5.6.6 · 2026-12-28
 
 [734401d](https://github.com/tatarsayyar/WinDive/commit/734401db53104ee41b8f5c734ca0b4712fb812cf)
