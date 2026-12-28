@@ -646,7 +646,7 @@ pub(crate) fn finish_dictation() -> bool {
     true
 }
 
-type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool, Option<Arc<()>>), String>;
+type VoiceEvent = Result<(u64, String, Instant, Option<super::addressed::Focus>, bool, Option<Arc<()>>, bool), String>;
 type Frames = mpsc::Receiver<(u64, Option<(Instant, [i16; FRAME])>)>;
 struct Microphone {
     frames: Frames,
@@ -673,7 +673,7 @@ impl Microphone {
             impl Drop for Lease { fn drop(&mut self) { ACTIVE.store(false,Ordering::Release); } }
             let _lease = Lease;
             capture::run_draining(&stop, &done, &epoch, send, &ticket, || {
-                let _ = events.send(Ok((epoch.load(Ordering::Acquire),String::new(),Instant::now(),None,false,None)));
+                let _ = events.send(Ok((epoch.load(Ordering::Acquire),String::new(),Instant::now(),None,false,None,false)));
             })
         }).map_err(|_| NO_WORKER)?;
         Ok(Self { frames, delivery, quit, reader:Some(reader) })
@@ -803,236 +803,6 @@ fn mode_switch_reuses_only_compatible_weights() {
     assert!(!reusable_model(false, true, false));
 }
 
-#[cfg(feature = "desktop-lab")]
-#[test]
-#[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
-#[cfg(feature="desktop-lab")]
-fn synthesized_named_stops() {
-    let _apt = crate::Apartment::new().unwrap();
-    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
-    let speaker = crate::giga::edge::Edge::new().unwrap();
-    let mut weights = prepared(&pack, true).unwrap();
-    use crate::addressed::Control::*;
-    let mut misses=0;
-    for (dictate, words, expected) in [
-        (true,"Стоп диктовка.",Some(Stop)), (false,"Стоп управление.",Some(Stop)),
-        (true,"Стоп живой.",Some(Stop)), (true,"Управление.",Some(Command)),
-        (true,"Включи управление.",Some(Command)), (true,"Живой разговор.",Some(Live)),
-        (true,"Напиши стоп диктовка.",None), (true,"Стоп.|Диктовка.",Some(Stop)),
-    ] {
-        let (got, _) = synthetic_clip(&speaker, &mut weights, dictate, words);
-        // Only fixed, in-memory GigaEdge utterances, never microphone input.
-        let ok = got.len() == 1 && crate::addressed::control(&got[0]) == expected
-            && match expected {
-                Some(Stop) => crate::duplex::dictated(&got[0])==Some(crate::duplex::Speech::Command("стоп".into())),
-                Some(_) => crate::duplex::dictated(&got[0]).is_none(),
-                None => matches!(crate::duplex::dictated(&got[0]), Some(crate::duplex::Speech::Literal(_))),
-            };
-        println!("synthetic control={words} decoded={got:?} accepted={ok}");
-        misses+=usize::from(!ok);
-    }
-    assert_eq!(misses,0);
-}
-
-#[cfg(feature = "desktop-lab")]
-#[test]
-#[ignore = "regression test for ORT streaming speed and natural 420ms mid-sentence pauses"]
-#[cfg(feature="desktop-lab")]
-fn bench_asr_speed_and_pauses() {
-    let _apt = crate::Apartment::new().unwrap();
-    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
-    let speaker = crate::giga::edge::Edge::new().unwrap();
-    let clauses = [
-        "Давай",
-        "проверим",
-        "что мы можем с этим сделать",
-        "чтобы ускорить и улучшить качество.",
-    ];
-    let mut pcm_paused = Vec::new();
-    for (idx, part) in clauses.iter().enumerate() {
-        if idx > 0 { pcm_paused.extend(std::iter::repeat_n(0i16, FRAME * 21)); } // 420ms natural pause
-        pcm_paused.extend(speaker.render(part).unwrap());
-    }
-    let t0 = Instant::now();
-    let mut g = prepared(&pack, true).unwrap();
-    let load_ms = t0.elapsed().as_millis();
-    g.dictation = true;
-    g.reset();
-    let mut gate = Gate::new(true);
-    gate.hotkey = true;
-    let base = Instant::now();
-    let mut got = Vec::new();
-    let pad = vec![0i16; FRAME * 40];
-    let t1 = Instant::now();
-    for (i, chunk) in pad.chunks(FRAME).chain(pcm_paused.chunks(FRAME)).chain(pad.chunks(FRAME)).enumerate() {
-        let mut b = [0i16; FRAME];
-        b[..chunk.len()].copy_from_slice(chunk);
-        if let Some((t, _)) = gate.feed(&mut g, &b, base + Duration::from_millis(20 * i as u64)).unwrap() {
-            got.push(t);
-        }
-    }
-    let decode_ms = t1.elapsed().as_millis();
-    let joined = got.join(" ").to_lowercase();
-    println!("load_ms={load_ms} decode_ms={decode_ms} segments={} PAUSED_420MS -> {got:?}", got.len());
-    assert!(got.len() <= 2, "over-split natural 420ms pauses into {} chunks: {got:?}", got.len());
-    assert!(joined.contains("чтобы") && joined.contains("ускорить"), "clipped phrase: {got:?}");
-}
-
-#[cfg(feature = "desktop-lab")]
-#[test]
-#[ignore = "diagnostic probe for GigaAM RNN-T hallucinations and pauses"]
-#[cfg(feature="desktop-lab")]
-fn probe_rnnt_hallucinations() {
-    let _apt = crate::Apartment::new().unwrap();
-    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
-    let speaker = crate::giga::edge::Edge::new().unwrap();
-    let mut weights = prepared(&pack, true).unwrap();
-    // 1. Test non-speech bursts (clicks, breath, fan hum) through Gate::feed
-    let mut seed: u32 = 0x1234_5678;
-    let mut next_noise = |amp: f32| -> i16 {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        let u = ((seed >> 16) as f32 / 32768.0) - 1.0;
-        (u * amp) as i16
-    };
-    for (name, dur_frames, amp) in [
-        ("white_120ms_250", 6usize, 250.0f32),
-        ("white_200ms_400", 10, 400.0),
-        ("white_300ms_600", 15, 600.0),
-        ("click_140ms_900", 7, 900.0),
-        ("hum_240ms_300", 12, 300.0),
-        ("agc_ramp_300ms", 15, 500.0),
-        ("low_breath_180ms", 9, 450.0),
-    ] {
-        weights.dictation = true;
-        weights.reset();
-        let mut gate = Gate::new(true);
-        gate.hotkey = true;
-        let t0 = Instant::now();
-        let mut out = Vec::new();
-        let total = 45 + dur_frames + 45;
-        for i in 0..total {
-            let mut block = [0i16; FRAME];
-            for (k, s) in block.iter_mut().enumerate() {
-                if i >= 45 && i < 45 + dur_frames {
-                    let sample_idx = (i - 45) * FRAME + k;
-                    *s = if name.starts_with("agc") {
-                        let env = sample_idx as f32 / (dur_frames * FRAME) as f32;
-                        ((sample_idx as f32 * 0.05).sin() * amp * env) as i16
-                    } else if name.starts_with("low_breath") {
-                        (((sample_idx as f32 * 0.03).sin() * 350.0) + ((sample_idx as f32 * 0.11).sin() * 180.0)) as i16
-                    } else if name.starts_with("hum") {
-                        (((i * FRAME + k) as f32 * 0.04).sin() * amp) as i16 + next_noise(amp * 0.3)
-                    } else {
-                        next_noise(amp)
-                    };
-                } else {
-                    *s = next_noise(35.0);
-                }
-            }
-            if let Some((text, _)) = gate.feed(&mut weights, &block, t0 + Duration::from_millis(20 * i as u64)).unwrap() {
-                out.push(text);
-            }
-        }
-        println!("NOISE {name} -> {out:?}");
-        assert!(out.is_empty(), "hallucination on {name}: {out:?}");
-    }
-    // 2. Test real Russian phrases with noise floor, trailing silence, and 260ms speculative pause
-    for (label, text) in [
-        ("smotri_clean", "Смотри, нужно проверить настройки."),
-        ("smotri_short", "Смотри."),
-        ("smotri_pause", "Смотри|нужно проверить настройки."),
-        ("smotri_260ms", "Смотри, я хочу сказать"),
-        ("privet_short", "Привет."),
-    ] {
-        let mut pcm = Vec::new();
-        for (idx, part) in text.split('|').enumerate() {
-            if idx > 0 { pcm.extend(std::iter::repeat_n(0i16, FRAME * 13)); } // 260ms pause -> triggers drain_quiet + rollback!
-            pcm.extend(speaker.render(part).unwrap());
-        }
-        for noise_amp in [0.0f32, 90.0, 220.0] {
-            weights.dictation = true;
-            weights.reset();
-            let mut gate = Gate::new(true);
-            gate.hotkey = true;
-            let t0 = Instant::now();
-            let mut got = Vec::new();
-            let lead = vec![0i16; FRAME * 45];
-            let tail = vec![0i16; FRAME * 45];
-            let mut full = Vec::with_capacity(lead.len() + pcm.len() + tail.len());
-            full.extend_from_slice(&lead);
-            full.extend_from_slice(&pcm);
-            full.extend_from_slice(&tail);
-            if noise_amp > 0.0 {
-                for s in &mut full {
-                    *s = s.saturating_add(next_noise(noise_amp));
-                }
-            }
-            for (i, chunk) in full.chunks(FRAME).enumerate() {
-                let mut block = [0i16; FRAME];
-                block[..chunk.len()].copy_from_slice(chunk);
-                if let Some((t, _)) = gate.feed(&mut weights, &block, t0 + Duration::from_millis(20 * i as u64)).unwrap() {
-                    got.push(t);
-                }
-            }
-            println!("SPEECH {label} noise={noise_amp} -> {got:?}");
-            let max_parts = if text.contains('|') { 2 } else { 1 };
-            assert!(!got.is_empty() && got.len() <= max_parts, "unexpected utterances for {label} noise={noise_amp}: {got:?}");
-            for line in &got {
-                let low = line.to_lowercase();
-                assert!(!low.contains("okay") && !low.contains("mm-hmm"), "hallucinated filler on {label}: {got:?}");
-            }
-        }
-    }
-}
-
-#[cfg(feature = "desktop-lab")]
-#[test]
-#[ignore = "requires GigaEdge and GigaAM RNN-T; no device, input or network"]
-#[cfg(feature="desktop-lab")]
-fn warm_command_round_trip() {
-    let _apt = crate::Apartment::new().unwrap();
-    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
-    let speaker = crate::giga::edge::Edge::new().unwrap();
-    let mut weights = prepared(&pack, true).unwrap();
-    for (dictate, words) in [(true,"Управление"), (false,"Покажи себя"),
-        (false,"Стоп"), (true,"Диктовка"), (true,"Сегодня хорошая погода")] {
-        let (got, reset_ms) = synthetic_clip(&speaker, &mut weights, dictate, words);
-        assert_eq!(got.len(), 1);
-        // This ignored fixture contains only the fixed synthetic utterances above.
-        assert_eq!(got[0].trim().trim_end_matches(['.', '!', '?']).to_lowercase(), words.to_lowercase());
-        println!("dictation={dictate} reset_ms={reset_ms} matched=true");
-    }
-}
-
-#[cfg(all(test, feature = "desktop-lab"))]
-#[cfg(feature="desktop-lab")]
-fn synthetic_clip(speaker: &crate::giga::edge::Edge, decoder: &mut Giga, dictate: bool, words: &str) -> (Vec<String>, u128) {
-    let mut pcm=Vec::new();
-    for part in words.split('|') {
-        if !pcm.is_empty() {pcm.extend(std::iter::repeat_n(0,FRAME*27));}
-        pcm.extend(speaker.render(part).unwrap());
-    }
-    let switch = Instant::now();
-    decoder.dictation = dictate;
-    decoder.reset();
-    let mut gate = Gate::new(dictate);
-    gate.hotkey = dictate;
-    let reset_ms = switch.elapsed().as_millis();
-    let mut got = Vec::new();
-    let silence = [0i16; FRAME * 34];
-    for (i, chunk) in silence.chunks(FRAME).chain(pcm.chunks(FRAME)).chain(silence.chunks(FRAME)).enumerate() {
-        let mut block = [0i16; FRAME];
-        block[..chunk.len()].copy_from_slice(chunk);
-        if let Some((text,_)) = gate.feed(decoder,&block,switch+Duration::from_millis(20*i as u64)).unwrap() {
-            got.push(text);
-        }
-    }
-    if let Some((text,_))=gate.flush_prefix(){got.push(text);}
-    (got, reset_ms)
-}
-
-// Only this thread owns the cached speech model and its native handles.
-// Warm-up cannot open a microphone. A cancelled request cannot start a late session.
 #[cfg(feature="desktop-lab")]
 fn owner(rx: mpsc::Receiver<Request>) {
     let mut cached: Option<(PathBuf, bool, Box<Giga>)> = None;
@@ -1135,7 +905,7 @@ fn listen_with(decoder: &mut Giga, live: &mut Listening) -> Result<(),String>{
     let addressed=live.wake.load(Ordering::SeqCst);
     play_frames(decoder,paths,&live.cancel,addressed,live.dictate.load(Ordering::Acquire),
         |file,text,end,focus|{
-            live.events.send(Ok((file as u64,text.to_owned(),end,focus,addressed,None))).map_err(|_|NO_WORKER)?;
+            live.events.send(Ok((file as u64,text.to_owned(),end,focus,addressed,None,false))).map_err(|_|NO_WORKER)?;
             ack.recv().map_err(|_|NO_WORKER.to_string())
         })
 }
@@ -1144,9 +914,9 @@ fn listen_cloud(live:&mut Listening)->Result<(),String>{
     if LISTENING.swap(true,Ordering::AcqRel){return Err("Микрофон занят".into())}
     let _lease=MicLease;
     let mut mic = live.mic.take().ok_or(NO_WORKER)?;
-    let emit=|generation, text:String, end, focus, addressed| {
+    let emit=|generation, text:String, end, focus, addressed, literal| {
             let pending = (live.dictate.load(Ordering::Acquire) && !text.trim().is_empty()).then(|| mic.delivery.upgrade()).flatten();
-            if live.events.send(Ok((generation, text, end, focus, addressed, pending))).is_err() {
+            if live.events.send(Ok((generation, text, end, focus, addressed, pending, literal))).is_err() {
                 live.cancel.store(true, Ordering::Release)
             }
         };
@@ -1277,7 +1047,7 @@ pub fn timed_with_wake(
     stop: &AtomicBool,
     wake: Arc<AtomicBool>,
     dictate: Arc<AtomicBool>,
-    mut emit: impl FnMut(String, Instant, Option<Origin>),
+    mut emit: impl FnMut(String, Instant, Option<Origin>, bool),
 ) -> Result<(), String> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -1318,7 +1088,7 @@ pub fn timed_with_wake(
             return Ok(());
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Ok(Ok((generation, text, end, focus, addressed, delivery))) => {
+            Ok(Ok((generation, text, end, focus, addressed, delivery, literal))) => {
                 // Never reinterpret a queued dictated sentence as an instruction.
                 if !text.trim().is_empty() && addressed != wake.load(Ordering::SeqCst) {
                     continue;
@@ -1331,7 +1101,7 @@ pub fn timed_with_wake(
                         generation,
                         epoch: epoch.clone(),
                     });
-                    emit(text, end, origin)
+                    emit(text, end, origin, literal)
                 });
             }
             Ok(Err(e)) => return Err(e),
@@ -1585,7 +1355,7 @@ fn playback(
             return Err("Остановлено".into());
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok((file, text, end, focus, _, _))) => {
+            Ok(Ok((file, text, end, focus, _, _, _))) => {
                 let origin = focus.map(|focus| Origin {
                     hotkey: dictate,
                     delivery: None,

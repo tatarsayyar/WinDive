@@ -1,4 +1,4 @@
-//! A single Live session. Only final verbatim segments reach the input controller.
+//! A growing dictation prefix is literal. Only whole provider finals may control WinDive.
 use super::*;
 use crate::{
     brain::{key_pool, socket::Socket},
@@ -61,7 +61,7 @@ fn connect(key: String) -> Result<Socket, String> {
         url: WS.into(),
         model: MODEL.into(),
     })?;
-    ws.send(json!({"setup":{"model":format!("models/{MODEL}"),"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["ru-RU"]}}}))?;
+    ws.send(json!({"setup":{"model":format!("models/{MODEL}"),"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[settings::DEFAULT_CONTROL_WORD]}}}))?;
     let reply = ws.recv(Duration::from_secs(6)).map_err(|_| LOST)??;
     if !reply["setupComplete"].is_object() {
         return Err(LOST.into());
@@ -76,10 +76,76 @@ fn audio(ws: &Socket, packet: &mut Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
+// Interim hypotheses replace each other. Send only complete words shared
+// by two successive hypotheses. Never erase user input to repair a revision.
+#[derive(Default)]
+struct Prefix {
+    previous: String,
+    written: String,
+}
+impl Prefix {
+    fn advance(&mut self, text: &str, done: bool) -> String {
+        let words: Vec<_> = text.split_whitespace().collect();
+        let n = if done {
+            words.len()
+        } else {
+            let common = self
+                .previous
+                .split_whitespace()
+                .zip(&words)
+                .take_while(|(a, b)| a == *b)
+                .count();
+            self.previous.clear();
+            self.previous.push_str(text);
+            // The inflection of a word can still change as its neighbour
+            // arrives. Keep an extra word of context after the first packet.
+            common.min(words.len().saturating_sub(if self.written.is_empty() { 1 } else { 2 }))
+        };
+        let mut pos = self.written.split_whitespace().count();
+        if !done && pos == 0 {
+            // Reserve the opening for a wake phrase, including separated syllables.
+            use crate::addressed as a;
+            if n == 0
+                || a::addressed(text).is_some()
+                || a::control(text).is_some()
+                || a::inline(text).is_some()
+                || a::bare_stop(words[0])
+                || a::name_only(words[0])
+                || a::possibly_code(text)
+            {
+                return String::new();
+            }
+        }
+        // Realign around the last stable words if the final revised earlier
+        // punctuation, case, or the number of words (dates and numerals).
+        let same = |a: &str, b: &str| {
+            let clean = |s: &str| s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            clean(a) == clean(b)
+        };
+        if pos > 0 {
+            let anchor = self.written.split_whitespace().rev().take(3).collect::<Vec<_>>();
+            let at = (pos.saturating_sub(3)..=words.len().min(pos + 3))
+                .filter(|&j| j >= anchor.len() && anchor.iter().zip(words[..j].iter().rev()).all(|(a, b)| same(a, b)))
+                .min_by_key(|j| j.abs_diff(pos));
+            if let Some(j) = at {
+                pos = j
+            } else if !done {
+                return String::new();
+            }
+        }
+        if n <= pos {
+            return String::new();
+        }
+        let delta = words[pos..n].join(" ");
+        self.written = words[..n].join(" ");
+        delta
+    }
+}
+
 pub(super) fn stream(
     l: &Listening,
     rx: &Frames,
-    mut emit: impl FnMut(u64, String, Instant, Option<crate::addressed::Focus>, bool),
+    mut emit: impl FnMut(u64, String, Instant, Option<crate::addressed::Focus>, bool, bool),
 ) -> Result<(), String> {
     let start = Instant::now();
     let mut ws = open()?;
@@ -99,7 +165,8 @@ pub(super) fn stream(
     let mut tail = 0u32;
     let mut peak = 0f32;
     let mut ending = false;
-    let mut final_text = String::new();
+    let mut prefix = Prefix::default();
+    let mut last_emit = start;
     let mut renew = false;
     let mut recovered = false;
     let mut quiet = 0u32;
@@ -125,7 +192,7 @@ pub(super) fn stream(
             peak = 0.;
             envelope = 0.;
             packet.clear();
-            final_text.clear();
+            prefix = Prefix::default();
             quiet = 0;
             renew = false;
             pending = false;
@@ -133,6 +200,7 @@ pub(super) fn stream(
             drop(ws);
             ws = open()?;
             opened = Instant::now();
+            crate::health(format_args!("asr_mode_ready_ms={}", start.elapsed().as_millis()));
         }
         loop {
             let v = match ws.recv(Duration::ZERO) {
@@ -141,7 +209,7 @@ pub(super) fn stream(
                 Ok(Err(e)) if key_pool::is_quota_error(&e) => {
                     return Err("Лимит речи Google. Проверьте квоту в AI Studio.".into());
                 }
-                _ if !recovered && !pending && final_text.is_empty() && gate.voiced == 0 && flushing.is_none() => {
+                _ if !recovered && !pending && gate.voiced == 0 && flushing.is_none() => {
                     renew = true;
                     recovered = true;
                     break;
@@ -155,65 +223,83 @@ pub(super) fn stream(
                 return Err(LOST.into());
             }
             let c = &v["serverContent"];
-            if c["interimInputTranscription"]["text"].as_str().is_some_and(meaningful) {
+            if let Some(t) = c["interimInputTranscription"]["text"]
+                .as_str()
+                .filter(|t| meaningful(t))
+            {
                 if !pending {
+                    crate::health(format_args!("asr_interim_ms={}", start.elapsed().as_millis()));
                     crate::feedback::user_speaking();
                 }
                 pending = true;
                 PARTIAL.fetch_add(1, Ordering::Release);
+                if dictate
+                    && flushing.is_none()
+                    && gate.pending_stop.is_none()
+                    && t.len() <= 32768
+                    && gate.onset.is_some()
+                    && mode() == (dictate, addressed)
+                    && can_flush(&l.cancel, &l.epoch, generation)
+                {
+                    let delta = prefix.advance(t.trim(), false);
+                    if !delta.is_empty() {
+                        last_emit = Instant::now();
+                        crate::health(format_args!("dictation_delta_ms={}", start.elapsed().as_millis()));
+                        emit(generation, delta, last_emit, gate.onset, addressed, true);
+                    }
+                }
             }
             if let Some(t) = c["inputTranscription"]["text"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !can_flush(&l.cancel, &l.epoch, generation) || mode() != (dictate, addressed) {
+                if !can_flush(&l.cancel, &l.epoch, generation) {
                     return Ok(());
                 }
-                if !final_text.is_empty() && !t.starts_with(['.', ',', '!', '?', ':', ';']) {
-                    final_text.push(' ')
+                if mode() != (dictate, addressed) {
+                    break;
                 }
-                if final_text.len() + t.len() > 32768 {
+                if t.len() > 32768 {
                     return Err("Слишком длинная фраза.".into());
                 }
-                final_text.push_str(t);
-                pending = false;
                 last = Instant::now();
+                // A server final closes this segment even if the RDP noise floor
+                // never crosses local silence. Do not concatenate the next command.
+                let end = gate.last_voice.take().filter(|t| *t > last_emit).unwrap_or(last);
+                let streamed = !prefix.written.is_empty();
+                crate::health(format_args!(
+                    "asr_final_ms={} streamed={streamed}",
+                    start.elapsed().as_millis()
+                ));
+                let reply = if streamed {
+                    let rest = prefix.advance(t, true);
+                    (!rest.is_empty()).then_some((rest, end))
+                } else if dictate {
+                    gate.dictate_segment(t.into(), end)
+                } else {
+                    gate.recognized(t.into(), end, true, false, false)
+                };
+                if let Some((text, at)) = reply {
+                    last_emit = at;
+                    emit(generation, text, at, gate.onset, addressed, streamed)
+                }
+                prefix = Prefix::default();
+                if gate.pending_stop.is_none() {
+                    gate.onset = None
+                }
+                gate.voiced = 0;
+                pending = false;
+                prompted = false;
+                recovered = false;
             }
-        }
-        // Provider finals are pieces, not permission to type. Keep them together
-        // across short breaths and let only a settled utterance reach dispatch.
-        let unfinished = dictate && !final_text.ends_with(['.', '!', '?', '…']);
-        let pause = if unfinished { 52 } else { END_FRAMES };
-        let settled = quiet >= pause || (flushing.is_some() && last.elapsed() >= Duration::from_millis(120));
-        if !final_text.is_empty()
-            && !pending
-            && (settled || gate.voiced == 0 && last.elapsed() >= Duration::from_millis(if unfinished { 1040 } else { 600 }))
-        {
-            if mode() != (dictate, addressed) || !can_flush(&l.cancel, &l.epoch, generation) {
-                return Ok(());
-            }
-            let end = gate.last_voice.take().unwrap_or(last);
-            let text = std::mem::take(&mut final_text);
-            let reply = if dictate {
-                gate.dictate_segment(text, end)
-            } else {
-                gate.recognized(text, end, true, false, false)
-            };
-            if let Some((text, at)) = reply {
-                emit(generation, text, at, gate.onset, addressed)
-            }
-            gate.onset = None;
-            gate.voiced = 0;
-            prompted = false;
-            recovered = false;
         }
         // Live transcription has a ten-minute connection ceiling. Hand off
         // in a quiet gap. Queued PCM is sent only once to the successor.
         if opened.elapsed() >= Duration::from_secs(510) && quiet >= 24 && packet.is_empty() {
             renew = true
         }
-        if renew && gate.voiced == 0 && !pending && final_text.is_empty() && flushing.is_none() {
+        if renew && gate.voiced == 0 && !pending && flushing.is_none() {
             drop(ws);
             ws = open()?;
             #[cfg(feature = "desktop-lab")]
@@ -229,20 +315,19 @@ pub(super) fn stream(
             .is_some_and(|(_, end, _)| end.elapsed() > Duration::from_millis(1350))
             && let Some((t, at)) = gate.flush_prefix()
         {
-            emit(generation, t, at, gate.onset, addressed)
+            emit(generation, t, at, gate.onset, addressed, false)
         }
         if let Some(flush) = flushing {
             if flush.elapsed() >= Duration::from_millis(2400) {
                 return Err(LOST.into());
             }
             if !pending
-                && final_text.is_empty()
                 && gate.voiced < 2
                 && flush.elapsed() >= Duration::from_millis(450)
                 && last.elapsed() > Duration::from_millis(180)
             {
                 if let Some((t, at)) = gate.flush_prefix() {
-                    emit(generation, t, at, gate.onset, addressed)
+                    emit(generation, t, at, gate.onset, addressed, false)
                 }
                 return Ok(());
             }
@@ -299,7 +384,7 @@ pub(super) fn stream(
                     audio(&ws, &mut packet)?;
                 }
                 // Google Hybrid VAD: preserve server onset and only accelerate an
-                // established phrase. Never insert interim text or replay audio.
+                // established phrase. Never replay audio.
                 if dictate
                     && tail >= 13
                     && !prompted
@@ -372,13 +457,54 @@ pub(crate) fn bench(paths: &[std::ffi::OsString]) -> Result<(), String> {
         }
         Ok(())
     });
-    let r = stream(&l, &frames, |_, text, at, _, _| {
+    let r = stream(&l, &frames, |_, text, at, _, _, literal| {
         println!(
             "{}",
-            json!({"file":number.load(Ordering::Acquire),"text":text,"elapsed_ms":at.elapsed().as_millis(),"at":begin.elapsed().as_millis()})
+            json!({"literal":literal,"file":number.load(Ordering::Acquire),"text":text,"elapsed_ms":at.elapsed().as_millis(),"at":begin.elapsed().as_millis()})
         )
     });
     drop(frames);
     let sent = input.join().map_err(|_| "input")?;
     r.and(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spoken_controls_do_not_leak_into_deltas() {
+        let mut p = Prefix::default();
+        for text in ["рака", "рака ма", "рака мака", "рака мака фо", "рака мака фо."]
+        {
+            assert_eq!(p.advance(text, false), "")
+        }
+        assert!(p.written.is_empty());
+        assert_eq!(
+            crate::addressed::control("ракамакафо"),
+            Some(crate::addressed::Control::ToggleCommand)
+        );
+    }
+    #[test]
+    fn growing_prefix_is_append_only_and_never_reparsed() {
+        let mut p = Prefix::default();
+        assert_eq!(p.advance("Над лугом", false), "");
+        assert_eq!(p.advance("Над лесом", false), "Над");
+        assert_eq!(p.advance("Над лесом плывёт", false), "");
+        assert_eq!(p.advance("Над лесом плывёт туман", false), "лесом");
+        assert_eq!(p.advance("Над лесом плывёт туман", false), "");
+        assert_eq!(p.advance("Над лесом плывёт туман.", true), "плывёт туман.");
+        assert_eq!(p.advance("Над лесом плывёт туман.", true), "");
+    }
+    #[test]
+    fn addressed_settings_wait_for_final() {
+        let mut p = Prefix::default();
+        for t in [
+            "Компьютер, какой",
+            "Компьютер, какой голос",
+            "Компьютер, какой голос выбран?",
+        ] {
+            assert!(p.advance(t, false).is_empty());
+        }
+        assert!(p.written.is_empty());
+    }
 }

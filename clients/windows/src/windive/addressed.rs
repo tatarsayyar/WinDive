@@ -178,6 +178,16 @@ fn prefix<'a>(raw: &'a str, configured: &str) -> Option<&'a str> {
     best.map(|(_,tail)| tail)
 }
 
+// A prefix can still be a control word split across multiple ASR tokens.
+pub(super) fn possibly_code(raw:&str)->bool {
+    let audio=crate::settings::audio();
+    let code=compact_word(audio.control_word_display());
+    let spoken=compact_word(raw);
+    let n=spoken.chars().count();
+    if n>code.chars().count()+2 {return false}
+    let part=code.chars().take(n).collect::<String>();
+    distance(&spoken,&part)<=2
+}
 pub(crate) fn inline(raw: &str) -> Option<&str> {
     if raw.chars().any(char::is_control) { return None; }
     prefix(addressed(raw).unwrap_or(raw), crate::settings::audio().control_word_display())

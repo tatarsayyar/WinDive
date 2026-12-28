@@ -68,7 +68,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.6.10";
+const VERSION: &str = "5.6.11";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -304,7 +304,7 @@ fn live(
         scope.spawn(move || {
             let mut correction: Option<drive::steer::VoicePause> = None;
             let capture_mode = hotkey.clone();
-            let process = |text: String, end: Instant, origin: Option<voice::Origin>| {
+            let process = |text: String, end: Instant, origin: Option<voice::Origin>, literal:bool| {
                 if finished.load(SeqCst) { return; }
                 if text.trim().is_empty() {
                     correction = None;
@@ -320,6 +320,14 @@ fn live(
                 use addressed::Control;
                 let started = Instant::now();
                 let mut dictate = hotkey.load(SeqCst);
+                if literal {
+                    // Once a segment is prose, no suffix can become a command.
+                    if dictate && origin.is_some() && !feedback::reject_echo(end,false,&text) {
+                        let id=sequence.fetch_add(1,SeqCst)+1;
+                        let _=tx.send(Event::Text(generation.load(SeqCst),id,voice::speech_input(true),duplex::Speech::Literal(text),end,origin));
+                    }
+                    return;
+                }
                 let tail = (!choose && !fast).then(|| addressed::inline(&text)).flatten();
                 let command = if tail.is_some() { Some(Control::Command) } else { addressed::control(&text) };
                 if choose {
@@ -367,7 +375,9 @@ fn live(
                     let target = if next == Control::ToggleCommand { !dictate } else { next == Control::Dictate };
                     if target != dictate || wake_required.load(SeqCst) != target {
                         correction = None;
-                        generation.fetch_add(1, SeqCst);
+                        // Drain the preceding literal FIFO before switching. A
+                        // command-to-dictation switch still cancels active work.
+                        if !dictate {generation.fetch_add(1, SeqCst);}
                         typing.store(false, SeqCst);
                         dictate = target;
                         hotkey.store(target, SeqCst);
@@ -483,7 +493,7 @@ fn live(
             };
             let result = match trial {
                 #[cfg(feature="desktop-lab")]
-                Some(t) if !t.paths.is_empty() => voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, process),
+                Some(t) if !t.paths.is_empty() => {let mut process=process; voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, |t,e,o|process(t,e,o,false))},
                 _ => voice::timed_with_wake(
                     Path::new(&cfg.speech),
                     &flag,
