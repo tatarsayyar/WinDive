@@ -6,6 +6,14 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.8 · 2026-12-28
+
+[f514d95](https://github.com/tatarsayyar/WinDive/commit/f514d9553fbdc1ecff450c6e3c4c91870f94bb16)
+
+- Signed stable release WinDive 5.6.8 (`WinDive.exe`, 7.5 MB).
+
+WinDive.exe SHA-256 `78684AF0D5474117DCD295CA5A4F0D28809D57D9BCFB87B163F48FB758D3BD3B`
+
 ## 5.6.7 · 2026-12-28
 
 [cc6fd4f](https://github.com/tatarsayyar/WinDive/commit/cc6fd4fa633c95050d31c13f73dd7bc13cf348be)
