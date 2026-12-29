@@ -28,6 +28,7 @@ mod livecheck;
 mod navigator;
 mod overlay;
 mod agent_bridge;
+mod memory;
 mod panorama;
 mod scene;
 mod settings;
@@ -942,6 +943,9 @@ pub fn work(
 const STORE: bool = cfg!(feature = "microsoft-store");
 
 fn main() {
+    struct CloseMemory;
+    impl Drop for CloseMemory { fn drop(&mut self) { memory::close(); } }
+    let _memory = CloseMemory;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len()==1 && args[0]=="--mcp" { return agent_bridge::serve(); }
     if !args.is_empty() {
@@ -970,7 +974,9 @@ fn main() {
             }
             return;
         }
-        let result = if args.len() == 1 && args[0] == "--copy-program" {
+        let result = if args.len() == 1 && (args[0] == "--memory-export" || args[0] == "--memory-clear") {
+            memory::maintenance(args[0] == "--memory-clear")
+        } else if args.len() == 1 && args[0] == "--copy-program" {
             install::copy_program()
         } else if args.len() == 1 && args[0] == "--apply-signed-update" {
             update::apply_machine()

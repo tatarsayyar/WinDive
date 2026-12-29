@@ -18,6 +18,8 @@ name = "WinDive"
 path = "src/windive/main.rs"
 
 [dependencies]
+surrealkv.workspace = true
+tokio.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
 data-encoding = "=2.11.1"
