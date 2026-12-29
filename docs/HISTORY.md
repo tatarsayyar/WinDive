@@ -6,6 +6,16 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.7.1 · 2026-12-29
+
+[c5148dd](https://github.com/tatarsayyar/WinDive/commit/c5148ddaba166e56dd4d7e72483a77c23bee0048)
+
+- **Однодыхательная активация команд:** исправлена ранняя отсечка частичного кодового слова («Ракомакафо, открой браузер…») в параллельном арбитре `Google WS + TinyASR` — фраза-команда на одном дыхании передаётся целиком, при сохранении мгновенной остановки по «стоп».
+- **Параллельный гибрид ASR проверен вживую:** `Google Transcribe Live 1` + горячий `TinyASR` с бесшовным перехватом при обрыве Google посреди фразы (`0` дублей).
+- **Память `SurrealKV 1.4.0` (`windive_memory` MCP)** и облегчённый живой профиль (**37,0 МиБ** WS / **6,0 МиБ** Priv в простое).
+
+WinDive.exe SHA-256 `DE4FADF98957C2B098ACEBC1852EAE4D07F07495634BCD62E24D6EED1DF64E7F`
+
 ## 5.7.0 · Подготовка выпуска / Unreleased
 
 - В окнах с четырьмя или менее элементами UI Automation WinDive локально читает надписи с кадра. `windive_see` получает текст и границы строк, агент — центры надписей. Используется Windows.Media.Ocr, предусмотрено подключение отдельного `winocr.exe`. Веса OCR в поставку не входят.
