@@ -2313,6 +2313,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 while n < 32 && *ptr.add(n) != 0 { n += 1; }
                 if std::slice::from_raw_parts(ptr, n).iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
                     mark::apply(hwnd);
+                    tray::invalidate();
                     let _ = tray::sync(hwnd);
                 }
             }
@@ -2339,10 +2340,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     relayout(hwnd, (wp.0 & 0xffff) as i32, *(lp.0 as *const RECT));
                 }
                 mark::reload(hwnd);
+                tray::invalidate();
                 tray::sync(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                crate::voice::tiny::shutdown();
                 DEFER_SETTINGS.set(None);
                 SETTINGS_OWNER.store(0, std::sync::atomic::Ordering::Release);
                 tour::stop_audio();

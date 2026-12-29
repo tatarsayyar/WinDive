@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "windive"
-version = "5.7.3"
+version = "5.8.0"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",

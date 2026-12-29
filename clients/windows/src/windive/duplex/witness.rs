@@ -419,11 +419,37 @@ impl Expectation {
     }
 }
 
+pub(super) fn field_pace(field: &Field) -> crate::platform::win::input::TypingMode {
+    use crate::platform::win::input::TypingMode;
+    match field {
+        Field::Native(h) => {
+            let cls = probe::class_name(probe::hwnd(*h)).to_ascii_lowercase();
+            if cls == "edit" {
+                TypingMode::VerifiedEdit
+            } else if cls.contains("richedit") {
+                TypingMode::RichEdit
+            } else {
+                TypingMode::Paced
+            }
+        }
+        Field::Automation(_, el, _) => unsafe {
+            match el.CurrentClassName() {
+                Ok(s) if s.to_string().to_ascii_lowercase().contains("richedit") => TypingMode::RichEdit,
+                Ok(_) => TypingMode::VerifiedEdit,
+                Err(_) => TypingMode::Paced,
+            }
+        },
+        Field::Window(_) => TypingMode::VerifiedEdit,
+    }
+}
+
 pub(crate) struct TextWitness {
     focus: addressed::Focus,
     lease: Option<Instant>,
     pid: u32,
     birth: u64,
+    pace: crate::platform::win::input::TypingMode,
+    birth_ok: bool,
     field: Field,
     expected: Expectation,
 }
@@ -452,6 +478,8 @@ impl TextWitness {
             lease: Some(r.stream.idle),
             pid: r.pid,
             birth: r.birth,
+            pace: r.pace,
+            birth_ok: probe::start_time(r.pid) == Some(r.birth),
             field: r.field.clone(),
             expected,
         }
@@ -488,11 +516,14 @@ impl TextWitness {
                     return Err(BLOCKED.into());
                 }
                 if let Some(field) = candidate.take() {
+                    let pace = field_pace(&field);
                     let witness = Self {
                         focus,
                         lease: None,
                         pid,
                         birth,
+                        pace,
+                        birth_ok: true,
                         field,
                         expected: Expectation::Address,
                     };
@@ -523,42 +554,41 @@ impl TextWitness {
         if !addressed::valid_focus(focus, addressed::focus()) {
             return Err(BLOCKED.into());
         }
+        let pace = field_pace(&field);
         Ok(Self {
             focus,
             lease: None,
             pid,
             birth,
+            pace,
+            birth_ok: true,
             field,
             expected,
         })
     }
 
+    pub fn dictation_mode(&self) -> crate::platform::win::input::TypingMode {
+        self.pace
+    }
+
     pub fn can_batch(&self) -> bool {
-        match &self.field {
-            Field::Native(h) => probe::class_name(probe::hwnd(*h)).eq_ignore_ascii_case("edit"),
-            // Validated browsers and UIA editors accept a bounded packet.
-            // Readback support is independent of the right to insert text.
-            Field::Automation(_, el, _) => unsafe {
-                el.CurrentClassName()
-                    .is_ok_and(|s| !s.to_string().to_ascii_lowercase().contains("richedit"))
-            },
-            // Modern Electron/Qt/WebView custom editors handle bounded Unicode bursts smoothly.
-            Field::Window(_) => true,
-        }
+        matches!(self.pace, crate::platform::win::input::TypingMode::VerifiedEdit)
     }
 
     /// Fast, zero-RPC check used between typing packets of a single already-verified
-    /// dictation phrase. Ignores incidental mouse moves/scrolls/caret nudges inside
-    /// the same window while immediately stopping on window switch, Esc, or password focus.
+    /// dictation phrase. Reuses the per-utterance process birth proof to avoid repeated
+    /// OpenProcess syscalls per packet while preserving window, PID, EM_GETPASSWORDCHAR,
+    /// and Esc/lease guards on every packet.
     pub fn fast_valid(&self) -> bool {
         let same_window = self.focus.0 != 0 && crate::scene::window() == self.focus.0;
         let native_ok = match &self.field {
             Field::Native(h) => super::native_edit(self.pid) == Ok(Some(*h)),
             _ => super::native_edit(self.pid).is_ok(),
         };
-        same_window
+        self.birth_ok
+            && same_window
             && native_ok
-            && probe::start_time(self.pid) == Some(self.birth)
+            && probe::owner_of(probe::hwnd(self.focus.0)).0 == self.pid
             && self
                 .lease
                 .is_none_or(|expected| dictation::idle_since() == Some(expected))

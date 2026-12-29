@@ -6,6 +6,16 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.8.0 · 2026-12-29
+
+- **Мгновенная и непрерывная диктовка без потери и дублей слов:**
+  - **Микропакеты RichEdit (`4` символа / `2 мс`):** `platform/win/input.rs` и `duplex/witness.rs` заменили посимвольный набор `15 мс/символ` в `RichEdit` на микропакеты по 4 Unicode-символа с кэшированием режима ввода в `Recipient` и без повторных `OpenProcess` на каждый пакет (сохранены `EM_GETPASSWORDCHAR`, парность событий и `Esc × 2`).
+  - **Устойчивое восстановление микрофона (RDP / Bluetooth / офлайн):** устранён конфликт смены `epoch` между `voice/capture.rs` и `voice/transcribe.rs`, убран дублирующий серийный COM pre-check `voice::check_input()`.
+  - **Целостность фраз и сокета:** `WinHttpWebSocketShutdown` вместо гонки `Receive`/`Close` в `brain/socket.rs`; защита от дубля при ревизии окончания уже набранного слова (`Prefix::advance`) и от потери последнего слова на шумном микрофоне (`150 RMS`, сброс `await_final` на живых интеримах Google + `FINAL_WAIT_STREAMING=2000 мс` + `fuzzy_tail()`); починен показ предупреждения о расхождении (`live_mic`).
+  - **Чистый фон и быстрый старт:** фоновый UIA `Watcher` отключается при голосовом переходе `Управление → Диктовка`; дедупликация `Shell_NotifyIconW` в трее; одноразовый прогретый `TinyASR` (`Standby` с TTL `60 с` и `shutdown()` на выходе, сохраняющий чистый EOF-контракт).
+
+WinDive.exe SHA-256 `0B9B91D779C08B37F5D095F0583AA980022918458FC1AC7CBDD7F3B9BB4B92DC`
+
 ## 5.7.3 · 2026-12-29
 
 - **Ускорение всех 4 основных блоков по результатам глубокого аудита (голос, зрение/OCR, мозг/Live/агент, память/мост):**

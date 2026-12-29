@@ -155,6 +155,9 @@ impl Navigator {
     pub fn start(&mut self) {
         self.watcher.get_or_insert_with(Watcher::new);
     }
+    pub fn stop_watcher(&mut self) {
+        self.watcher = None;
+    }
     pub(super) fn observer(&mut self) -> &Watcher {
         self.watcher.get_or_insert_with(Watcher::new)
     }

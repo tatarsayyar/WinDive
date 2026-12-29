@@ -685,6 +685,8 @@ struct Recipient {
     stream: Stream,
     pid: u32,
     birth: u64,
+    // Cached typing mode for the lifetime of this bound Recipient.
+    pace: crate::platform::win::input::TypingMode,
     // Only our own prefix and the empty editor’s original line terminator.
     prefix: Option<(String, &'static str)>,
     field: Field,
@@ -706,6 +708,7 @@ impl Recipient {
         } else {
             Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?
         };
+        let pace = witness::field_pace(&field);
         let prefix = (!origin.hotkey)
             .then(|| ["", "\n", "\r\n"].into_iter().find(|v| field.equals(v)).map(|v| (String::new(), v)))
             .flatten();
@@ -719,6 +722,7 @@ impl Recipient {
             },
             pid,
             birth,
+            pace,
             prefix,
             field,
         };

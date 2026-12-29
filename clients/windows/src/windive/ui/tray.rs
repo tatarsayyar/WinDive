@@ -323,18 +323,36 @@ pub(super) fn enable(hwnd: HWND) -> bool {
     sync(hwnd)
 }
 
+thread_local! {
+    static LAST_SYNC: std::cell::RefCell<Option<(isize, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn invalidate() {
+    LAST_SYNC.with_borrow_mut(|s| *s = None);
+}
+
 pub(super) fn sync(hwnd: HWND) -> bool {
     if !enabled() || ICON.get().is_invalid() {
         return false;
+    }
+    let key = (ICON.get().0 as isize, tip(MODE.get(), BACKUP.get()));
+    if PRESENT.get() && LAST_SYNC.with_borrow(|s| s.as_ref() == Some(&key)) {
+        return true;
     }
     // TaskbarCreated also fires on DPI changes with the old icon intact.
     // Reattach that icon before considering a new registration.
     let modified = notify(hwnd, shell::NIM_MODIFY);
     if PRESENT.get() && modified {
+        LAST_SYNC.with_borrow_mut(|s| *s = Some(key));
         return true;
     }
     let ok = modified || notify(hwnd, shell::NIM_ADD);
     PRESENT.set(ok);
+    if ok {
+        LAST_SYNC.with_borrow_mut(|s| *s = Some(key));
+    } else {
+        invalidate();
+    }
     unsafe {
         if ok {
             V4.set(notify(hwnd, shell::NIM_SETVERSION));
@@ -361,6 +379,7 @@ pub(super) fn remove(hwnd: HWND) {
     }
     PENDING_MENU.set(false);
     PRESENT.set(false);
+    invalidate();
     notify(hwnd, shell::NIM_DELETE);
     IDENTITY.set(None);
     ICON.set(HICON::default());

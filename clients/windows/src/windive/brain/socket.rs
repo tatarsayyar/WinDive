@@ -214,7 +214,10 @@ impl Socket {
                 }
             }
             let _ = flushed.try_send(());
-            unsafe { WinHttpWebSocketClose(channel.socket.0, 1000, None, 0) };
+            // Use WinHttpWebSocketShutdown (half-close send channel) rather than
+            // WinHttpWebSocketClose so we never violate WinHTTP's restriction against
+            // calling Close concurrently with an active WinHttpWebSocketReceive.
+            unsafe { WinHttpWebSocketShutdown(channel.socket.0, 1000, None, 0) };
         });
         Ok(Self {
             tx: Some(tx),

@@ -315,8 +315,10 @@ fn classic_focus(top: HWND, pid: u32) -> Option<HWND> {
 
 const CLASSIC_PACKET: usize = 12;
 
-enum TypingMode {
+#[derive(Clone, Copy)]
+pub(crate) enum TypingMode {
     Paced,
+    RichEdit,
     VerifiedEdit,
 }
 
@@ -329,6 +331,23 @@ fn classic_packets(
     text_packets(text, TypingMode::VerifiedEdit, check, post)
 }
 
+#[test]
+fn richedit_micro_batches_four_scalars_and_stops_on_invalid() {
+    let mut chunks = Vec::new();
+    text_packets("Привет, мир!", TypingMode::RichEdit, || Ok(()), |records| {
+        chunks.push(records.len());
+        records.len()
+    }).unwrap();
+    // 12 chars -> 3 packets of 4 Unicode scalars (each scalar = down + up = 8 records).
+    assert_eq!(chunks, vec![8, 8, 8]);
+    let sent = std::cell::Cell::new(0usize);
+    let err = text_packets("АБВГДЕЖЗ", TypingMode::RichEdit, || if sent.get() == 0 { Ok(()) } else { Err("changed".into()) }, |r| {
+        sent.set(sent.get() + 1);
+        r.len()
+    });
+    assert!(err.is_err() && sent.get() == 1);
+}
+
 fn text_packets(
     text: &str,
     mode: TypingMode,
@@ -337,6 +356,7 @@ fn text_packets(
 ) -> Result<(), String> {
     let (size, gap) = match mode {
         TypingMode::Paced => (1, Duration::from_millis(15)),
+        TypingMode::RichEdit => (4, Duration::from_millis(2)),
         TypingMode::VerifiedEdit => (CLASSIC_PACKET, Duration::from_millis(1)),
     };
     let mut chars = text.chars().peekable();
@@ -487,17 +507,13 @@ impl WinInput {
     /// Only for a bound, writable hotkey editor. The caller checks the
     /// dictation counter (including Esc, focus takeover and ordinary keys).
     /// Wait out the finishing chord even between packets; never replay text.
-    pub fn type_dictation(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
+    pub fn type_dictation(&self, text: &str, mode: TypingMode, valid: impl Fn() -> bool) -> Result<(), String> {
         if !self.held.is_empty() || text.is_empty() || text.chars().any(char::is_control) {
             return Err("Нет безопасного ввода для этой фразы".into());
         }
         text_packets(
             text,
-            if batch {
-                TypingMode::VerifiedEdit
-            } else {
-                TypingMode::Paced
-            },
+            mode,
             || {
                 let start = std::time::Instant::now();
                 loop {

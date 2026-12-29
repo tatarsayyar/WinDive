@@ -457,6 +457,7 @@ impl Microphone {
 
 struct Listening {
     mic: Option<Microphone>,
+    live_mic: bool,
     cutoff: Option<Arc<Cutoff>>,
     dictate: Arc<AtomicBool>,
     wake: Arc<AtomicBool>,
@@ -566,8 +567,10 @@ pub(super) fn begin_input_check() -> Result<mpsc::Receiver<Result<(), String>>, 
     Ok(rx)
 }
 
+#[cfg(feature = "desktop-lab")]
 static LAST_INPUT_OK: Mutex<Option<Instant>> = Mutex::new(None);
 
+#[cfg(feature = "desktop-lab")]
 pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
     // Skip redundant COM endpoint re-enumeration when switching Choose -> Dictate/Commands
     // within 10 seconds of a confirmed working microphone.
@@ -676,6 +679,7 @@ pub fn timed_with_wake(
     if !tiny::ready(){super::settings::require_speech()?;}
     let mut live=Listening{
         mic: Some(Microphone::start(cancel.clone(),epoch.clone(),events.clone())?),
+        live_mic: true,
         dictate: dictate.clone(),wake:wake.clone(),cutoff:cutoff.clone(),
         #[cfg(feature="desktop-lab")]
         playback:None,

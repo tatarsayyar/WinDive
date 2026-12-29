@@ -13,6 +13,7 @@ const MODEL: &str = "gemini-transcribe-live-1";
 const LOST: &str = "Связь с Google прервалась. Проверьте последний фрагмент.";
 const QUOTA: &str = "Лимит речи Google. Проверьте квоту в AI Studio.";
 const FINAL_WAIT: Duration = Duration::from_millis(850);
+const FINAL_WAIT_STREAMING: Duration = Duration::from_millis(2000);
 const DENIED: &str = "Google отклонил ключ. Проверьте доступ в AI Studio.";
 type Connection = Result<(Socket, u64), String>;
 
@@ -340,7 +341,44 @@ impl Prefix {
         Self{tail,..Self::default()}
     }
     fn word(s:&str)->String{s.trim_matches(|c:char|!c.is_alphanumeric()).to_lowercase()}
-    // A decoder switch must never blindly append or replay an already typed prefix.
+    fn similar(a: &str, b: &str) -> bool {
+        let (a, b) = (Self::word(a), Self::word(b));
+        if a == b { return true; }
+        let ac: Vec<char> = a.chars().collect();
+        let bc: Vec<char> = b.chars().collect();
+        if ac.len().min(bc.len()) < 4 || ac.len().abs_diff(bc.len()) > 2 {
+            return false;
+        }
+        // Prefix stem match (e.g. "используй"/"используем") or <= 2 char edits ("глянцевого"/"глинцевого").
+        let shared = ac.iter().zip(&bc).take_while(|(x, y)| x == y).count();
+        if shared >= 5 && shared + 2 >= ac.len().min(bc.len()) {
+            return true;
+        }
+        let mut prev: Vec<usize> = (0..=bc.len()).collect();
+        for (i, ca) in ac.iter().enumerate() {
+            let mut cur = vec![i + 1; bc.len() + 1];
+            for (j, cb) in bc.iter().enumerate() {
+                cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + usize::from(ca != cb));
+            }
+            prev = cur;
+        }
+        prev[bc.len()] <= 2
+    }
+    // Recover only the missing closing tail after a mid-sentence cloud->local takeover
+    // when minor spelling/inflection diffs (e.g. "глянцевого" vs "глинцевого") break exact agrees().
+    fn fuzzy_tail(&self, text: &str) -> Option<String> {
+        let written: Vec<_> = self.written.split_whitespace().collect();
+        let words: Vec<_> = text.split_whitespace().collect();
+        let pos = written.len();
+        if pos == 0 || words.len() <= pos {
+            return None;
+        }
+        let matched = written.iter().zip(&words).filter(|(a, b)| Self::similar(a, b)).count();
+        if matched * 5 < pos * 3 || !Self::similar(written[pos - 1], words[pos - 1]) {
+            return None;
+        }
+        Some(words[pos..].join(" "))
+    }
     fn agrees(&self,text:&str)->bool {
         let mut words=text.split_whitespace();
         self.written.split_whitespace().all(|word|words.next().is_some_and(|w|Self::word(w)==Self::word(word)))
@@ -386,7 +424,8 @@ impl Prefix {
         // Realign around the last stable words if the final revised earlier
         // punctuation, case, or the number of words (dates and numerals).
         if pos > 0 {
-            let anchor = self.written.split_whitespace().rev().take(3).collect::<Vec<_>>();
+            let written: Vec<_> = self.written.split_whitespace().collect();
+            let anchor = written.iter().rev().take(3).copied().collect::<Vec<_>>();
             let at = (pos.saturating_sub(3)..=words.len().min(pos + 3))
                 .filter(|&j| j >= anchor.len() && anchor.iter().zip(words[..j].iter().rev()).all(|(a, b)| Self::word(a)==Self::word(b)))
                 .min_by_key(|j| j.abs_diff(pos));
@@ -394,6 +433,28 @@ impl Prefix {
                 pos = j
             } else if !done {
                 return String::new();
+            } else {
+                // On a revised final where the last emitted word changed inflection
+                // (e.g. "декабря используй" -> "декабря используем"), anchor on the
+                // preceding words and skip the revised word so it is never duplicated.
+                let prev_anchor: Vec<_> = written[..pos - 1].iter().rev().take(2).copied().collect();
+                let shifted = (!prev_anchor.is_empty()).then(|| {
+                    (pos.saturating_sub(4)..=words.len().min(pos + 2))
+                        .filter(|&j| j >= prev_anchor.len() && j < words.len()
+                            && prev_anchor.iter().zip(words[..j].iter().rev()).all(|(a, b)| Self::word(a) == Self::word(b))
+                            && Self::similar(written[pos - 1], words[j]))
+                        .min_by_key(|&j| (j + 1).abs_diff(pos))
+                        .map(|j| j + 1)
+                }).flatten();
+                if let Some(j) = shifted {
+                    pos = j;
+                } else {
+                    // Never backtrack behind already-emitted words on a revision.
+                    let lcp = written.iter().zip(&words)
+                        .take_while(|(a, b)| Self::similar(a, b))
+                        .count();
+                    pos = pos.max(lcp);
+                }
             }
         }
         if n <= pos {
@@ -412,7 +473,7 @@ pub(super) fn stream(
 ) -> Result<(), String> {
     let start = Instant::now();
     let mut ws = Link::new()?;
-    let generation = l.epoch.load(Ordering::Acquire);
+    let mut generation = l.epoch.load(Ordering::Acquire);
     crate::health(format_args!("asr_open_ms={} local={}", start.elapsed().as_millis(), ws.local.is_some()));
     let remote = session_rdp();
     let mode = || (l.dictate.load(Ordering::Acquire), l.wake.load(Ordering::Acquire));
@@ -422,7 +483,6 @@ pub(super) fn stream(
     let mut packet = Vec::with_capacity(1280);
     let mut flushing = None::<Instant>;
     let mut pending = false;
-    let mut last = Instant::now();
     let mut prompted = false;
     let mut tail = 0u32;
     let mut peak = 0f32;
@@ -440,8 +500,37 @@ pub(super) fn stream(
         if l.cancel.load(Ordering::Acquire) {
             return Ok(());
         }
-        if l.epoch.load(Ordering::Acquire) != generation {
-            return Err(LOST.into());
+        let cur_epoch = l.epoch.load(Ordering::Acquire);
+        if cur_epoch != generation {
+            // Microphone paused/reconnected (RDP/BT/another recorder). Advance epoch
+            // and reset the interrupted utterance cleanly instead of aborting the session.
+            if flushing.is_some() {
+                return Ok(());
+            }
+            generation = cur_epoch;
+            gate = Gate::new(addressed);
+            gate.hotkey = dictate;
+            tail = 0;
+            peak = 0.;
+            envelope = 0.;
+            packet.clear();
+            prefix = Prefix::default();
+            quiet = 0;
+            renew = false;
+            pending = false;
+            await_final = None;
+            prompted = false;
+            ws.segment.close();
+            ws.retire();
+            if ws.local.is_some() {
+                ws.local = tiny::Local::start().ok();
+                ws.eof = false;
+                if ws.local.is_none() && settings::ui_route() == 4 {
+                    return Err("Локальное распознавание остановлено. Проверьте последний фрагмент.".into());
+                }
+            }
+            crate::health(format_args!("asr_epoch_recovered epoch={generation}"));
+            continue;
         }
         if mode() != (dictate, addressed) {
             // Old packets may still produce text. Drop that stream before arming a new mode.
@@ -480,7 +569,8 @@ pub(super) fn stream(
         if ws.segment.shadow.as_ref().is_some_and(|(_, done)| *done || flushing.is_some()) {
             await_final.get_or_insert_with(Instant::now);
         }
-        let expired = await_final.is_some_and(|at| at.elapsed() > FINAL_WAIT);
+        let wait_limit = if !prefix.written.is_empty() && flushing.is_none() { FINAL_WAIT_STREAMING } else { FINAL_WAIT };
+        let expired = await_final.is_some_and(|at| at.elapsed() > wait_limit);
         loop {
             let (text, done) = match ws.poll(&prefix.written, expired, flushing.is_some(), &mut renew) {
                 Ok(Some(result)) => result,
@@ -496,6 +586,9 @@ pub(super) fn stream(
             let local = ws.segment.owner == SegmentOwner::Local;
             if !done {
                 if !meaningful(t) || local && !prefix.agrees(t) { continue; }
+                // Active cloud streaming proves Google is alive; don't let an earlier
+                // TinyASR shadow timer expire and kill a live streaming cloud turn.
+                if !local { await_final = None; }
                 if !pending {
                     crate::health(format_args!("asr_interim_ms={}", start.elapsed().as_millis()));
                     crate::feedback::user_speaking();
@@ -541,22 +634,27 @@ pub(super) fn stream(
                 ws.segment.close();
                 if ws.local.is_none() { ws.segment.begin(true); }
                 await_final = None;
-                last = Instant::now();
+                let now = Instant::now();
                 // A server final closes this segment even if the RDP noise floor
                 // never crosses local silence. Do not concatenate the next command.
-                let end = gate.last_voice.take().filter(|t| *t > last_emit).unwrap_or(last);
+                let end = gate.last_voice.take().filter(|t| *t > last_emit).unwrap_or(now);
                 let streamed = !prefix.written.is_empty();
                 crate::health(format_args!(
                     "asr_final_ms={} streamed={streamed}",
                     start.elapsed().as_millis()
                 ));
                 let reply = if mismatch {
-                    crate::health(format_args!("asr_prefix_mismatch"));
-                    if l.mic.is_some() {
-                        crate::overlay::answer(crate::scene::window(),
-                            "Проверьте конец фразы. Уже введённый текст сохранён.", None);
+                    if let Some(tail) = prefix.fuzzy_tail(t) {
+                        crate::health(format_args!("asr_fuzzy_tail_recovered"));
+                        Some((tail, end))
+                    } else {
+                        crate::health(format_args!("asr_prefix_mismatch"));
+                        if l.live_mic {
+                            crate::overlay::answer(crate::scene::window(),
+                                "Проверьте конец фразы. Уже введённый текст сохранён.", None);
+                        }
+                        None
                     }
-                    None
                 } else if streamed {
                     let rest = prefix.advance(t, true);
                     (!rest.is_empty()).then_some((rest, end))
@@ -611,17 +709,16 @@ pub(super) fn stream(
         }
         if let Some(flush) = flushing {
             let clean_idle = !pending && ws.segment.shadow.is_none();
-            if clean_idle
-                && (gate.voiced == 0
-                    || (ws.eof && ws.cloud.is_none())
-                    || (flush.elapsed() >= Duration::from_millis(350) && last.elapsed() > Duration::from_millis(150)))
-            {
+            if clean_idle && (gate.voiced == 0 || (ws.eof && ws.cloud.is_none())) {
                 if let Some((t, at)) = gate.flush_prefix() {
                     emit(generation, t, at, gate.onset, addressed, false)
                 }
                 return Ok(());
             }
-            if flush.elapsed() >= Duration::from_millis(if ws.cloud.is_some(){1800}else{4000}) {
+            // When speech was heard right before stop (gate.voiced > 0), give Google/TinyASR
+            // enough time to deliver the closing short word instead of exiting at 350ms.
+            let max_flush = if ws.cloud.is_some() { 1600 } else { 3200 };
+            if flush.elapsed() >= Duration::from_millis(max_flush) {
                 if clean_idle {
                     if let Some((t, at)) = gate.flush_prefix() { emit(generation, t, at, gate.onset, addressed, false) }
                     return Ok(());
@@ -634,8 +731,23 @@ pub(super) fn stream(
         let cut = l.cutoff.as_ref().and_then(|c| c.get());
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok((g, Some((at, mut pcm)))) if cut.is_none_or(|t| at <= *t) => {
-                if g != generation || l.cancel.load(Ordering::Acquire) {
+                if l.cancel.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                if g < generation {
+                    continue;
+                }
+                if g > generation {
+                    generation = g;
+                    gate = Gate::new(addressed);
+                    gate.hotkey = dictate;
+                    packet.clear();
+                    prefix = Prefix::default();
+                    pending = false;
+                    await_final = None;
+                    prompted = false;
+                    ws.segment.close();
+                    ws.retire();
                 }
                 let muted = crate::feedback::suppress(at, remote, &pcm);
                 if gate.voiced < 2 && gate.wake.is_some_and(|w| w.expired(at)) {
@@ -699,7 +811,33 @@ pub(super) fn stream(
                     prompted = true;
                 }
             }
-            Ok((_, None)) => return Err(LOST.into()),
+            Ok((g, None)) => {
+                // Capture signaled a microphone pause/handoff. Reset state cleanly and wait
+                // for the reopened device instead of failing the dictation session.
+                if flushing.is_some() {
+                    return Ok(());
+                }
+                generation = g.max(l.epoch.load(Ordering::Acquire));
+                gate = Gate::new(addressed);
+                gate.hotkey = dictate;
+                tail = 0;
+                peak = 0.;
+                envelope = 0.;
+                packet.clear();
+                prefix = Prefix::default();
+                quiet = 0;
+                renew = false;
+                pending = false;
+                await_final = None;
+                prompted = false;
+                ws.segment.close();
+                ws.retire();
+                if ws.local.is_some() {
+                    ws.local = tiny::Local::start().ok();
+                    ws.eof = false;
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) if cut.is_none_or(|t| t.elapsed() < Duration::from_millis(140)) => {
                 continue;
             }
@@ -719,6 +857,7 @@ pub(crate) fn bench(paths: &[std::ffi::OsString]) -> Result<(), String> {
     let (events, _) = mpsc::channel();
     let l = Listening {
         mic: None,
+        live_mic: false,
         cutoff: None,
         dictate: Arc::new(true.into()),
         wake: Arc::new(false.into()),
@@ -908,6 +1047,25 @@ mod tests {
         }
         link.segment.local("локально", true, "");
         assert_eq!(link.segment.take(false, false, false), Some(("локально".into(), true)));
+    }
+
+    #[test]
+    fn revised_final_never_duplicates_inflected_word_and_fuzzy_recovers_closing_word() {
+        // Reproduces live D1: "используй" emitted during streaming, revised to "используем" on final.
+        let mut p = Prefix { written: "Привет, запиши заметку с 14 декабря используй".into(), ..Prefix::default() };
+        let rest = p.advance("Привет, запиши заметку с 14 декабря используем матовую бронзу и сатин без глянцевого хрома.", true);
+        assert_eq!(rest, "матовую бронзу и сатин без глянцевого хрома.");
+        assert!(!rest.starts_with("используем"));
+
+        // Reproduces live D2: mid-sentence cloud->local takeover with 1-char spelling diff before closing word.
+        let p2 = Prefix { written: "Привет, запиши заметку с 14 декабря используй матовую бронзу и сатин без глянцевого".into(), ..Prefix::default() };
+        assert!(!p2.agrees("Привет, запиши заметку: с 14 декабря используем матовую бронзу и сатин без глинцевого хрома."));
+        assert_eq!(
+            p2.fuzzy_tail("Привет, запиши заметку: с 14 декабря используем матовую бронзу и сатин без глинцевого хрома.").as_deref(),
+            Some("хрома.")
+        );
+        // Unrelated sentence must still be rejected.
+        assert_eq!(p2.fuzzy_tail("Совсем другой текст из пяти слов."), None);
     }
 
     #[test]

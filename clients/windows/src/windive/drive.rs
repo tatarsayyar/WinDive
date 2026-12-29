@@ -667,7 +667,7 @@ impl Drive {
         let valid = || self.local_only && !self.stop.load(SeqCst)
             && self.generation.load(SeqCst) == self.epoch && field.fast_valid();
         self.edit_risk = Some(crate::scene::window());
-        self.input.type_dictation(text, field.can_batch(), valid)?;
+        self.input.type_dictation(text, field.dictation_mode(), valid)?;
         self.sent_text = true;
         self.verified_note = field.confirmed(text);
         Ok(())
@@ -986,7 +986,7 @@ impl Drive {
         if !stable() {return Err("Строка поиска больше не активна.".into());}
         self.execute(&action("press","ctrl+a"),[0.;4])?;
         let stop=&self.stop;
-        self.input.type_dictation(literal,true,||!stop.load(SeqCst) && stable())?;
+        self.input.type_dictation(literal, crate::platform::win::input::TypingMode::VerifiedEdit, ||!stop.load(SeqCst) && stable())?;
         let start=std::time::Instant::now();
         while stable() && start.elapsed()<std::time::Duration::from_millis(600) {
             if field.matched(literal) && stable() {

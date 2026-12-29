@@ -92,6 +92,86 @@ fn unpack(dest:&Path,data:Vec<u8>,stop:&AtomicBool)->Result<(),String>{
     result
 }
 
+const STANDBY_TTL: Duration = Duration::from_secs(60);
+
+struct Standby {
+    child: Option<Child>,
+    dir: std::path::PathBuf,
+    word: String,
+    born: Instant,
+}
+impl Drop for Standby {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+static STANDBY: std::sync::Mutex<Option<Standby>> = std::sync::Mutex::new(None);
+static STANDBY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spawn_raw(path: &Path, word: &str) -> Result<Child, String> {
+    Command::new(path.join("tinyasr.exe")).current_dir(path).env_clear()
+        .env("TINYASR_CONTEXT", word)
+        .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|_| BAD.into())
+}
+
+fn take_standby(path: &Path, word: &str) -> Option<Child> {
+    let mut slot = STANDBY.lock().ok()?;
+    let mut s = slot.take()?;
+    if s.dir == path && s.word == word && s.born.elapsed() < STANDBY_TTL
+        && s.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    {
+        return s.child.take();
+    }
+    None
+}
+
+pub(crate) fn shutdown() {
+    STANDBY_SEQ.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut slot) = STANDBY.lock() {
+        slot.take();
+    }
+}
+
+fn warm_standby() {
+    if cfg!(test) || !ready() || std::env::args_os().nth(1).is_some() { return; }
+    let Ok(path) = dir() else { return };
+    if check(&path).is_err() { return; }
+    let word = settings::audio().control_word_display().to_owned();
+    let seq = STANDBY_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = thread::Builder::new().name("TinyASR-Warm".into()).spawn(move || {
+        let Ok(mut child) = spawn_raw(&path, &word) else { return };
+        // Prime VAD immediately on the standby process while idle.
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(&[0; 16000]);
+        }
+        let born = Instant::now();
+        if let Ok(mut slot) = STANDBY.lock() {
+            if STANDBY_SEQ.load(Ordering::Acquire) != seq {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            *slot = Some(Standby { child: Some(child), dir: path, word, born });
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        // Reap unused standby after STANDBY_TTL so idle RAM returns to 0 MiB.
+        thread::sleep(STANDBY_TTL);
+        if STANDBY_SEQ.load(Ordering::Acquire) == seq
+            && let Ok(mut slot) = STANDBY.lock()
+            && slot.as_ref().is_some_and(|s| s.born == born)
+        {
+            slot.take();
+        }
+    });
+}
+
 pub(super) struct Local {
     child:Child,
     input:Option<mpsc::SyncSender<Vec<u8>>>,
@@ -102,16 +182,19 @@ impl Drop for Local {
         self.input.take();
         let _=self.child.kill();
         let _=self.child.wait();
+        warm_standby();
     }
 }
 impl Local {
     pub(super) fn start()->Result<Self,String>{
         let path=dir()?;
         check(&path)?;
-        let child=Command::new(path.join("tinyasr.exe")).current_dir(path).env_clear()
-            .env("TINYASR_CONTEXT",settings::audio().control_word_display())
-            .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|_|BAD)?;
+        let word = settings::audio().control_word_display().to_owned();
+        let (child, primed) = if let Some(warm) = take_standby(&path, &word) {
+            (warm, true)
+        } else {
+            (spawn_raw(&path, &word)?, false)
+        };
         let (tx,rx)=mpsc::sync_channel::<Vec<u8>>(100);
         let (out,output)=mpsc::sync_channel(64);
         let mut local=Self{child,input:Some(tx),output};
@@ -127,8 +210,10 @@ impl Local {
                 if out.send(msg).is_err(){break}
             }
         }).map_err(|_|BAD)?;
-        // Prime the VAD before speech at sample zero. No wall-clock delay or microphone pre-recording.
-        local.send(&[0;16000])?;
+        // Prime the VAD before speech at sample zero when cold-started.
+        if !primed {
+            local.send(&[0;16000])?;
+        }
         Ok(local)
     }
     pub(super) fn send(&mut self,bytes:&[u8])->Result<(),String>{
