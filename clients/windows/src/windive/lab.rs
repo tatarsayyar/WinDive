@@ -605,6 +605,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
         }
         (Some("--live-probe"), []) => drive::agent::live::probe(&load())?,
+        (Some("--test-tiny-pack"), [zip])=>voice::tiny::install_lab(Path::new(zip))?,
         (Some("--test-google-wav"), paths) if !paths.is_empty()=>voice::transcribe::bench(paths)?,
         (Some("--list-google"), []) => {
             let cfg = settings::for_endpoint(settings::GOOGLE);

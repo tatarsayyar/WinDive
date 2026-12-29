@@ -654,6 +654,13 @@ pub(super) fn choose(hwnd: HWND) {
         };
         let divider = || { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
         item(14, pref.google_speech, bi("Google cloud · send microphone audio and spoken replies", "Облако Google · передавать звук микрофона и текст озвучки"));
+        if !crate::STORE {
+            item(15,crate::voice::tiny::ready(),if crate::voice::tiny::ready(){
+                bi("TinyASR · local backup", "TinyASR · локальный резерв")
+            }else{
+                bi("Enable TinyASR · offline dictation (34 MB)", "Включить TinyASR · диктовка офлайн (34 МБ)")
+            });
+        }
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
         item(13, crate::settings::autostart_enabled(), bi("Start with Windows", "Запускать с Windows"));
         divider();
@@ -707,6 +714,15 @@ pub(super) fn choose(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         if result == 0 {
             return;
+        }
+        if result == 15 {
+            if MODE.get()!=Mode::Idle{return status(hwnd,bi("Stop the session first.","Сначала остановите сеанс."),true)}
+            if !crate::voice::tiny::ready(){return start(hwnd,Mode::Download,"::tiny".into())}
+            let mut a=crate::settings::audio();
+            a.tiny_speech=false;
+            if let Err(e)=crate::settings::save_audio(&a){return status(hwnd,&e,true)}
+            setup::labels(hwnd);
+            return status(hwnd,bi("TinyASR disabled","TinyASR отключён"),false)
         }
         if result == 14 {
             if MODE.get()!=Mode::Idle {return status(hwnd,bi("Stop the session first.", "Сначала остановите сеанс."),true);}

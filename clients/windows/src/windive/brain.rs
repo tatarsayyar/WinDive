@@ -2073,7 +2073,7 @@ pub(crate) fn google_tts(text:&str,voice:settings::TtsVoice)->Result<Vec<i16>,St
     let cfg=settings::for_endpoint(settings::GOOGLE);
     if cfg.key.is_empty() || text.is_empty() || text.chars().count()>500 {return Err(BAD_REPLY.into())}
     let name=match voice {settings::TtsVoice::Female=>"Kore",settings::TtsVoice::Male=>"Puck"};
-    let body=json!({"contents":[{"parts":[{"text":format!("Прочитай дословно по-русски: «{text}»")}]}],
+    let body=json!({"contents":[{"parts":[{"text":text}]}],
         "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}}}});
     let data=request(&Endpoint::parse(settings::routes::REST)?,"/v1beta/models/gemini-3.8-flash-lite-tts:generateContent",&cfg.key,Some(body.to_string().as_bytes()),&false.into(),true,false)?;
     let result:Value=serde_json::from_slice(&data).map_err(|_|BAD_REPLY)?;

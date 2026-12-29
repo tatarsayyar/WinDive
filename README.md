@@ -6,7 +6,7 @@
 
 # WinDive — voice control and offline dictation for Windows
 
-Control any Windows application, browser tab, spreadsheet, code editor or drawing canvas by voice or text — with **zero app-specific hardcode**. Move data across windows (`Excel → PowerPoint`, `Chrome → Notepad`), draw smooth curves, dictate in Russian offline with **GigaAM v4**, and hear spoken replies locally via **GigaEdge TTS**.
+Dictate in Russian, control Windows apps and move data between windows by voice or text. Use Google and local TinyASR for recognition and Google for spoken replies.
 
 **[Download WinDive 5.6.11 (`WinDive.exe`, 5.8 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Direct mirror](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Free · [Interactive walkthrough](https://windive.sayyar.space/en/#guide)
 
@@ -20,7 +20,7 @@ SHA-256 (`WinDive.exe`): `521E507D56ADC962636E925FEDC816860EC5EA158F474AC0EA0B4F
 - **Cross-window workflows:** reliable window focus switching (`focus_window`) for multi-app tasks such as `Excel → PowerPoint` and `Chrome → Notepad`.
 - **Non-English layout hotkeys:** single-letter tool hotkeys (`r`, `a`, `b`, `d`, `v`, etc.) deliver ASCII cleanly even when Windows is on Russian layout (`РУС`), without changing your taskbar language.
 - **Clean system tray workflow:** closing (`×`) or minimizing (`_`) hides WinDive into the tray while keeping voice and hotkeys active; quit completely via the tray menu or `Ctrl + Q`.
-- **Offline Russian speech loop:** verified local `GigaAM v4` (ASR) + `GigaEdge TTS` on ONNX Runtime, plus signed automatic updates via GitHub Releases.
+- **Hybrid dictation.** Enable TinyASR for offline speech and automatic recovery if Google is unavailable.
 
 ## First launch
 
@@ -32,20 +32,21 @@ SHA-256 (`WinDive.exe`): `521E507D56ADC962636E925FEDC816860EC5EA158F474AC0EA0B4F
 
 | Goal | In WinDive | Requires |
 | --- | --- | --- |
-| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | GigaAM v4 |
-| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | GigaAM v4 for Russian |
-| [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | GigaEdge TTS |
+| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | Google / TinyASR |
+| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | Google / TinyASR |
+| [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | Google TTS |
 | [Get a visual hint](https://windive.sayyar.space/en/#guide-key) | Under **Text command**, enter “Show me where to search without clicking” and click **Run**. | A vision model |
 | [Discuss your screen](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
 
 **To stop a task**, press **Esc** twice. Closing or minimizing hides WinDive to the system tray while keeping hotkeys active. Press **Ctrl + Q** inside WinDive or use the tray menu to quit.
 
-## Offline Russian speech from Sber
+## Hybrid dictation
 
-Download these optional packs inside WinDive. The links below are model descriptions.
+In **Settings → Sound and shortcuts**, enable **TinyASR**. WinDive for Windows x64 downloads the Russian language pack (34.4 MiB) from GitHub and checks its SHA-256. Turn off Google speech for offline dictation. Enable Google speech with a saved API key for hybrid mode. Press **Ctrl + Win** in an editable field.
 
-- **Speech recognition → Download · 486 MB** — [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) turns Russian speech into text and commands on your computer. Allow about 2 GB for setup.
-- **Spoken replies → Download · 201 MB** — [GigaEdge TTS](https://huggingface.co/ai-sage/GigaEdge-Models) reads replies aloud in Russian. Skip this if you only need dictation.
+When Google is available, the local recognizer stays on disk. If the connection fails, TinyASR can pick up up to 16 seconds of unfinished speech. Check the text if the recognizers disagree about an already typed prefix. The local process exits when the session ends.
+
+[TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) handles Russian speech recognition. Spoken replies require Google. Conversation and complex tasks require an AI provider. Package updates are pinned by signed WinDive releases. The archive includes the standalone recognizer's source and GPL license. Microsoft Store builds do not download external executables.
 
 If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) from [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) and reopen WinDive.
 
@@ -53,7 +54,7 @@ If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C
 
 ![Where to paste your API key in WinDive Settings](docs/github/en-api-guide.png)
 
-Offline Russian dictation (`GigaAM v4`) and spoken replies (`GigaEdge TTS`) need **no API key**. For AI desktop control across any window, pick one provider below — WinDive accepts all of them natively and stores every key locally encrypted via **Windows DPAPI** (isolated per provider, never logged).
+Offline dictation with TinyASR works without a key. For AI desktop control across any window, pick one provider below — WinDive accepts all of them natively and stores every key locally encrypted via **Windows DPAPI** (isolated per provider, never logged).
 
 | Provider | Built-in Models / Highlights | Notes & Keys |
 | --- | --- | --- |

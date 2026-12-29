@@ -702,7 +702,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
         } else {
             line([32, 73, 534, 30], bi("Voice control", "Голосовое управление компьютером"), 2, p.ink);
             for (y, title, desc) in [
-                (109, bi("Speech recognition", "Распознавание речи"), bi("Google · Transcribe Live", "Google · Transcribe Live")),
+                (109, bi("Speech recognition", "Распознавание речи"), setup::speech_label()),
                 (167, bi("Spoken replies", "Голосовые ответы"), bi("Google · Flash-Lite TTS", "Google · Flash-Lite TTS")),
             ] {
                 line([32, y, 326, 25], title, 1, p.ink);
@@ -734,7 +734,7 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                     bi("Press Ctrl + Shift + Space to stop.", "Остановить — Ctrl + Shift + Пробел или «Компьютер, остановись».")
                 }
             } else if !setup::speech_ready() {
-                bi("Type a task below. Connect Google for speech.", "Введите задачу ниже. Для речи подключите Google.")
+                bi("Enable Google or TinyASR in Sound & shortcuts.", "Подключите Google или TinyASR в меню «Звук и клавиши».")
             } else {
                 &shortcut_hint
             };
@@ -743,7 +743,9 @@ fn paint_surface(dc: HDC, dirty: &RECT) {
                 bi("Change the current task", "Изменить текущую задачу")
             } else { bi("What should I do or show?", "Что сделать или показать?") }, 2, p.ink);
             rounded(dc, rect([32, 428, 534, 81]), 10, p.panel);
-            let detail = if modes::offline() {
+            let detail = if modes::offline() && crate::voice::tiny::ready() {
+                bi("TinyASR · offline dictation and local commands.", "TinyASR · диктовка и локальные команды без сети.")
+            } else if modes::offline() {
                 bi("Keyboard commands only. Speech needs an internet connection.",
                     "Только команды с клавиатуры. Для речи нужен интернет.")
             } else if CLOUD.get() {
@@ -1866,7 +1868,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, why, true);
         return;
     }
-    if next==Mode::Live && task!="::conversation" && !setup::authorize(hwnd){return}
+    if next==Mode::Live && task!="::conversation" && !crate::voice::tiny::ready() && !setup::authorize(hwnd){return}
     unsafe {
         if desktop && !shortcut(hwnd, BACKUP.get()) {
             if shortcut(hwnd, !BACKUP.get()) {
@@ -1933,7 +1935,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         }
     } else if next == Mode::Live {
         status(hwnd, if local_only && task.is_empty() {
-            bi("Connecting to Google speech. Local commands only.", "Подключаю речь Google. Доступны локальные команды.")
+            bi("Local commands only.", "Доступны локальные команды.")
         } else { loading_hint() }, false);
         tray::wait_for_audio(hwnd, DICTATION_EDIT.get().is_none());
     } else if next == Mode::Task && !crate::drive::own_command(&task) {
@@ -1962,7 +1964,9 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 }
                 let _ = tx.send(Event::Status(value));
             };
-            let result = if next == Mode::Catalog {
+            let result = if next==Mode::Download && task=="::tiny"{
+                crate::voice::tiny::install(&stop,&mut emit)
+            } else if next == Mode::Catalog {
                 let models = super::brain::list_models(&cfg.endpoint, &cfg.key, &stop);
                 models.map(|ids| {
                     let _ = tx.send(Event::Models(ids));

@@ -14,20 +14,28 @@
 
 | Goal | In WinDive | Requires |
 | --- | --- | --- |
-| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | Gemini Transcribe Live |
-| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | Gemini Transcribe Live |
+| [Dictate an email](https://windive.sayyar.space/en/#guide-dictate) | Focus a draft and press **Ctrl + Win** once. Speak Russian, then press again. With no field active, paste the result with **Ctrl + V**. | Google / TinyASR |
+| [Use voice commands](https://windive.sayyar.space/en/#guide-voice) | **Voice control** → “Компьютер, покажи номера” (show numbers). Wait for the labels and choose a number. | Google / TinyASR |
 | [Hear replies](https://windive.sayyar.space/en/#guide-replies) | **Settings → Sound and shortcuts → Spoken replies**. This menu also sets your microphone and dictation shortcut. | Gemini TTS |
 | [Get a visual hint](https://windive.sayyar.space/en/#guide-key) | Under **Text command**, enter “Show me where to search without clicking” and click **Run**. | A vision model |
 | [Discuss your screen in English](https://windive.sayyar.space/en/#guide-live) | Choose a service under **Settings → Conversation**. Return home and click **Live WS conversation**. | Google Gemini or OpenAI Realtime |
 
 **To stop a task**, press **Esc** twice. Minimizing can leave the microphone active. Press **Ctrl + Q** inside WinDive to quit.
 
+## Hybrid dictation
+
+In **Settings → Sound and shortcuts**, enable **TinyASR**. WinDive for Windows x64 downloads the Russian language pack (34.4 MiB) from GitHub and checks its SHA-256. Turn off Google speech for offline dictation. Enable Google speech with a saved API key for hybrid mode. Press **Ctrl + Win** in an editable field.
+
+When Google is available, the local recognizer stays on disk. If the connection fails, TinyASR can pick up up to 16 seconds of unfinished speech. Check the text if the recognizers disagree about an already typed prefix. The local process exits when the session ends.
+
+[TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) handles Russian speech recognition. Spoken replies require Google. Conversation and complex tasks require an AI provider. Package updates are pinned by signed WinDive releases. The archive includes the standalone recognizer's source and GPL license. Microsoft Store builds do not download external executables.
+
 ## Google speech
 
 Save a [Google AI Studio key](https://aistudio.google.com/apikey) in **Settings**. Allow Google speech under **Sound and shortcuts** or at the first dictation prompt. Focus a text field and press **Ctrl + Win**.
 
 Google receives microphone audio during a session, the audio you ask to transcribe and text for spoken replies. Free tier data may be used to improve Google services. Avoid sensitive content. Revoke access from the same menu.
-Speech requires internet access. Basic keyboard commands work offline. [Limits](https://aistudio.google.com/docs/rate-limits) apply per Google project.
+Google speech requires internet access. Basic keyboard commands work offline. [Limits](https://aistudio.google.com/docs/rate-limits) apply per Google project.
 
 If Windows reports a missing VCRUNTIME140.dll or MSVCP140.dll, install [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) from [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) and reopen WinDive.
 

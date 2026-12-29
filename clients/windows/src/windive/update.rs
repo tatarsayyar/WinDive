@@ -315,6 +315,9 @@ pub fn background() {
             later(delay);
             return;
         }
+        if super::settings::audio().tiny_speech && !super::voice::tiny::ready() {
+            let _=super::voice::tiny::refresh(&AtomicBool::new(false));
+        }
         let _ = stage(&AtomicBool::new(false), &mut |_| {}, true, super::VERSION);
     });
 }

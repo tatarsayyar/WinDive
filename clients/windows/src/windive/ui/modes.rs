@@ -255,7 +255,9 @@ pub(super) fn set_offline(hwnd: HWND, offline_mode: bool) -> Result<&'static str
     CURRENT.store(v, Ordering::Release);
     CLOUD.set(!offline() && crate::drive::ai_configured(&settings(hwnd)));
     labels(hwnd);
-    Ok(if offline() {
+    Ok(if offline() && crate::voice::tiny::ready(){
+        bi("Offline · TinyASR", "Офлайн · TinyASR")
+    }else if offline() {
             bi(
                 "Offline text commands only.",
                 "Только локальные текстовые команды. Микрофон отключён.",
@@ -324,7 +326,7 @@ pub(super) fn conversation(hwnd: HWND) {
             let title = format!("{name} · {}", service(url, saved));
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(wide(&title).as_ptr()));
         }
-        let title=wide(bi("Fast cascade · Google + AI","Быстрый каскад · Google + ИИ"));
+        let title=wide(bi("Fast cascade · speech + AI","Быстрый каскад · речь + ИИ"));
         let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(title.as_ptr()));
         let mut r = RECT::default();
         let _ = GetWindowRect(child(hwnd, ROUTES), &mut r);

@@ -1,6 +1,7 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
 pub(crate) mod transcribe;
+pub(crate) mod tiny;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);
@@ -1069,7 +1070,7 @@ pub fn timed_with_wake(
         *DICTATION_END_REQUEST.lock().map_err(|_| NO_WORKER)? = Arc::downgrade(end);
     }
     let _=pack;
-    super::settings::require_speech()?;
+    if !tiny::ready(){super::settings::require_speech()?;}
     let mut live=Listening{
         mic: Some(Microphone::start(cancel.clone(),epoch.clone(),events.clone())?),
         dictate: dictate.clone(),wake:wake.clone(),cutoff:cutoff.clone(),

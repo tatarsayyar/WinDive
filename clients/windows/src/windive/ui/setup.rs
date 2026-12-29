@@ -17,7 +17,12 @@ thread_local! {
     static FROM_PREFS: Cell<bool> = const {Cell::new(false)};
     static RESTART: Cell<bool> = const { Cell::new(false) };
 }
-pub(super) fn speech_ready()->bool {crate::settings::audio().google_speech}
+pub(super) fn speech_ready()->bool {crate::voice::tiny::ready() || crate::settings::audio().google_speech}
+pub(super) fn speech_label()->&'static str{
+    if !crate::settings::audio().tiny_speech || crate::STORE {"Google · Transcribe Live"}
+    else if modes::offline() || !crate::settings::audio().google_speech {"TinyASR · offline"}
+    else {"Google + TinyASR"}
+}
 fn google_key(hwnd:HWND){
     page(hwnd,true);
     select_provider(hwnd,crate::settings::GOOGLE);
@@ -167,7 +172,7 @@ pub(super) fn components_menu(hwnd: HWND, anchor_id: i32) {
 }
 
 pub(super) fn model_action(hwnd: HWND, id: i32) {
-    if !authorize(hwnd){return}
+    if (id!=HOME_DOWNLOAD || !crate::voice::tiny::ready()) && !authorize(hwnd){return}
     if id==VOICE {command(hwnd,TTS_PREVIEW)}
     else if id==DOWNLOAD {google_key(hwnd)}
     else {toggle_dictation(hwnd)}
@@ -202,7 +207,7 @@ pub(super) fn home(hwnd: HWND) {
     }
     page(hwnd, false);
     let state = if !speech_ready() {
-        bi("Connect Google to dictate or enter a task below.","Для диктовки подключите Google или введите задачу ниже.")
+        bi("Connect Google to dictate or enter a task below.","Подключите Google или включите TinyASR в меню «Звук и клавиши».")
     } else if !tray::available() {
         bi("Tray icon unavailable. The window will stay on the taskbar.", "Значок пока недоступен. Окно останется на панели задач.")
     } else {
@@ -247,7 +252,7 @@ pub(super) fn open(hwnd: HWND) {
         if speech_ready() {
             bi("Speech is ready. Go to voice control.", "Распознавание готово. Перейдите к голосовым командам.")
         } else if installed() {
-            bi("Connect Google to enable speech.", "Для голосовых команд подключите Google.")
+            bi("Connect Google to enable speech.", "Для голоса подключите Google или выберите TinyASR в меню «Звук и клавиши».")
         } else {
             bi("Installation is optional. You can run WinDive directly.", "Установка не обязательна. WinDive можно запустить прямо из файла.")
         },
@@ -363,8 +368,8 @@ pub(super) fn paint(dc: HDC, p: Palette, line: &impl Fn(Area, &str, usize, u32))
         p.muted,
     );
     rounded(dc, rect([32, 211, 534, 1]), 0, p.edge);
-    heading(224, bi("Google speech", "Речь через Google"));
-    line([32,256,534,26],&format!("Transcribe Live   ·   Flash-Lite TTS   ·   {} {}",bi("Mic","Микрофон"),ready(MIC.load(Ordering::Acquire))),0,p.muted);
+    heading(224, speech_label());
+    line([32,256,534,26],&format!("Google TTS   ·   {} {}",bi("Mic","Микрофон"),ready(MIC.load(Ordering::Acquire))),0,p.muted);
     rounded(dc, rect([32, 354, 534, 1]), 0, p.edge);
     heading(368, bi("System tray icon", "Значок рядом с часами"));
     line(

@@ -37,7 +37,7 @@ fn description(id: i32) -> String {
         return format!("{} · {}", i18n::tr(lang, Key::Live), i18n::tr(lang, Key::Share));
     }
     if matches!(id, HOME_DOWNLOAD | DOWNLOAD | VOICE){
-        return bi("Google speech uses your API key and an internet connection.", "Для речи нужен ключ Google API и доступ к сети.").into();
+        return bi("Google requires a key. Enable TinyASR for offline dictation.", "Google требует ключ. Для диктовки без сети включите TinyASR в меню «Звук и клавиши».").into();
     }
     if matches!(id, GO_TAB | GOOGLE_TAB | OPENAI_TAB | ROUTER_TAB | PREF_MODE | OFFLINE_TOGGLE | HOME_MODE) {
         return match id {

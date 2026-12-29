@@ -53,8 +53,8 @@ fn lesson(index: usize) -> Lesson {
                 )
             } else {
                 bi(
-                    "For dictation, first set up Google under Speech recognition. The tour does not use your mic.",
-                    "Для диктовки настройте Google в разделе «Распознавание речи». В уроке микрофон выключен.",
+                    "Enable Google or TinyASR under Sound and shortcuts. The tour does not use your mic.",
+                    "Выберите Google или TinyASR в меню «Звук и клавиши». В уроке микрофон выключен.",
                 )
             },
             match hotkey::shortcut().as_deref() {
