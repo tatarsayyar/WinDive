@@ -2,9 +2,16 @@
 
 [Скачать актуальную версию / Download latest](https://github.com/tatarsayyar/WinDive/releases/latest) · [Русский](README.ru.md) · [English](../README.md)
 
-На GitHub публикуется только актуальная стабильная сборка. Все ранние экспериментальные версии удалены — точкой отсчёта служит **`WinDive 5.2.17`**. Даты указаны по UTC.
+Ссылка выше ведёт на стабильную сборку. Архив TinyASR доступен в выпуске 5.6.12. Все ранние экспериментальные версии удалены — точкой отсчёта служит **`WinDive 5.2.17`**. Даты указаны по UTC.
 
-GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
+The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
+
+## 5.7.0 · Подготовка выпуска / Unreleased
+
+- В окнах с четырьмя или менее элементами UI Automation WinDive локально читает надписи с кадра. `windive_see` получает текст и границы строк, агент — центры надписей. Используется Windows.Media.Ocr, предусмотрено подключение отдельного `winocr.exe`. Веса OCR в поставку не входят.
+- При включённом TinyASR локальное распознавание работает параллельно с Google. После временного сбоя WinDive может вернуться к Google между фразами. Режим «Только офлайн» работает локально.
+- Инструмент MCP `windive_memory` сохраняет факты, предпочтения, навыки и связи в SurrealKV. Идентификаторы сессий записываются транзакционно. Исходный `agent-session.json` сохраняется для отката.
+- Удалены неиспользуемые модули GigaAM, GigaEdge и старых подсказок. Настройки подсказок оверлея сохранены.
 
 ## 5.6.12 · 2026-12-29
 

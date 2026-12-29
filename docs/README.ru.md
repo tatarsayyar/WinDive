@@ -8,9 +8,11 @@
 
 Диктуйте по-русски, управляйте приложениями Windows и переносите данные между окнами голосом или текстом. Для распознавания доступны Google и локальный TinyASR, для озвучки — Google.
 
-**[Скачать WinDive 5.6.12 (`WinDive.exe`, 5,9 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
+**[Скачать стабильную версию WinDive (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
 
-SHA-256 (`WinDive.exe`): `E1006C7E525BDDE37E1E1421888A8E961439C73CA0B7BDE6F2B0C4395BB1B52B` · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
+[SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
+
+Готовится выпуск [WinDive 5.7.0](HISTORY.md).
 
 ## Что нового в WinDive 5.2
 
@@ -42,7 +44,7 @@ SHA-256 (`WinDive.exe`): `E1006C7E525BDDE37E1E1421888A8E961439C73CA0B7BDE6F2B0C4
 
 В **Настройках → Звук и клавиши** выберите **Включить TinyASR**. WinDive для Windows x64 загрузит пакет русского языка (34,4 МиБ) с GitHub и проверит его по SHA-256. Для диктовки без сети отключите передачу речи в Google. Включите её с сохранённым ключом Google для гибридного режима. Нажмите **Ctrl + Win** в поле ввода.
 
-При доступном Google локальный распознаватель остаётся на диске. Если связь пропала, TinyASR подхватывает незавершённый фрагмент до 16 секунд. Если не удалось сверить уже напечатанное начало, проверьте текст перед продолжением. При остановке локальный процесс выгружается. Следующий сеанс снова учитывает выбранные настройки.
+В гибридном режиме 5.7.0 TinyASR работает параллельно с Google. При обрыве связи TinyASR может закончить текущую фразу. Между фразами WinDive может восстановить соединение с Google. Если начало фразы не совпало с уже напечатанным, проверьте текст. При остановке сеанса локальный процесс выгружается.
 
 [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) распознаёт русскую речь. Для озвучки нужен Google. Для разговоров и сложных команд нужен настроенный провайдер ИИ. Обновления пакета привязаны к подписанным версиям WinDive. В архиве находятся исходники отдельного распознавателя и лицензия GPL. Загрузка внешнего модуля недоступна в сборке Microsoft Store.
 

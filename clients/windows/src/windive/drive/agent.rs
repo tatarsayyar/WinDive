@@ -1542,6 +1542,24 @@ impl Drive {
             let mut input = self.observation(task, context, ui, jpeg, preview);
             crate::diagnostic::progress(turns as usize, history.len(), None);
             input.windows = registry.context(&cfg.key);
+            if ui_count <= 4 && let Ok(pixels) = scene.bridge_pixels() {
+                let lines = crate::ocr::frame(&pixels, scene.image_bounds, ui_count);
+                self.active()?;
+                if !guard.valid() || !scene.current() { continue 'observe; }
+                let labels: Vec<_> = lines.iter().filter(|l| cfg.key.is_empty() || !l.text.contains(&cfg.key))
+                    .take(20).map(|l| {
+                        let [x,y,w,h] = l.rect;
+                        let [cx,cy] = ax.coords((x+w/2, y+h/2));
+                        format!("[{cx},{cy}] {}", json!(l.text))
+                    }).collect();
+                if !labels.is_empty() && let Some(rows) = input.windows.as_array_mut() {
+                    if let Some(row) = rows.iter_mut().find(|v| v["hwnd"] == window as i64) {
+                        row["ocr"] = json!(labels);
+                    } else {
+                        rows.push(json!({"hwnd":window,"ocr":labels}));
+                    }
+                }
+            }
             if !cfg.key.is_empty() && input.ui.iter().any(|v| v.to_string().contains(&cfg.key)) {
                 return Err(BLOCKED.into());
             }
