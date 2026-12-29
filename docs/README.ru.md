@@ -8,9 +8,9 @@
 
 Диктуйте по-русски, управляйте приложениями Windows и переносите данные между окнами голосом или текстом. Для распознавания доступны Google и локальный TinyASR, для озвучки — Google.
 
-**[Скачать WinDive 5.6.11 (`WinDive.exe`, 5,8 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
+**[Скачать WinDive 5.6.12 (`WinDive.exe`, 5,9 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
 
-SHA-256 (`WinDive.exe`): `521E507D56ADC962636E925FEDC816860EC5EA158F474AC0EA0B4F686BCF54A2` · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
+SHA-256 (`WinDive.exe`): `E1006C7E525BDDE37E1E1421888A8E961439C73CA0B7BDE6F2B0C4395BB1B52B` · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
 ## Что нового в WinDive 5.2
 

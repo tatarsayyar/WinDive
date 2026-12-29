@@ -6,6 +6,16 @@
 
 GitHub hosts the current production build only. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.6.12 · 2026-12-29
+
+[49d2823](https://github.com/tatarsayyar/WinDive/commit/49d2823502401169052d959ebddc84296a117263)
+
+- Пока Google распознаёт речь, локальная модель не загружается. Если соединение не установлено за 1,8 секунды, оборвалось или в начале новой фразы повторяется предыдущая, WinDive может переключиться на TinyASR до конца сеанса.
+- Для перехода хранится до 16 секунд текущей незаконченной фразы в памяти. При конфликте с уже набранным текстом WinDive просит проверить фрагмент. Диктовка не перепечатывается вслепую.
+- Голосовые команды обрабатываются по окончательной фразе. Исправлена озвучка служебной инструкции. Синтез речи Google требует сети и доступной квоты.
+
+WinDive.exe SHA-256 `E1006C7E525BDDE37E1E1421888A8E961439C73CA0B7BDE6F2B0C4395BB1B52B`
+
 ## 5.6.11 · 2026-12-28
 
 [2940edd](https://github.com/tatarsayyar/WinDive/commit/2940edd996c7837876038f349ddd512fb54878cf)
