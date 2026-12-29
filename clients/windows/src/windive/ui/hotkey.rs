@@ -660,6 +660,11 @@ pub(super) fn choose(hwnd: HWND) {
             }else{
                 bi("Enable TinyASR · offline dictation (34 MB)", "Включить TinyASR · диктовка офлайн (34 МБ)")
             });
+            item(16,crate::ocr::ready(),if crate::ocr::ready(){
+                bi("WinOCR · local Cyrillic OCR", "WinOCR · кириллический OCR")
+            }else{
+                bi("Enable WinOCR · Cyrillic OCR (20 MB)", "Включить WinOCR · кириллический OCR (20 МБ)")
+            });
         }
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
         item(13, crate::settings::autostart_enabled(), bi("Start with Windows", "Запускать с Windows"));
@@ -723,6 +728,14 @@ pub(super) fn choose(hwnd: HWND) {
             if let Err(e)=crate::settings::save_audio(&a){return status(hwnd,&e,true)}
             setup::labels(hwnd);
             return status(hwnd,bi("TinyASR disabled","TinyASR отключён"),false)
+        }
+        if result == 16 {
+            if MODE.get()!=Mode::Idle{return status(hwnd,bi("Stop the session first.","Сначала остановите сеанс."),true)}
+            if !crate::ocr::ready(){return start(hwnd,Mode::Download,"::winocr".into())}
+            let mut a=crate::settings::audio();
+            a.win_ocr=false;
+            if let Err(e)=crate::settings::save_audio(&a){return status(hwnd,&e,true)}
+            return status(hwnd,bi("WinOCR disabled","WinOCR отключён"),false)
         }
         if result == 14 {
             if MODE.get()!=Mode::Idle {return status(hwnd,bi("Stop the session first.", "Сначала остановите сеанс."),true);}

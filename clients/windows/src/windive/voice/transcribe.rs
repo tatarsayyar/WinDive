@@ -47,7 +47,9 @@ fn keys() -> Result<Vec<String>, String> {
             let _ = std::io::stdin().read_line(&mut s);
             s
         });
-        return Ok(key_pool::split_keys(k));
+        if !k.trim().is_empty() {
+            return Ok(key_pool::split_keys(k));
+        }
     }
     settings::require_speech()?;
     Ok(key_pool::split_keys(&settings::for_endpoint(settings::GOOGLE).key))
@@ -108,14 +110,18 @@ impl Segment {
         self.owner = SegmentOwner::Closed;
     }
     fn local(&mut self, text: &str, done: bool, written: &str) {
-        use crate::addressed::{bare_stop, control};
+        use crate::addressed::{Control, bare_stop, control, inline};
         if self.draining || self.owner == SegmentOwner::Closed {
             self.draining = !done;
             return;
         }
         self.local_open = !done;
         let stop = done && bare_stop(text);
-        let fast = written.is_empty() && (stop || control(text).is_some());
+        let ctrl = control(text);
+        // Never close a ToggleCommand on a partial: "Ракомакафо, открой браузер" is one breath.
+        let fast = written.is_empty() && (stop
+            || ctrl.is_some_and(|c| done || c != Control::ToggleCommand)
+            || (done && inline(text).is_some()));
         if fast { self.owner = SegmentOwner::Local; }
         // The main loop treats an isolated "стоп" as prose in dictation.
         // Route an explicit local final through the existing mode-stop path.
@@ -458,8 +464,9 @@ pub(super) fn stream(
             crate::health(format_args!("asr_mode_ready_ms={}", start.elapsed().as_millis()));
         }
         #[cfg(feature="desktop-lab")]
-        if l.mic.is_none() && ws.cloud.is_some() && std::env::var_os("WINDIVE_LAB_DROP").is_some()
-            && std::env::args_os().nth(1).is_some_and(|s|s=="--test-google-wav") && !prefix.written.is_empty() {
+        if l.mic.is_none() && ws.cloud.is_some()
+            && std::env::args_os().nth(1).is_some_and(|s| s == "--test-google-wav")
+            && std::env::var("WINDIVE_LAB_DROP").ok().is_some_and(|v| !prefix.written.is_empty() || (v == "mid" && gate.voiced >= 50)) {
             ws.failed(LOST.into())?;
         }
         if ws.segment.shadow.as_ref().is_some_and(|(_, done)| *done || flushing.is_some()) {
@@ -848,9 +855,16 @@ mod tests {
 
     #[test]
     fn local_control_is_immediate_and_late_google_cannot_toggle_twice() {
-        use crate::addressed::{control, Control};
+        use crate::addressed::{control, inline, Control};
+        // Partial wake-word must not truncate a one-breath "Ракомакафо, открой браузер" command.
+        let mut wake = Segment::default();
+        wake.local("ракомакафо", false, "");
+        assert_eq!(wake.take(true, false, false), None);
+        wake.local("ракомакафо, открой браузер", true, "");
+        let (full, complete) = wake.take(true, false, false).unwrap();
+        assert!(complete && inline(&full).as_deref() == Some("открой браузер"));
         for (word, done, expected) in [
-            ("ракомакафо", false, Control::ToggleCommand),
+            ("ракомакафо", true, Control::ToggleCommand),
             ("стоп управление", false, Control::Stop),
             ("стоп диктовка", true, Control::Stop),
             ("стоп", true, Control::Stop),

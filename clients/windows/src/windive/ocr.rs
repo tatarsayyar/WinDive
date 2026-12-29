@@ -1,12 +1,106 @@
 //! Read only the masked, unannotated frame. OCR labels never grant UIA authority.
 use std::{
     fs, io::{Read, Write}, os::windows::{fs::{MetadataExt, OpenOptionsExt}, process::CommandExt},
-    process::{Command, Stdio}, thread, time::{Duration, Instant},
+    path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering},
+    thread, time::{Duration, Instant},
 };
 use windows::{
     Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine, Storage::Streams::DataWriter,
 };
+
+const PIN: &str = "905312a7110aa36844ee79c38b1cc9998af434e5a9528d6dd89a08e590cb2a96";
+const URL: &str = "/tatarsayyar/WinDive/releases/download/v5.7.1/WinOCR-ru.zip";
+const BAD: &str = "WinOCR недоступен. Обновите его в меню «Звук и клавиши».";
+
+fn dir() -> Result<PathBuf, String> {
+    Ok(crate::settings::local()?.join(r"WinDive\Models\WinOCR").join(&PIN[..16]))
+}
+
+pub(crate) fn ready() -> bool {
+    !crate::STORE && crate::settings::audio().win_ocr && dir().is_ok_and(|p| p.join("winocr.exe").is_file())
+}
+
+fn check(p: &Path) -> Result<(), String> {
+    for (file, len, hash) in [
+        ("winocr.exe", 27_332_608, "9bb2f14624c973b5ba4296866cf3366504815c6f19d49e1bda0ded4803b8a1fa"),
+        ("det.onnx", 4_826_518, "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d"),
+        ("rec.onnx", 8_048_799, "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5"),
+        ("dict.txt", 3_631, "54d92ec6d2873654d1def513c7a95951402eac2f3b90f5c9c382640bb3f6bbb5"),
+    ] {
+        let path = p.join(file);
+        if fs::metadata(&path).map_err(|_| BAD)?.len() != len
+            || crate::settings::sha256(&fs::read(path).map_err(|_| BAD)?)? != hash
+        {
+            return Err(BAD.into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Result<(), String> {
+    if crate::STORE { return Err(BAD.into()); }
+    let dest = dir()?;
+    if check(&dest).is_err() {
+        if crate::settings::ui_route() == 4 {
+            return Err("Для установки WinOCR разрешите загрузку из сети.".into());
+        }
+        emit("WinOCR · загрузка 20,2 МиБ".into());
+        refresh(stop)?;
+    }
+    let mut a = crate::settings::audio();
+    a.win_ocr = true;
+    crate::settings::save_audio(&a)?;
+    emit("WinOCR готов · кириллический OCR активен".into());
+    Ok(())
+}
+
+pub(crate) fn refresh(stop: &AtomicBool) -> Result<(), String> {
+    if crate::STORE || crate::settings::ui_route() == 4 { return Err(BAD.into()); }
+    let data = crate::update::get(URL, 21_149_013, stop)?.ok_or(BAD)?;
+    unpack(&dir()?, data, stop)
+}
+
+fn unpack(dest: &Path, data: Vec<u8>, stop: &AtomicBool) -> Result<(), String> {
+    if crate::settings::sha256(&data)? != PIN { return Err(BAD.into()); }
+    let base = dest.parent().ok_or(BAD)?;
+    fs::create_dir_all(base).map_err(|_| BAD)?;
+    let stage = base.join(format!(
+        ".stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    fs::create_dir(&stage).map_err(|_| BAD)?;
+    let result = (|| {
+        let zip = stage.join("pack.zip");
+        fs::write(&zip, data).map_err(|_| BAD)?;
+        let tar = PathBuf::from(std::env::var_os("SystemRoot").ok_or(BAD)?).join(r"System32\tar.exe");
+        let status = Command::new(tar).creation_flags(0x08000000)
+            .arg("-xf").arg(&zip).arg("-C").arg(&stage).status().map_err(|_| BAD)?;
+        if !status.success() { return Err(BAD.to_string()); }
+        fs::remove_file(zip).map_err(|_| BAD)?;
+        check(&stage)?;
+        if stop.load(Ordering::Acquire) { return Err("Остановлено".into()); }
+        if dest.exists() {
+            let old = stage.with_extension("previous");
+            fs::rename(dest, &old).map_err(|_| BAD)?;
+            if fs::rename(&stage, dest).is_err() {
+                let _ = fs::rename(old, dest);
+                return Err(BAD.into());
+            }
+        } else {
+            fs::rename(&stage, dest).map_err(|_| BAD)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_dir_all(stage); }
+    result
+}
+
+#[cfg(feature = "desktop-lab")]
+pub(crate) fn install_lab(zip: &Path) -> Result<(), String> {
+    unpack(&dir()?, fs::read(zip).map_err(|_| BAD)?, &AtomicBool::new(false))
+}
 
 pub(crate) struct Line {
     pub text: String,
@@ -75,12 +169,12 @@ impl Scan {
 
 // winocr.exe --bgra WIDTH HEIGHT: tightly packed BGRA on stdin, UTF-8 JSONL on stdout.
 fn sidecar(bgra: &[u8], w: u32, h: u32) -> Option<String> {
-    if crate::STORE { return None; }
-    let deadline = Instant::now() + Duration::from_millis(2400);
+    if !ready() { return None; }
+    let deadline = Instant::now() + Duration::from_millis(4000);
     let mut path = crate::settings::local().ok()?;
     // Pin each component without following reparse points or allowing replacement.
     let mut handles = Vec::new();
-    for name in ["WinDive", "Models", "WinOCR", "winocr.exe"] {
+    for name in ["WinDive", "Models", "WinOCR", &PIN[..16], "winocr.exe"] {
         path.push(name);
         let file = fs::OpenOptions::new().read(true).share_mode(1)
             .custom_flags(0x02000000 | 0x00200000).open(&path).ok()?;
@@ -88,6 +182,7 @@ fn sidecar(bgra: &[u8], w: u32, h: u32) -> Option<String> {
         if m.file_attributes() & 0x400 != 0 || m.is_file() != (name == "winocr.exe") { return None; }
         handles.push(file);
     }
+    check(path.parent()?).ok()?;
     let mut child = Command::new(&path).current_dir(path.parent()?).env_clear().creation_flags(0x08000000)
         .arg("--bgra").arg(w.to_string()).arg(h.to_string())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -177,6 +272,16 @@ mod tests {
         for _ in 0..45 { scan.push(&long, [1,2,3,4]); }
         assert_eq!(scan.lines.len(), 40);
         assert_eq!(scan.lines[39].text.chars().count(), 120);
+    }
+
+    #[test]
+    fn rejects_unpinned_winocr_pack() {
+        let dir = std::env::temp_dir().join(format!("windive-ocr-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(check(&dir).is_err());
+        assert!(unpack(&dir, b"corrupt-zip".to_vec(), &AtomicBool::new(false)).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

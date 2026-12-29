@@ -318,6 +318,9 @@ pub fn background() {
         if super::settings::audio().tiny_speech && !super::voice::tiny::ready() {
             let _=super::voice::tiny::refresh(&AtomicBool::new(false));
         }
+        if super::settings::audio().win_ocr && !super::ocr::ready() {
+            let _=super::ocr::refresh(&AtomicBool::new(false));
+        }
         let _ = stage(&AtomicBool::new(false), &mut |_| {}, true, super::VERSION);
     });
 }

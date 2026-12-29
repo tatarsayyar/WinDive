@@ -143,6 +143,7 @@ pub(crate) const DEFAULT_CONTROL_WORD: &str = "Ракомакафо";
 #[derive(Clone)]
 pub(crate) struct AudioPrefs {
     pub tiny_speech: bool,
+    pub win_ocr: bool,
     pub google_speech: bool,
     pub spoken: bool,
     pub spoken_explicit: bool,
@@ -163,6 +164,7 @@ impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
             tiny_speech: false,
+            win_ocr: false,
             google_speech: false,
             spoken: false,
             spoken_explicit: false,
@@ -256,6 +258,7 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         tts_voice: TtsVoice::from_id(parsed["tts_voice"].as_str()),
         hints: parsed["hints"].as_bool().unwrap_or(false),
         tiny_speech: parsed["tiny_speech"].as_bool().unwrap_or(false),
+        win_ocr: parsed["win_ocr"].as_bool().unwrap_or(false),
         google_speech: parsed["google_speech"].as_bool().unwrap_or(false),
         fast_live: parsed["fast_live"].as_bool().unwrap_or(false),
         agent_mode,
@@ -292,6 +295,7 @@ pub(crate) fn save_audio(p: &AudioPrefs) -> Result<(), String> {
 fn audio_json(p: &AudioPrefs) -> Value {
     json!({
         "tiny_speech": p.tiny_speech,
+        "win_ocr": p.win_ocr,
         "google_speech": p.google_speech,
         "spoken": p.spoken,
         "spoken_explicit": p.spoken_explicit,

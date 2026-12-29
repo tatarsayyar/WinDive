@@ -12,7 +12,7 @@
 
 [SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
-Готовится выпуск [WinDive 5.7.0](HISTORY.md).
+Актуальный выпуск: [WinDive 5.7.1](HISTORY.md).
 
 ## Что нового в WinDive 5.2
 

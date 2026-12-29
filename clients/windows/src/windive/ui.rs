@@ -1966,6 +1966,8 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
             };
             let result = if next==Mode::Download && task=="::tiny"{
                 crate::voice::tiny::install(&stop,&mut emit)
+            } else if next==Mode::Download && task=="::winocr"{
+                crate::ocr::install(&stop,&mut emit)
             } else if next == Mode::Catalog {
                 let models = super::brain::list_models(&cfg.endpoint, &cfg.key, &stop);
                 models.map(|ids| {

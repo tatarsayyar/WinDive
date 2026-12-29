@@ -1,0 +1,13 @@
+[package]
+name = "winocr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+oar-ocr = "0.12.0"
+image = { version = "0.25", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = true
