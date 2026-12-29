@@ -136,12 +136,23 @@ pub(crate) fn listen() {
 }
 pub(super) fn forward(q: &Value) -> Value {
     // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, never allow impersonation.
-    match File::options()
-        .read(true)
-        .write(true)
-        .custom_flags(0x110000)
-        .open(name())
-    {
+    // Wait briefly if the single-instance pipe is still disconnecting from the
+    // previous client; nothing has been submitted yet so retrying open is safe.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    let opened = loop {
+        match File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(0x110000)
+            .open(name())
+        {
+            Err(e) if e.raw_os_error() == Some(231) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => break other,
+        }
+    };
+    match opened {
         Ok(mut f) if peer(&f, false) => {
             if send(&mut f, q).is_some()
                 && let Some(r) = recv(&mut f, 24 << 20)
