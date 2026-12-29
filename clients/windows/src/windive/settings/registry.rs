@@ -371,7 +371,7 @@ pub(crate) fn deprecated(endpoint: &str, model: &str) -> bool {
 }
 #[test]
 fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
-    assert!(parse(include_bytes!("../giga/models.json")).is_none());
+    assert!(parse(include_bytes!("models.json")).is_none());
     let mut d = parse(BASE).expect("signed bundled routes");
     assert!(valid(&d, 0, now()));
     assert!(!valid(&d, d["revision"].as_u64().unwrap(), now()));
@@ -465,32 +465,21 @@ fn v2_policy_rejects_confused_roles_and_unbounded_limits() {
     }
 }
 
-// This capability manifest cannot set a credential destination. Only compiled
-// transports can be enabled. Reserved codecs have neither a URL nor a key.
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(crate) enum VoiceAdapter { Cascade, YandexRealtime, GigaChatVoice }
-impl VoiceAdapter {
-    fn name(self)->&'static str {
-        match self { Self::Cascade=>"local", Self::YandexRealtime=>"yandex",Self::GigaChatVoice=>"sber" }
-    }
-    fn contract(self)->Value{
-        match self {
-            Self::Cascade=>serde_json::json!({"transport":"cascade","recognizer":"gigaam-v4","speaker":"gigaedge","enabled":true}),
-            Self::YandexRealtime=>serde_json::json!({"transport":"speech-realtime","enabled":false}),
-            Self::GigaChatVoice=>serde_json::json!({"transport":"gigachat-voice","enabled":false}),
-        }
-    }
-    pub(crate) fn enabled(self)->bool{
-        let s=state();
-        let row=&policy(&s)["realtime_adapters"][self.name()];
-        if row.is_null(){self==Self::Cascade}else{row==&self.contract() && row["enabled"]==true}
-    }
+// The signed legacy declaration is a compatibility constraint only.
+// It cannot select a recognizer, speaker, URL or credential destination.
+fn valid_adapters(adapters: Option<&Value>) -> bool {
+    static EXPECTED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    adapters.is_none_or(|actual| actual == EXPECTED.get_or_init(|| {
+        let mut bundled: Value = serde_json::from_slice(include_bytes!("models-routes.payload.json"))
+            .expect("bundled route policy");
+        bundled["realtime_adapters"].take()
+    }))
 }
-fn valid_adapters(adapters:Option<&Value>)->bool{
-    let Some(doc)=adapters else{return true};
-    doc.as_object().is_some_and(|m|m.len()==3) &&
-    [VoiceAdapter::Cascade,VoiceAdapter::YandexRealtime,VoiceAdapter::GigaChatVoice]
-        .iter().all(|a|doc[a.name()]==a.contract())
+
+pub(crate) fn cascade_enabled() -> bool {
+    let s = state();
+    let row = &policy(&s)["realtime_adapters"];
+    row.is_null() || (valid_adapters(Some(row)) && row["local"]["enabled"] == true)
 }
 #[test]
 fn reserved_transports_cannot_silently_become_key_destinations(){

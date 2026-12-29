@@ -132,7 +132,7 @@ impl Session {
             || drive::sensitive(task)
             || brain::veto_task(task)
             || (!cfg.key.is_empty() && task.contains(&cfg.key))
-            || !settings::registry::VoiceAdapter::Cascade.enabled()
+            || !settings::registry::cascade_enabled()
         {
             return self.desktop(engine, cfg, task, emit);
         }

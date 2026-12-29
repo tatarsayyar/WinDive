@@ -118,7 +118,7 @@ impl TtsVoice {
             Self::Male => "voice_2",
         }
     }
-    #[cfg(any(test,feature="desktop-lab"))]
+    #[cfg(test)]
     pub(crate) fn speaker(self) -> i32 {
         match self {
             Self::Female => 0,
@@ -399,25 +399,7 @@ pub(crate) fn require_speech()->Result<(),String>{
     if for_endpoint(GOOGLE).key.is_empty(){return Err("Сохраните ключ Google в настройках.".into())}
     Ok(())
 }
-#[cfg(not(feature="desktop-lab"))]
 fn speech()->PathBuf{PathBuf::new()}
-#[cfg(feature="desktop-lab")]
-fn speech() -> PathBuf {
-    let near = env::current_exe().unwrap_or_default().with_file_name("speech");
-    if let Ok(appdata) = local() {
-        for folder in [
-            crate::speech_setup::default_pack(&appdata.join(r"WinDive\Models")),
-            near.with_file_name("gigaam-v4"),
-        ] {
-            if folder.join("network/streaming.json").is_file() && folder.join("manifest.json").is_file() {
-                return folder;
-            }
-        }
-    }
-    // New profiles should never
-    // silently switch to a legacy speech engine installed by an old MSI.
-    local().unwrap_or_default().join(r"WinDive\Models\gigaam-v4")
-}
 fn decode(data: &[u8]) -> Result<Settings, String> {
     let obj: Value = serde_json::from_slice(&dpapi(data, false)?).map_err(|_| "Неверный профиль")?;
     if !obj["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
@@ -793,11 +775,7 @@ fn save_at(root: &Path, s: &Settings) -> Result<(), String> {
     write_profile(&root.join(r"WinDive\active-v2.dpapi"), &state)
 }
 // A speech-only change must not validate or replace any provider's key.
-#[cfg(any(test,feature="desktop-lab"))]
-pub fn save_speech(pack: &Path) -> Result<(), String> {
-    save_speech_at(&local()?, pack)
-}
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(test)]
 fn save_speech_at(root: &Path, pack: &Path) -> Result<(), String> {
     let dest = root.join(r"WinDive\active-v2.dpapi");
     let mut state = active_checked(root)?.unwrap_or_else(|| load_at(root));

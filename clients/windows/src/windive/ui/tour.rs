@@ -283,14 +283,15 @@ fn every_russian_lesson_is_speakable_offline() {
 
 #[cfg(feature="desktop-lab")]
 #[test]
-#[ignore = "requires an installed GigaEdge pack, no playback"]
-fn synthesize_tour_locally() {
+#[ignore = "requires authorized Google TTS, no playback"]
+fn synthesize_tour() {
     let _apt = crate::Apartment::new().unwrap();
-    let voice = crate::giga::edge::Edge::new().unwrap();
+    let mut voice = crate::feedback::Voice::new().unwrap();
     for i in 0..COUNT {
-        let pcm = voice.render(lesson(i).narration).unwrap();
+        let mut pcm = Vec::new();
+        voice.synthesize(lesson(i).narration, |samples| { pcm.extend_from_slice(samples); Ok(()) }).unwrap();
         assert!(pcm.iter().any(|s| s.unsigned_abs() > 128));
-        let ms = pcm.len() * 1000 / crate::giga::edge::RATE as usize;
+        let ms = pcm.len() * 1000 / 24_000;
         println!("lesson={} synthesized_ms={}", i + 1, ms);
         assert!((400..13500).contains(&ms));
     }

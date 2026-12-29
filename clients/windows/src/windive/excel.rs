@@ -341,13 +341,6 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         return Err("Контрольная сумма учебной книги не совпала".into());
     }
     let cfg = load();
-    let pack = if clips.is_empty() {
-        None
-    } else {
-        let model = super::lab::speech_pack(&cfg)?;
-        voice::warm(&model);
-        Some(model)
-    };
     let output = src.with_file_name(format!("WinDive-Run-{}.xlsx", std::process::id()));
     {
         use std::io::Write;
@@ -531,8 +524,8 @@ pub fn exercise(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         i += 1;
         Ok(())
     };
-    if let Some(pack) = pack {
-        voice::replay_mode(&pack, clips, &stop, true, |file, s, end, origin| {
+    if !clips.is_empty() {
+        voice::replay_mode(clips, &stop, true, |file, s, end, origin| {
             if !origin.as_ref().is_some_and(voice::Origin::valid) {
                 return Err("Окно или ввод изменились во время речи".into());
             }
@@ -635,9 +628,8 @@ pub fn ribbon(src: &std::path::Path, clips: &[std::ffi::OsString]) -> R<()> {
         return Ok(());
     }
     engine.nav.start();
-    let pack = super::lab::speech_pack(&cfg)?;
     let mut count = 0;
-    voice::replay_mode(&pack, clips, &stop, true, |file, s, end, origin| {
+    voice::replay_mode(clips, &stop, true, |file, s, end, origin| {
         valid()?;
         let cmd = super::addressed::command(s, true).ok_or("Нет обращения")?;
         let Some(commands::Intent::Press(q)) = commands::parse(&cmd) else {

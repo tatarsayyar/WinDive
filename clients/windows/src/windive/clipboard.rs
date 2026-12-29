@@ -268,13 +268,12 @@ fn recognized_speech_without_caret() {
     let assert_bound = || assert!(target != 0 && unsafe { GetForegroundWindow() }.0 as isize == target);
     assert_bound();
     let path = std::env::var_os("WD_NONEDIT_WAV").unwrap();
-    let pack = crate::settings::load().speech;
     let stop = Arc::new(AtomicBool::new(false));
     let mut engine = crate::drive::Drive::new(stop.clone()).unwrap();
     engine.local_only = true;
     let mut session = crate::duplex::Session::default();
     let begin = Instant::now();
-    crate::voice::replay_dictation(std::path::Path::new(&pack), &[path], &stop, |_, text, end, origin| {
+    crate::voice::replay_dictation(&[path], &stop, |_, text, end, origin| {
         assert_bound();
         assert!(text == "Подсказки скрыты.");
         let mut origin = origin.unwrap();

@@ -1,19 +1,11 @@
-//! A registry can replace compatible weights, not the inference ABI.
 //! Both signatures cover the same bytes. RSA pins the delegated Ed25519 key.
-use super::{INVALID, R, Value};
 use crate::update;
+use serde_json::Value;
+const INVALID: &str = "Неверный реестр моделей.";
+type R<T> = Result<T, String>;
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(any(test,feature="desktop-lab"))]
-use std::{
-    io::Read,
-    os::windows::fs::OpenOptionsExt,
-    path::Path,
-    sync::atomic::AtomicBool,
-};
-#[cfg(any(test,feature="desktop-lab"))]
-const BUNDLED: &[u8] = include_bytes!("models.json");
-#[cfg(any(test,feature="desktop-lab"))]
-const FEED: &str = "/tatarsayyar/WinDive/releases/latest/download/models.json";
+#[cfg(test)]
+const BUNDLED: &[u8] = include_bytes!("settings/models.json");
 const LIMIT: usize = 2 * 1024 * 1024;
 // ORT still decodes protobuf lengths internally. Keep all lengths below i32::MAX.
 pub(super) const GRAPH_LIMIT: u64 = 2_147_483_647;
@@ -27,10 +19,8 @@ const SIGNATURE: &str = "Подпись реестра GigaAM недействи
 #[derive(Clone)]
 pub(crate) struct Registry {
     pub data: Value,
-    #[cfg(any(test,feature="desktop-lab"))]
+    #[cfg(test)]
     pub envelope: Vec<u8>,
-    #[cfg(any(test,feature="desktop-lab"))]
-    pub legacy: bool,
 }
 fn field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
     v[name].as_str().ok_or_else(|| INVALID.into())
@@ -112,10 +102,8 @@ impl Registry {
         normalize_hashes(&mut data);
         let r = Self {
             data,
-            #[cfg(any(test,feature="desktop-lab"))]
+            #[cfg(test)]
             envelope: bytes.to_vec(),
-            #[cfg(any(test,feature="desktop-lab"))]
-            legacy: false,
         };
         r.validate()?;
         Ok(r)
@@ -288,94 +276,8 @@ impl Registry {
         };
         Ok((field(f, "sha256")?, f["size"].as_u64().ok_or(INVALID)?))
     }
-    #[cfg(any(test,feature="desktop-lab"))]
-    pub(crate) fn bundled() -> R<Self> {
-        static CACHE: std::sync::OnceLock<R<Registry>> = std::sync::OnceLock::new();
-        CACHE.get_or_init(|| Self::parse(BUNDLED)).clone()
-    }
-    // The installer's offline fallback is safe to install, but is not proof
-    // that the local package is the latest one published.
-    #[cfg(any(test,feature="desktop-lab"))]
-    pub(crate) fn online(stop: &AtomicBool) -> R<Option<Self>> {
-        let base = Self::bundled()?;
-        match update::get(FEED, LIMIT, stop) {
-            Ok(Some(bytes)) => {
-                let remote = Self::parse(&bytes)?;
-                if remote.revision() < base.revision()
-                    || remote.revision() == base.revision() && remote.envelope != base.envelope
-                {
-                    return Err(INVALID.into());
-                }
-                Ok(Some(remote))
-            }
-            _ if stop.load(std::sync::atomic::Ordering::Acquire) => Err("Установка отменена.".into()),
-            _ => Ok(None),
-        }
-    }
-    #[cfg(any(test,feature="desktop-lab"))]
-    pub fn for_install(stop: &AtomicBool) -> R<Self> {
-        Self::online(stop)?.map_or_else(Self::bundled, Ok)
-    }
-    #[cfg(any(test,feature="desktop-lab"))]
-    pub fn installed(path: &Path) -> R<Self> {
-        let manifest = path.join("manifest.json");
-        let meta_key = std::fs::metadata(&manifest)
-            .ok()
-            .and_then(|m| Some((manifest.clone(), m.len(), m.modified().ok()?)));
-        static INSTALLED_CACHE: std::sync::Mutex<Option<((std::path::PathBuf, u64, SystemTime), Registry)>> =
-            std::sync::Mutex::new(None);
-        if let Some(ref key) = meta_key
-            && let Ok(g) = INSTALLED_CACHE.lock()
-            && let Some((cached_key, reg)) = g.as_ref()
-            && cached_key == key
-        {
-            return Ok(reg.clone());
-        }
-        let mut buf = Vec::new();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&manifest)
-            .map_err(|_| INVALID)?
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|_| INVALID)?;
-        let mut base = Self::bundled()?;
-        let store = |reg: &Registry| {
-            if let Some(ref key) = meta_key
-                && let Ok(mut g) = INSTALLED_CACHE.lock()
-            {
-                *g = Some((key.clone(), reg.clone()));
-            }
-        };
-        if buf == BUNDLED {
-            store(&base);
-            return Ok(base);
-        }
-        let digest = crate::sha256(&buf)?;
-        if base.data["legacy"]
-            .as_array()
-            .ok_or(INVALID)?
-            .iter()
-            .any(|s| s.as_str().is_some_and(|v| v.eq_ignore_ascii_case(&digest)))
-        {
-            base.legacy = true;
-            store(&base);
-            return Ok(base);
-        }
-        let signed = Self::parse(&buf)?;
-        // Only installed copies can be retained across a registry bump.
-        // The remote install path still enforces the revision floor.
-        if signed.revision() < base.revision()
-            && !base.data["compatible"].as_array().is_some_and(|pins|
-                pins.iter().any(|pin| pin.as_str().is_some_and(|h|h.eq_ignore_ascii_case(&digest))))
-        {
-            return Err(INVALID.into());
-        }
-        store(&signed);
-        Ok(signed)
-    }
 }
+
 #[test]
 fn signed_policy_and_closed_dictation_set() {
     use serde_json::json;
@@ -430,3 +332,7 @@ fn v2_ranges_contexts_and_bounded_graphs() {
         assert!(r.e2e_ranges().is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "settings/model_tests.rs"]
+mod tests;

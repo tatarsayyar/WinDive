@@ -1,5 +1,7 @@
 //! Mono 16 kHz, 20 ms windows. Times are absolute positions in the original.
-use crate::giga::Fft320;
+type R<T> = Result<T, String>;
+const INVALID: &str = "Неверный размер окна FFT.";
+include!("fft.rs");
 use serde_json::{Value, json};
 pub(super) struct Timeline {
     pub silence: Vec<(u64, u64)>,

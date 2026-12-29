@@ -707,6 +707,11 @@ fn capture_loop<T>(
                     }
                     tail = None;
                 }
+                #[cfg(feature = "desktop-lab")]
+                {
+                    if crate::ui::coaching() { crate::ui::coach::frame(&frame); }
+                    crate::lab::acoustic::frame(last, &frame);
+                }
                 crate::overlay::microphone(&frame);
                 match send.try_send((generation, Some((last, frame)))) {
                     Ok(()) => {

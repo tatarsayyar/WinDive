@@ -1,6 +1,3 @@
-clients/windows/src/windive/giga/GigaAM-LICENSE -text
-clients/windows/src/windive/giga/manifest.json -text
-clients/windows/src/windive/giga/stream.layout -text -diff
 .github/review-freefall.sh text eol=lf
 
 # Count the native Windows app and shared Rust crates as Rust.

@@ -1,6 +1,6 @@
 //! One bounded check against the private WinDive Lab window. No capture device.
 use super::{Settings, drive::Drive};
-use crate::{addressed, commands, dictation, duplex, feedback, hints, voice};
+use crate::{addressed, commands, dictation, duplex, feedback, overlay, voice};
 use std::{
     ffi::OsString,
     sync::atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ pub(super) fn run(
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
-                hints::hide();
+                overlay::hide();
             }
         }
         let _finish = Finish(&done);
@@ -94,10 +94,7 @@ pub(super) fn run(
             ("перетащи товар на склад", ""),
             ("нажми кнопку переставить", ""),
             ("дождись кнопки готово", "1 из 1"),
-            ("покажи сетку", "Сетка"),
-            ("приблизь пять", "Сетка"),
-            ("убери подсказки", "скрыты"),
-            ("экран 1", "экран 1"),
+            ("экран 1", feedback::screen_reply(1).as_str()),
             ("выбери экран авто", "Автовыбор"),
             ("перейди в поле поиск", "Фокус"),
         ] {
@@ -119,7 +116,6 @@ pub(super) fn run(
                 "перетащи товар на склад" => proof("товаров 1")?,
                 "дождись кнопки готово" => {
                     // Single targets are drawn by the asynchronous ARGB overlay.
-                    // The numbered grid still belongs to the separate hints window.
                     let start = Instant::now();
                     while super::visible_layers().is_none() {
                         require(
@@ -129,10 +125,6 @@ pub(super) fn run(
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                "покажи сетку" | "приблизь пять" => {
-                    require(hints::visible_for(window), "Нет подсказки")?
-                }
-                "убери подсказки" => require(!hints::visible_for(window), "Подсказка осталась")?,
                 _ => {}
             }
             timing(at, cmd)?;
@@ -189,8 +181,7 @@ pub(super) fn run(
                 speak(index, Instant::now())?
             }
         } else {
-            let pack = std::path::Path::new(&cfg.speech);
-            voice::replay_mode(pack, clips, &done, true, |i, text, end, _| {
+            voice::replay_mode(clips, &done, true, |i, text, end, _| {
                 let cmd = addressed::command(text, true).ok_or("Нет обращения")?;
                 require(
                     i < commands.len() && commands::parse(&cmd) == commands::parse(commands[i]),

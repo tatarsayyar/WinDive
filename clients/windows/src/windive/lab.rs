@@ -148,8 +148,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         let mut draft=crate::duplex::Session::default();
         let cancel=engine.stop.clone();
         let mut hits=0;
-        let path=speech_pack(&cfg)?;
-        let replay=voice::replay_dictation(&path,&[OsString::from(clip)],&cancel,|_,sentence,end,origin|{
+        let replay=voice::replay_dictation(&[OsString::from(clip)],&cancel,|_,sentence,end,origin|{
             if !bound() || !origin.as_ref().is_some_and(voice::Origin::valid) || hits!=0 {return Err("Focus or utterance changed".into());}
             hits+=1;
             if let Some(mode)=crate::addressed::control(sentence){
@@ -158,7 +157,7 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             }
             engine.origin=origin;
             if fast {
-                println!("giga_ms={}",end.elapsed().as_millis());
+                println!("asr_ms={}",end.elapsed().as_millis());
             conversation.run(&mut engine,&cfg,sentence,&mut |_|{})?;
                 println!("fast_response_ms={}",end.elapsed().as_millis());
                 if engine.result.is_some() && let Ok((a,b))=crate::feedback::playback_after(end,std::time::Duration::from_secs(10)){
@@ -360,75 +359,11 @@ fn overlay_check() -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn speech_pack(cfg: &Settings) -> Result<std::path::PathBuf, String> {
-    let path = Path::new(&cfg.speech);
-    if !super::speech_setup::selected(path) {
-        return Err("Выберите автономный пакет GigaAM v4 в настройках речи.".into());
-    }
-    Ok(path.to_path_buf())
-}
-
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}
     if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}
     match (args[0].to_str(), &args[1..]) {
-        (Some("--edge-audit"), []) => edge_audit(false)?,
-        (Some("--edge-comparison"), [voice]) => {
-            let speaker=match voice.to_str() {
-                Some("voice_1")=>0,
-                Some("voice_2")=>1,
-                _=>return Err("Use voice_1 or voice_2".into()),
-            };
-            edge_samples_for(speaker,&[
-                "Вечером над рекой поднялся тёплый ветер. Ты слышишь, как шумят деревья?",
-                "В 2026 году мы обработали 408 заявок.",
-                "Открой Chrome, найди WinDive на GitHub.",
-                if speaker == 0 { "Выбран женский голос." } else { "Выбран мужской голос." },
-            ])?;
-        }
-        (Some("--edge-settings-corpus"), []) => edge_samples_for(0, &[
-            "Компьютер, включи мужской голос.",
-            "Компьютер, включи женский голос.",
-            "Компьютер, тихий режим.",
-            "Компьютер, покажи подсказки на экране.",
-            "Компьютер, быстрый каскад.",
-            "Компьютер, какой голос выбран?",
-            "Компьютер, включи озвучку.",
-            "Компьютер, выключи озвучку.",
-            "Компьютер, тёмная тема.",
-            "Компьютер, светлая тема.",
-            "Компьютер, только офлайн.",
-            "Компьютер, разреши ИИ.",
-            "Компьютер, язык английский.",
-            "Компьютер, язык русский.",
-            "Компьютер, открой настройки.",
-            "Компьютер, сверни себя.",
-            "Компьютер, покажи себя.",
-        ])?,
-        (Some("--edge-asr-corpus"), []) => edge_samples_for(1,&[
-            "Открой новое окно.",
-            "Покажи окно браузера и найди заголовок статьи.",
-            "Стоп. Диктовка.",
-            "Сегодня вечером мы встретимся у станции метро.",
-            "В две тысячи двадцать шестом году обработали четыреста восемь заявок.",
-            "Мне удобно, когда программа читает текст вслух.",
-            "Сверни Chrome и переключись на окно GitHub.",
-            "Как узнать, где находится поиск по странице?",
-            "Проверь второй абзац и запиши результат в документ.",
-            "Температура понизилась, но на улице всё ещё тепло.",
-            "После паузы продолжи dictation с того же места.",
-            "Тридцать первого декабря мы подведём итоги.",
-        ])?,
-        (Some("--edge-v320"), []) => edge_samples(&[
-            "Расскажи, что такое радуга?",
-            "Медленно прокрути вниз.",
-            "Спорт.",
-        ])?,
-        (Some("--edge-command-audit"), []) => edge_audit(true)?,
-        (Some("--edge-replay" | "--edge-speakers"), [pack, paths @ ..]) if !paths.is_empty() => {
-            edge_replay(Path::new(pack), paths, args[0] == "--edge-speakers")?;
-        }
         (Some("--check-voice"), [owner]) => check_voice(owner)?,
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
         (Some("--check-session"), []) => session::run()?,
@@ -472,34 +407,17 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--exercise-mic"), [pid]) if pid == "form" => {
             exercise(pid, &[], false, true)?;
         }
-        (Some("--install-voice"), []) => {
-            super::speech_setup::voice(&false.into(), &mut |s| println!("{s}"))?;
-            println!("GigaEdge TTS OK");
-        }
-        (Some("--install-gigaam"), []) => {
-            super::speech_setup::prepare(Path::new(&load().speech), &false.into(), &mut |s| println!("{s}"))?;
-            println!("GigaAM v4 OK");
-        }
         (Some("--verify-models"),[path])=>{
-            super::giga::registry::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
+            crate::models::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
             println!("models.json Ed25519 + RSA OK");
-        }
-        (Some("--check-gigaam"), []) => {
-            let pack = speech_pack(&load())?;
-            super::giga::verify_pack(&pack, &false.into())?;
-            println!("GigaAM v4 · SHA-256 OK");
         }
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,
-        (Some("--check-address"), [pack, clip, expected]) => {
-            let selected;
-            let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
-            super::voice::check_address(folder, clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
+        (Some("--check-address"), [engine, clip, expected]) if (engine == "auto" || engine == "tiny") => {
+            super::voice::check_address(clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
-        (Some("--check-dictation"), [pack, clip, expected]) => {
-            let selected;
-            let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
-            super::livecheck::dictate(folder, clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
+        (Some("--check-dictation"), [engine, clip, expected]) if (engine == "auto" || engine == "tiny") => {
+            super::livecheck::dictate(clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
         (Some("--probe"), []) => probe(&load(), &false.into(), &mut |s| println!("{s}"))?,
         (Some("--routes-stdin"), []) => {
@@ -633,8 +551,8 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             }
             println!("Signature OK {version}");
         }
-        (Some("--check-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
-            voice::replay_pcm(Path::new(pack), paths, &false.into(), |file, text, end| {
+        (Some("--check-wav"), [engine, paths @ ..]) if !paths.is_empty() && (engine == "auto" || engine == "tiny") => {
+            voice::replay_pcm(paths, &false.into(), |file, text, end| {
                 let command = drive::spoken(text);
                 let plan = replay(&command)?;
                 println!(
@@ -644,18 +562,17 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 Ok(())
             })?;
         }
-        (Some("--time-wav"), [pack, paths @ ..]) if !paths.is_empty() => voice::benchmark(Path::new(pack), paths)?,
-        (Some("--test-dictation-wav"), [pack,paths @ ..]) if !paths.is_empty()=>{
-            let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};
-            voice::replay_dictation(&path, paths, &false.into(), |_,_,_,_|Ok(()))?;
+        (Some("--time-wav"), [engine, paths @ ..]) if !paths.is_empty() && (engine == "auto" || engine == "tiny") => voice::benchmark(paths)?,
+        (Some("--test-dictation-wav"), [engine,paths @ ..]) if !paths.is_empty() && (engine == "auto" || engine == "tiny") =>{
+            voice::replay_dictation( paths, &false.into(), |_,_,_,_|Ok(()))?;
         }
-        (Some("--settings-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
+        (Some("--settings-wav"), [engine, paths @ ..]) if !paths.is_empty() && (engine == "auto" || engine == "tiny") => {
             let profile = std::env::var_os("LOCALAPPDATA").ok_or("Test profile required")?;
             let profile = Path::new(&profile);
             if !profile.is_absolute() || profile.exists() {
                 return Err("Use a fresh LOCALAPPDATA directory for settings replay.".into());
             }
-            voice::replay_mode(Path::new(pack), paths, &false.into(), true, |file, text, end, _| {
+            voice::replay_mode(paths, &false.into(), true, |file, text, end, _| {
                 let Some(action) = crate::addressed::command(text, true).as_deref()
                     .and_then(crate::settings_cmd::parse) else {
                     println!("settings_sample={} recognized=false", file + 1);
@@ -689,22 +606,16 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
                 Ok(())
             })?;
         }
-        (Some("--test-asr"), [pack,paths @ ..]) if !paths.is_empty()=>{
-            let path=if pack=="auto"{speech_pack(&load())?}else{std::path::PathBuf::from(pack)};
-            voice::compare_asr(&path,paths)?;
-        }
-        (Some("--test-wav"), [pack, paths @ ..]) if !paths.is_empty() => {
+        (Some("--test-wav"), [engine, paths @ ..]) if !paths.is_empty() && (engine == "auto" || engine == "tiny") => {
             for path in paths {
                 let t = Instant::now();
-                let selected;
-                let folder=if pack=="auto" {selected=speech_pack(&load())?; &selected} else {Path::new(pack)};
-                let text = voice::transcribe(folder, Path::new(path))?;
+                let text = voice::transcribe(path)?;
                 let ms = t.elapsed().as_millis();
                 let plan = replay(&drive::spoken(&text)).ok();
                 println!("{}", json!({"text":text,"replay":plan,"offline_decode_ms":ms}));
             }
         }
-        _ => return Err("WinDive --version | --self-test | --probe | --test-wav PACK WAV...".into()),
+        _ => return Err("WinDive --version | --self-test | --probe | --test-wav tiny WAV...".into()),
     }
     Ok(())
 }
@@ -835,9 +746,6 @@ impl Trial<'_> {
             }
         }
         let observed = start.elapsed().as_millis();
-        if let Some(d) = super::hints::presented_after(start) {
-            println!("overlay_ms={}", d.as_millis());
-        }
         if !self.paths.is_empty()
             && let Some(playback) = super::feedback::started_since(start)
         {
@@ -899,17 +807,10 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
     let audit = request == "audit" && !full && !wav;
     let request = if coached || halves || audit { "form" } else { request };
     let cfg = load();
-    if full || wav {
-        voice::warm(&speech_pack(&cfg)?);
-        println!("model=standalone_gigaam_v4");
-    }
     let stop = Arc::new(AtomicBool::new(false));
     let mut engine = drive::Drive::new(stop.clone())?;
     engine.local_only = true;
     if audit {
-        if !commands.is_empty() {
-            voice::warm(Path::new(&cfg.speech));
-        }
         super::feedback::prepare(&stop)?;
     }
     // The built-in calculator exercise uses the production launcher and the same
@@ -1128,7 +1029,6 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
             },
             Some(trial),
         );
-        super::hints::hide();
         super::feedback::quiet();
         #[cfg(feature = "desktop-lab")]
         signal("done");
@@ -1193,9 +1093,8 @@ fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Res
         Ok(())
     };
     if wav {
-        let pack = speech_pack(&cfg)?;
         let mut count = 0;
-        voice::replay_mode(&pack, commands, &stop, true, |_, s, end, _| {
+        voice::replay_mode(commands, &stop, true, |_, s, end, _| {
             count += 1;
             run(s, end)
         })?;
@@ -1229,14 +1128,15 @@ fn check_voice(owner: &OsString) -> Result<(), String> {
         return Err("Откройте окно WinDive Lab · Голос".into());
     }
     let cfg = load();
-    let model = speech_pack(&cfg)?;
-    voice::warm(&model);
-    let pcm = super::feedback::warm()?
-        .recv_timeout(std::time::Duration::from_secs(90))
-        .map_err(|_| "Загрузка GigaEdge превысила лимит времени")??;
     if !trial.valid() {
         return Err(trial.reason().into());
     }
+    let mut pcm = Vec::new();
+    super::feedback::Voice::new()?.synthesize("Голосовые ответы включены", |chunk| {
+        pcm.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    if !trial.valid() { return Err(trial.reason().into()); }
     acoustic::init(&pcm);
     let raw: Vec<u8> = pcm.iter().flat_map(|x| x.to_le_bytes()).collect();
     println!("reference={}", data_encoding::BASE64.encode(&raw));
@@ -1246,113 +1146,4 @@ fn check_voice(owner: &OsString) -> Result<(), String> {
     let run = super::live(engine, &cfg, super::Listening::Commands, &mut |_| {}, Some(trial));
     super::feedback::quiet();
     run
-}
-// No UI hooks, capture or dispatch. Feed real-time clips into Live's recognizer,
-// then route an allowlist of simulated outcomes to the production voice engine.
-fn edge_replay(pack: &Path, paths: &[OsString], audible: bool) -> Result<(), String> {
-    use super::{
-        commands::{Intent::*, parse},
-        feedback,
-        giga::edge::ENABLE,
-    };
-    use std::time::Duration;
-    let mut voice = if audible {
-        feedback::warm()?
-            .recv_timeout(Duration::from_secs(90))
-            .map_err(|_| "GigaEdge не готов")??;
-        None
-    } else {
-        Some(feedback::Voice::new()?)
-    };
-    let mut enabled = false;
-    voice::replay_mode(pack, paths, &false.into(), true, |file, text, end, _| {
-        let command = super::addressed::command(text, true);
-        let intent = command.as_deref().and_then(parse);
-        let recognized = end.elapsed().as_millis();
-        let screen;
-        let (kind, reply) = match intent {
-            Some(Voice(on)) => {
-                enabled = on;
-                if on { ("on", ENABLE) } else { ("off", "") }
-            }
-            Some(Numbers) => ("numbers", "Видно номеров — 12. Скажите «Нажми номер два»"),
-            Some(Screen(n)) => {
-                screen = feedback::screen_reply(n);
-                ("screen", screen.as_str())
-            }
-            Some(Hide) => ("hide", "Подсказки скрыты"),
-            Some(Read) => ("read", "Ввод подтверждён"),
-            _ if command.is_none() => ("ignored", ""),
-            _ => ("other", ""),
-        };
-        let mut first = None;
-        let mut complete = None;
-        if enabled && !reply.is_empty() {
-            if let Some(v) = voice.as_mut() {
-                v.synthesize(reply, |_| {
-                    first.get_or_insert_with(|| end.elapsed().as_millis());
-                    Ok(())
-                })?;
-                complete = Some(end.elapsed().as_millis());
-            } else {
-                feedback::say(reply)?;
-                let (a, b) = feedback::playback_after(end, Duration::from_secs(12))?;
-                first = Some(a.as_millis());
-                complete = Some(b.as_millis());
-            }
-        }
-        println!(
-            "{}",
-            json!({"clip": file + 1, "kind":kind, "asr_ms":recognized,
-            "audible":audible, "first_ms":first, "complete_ms":complete})
-        );
-        Ok(())
-    })
-}
-fn edge_audit(commands: bool) -> Result<(), String> {
-    // Fixed synthetic inputs to exercise the wake-word path separately from
-    // the existing unaddressed status/echo corpus. Never accept arbitrary text.
-    let phrases = if commands { [
-        "Компьютер, включи голосовые ответы.",
-        "Компьютер, покажи номера.",
-        "Компьютер, проверь результат.",
-        "Компьютер, убери подсказки.",
-        "Компьютер, выключи голосовые ответы.",
-        "Открой блокнот и напиши слово стоп.",
-    ] } else { [
-        super::giga::edge::ENABLE,
-        "Видно номеров — 12. Скажите «Нажми номер два»",
-        "Экран 2",
-        "Ввод подтверждён",
-        "Подсказки скрыты",
-        "Команда отправлена",
-    ] };
-    edge_samples(&phrases)
-}
-
-fn edge_samples(phrases: &[&str]) -> Result<(), String> {
-    edge_samples_for(1,phrases)
-}
-
-fn edge_samples_for(speaker:i32,phrases: &[&str]) -> Result<(), String> {
-    let began = Instant::now();
-    let v = super::giga::edge::Edge::new()?;
-    println!("edge_load_ms={}", began.elapsed().as_millis());
-    for phrase in phrases {
-        let start = Instant::now();
-        let mut first = None;
-        let mut bytes = Vec::new();
-        v.stream_with_speaker(phrase,speaker,|pcm| {
-            first.get_or_insert_with(|| start.elapsed().as_millis());
-            bytes.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
-            Ok(())
-        })?;
-        println!(
-            "{} {} {}",
-            first.ok_or("Пустой ответ")?,
-            start.elapsed().as_millis(),
-            data_encoding::BASE64.encode(&bytes)
-        );
-    }
-    Ok(())
 }

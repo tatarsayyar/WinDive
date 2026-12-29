@@ -14,20 +14,6 @@ mod excel;
 mod feedback;
 mod live_fast;
 mod settings_cmd;
-#[cfg(feature="desktop-lab")]
-mod giga;
-#[cfg(not(feature="desktop-lab"))]
-mod giga {
-    use serde_json::Value;
-    const INVALID:&str="Неверный реестр моделей.";
-    type R<T>=Result<T,String>;
-    pub(crate) mod registry;
-    include!("media/fft.rs");
-}
-#[cfg(feature="desktop-lab")]
-mod giga_source;
-#[cfg(feature="desktop-lab")]
-mod hints;
 mod i18n;
 mod install;
 #[cfg(feature="desktop-lab")]
@@ -45,8 +31,7 @@ mod agent_bridge;
 mod panorama;
 mod scene;
 mod settings;
-#[cfg(feature="desktop-lab")]
-mod speech_setup;
+mod models;
 mod ui;
 mod update;
 mod voice;
@@ -54,7 +39,6 @@ mod voice;
 use crate::platform::win;
 use settings::{Settings, load, sha256};
 use std::{
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -493,9 +477,8 @@ fn live(
             };
             let result = match trial {
                 #[cfg(feature="desktop-lab")]
-                Some(t) if !t.paths.is_empty() => {let mut process=process; voice::trial_audio(Path::new(&cfg.speech), t.paths, &flag, dictate, |t,e,o|process(t,e,o,false))},
+                Some(t) if !t.paths.is_empty() => {let mut process=process; voice::trial_audio(t.paths, &flag, dictate, |t,e,o|process(t,e,o,false))},
                 _ => voice::timed_with_wake(
-                    Path::new(&cfg.speech),
                     &flag,
                     wake_required.clone(),
                     capture_mode,
@@ -930,8 +913,6 @@ pub fn work(
         engine.nav.restore_speech();
         engine.nav.start();
         let outcome = live(engine, &cfg, mode, &mut emit, None);
-        #[cfg(feature="desktop-lab")]
-        hints::hide();
         if mode != Listening::Choose {
             feedback::quiet();
         }

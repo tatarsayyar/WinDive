@@ -246,7 +246,7 @@ pub fn score(n: &LiveControl, query: &str) -> u8 {
     let name = norm(&n.name);
     let id = norm(&n.id);
     if n.kind == control::TAB_ITEM && query.starts_with("вкладку ") {
-        // In Russian GigaAM often hears the Office Home tab as «Главное».
+        // Russian ASR often hears the Office Home tab as «Главное».
         // An exact title still wins over this alias, and ties ask for a choice.
         if matches!(q, "главное" | "главные") && matches!(name.as_str(), "главная" | "home") {
             return 6;

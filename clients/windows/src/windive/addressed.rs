@@ -39,7 +39,7 @@ pub(super) fn addressed(raw: &str) -> Option<&str> {
     (command.starts_with(char::is_alphabetic) && after_name(command).is_none()).then_some(command)
 }
 
-/// GigaAM can emit a separate sentence for the name before a short pause.
+/// ASR can emit a separate sentence for the name before a short pause.
 /// Remember only the fact of the address. Neither the spoken words nor the
 /// next command can cross a change of foreground window, user input or lease.
 #[derive(Clone, Copy)]
@@ -219,7 +219,7 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
     if !stop && prefix(raw_mode, crate::settings::audio().control_word_display()) == Some("") {
         return Some(ToggleCommand);
     }
-    // Normalize graphemes only after an explicit stop word. GigaAM can
+    // Normalize graphemes only after an explicit stop word. ASR can
     // produce English “ck” for /k/ and confuse unstressed Russian vowels.
     let folded;
     let mode = if stop {

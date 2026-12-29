@@ -95,10 +95,10 @@ pub(crate) fn wait(mut ok: impl FnMut() -> bool) -> bool {
 }
 // A single opt-in test of the production dictation path. The WAV cannot
 // select a target or execute an action. Only the expected literal may be sent.
-pub fn dictate(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
+pub fn dictate(clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
     use super::{duplex, voice};
-    if !super::speech_setup::selected(pack) || !Path::new(clip).is_file() {
-        return Err("Нужны отдельный пакет GigaAM v4 и тестовый WAV.".into());
+    if !Path::new(clip).is_file() {
+        return Err("Нужен тестовый WAV.".into());
     }
     if expected.trim().is_empty() || expected.len() > 256 || expected.chars().any(char::is_control) {
         return Err("Укажите короткую тестовую фразу.".into());
@@ -129,7 +129,7 @@ pub fn dictate(pack: &Path, clip: &std::ffi::OsString, expected: &str) -> Result
     let mut confirmed = false;
     let mut session = duplex::Session::default();
     let start = Instant::now();
-    let result = voice::replay_dictation(pack, std::slice::from_ref(clip), &stop, |_, text, end, origin| {
+    let result = voice::replay_dictation(std::slice::from_ref(clip), &stop, |_, text, end, origin| {
         let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {
             return Err("Ожидалась фраза для диктовки.".into());
         };
@@ -167,7 +167,6 @@ pub fn run() -> Result<(), String> {
     let mut cfg = super::load();
     cfg.key.clear();
     cfg.provider = super::settings::Provider::Api;
-    let pack = super::lab::speech_pack(&cfg)?;
     let t = Instant::now();
     let (calc, ch) = spawn("win32calc.exe")?;
     let calc_id = calc.id();
@@ -192,7 +191,6 @@ pub fn run() -> Result<(), String> {
     let mut engine = super::drive::Drive::new(stop.clone())?;
     engine.local_only = true;
     super::apps::init();
-    println!("Model=GigaAM");
     println!(
         "TEST note={} calc={} focused={} elapsed={}",
         note.id(),
@@ -202,7 +200,7 @@ pub fn run() -> Result<(), String> {
     );
     let mut paused = None;
     let mut last = String::new();
-    let result = super::voice::timed_with_wake(&pack, &stop, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), |text, end, origin, _| {
+    let result = super::voice::timed_with_wake(&stop, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), |text, end, origin, _| {
         let log = |s: &str| {
             println!("{} {}", t.elapsed().as_millis(), s);
             let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -393,7 +391,6 @@ fn replay(
     emit: &mut impl FnMut(String),
     close_own: bool,
 ) -> Result<(), String> {
-    let pack = super::lab::speech_pack(&cfg)?;
     let root = std::env::current_exe()
         .map_err(|_| "Нет пути программы")?
         .with_file_name("SpeechTest");
@@ -427,7 +424,6 @@ fn replay(
     crate::platform::win::input::activate_window(nh);
     let mut times = Vec::new();
     let result = super::voice::replay_mode(
-        &pack,
         &paths,
         &stop,
         false,

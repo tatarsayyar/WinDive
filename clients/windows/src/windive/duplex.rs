@@ -319,7 +319,7 @@ fn keep_codex_focus_without_typing() {
 #[cfg(feature = "desktop-lab")]
 #[cfg(feature="desktop-lab")]
 #[test]
-#[ignore = "requires an explicitly selected empty Codex test draft and a synthetic GigaEdge WAV"]
+#[ignore = "requires an explicitly selected empty Codex test draft and a test WAV"]
 fn verify_codex_dictation_without_submit() {
     let _apt = crate::Apartment::new().unwrap();
     let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
@@ -327,7 +327,6 @@ fn verify_codex_dictation_without_submit() {
     assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\codex.exe"));
     let birth = probe::start_time(pid).unwrap();
     let path = std::env::var_os("WINDIVE_TEST_WAV").unwrap();
-    let pack = crate::lab::speech_pack(&crate::settings::load()).unwrap();
     let focused = || crate::scene::window() == owner && probe::pid_of(probe::hwnd(owner)) == pid
         && probe::start_time(pid) == Some(birth);
     assert!(focused());
@@ -340,13 +339,13 @@ fn verify_codex_dictation_without_submit() {
     let start = Instant::now();
     let mut session = Session::default();
     let mut sent = false;
-    crate::voice::replay_dictation(&pack, &[path], &stop, |_, text, end, origin| {
+    crate::voice::replay_dictation(&[path], &stop, |_, text, end, origin| {
         assert!(!sent && blank());
         let o = origin.as_ref().expect("no origin");
         assert!(o.hotkey);
         assert!(o.input_valid(), "input interrupted");
         assert!(o.valid(), "focus changed");
-        assert!(text.trim_end_matches('.').to_lowercase() == crate::giga::edge::ENABLE.to_lowercase());
+        assert!(text.trim_end_matches('.').to_lowercase() == "Голосовые ответы включены".to_lowercase());
         engine.origin = origin;
         session.dictate(&mut engine, text, end, start)?;
         sent = engine.sent_text;

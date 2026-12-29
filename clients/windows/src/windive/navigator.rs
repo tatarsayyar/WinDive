@@ -162,8 +162,6 @@ impl Navigator {
         // Disconnect the UIA worker and its cached frame at the session boundary.
         self.watcher = None;
         self.last_edit = None;
-        #[cfg(feature="desktop-lab")]
-        crate::hints::hide();
         feedback::quiet();
     }
     pub fn remember_edit(&mut self, confirmed: bool) {

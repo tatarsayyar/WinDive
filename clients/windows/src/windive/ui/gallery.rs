@@ -12,7 +12,7 @@ fn release_gallery() {
     assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), dir.join("empty"));
     assert!(!dir.join("empty").exists());
     let cfg = load();
-    assert!(cfg.key.is_empty() && cfg.speech.starts_with(dir.to_str().unwrap()));
+    assert!(cfg.key.is_empty() && cfg.speech.is_empty());
     let _com = crate::Apartment::new().unwrap();
     DPI.set(192);
     // SAFETY: the test owns the class, invisible window and all its children.
@@ -248,8 +248,8 @@ fn settings_dispatcher() {
         assert!(settings::audio().mic.is_empty());
         assert_eq!(text(child(h, KEY)), "");
         #[cfg(feature = "desktop-lab")]
-        if let (Some(pack), Some(wavs)) = (std::env::var_os("WINDIVE_SETTINGS_QA_PACK"), std::env::var_os("WINDIVE_SETTINGS_QA_WAV")) {
-            replay_settings(h, Path::new(&pack), Path::new(&wavs));
+        if let Some(wavs) = std::env::var_os("WINDIVE_SETTINGS_QA_WAV") {
+            replay_settings(h, Path::new(&wavs));
         }
         DestroyWindow(h).unwrap();
         UnregisterClassW(class, Some(instance.into())).unwrap();
@@ -257,7 +257,7 @@ fn settings_dispatcher() {
 }
 
 #[cfg(feature = "desktop-lab")]
-fn replay_settings(hwnd: HWND, pack: &Path, wavs: &Path) {
+fn replay_settings(hwnd: HWND, wavs: &Path) {
     use crate::settings::{self, TtsVoice};
     use crate::settings_cmd::{Conversation, Page};
     let expected = [
@@ -270,7 +270,7 @@ fn replay_settings(hwnd: HWND, pack: &Path, wavs: &Path) {
     ];
     let paths = (1..=expected.len()).map(|i| wavs.join(format!("settings-{i:02}.wav")).into_os_string()).collect::<Vec<_>>();
     let mut applied = vec![false; expected.len()];
-    crate::voice::replay_mode(pack, &paths, &AtomicBool::new(false), true, |file, text, end, _| {
+    crate::voice::replay_mode(&paths, &AtomicBool::new(false), true, |file, text, end, _| {
         let Some(action) = crate::addressed::command(text, true).as_deref().and_then(settings_cmd::parse) else {
             eprintln!("voice_ui_sample={} recognized=false", file + 1);
             return Ok(());

@@ -3,8 +3,6 @@ use crate::platform::{backend::Input, plan::PlannedEvent as E};
 use crate::platform::{frame::Bgra, win::jpeg::Jpeg};
 use serde_json::{Value, json};
 use std::{ffi::OsString, time::Instant};
-#[cfg(test)]
-use std::path::Path;
 
 pub(crate) fn fixture() -> Result<Vec<u8>, String> {
     let mut img = Bgra::black(512, 164);
@@ -115,17 +113,23 @@ fn packaged_self_test() {
     }
     assert!(drive::local("Открой сайт example.org и закрой вкладку").is_none());
 }
-pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-pub(crate) static ROUTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(not(feature = "desktop-lab"))]
+mod defaults {
+    use super::Settings;
+    pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    pub(crate) static ROUTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-// Only the explicitly requested hybrid measurement may use stored backup profiles.
-pub(super) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync::OnceLock::new();
+    // Only the explicitly requested hybrid measurement may use stored backup profiles.
+    pub(crate) static HYBRID: std::sync::OnceLock<(Settings, Settings)> = std::sync::OnceLock::new();
 
 
-pub(super) type Trial<'a> = &'a std::convert::Infallible;
-pub(crate) const fn baseline()->bool { false }
-pub(crate) const fn bound_pid()->Option<u32>{None}
+    pub(crate) type Trial<'a> = &'a std::convert::Infallible;
+    pub(crate) const fn baseline()->bool { false }
+    pub(crate) const fn bound_pid()->Option<u32>{None}
+}
+#[cfg(not(feature = "desktop-lab"))]
+pub(crate) use defaults::*;
 pub fn cli(args: &[OsString]) -> Result<(), String> {
     let _com = Apartment::new()?;
     if args.len()==1 && args[0]=="--listen-system" {return crate::media::listen(&crate::AtomicBool::new(false)).map(|s|println!("{s}"));}
@@ -133,7 +137,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     match (args[0].to_str(), &args[1..]) {
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
         (Some("--verify-models"),[path])=>{
-            super::giga::registry::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
+            crate::models::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
             println!("models.json Ed25519 + RSA OK");
         }
         (Some("--verify-update"), [feed, exe]) => {

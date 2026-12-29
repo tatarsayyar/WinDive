@@ -168,7 +168,7 @@ impl Surface {
     pub(in crate::overlay) fn controls(state: u32, lang: Lang, s: f32) -> Option<Self> {
         Self::meter(state, lang, s, 0, 0.)
     }
-    #[cfg(any(test, feature = "desktop-lab"))]
+    #[cfg(test)]
     pub(in crate::overlay) fn meter(state: u32, lang: Lang, s: f32, level: u8, phase: f32) -> Option<Self> {
         Self::floating(state, lang, s, level, phase, 0., false, false)
     }

@@ -212,7 +212,6 @@ pub(crate) fn run() -> Result<(), String> {
         .map_err(|_| "coach_mutex")?
         .ok_or("coach_instance_running")?;
     let cfg = load();
-    voice::warm(&crate::lab::speech_pack(&cfg)?);
     let (note, hwnd) = spawn("notepad.exe")?;
     let edit = unsafe { FindWindowExW(Some(hwnd), None, w!("Edit"), PCWSTR::null()) }.map_err(|_| "coach_no_edit")?;
     let target = TARGET.get_or_init(|| Target {

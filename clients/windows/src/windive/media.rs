@@ -237,12 +237,11 @@ fn trim(t: &dsp::Timeline, duration: u64) -> R<Option<Cuts>> {
     Ok((!out.is_empty() && out != [(0, duration)]).then_some(out))
 }
 fn transcript(pcm: &[i16], time: &dsp::Timeline, stop: &AtomicBool) -> R<Vec<Value>> {
-    let path = crate::settings::load().speech;
     let mut out = vec![];
     for (a, b) in dsp::segments(time) {
         check(stop)?;
         let segment = pcm.get(a as usize * 16..b as usize * 16).ok_or(BAD)?;
-        let text = crate::voice::transcribe_segment(Path::new(&path), segment, stop)?;
+        let text = crate::voice::transcribe_segment(segment, stop)?;
         check(stop)?;
         if text.trim().is_empty() {
             continue;
