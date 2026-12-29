@@ -1,4 +1,4 @@
-//! A growing dictation prefix is literal. Only whole provider finals may control WinDive.
+//! A growing dictation prefix is literal. Only the current segment owner may issue text.
 use super::*;
 use crate::{
     brain::{key_pool, socket::Socket},
@@ -11,29 +11,27 @@ use data_encoding::BASE64;
 use serde_json::json;
 const MODEL: &str = "gemini-transcribe-live-1";
 const LOST: &str = "Связь с Google прервалась. Проверьте последний фрагмент.";
-fn open() -> Result<Socket, String> {
-    let keys = keys()?;
-    let mut denied = false;
-    for key in keys {
-        if !key_pool::available(WS, &key, MODEL) {
-            continue;
-        }
-        let result = connect(key.clone());
+const QUOTA: &str = "Лимит речи Google. Проверьте квоту в AI Studio.";
+const FINAL_WAIT: Duration = Duration::from_millis(1200);
+const DENIED: &str = "Google отклонил ключ. Проверьте доступ в AI Studio.";
+type Connection = Result<(Socket, u64), String>;
+
+fn key_error(e: &str) -> bool {
+    e.contains("401") || e.contains("403") || key_pool::is_quota_error(e)
+}
+fn open(deadline: Option<Instant>) -> Connection {
+    let mut error = DENIED;
+    for key in keys()? {
+        if deadline.is_some_and(|at| Instant::now() >= at) { return Err(LOST.into()); }
+        if !key_pool::available(WS, &key, MODEL) { continue; }
+        let result = connect(key.clone(), deadline);
         key_pool::record(WS, &key, MODEL, result.as_ref().err().map(String::as_str));
         match result {
-            Err(e) if e.contains("401") || e.contains("403") => denied = true,
-            Err(e) if key_pool::is_quota_error(&e) => {
-                return Err("Лимит речи Google. Проверьте квоту в AI Studio.".into());
-            }
-            other => return other,
+            Err(e) if key_error(&e) => error = if key_pool::is_quota_error(&e) { QUOTA } else { DENIED },
+            other => return other.map(|ws| (ws, key_pool::key_id(&key))),
         }
     }
-    Err(if denied {
-        "Google отклонил ключ. Проверьте доступ в AI Studio."
-    } else {
-        "Для речи нужен доступный ключ Google API."
-    }
-    .into())
+    Err(error.into())
 }
 fn keys() -> Result<Vec<String>, String> {
     if settings::ui_route() == 4 {
@@ -54,7 +52,7 @@ fn keys() -> Result<Vec<String>, String> {
     settings::require_speech()?;
     Ok(key_pool::split_keys(&settings::for_endpoint(settings::GOOGLE).key))
 }
-fn connect(key: String) -> Result<Socket, String> {
+fn connect(key: String, deadline: Option<Instant>) -> Result<Socket, String> {
     let ws = Socket::connect(&Slot {
         key,
         protocol: "google-live".into(),
@@ -62,93 +60,251 @@ fn connect(key: String) -> Result<Socket, String> {
         model: MODEL.into(),
     })?;
     ws.send(json!({"setup":{"model":format!("models/{MODEL}"),"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[settings::audio().control_word_display()]}}}))?;
-    let reply = ws.recv(Duration::from_secs(6)).map_err(|_| LOST)??;
+    let timeout = deadline.map_or(Duration::from_secs(6), |at| at.saturating_duration_since(Instant::now()));
+    let reply = ws.recv(timeout).map_err(|_| LOST)??;
+    if let Some(error) = reply.get("error") { return Err(service_error(error)); }
     if !reply["setupComplete"].is_object() {
         return Err(LOST.into());
     }
     Ok(ws)
 }
-enum Engine { Cloud(Socket), Local(tiny::Local) }
+// Never forward the server body (it can contain request details).
+fn service_error(error: &serde_json::Value) -> String {
+    match error["code"].as_u64() {
+        Some(401 | 403) => "HTTP 403".into(),
+        Some(429) => "HTTP 429".into(),
+        _ if matches!(error["status"].as_str(), Some("PERMISSION_DENIED" | "UNAUTHENTICATED")) => "HTTP 403".into(),
+        _ if key_pool::is_quota_error(&error.to_string()) => "HTTP 429".into(),
+        _ => LOST.into(),
+    }
+}
+
+#[derive(Default, PartialEq, Eq, Debug)]
+enum SegmentOwner { #[default] Google, Local, Closed }
+#[derive(Default)]
+struct Segment {
+    owner: SegmentOwner,
+    shadow: Option<(String, bool)>,
+    // TinyASR has no utterance IDs. Drain a losing partial through its commit.
+    draining: bool,
+    local_open: bool,
+}
+impl Segment {
+    fn begin(&mut self, cloud: bool) {
+        if self.owner == SegmentOwner::Closed || !cloud {
+            self.owner = if cloud { SegmentOwner::Google } else { SegmentOwner::Local };
+        }
+    }
+    fn google(&self, content: &serde_json::Value) -> Option<(String, bool)> {
+        if self.owner != SegmentOwner::Google { return None; }
+        [("inputTranscription", true), ("interimInputTranscription", false)].into_iter()
+            .find_map(|(key, done)| content[key]["text"].as_str().map(str::trim)
+                .filter(|s| !s.is_empty()).map(|s| (s.to_owned(), done)))
+    }
+    fn close(&mut self) {
+        self.draining |= self.local_open;
+        self.local_open = false;
+        self.shadow = None;
+        self.owner = SegmentOwner::Closed;
+    }
+    fn local(&mut self, text: &str, done: bool, written: &str) {
+        use crate::addressed::{bare_stop, control};
+        if self.draining || self.owner == SegmentOwner::Closed {
+            self.draining = !done;
+            return;
+        }
+        self.local_open = !done;
+        let stop = done && bare_stop(text);
+        let fast = written.is_empty() && (stop || control(text).is_some());
+        if fast { self.owner = SegmentOwner::Local; }
+        // The main loop treats an isolated "стоп" as prose in dictation.
+        // Route an explicit local final through the existing mode-stop path.
+        let text = if fast && stop { "стоп управление" } else { text };
+        if self.owner == SegmentOwner::Local || self.shadow.as_ref().is_none_or(|(_, final_)| !final_) {
+            self.shadow = Some((text.to_owned(), done || fast));
+        }
+    }
+    fn take(&mut self, cloud: bool, expired: bool, flushing: bool) -> Option<(String, bool)> {
+        if self.owner == SegmentOwner::Closed { return None; }
+        if !cloud || expired && self.shadow.as_ref().is_some_and(|(_, done)| *done || flushing) {
+            self.owner = SegmentOwner::Local;
+        }
+        if self.owner != SegmentOwner::Local { return None; }
+        // At EOF keep the last partial until commit or the flush deadline.
+        if flushing && !expired && self.shadow.as_ref().is_some_and(|(_, done)| !done) { return None; }
+        self.shadow.take().map(|(text, done)| (text, done || flushing && expired))
+    }
+}
+
+struct Retry {
+    at: Option<Instant>,
+    delay: u64,
+}
+impl Retry {
+    fn new(route: u8) -> Self {
+        Self { at: (route != 4).then(Instant::now), delay: 15 }
+    }
+    fn due(&self, idle: bool, now: Instant) -> bool {
+        idle && self.at.is_some_and(|at| now >= at)
+    }
+    fn fail(&mut self, now: Instant, fatal: bool) {
+        self.at = (!fatal).then(|| now + Duration::from_secs(self.delay));
+        self.delay = (self.delay * 2).min(60);
+    }
+}
 struct Link {
-    engine: Engine,
-    reserve: bool,
-    // Keep only the current unfinished segment with a short pre-roll.
-    saved: Vec<u8>,
-    overflow: bool,
-    issued: bool,
-    aligning: bool,
+    cloud: Option<Socket>,
+    local: Option<tiny::Local>,
+    key_id: u64,
+    connecting: Option<(mpsc::Receiver<Connection>, Instant)>,
+    retry: Retry,
+    opened: Instant,
+    segment: Segment,
+    eof: bool,
 }
 impl Link {
-    fn new() -> Result<Self,String> {
-        let reserve=tiny::ready();
-        // Do not stall the first utterance on a slow connect. No PCM is sent
-        // until we own this socket, so a late connection cannot duplicate input.
-        let service=if reserve {
-            let (tx,rx)=mpsc::sync_channel(1);
-            let _=thread::Builder::new().name("Speech connect".into()).spawn(move||{let _=tx.send(open());});
-            rx.recv_timeout(Duration::from_millis(1800)).unwrap_or_else(|_|Err(LOST.into()))
-        }else{open()};
-        let engine=match service {
-            Ok(ws)=>Engine::Cloud(ws),
-            Err(_) if reserve=>Engine::Local(tiny::Local::start()?),
-            Err(e)=>return Err(e),
-        };
-        Ok(Self{engine,reserve,saved:Vec::new(),overflow:false,issued:false,aligning:false})
-    }
-    fn cloud(&self)->bool{ matches!(self.engine,Engine::Cloud(_)) }
-    fn commit(&mut self){
-        self.saved.clear();
-        self.issued=false;
-        self.overflow=false;
-    }
-    fn switch(&mut self, error:String, finishing:bool)->Result<(),String>{
-        if !self.reserve || !self.cloud(){return Err(error)}
-        if self.overflow {
-            return Err("Связь прервалась после начала ввода. Проверьте текст и повторите только недостающее.".into());
+    fn empty(route: u8) -> Self {
+        Self {
+            cloud: None, local: None, key_id: 0, connecting: None,
+            retry: Retry::new(route), opened: Instant::now(),
+            segment: Segment::default(), eof: false,
         }
-        let mut local=tiny::Local::start()?;
-        if !self.saved.is_empty(){local.send(&self.saved)?}
-        if finishing {local.finish()}
-        self.engine=Engine::Local(local);
-        self.aligning=self.issued;
-        self.commit();
-        crate::health(format_args!("asr_local_handoff=1"));
-        Ok(())
     }
-    fn send(&mut self, packet:&mut Vec<u8>, speaking:bool)->Result<(),String>{
-        if packet.is_empty(){return Ok(())}
-        let result=match &mut self.engine {
-            Engine::Local(local)=>local.send(packet),
-            Engine::Cloud(ws)=>{
-                if self.reserve && !self.overflow {
-                    if !speaking && self.saved.len()>=12800 {self.saved.drain(..self.saved.len()-11520);}
-                    if self.saved.len()+packet.len()<=16*32000 {self.saved.extend_from_slice(packet)}
-                    else {self.overflow=true;self.saved.clear();}
+    fn new() -> Result<Self, String> {
+        let route = settings::ui_route();
+        let mut link = Self::empty(route);
+        if tiny::ready() {
+            link.reconnect(true)?;
+            match tiny::Local::start() {
+                Ok(local) => link.local = Some(local),
+                Err(e) if route == 4 => return Err(e),
+                Err(_) => {
+                    let (rx, _) = link.connecting.take().ok_or(LOST)?;
+                    link.attach(rx.recv_timeout(Duration::from_secs(6)).map_err(|_| LOST)??);
                 }
-                ws.send(json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":BASE64.encode(&packet)}}}))
             }
-        };
-        packet.clear();
-        result.or_else(|e|self.switch(e,false))
+        } else {
+            if route == 4 { return Err("Включите TinyASR для автономной работы.".into()); }
+            link.attach(open(None)?);
+        }
+        Ok(link)
     }
-    fn end(&mut self, final_stop:bool, prompted:bool)->Result<(),String>{
-        match &mut self.engine {
-            Engine::Local(local)=>if final_stop{local.finish()},
-            Engine::Cloud(ws) if !prompted=>return ws.send(json!({"realtimeInput":{"audioStreamEnd":true}}))
-                .or_else(|e|self.switch(e,final_stop)),
-            _=>{}
+    fn attach(&mut self, (ws, key_id): (Socket, u64)) {
+        self.cloud = Some(ws);
+        self.key_id = key_id;
+        self.opened = Instant::now();
+        self.retry.at = None;
+        if self.local.is_none() || self.segment.owner != SegmentOwner::Closed {
+            self.segment.owner = SegmentOwner::Google;
+        }
+    }
+    fn reconnect(&mut self, idle: bool) -> Result<(), String> {
+        if self.cloud.is_some() || !idle { return Ok(()); }
+        if let Some((rx, deadline)) = &self.connecting {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => return Ok(()),
+                Err(_) => Err(LOST.into()),
+            };
+            self.connecting = None;
+            match result {
+                Ok(pair) => self.attach(pair),
+                Err(e) => self.failed(e)?,
+            }
+        } else if self.retry.due(idle, Instant::now()) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let deadline = Instant::now() + Duration::from_millis(1800);
+            self.connecting = Some((rx, deadline));
+            let _ = thread::Builder::new().name("Speech connect".into()).spawn(move || {
+                let _ = tx.send(open(Some(deadline)));
+            });
         }
         Ok(())
     }
-    fn poll(&mut self)->Result<Option<serde_json::Value>,String>{
-        match &mut self.engine {
-            Engine::Local(local)=>local.poll(),
-            Engine::Cloud(ws)=>match ws.recv(Duration::ZERO) {
-                Ok(Ok(v)) if v.get("error").is_none()=>Ok(Some(v)),
-                Ok(Err(e)) if key_pool::is_quota_error(&e)=>Err("Лимит речи Google. Проверьте квоту в AI Studio.".into()),
-                Err(mpsc::RecvTimeoutError::Timeout)=>Ok(None),
-                _=>Err(LOST.into()),
+    fn retire(&mut self) {
+        if let Some(ws) = self.cloud.take() {
+            // Socket::drop can wait for the writer. Keep that wait off the PCM path.
+            if self.local.is_some() {
+                let _ = thread::Builder::new().name("Speech close".into()).spawn(move || drop(ws));
             }
+            self.retry.at = Some(Instant::now());
+        }
+    }
+    fn failed(&mut self, error: String) -> Result<(), String> {
+        let mut fatal = error == DENIED || error == QUOTA;
+        if self.cloud.is_some() && key_error(&error) {
+            let keys = keys().unwrap_or_default();
+            for key in &keys {
+                if key_pool::key_id(key) == self.key_id { key_pool::record(WS, key, MODEL, Some(&error)); }
+            }
+            fatal = !keys.iter().any(|k| key_pool::available(WS, k, MODEL));
+        }
+        if self.local.is_none() {
+            return Err(if key_pool::is_quota_error(&error) { QUOTA.into() } else { error });
+        }
+        self.retire();
+        self.retry.fail(Instant::now(), fatal);
+        crate::health(format_args!("asr_local_handoff=1 fatal={fatal}"));
+        Ok(())
+    }
+    fn local_failed(&mut self, error: String) -> Result<(), String> {
+        self.local = None;
+        self.segment = Segment::default();
+        if self.cloud.is_none() { return Err(error); }
+        Ok(())
+    }
+    fn send(&mut self, packet: &mut Vec<u8>) -> Result<(), String> {
+        if packet.is_empty() { return Ok(()); }
+        if let Some(local) = &mut self.local && let Err(e) = local.send(packet) { self.local_failed(e)?; }
+        if let Some(ws) = &self.cloud && let Err(e) = ws.send(json!({"realtimeInput":{"audio":{
+            "mimeType":"audio/pcm;rate=16000","data":BASE64.encode(&packet)}}})) { self.failed(e)?; }
+        packet.clear();
+        Ok(())
+    }
+    fn end(&mut self, stop: bool, prompted: bool) -> Result<(), String> {
+        if stop && let Some(local) = &mut self.local { local.finish(); }
+        if !prompted && let Some(ws) = &self.cloud
+            && let Err(e) = ws.send(json!({"realtimeInput":{"audioStreamEnd":true}})) { self.failed(e)?; }
+        Ok(())
+    }
+    fn poll(&mut self, written: &str, expired: bool, flushing: bool, renew: &mut bool)
+        -> Result<Option<(String, bool)>, String>
+    {
+        loop {
+            if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing) {
+                self.retire();
+                return Ok(Some(result));
+            }
+            if !self.eof && let Some(local) = &mut self.local {
+                match local.poll() {
+                    Ok(Some(v)) => {
+                        if v.is_null() { self.eof = true; }
+                        else if let Some(text) = v.get("final").or_else(|| v.get("partial"))
+                            .and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 32768) {
+                            self.segment.local(text, v.get("final").is_some(), written);
+                        }
+                        continue;
+                    }
+                    Err(e) => self.local_failed(e)?,
+                    Ok(None) => {}
+                }
+            }
+            let Some(ws) = &self.cloud else { return Ok(None); };
+            let error = match ws.recv(Duration::ZERO) {
+                Ok(Ok(v)) => {
+                    if let Some(e) = v.get("error") { service_error(e) } else {
+                        *renew |= v.get("goAway").is_some();
+                        if let Some(result) = self.segment.google(&v["serverContent"]) {
+                            return Ok(Some(result));
+                        }
+                        continue;
+                    }
+                }
+                Ok(Err(e)) => e,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                _ => LOST.into(),
+            };
+            self.failed(error)?;
         }
     }
 }
@@ -242,9 +398,8 @@ pub(super) fn stream(
 ) -> Result<(), String> {
     let start = Instant::now();
     let mut ws = Link::new()?;
-    let mut opened = Instant::now();
     let generation = l.epoch.load(Ordering::Acquire);
-    crate::health(format_args!("asr_open_ms={} local={}", start.elapsed().as_millis(), !ws.cloud()));
+    crate::health(format_args!("asr_open_ms={} local={}", start.elapsed().as_millis(), ws.local.is_some()));
     let remote = session_rdp();
     let mode = || (l.dictate.load(Ordering::Acquire), l.wake.load(Ordering::Acquire));
     let (mut dictate, mut addressed) = mode();
@@ -292,53 +447,40 @@ pub(super) fn stream(
             pending = false;
             await_final=None;
             prompted = false;
-            if ws.cloud(){
-                drop(ws);
-                ws = Link::new()?;
-            }else{
-                // A mode toggle is not permission to retry a failed cloud route.
-                let Engine::Local(local)=ws.engine else{unreachable!()};
-                drop(local);
-                ws.engine=Engine::Local(tiny::Local::start()?);
-                ws.commit();
-                ws.aligning=false;
+            ws.segment.close();
+            ws.retire();
+            if settings::ui_route() == 4 {
+                ws.retry.at = None;
+                ws.connecting = None;
+                if ws.local.is_none() { return Err("Включите TinyASR для автономной работы.".into()); }
             }
-            opened = Instant::now();
+            if ws.local.is_none() { ws.attach(open(None)?); }
             crate::health(format_args!("asr_mode_ready_ms={}", start.elapsed().as_millis()));
         }
         #[cfg(feature="desktop-lab")]
-        if l.mic.is_none() && ws.cloud() && std::env::var_os("WINDIVE_LAB_DROP").is_some()
-            && std::env::args_os().nth(1).is_some_and(|s|s=="--test-google-wav") && ws.issued {
-            ws.switch(LOST.into(),false)?;
+        if l.mic.is_none() && ws.cloud.is_some() && std::env::var_os("WINDIVE_LAB_DROP").is_some()
+            && std::env::args_os().nth(1).is_some_and(|s|s=="--test-google-wav") && !prefix.written.is_empty() {
+            ws.failed(LOST.into())?;
         }
+        if ws.segment.shadow.as_ref().is_some_and(|(_, done)| *done || flushing.is_some()) {
+            await_final.get_or_insert_with(Instant::now);
+        }
+        let expired = await_final.is_some_and(|at| at.elapsed() > FINAL_WAIT);
         loop {
-            let v = match ws.poll() {
-                Ok(Some(v)) if v.is_null()=>{
-                    if let Some((t,at))=gate.flush_prefix(){emit(generation,t,at,gate.onset,addressed,false)}
-                    return Ok(())
+            let (text, done) = match ws.poll(&prefix.written, expired, flushing.is_some(), &mut renew) {
+                Ok(Some(result)) => result,
+                Ok(None) => break,
+                Err(e) if ws.cloud.is_some() && e != QUOTA && !key_error(&e) && !recovered && !pending && gate.voiced == 0 && flushing.is_none() => {
+                    renew = true;
+                    recovered = true;
+                    break;
                 }
-                Ok(Some(v)) => v,
-                Ok(None)=>break,
-                Err(_) if ws.cloud() && !ws.reserve && !recovered && !pending && gate.voiced==0 && flushing.is_none()=>{
-                    renew=true;recovered=true;break
-                }
-                Err(e)=>{
-                    ws.switch(e,flushing.is_some())?;
-                    renew=false;
-                    break
-                }
+                Err(e) => return Err(e),
             };
-            if v.get("goAway").is_some() {renew=true}
-            let c = &v["serverContent"];
-            if let Some(t) = v.get("partial").unwrap_or(&c["interimInputTranscription"]["text"])
-                .as_str()
-                .filter(|t| meaningful(t))
-            {
-                if ws.aligning {
-                    if !prefix.agrees(t){continue}
-                    prefix.previous.clear();
-                    ws.aligning=false;
-                }
+            let t = text.as_str();
+            let local = ws.segment.owner == SegmentOwner::Local;
+            if !done {
+                if !meaningful(t) || local && !prefix.agrees(t) { continue; }
                 if !pending {
                     crate::health(format_args!("asr_interim_ms={}", start.elapsed().as_millis()));
                     crate::feedback::user_speaking();
@@ -354,28 +496,22 @@ pub(super) fn stream(
                     && can_flush(&l.cancel, &l.epoch, generation)
                 {
                     let delta = prefix.advance(t.trim(), false);
-                    // A stale cloud window can persist until the next final.
-                    // Before any insertion, re-decode only the new audio instead.
-                    if prefix.wait_final && ws.cloud() && ws.reserve && !ws.issued && !ws.overflow {
-                        ws.switch(LOST.into(),false)?;
-                        prefix=Prefix::default();
-                        renew=false;
-                        break;
+                    if prefix.wait_final && !local && ws.local.is_some() && !ws.segment.draining
+                        && prefix.written.is_empty()
+                    {
+                        ws.retire();
+                        prefix = Prefix::default();
+                        pending = false;
+                        renew = false;
+                        continue;
                     }
                     if !delta.is_empty() {
-                        ws.issued=true;
-
                         last_emit = Instant::now();
                         crate::health(format_args!("dictation_delta_ms={}", start.elapsed().as_millis()));
                         emit(generation, delta, last_emit, gate.onset, addressed, true);
                     }
                 }
-            }
-            if let Some(t) = v.get("final").unwrap_or(&c["inputTranscription"]["text"])
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            } else {
                 if !can_flush(&l.cancel, &l.epoch, generation) {
                     return Ok(());
                 }
@@ -385,12 +521,11 @@ pub(super) fn stream(
                 if t.len() > 32768 {
                     return Err("Слишком длинная фраза.".into());
                 }
-                if ws.aligning && !prefix.agrees(t){
-                    return Err("Распознавание изменилось. Проверьте последнюю фразу, уже введённый текст сохранён.".into())
-                }
-                ws.aligning=false;
-                ws.commit();
-                await_final=None;
+                let mismatch = local && !prefix.agrees(t);
+                if !local { ws.retry.delay = 15; }
+                ws.segment.close();
+                if ws.local.is_none() { ws.segment.begin(true); }
+                await_final = None;
                 last = Instant::now();
                 // A server final closes this segment even if the RDP noise floor
                 // never crosses local silence. Do not concatenate the next command.
@@ -400,7 +535,14 @@ pub(super) fn stream(
                     "asr_final_ms={} streamed={streamed}",
                     start.elapsed().as_millis()
                 ));
-                let reply = if streamed {
+                let reply = if mismatch {
+                    crate::health(format_args!("asr_prefix_mismatch"));
+                    if l.mic.is_some() {
+                        crate::overlay::answer(crate::scene::window(),
+                            "Проверьте конец фразы. Уже введённый текст сохранён.", None);
+                    }
+                    None
+                } else if streamed {
                     let rest = prefix.advance(t, true);
                     (!rest.is_empty()).then_some((rest, end))
                 } else if dictate {
@@ -422,21 +564,24 @@ pub(super) fn stream(
                 recovered = false;
             }
         }
-        // Live transcription has a ten-minute connection ceiling. Hand off
-        // in a quiet gap. Queued PCM is sent only once to the successor.
-        if ws.cloud() && opened.elapsed() >= Duration::from_secs(510) && quiet >= 24 && packet.is_empty() {
-            renew = true
+        // A short noise pulse with no hypothesis must not prevent a later retry.
+        if ws.cloud.is_none() && quiet >= 50 && !pending && ws.segment.shadow.is_none() && !ws.segment.local_open {
+            gate.voiced = 0;
+            gate.last_voice = None;
+            if gate.pending_stop.is_none() { gate.onset = None; }
         }
-        if ws.cloud() && renew && gate.voiced == 0 && !pending && flushing.is_none() {
-            drop(ws);
-            ws = Link::new()?;
-            #[cfg(feature = "desktop-lab")]
-            if l.mic.is_none() {
-                println!("renew_ms={}", start.elapsed().as_millis());
-            }
-            opened = Instant::now();
+        let idle = gate.voiced == 0 && !pending && flushing.is_none()
+            && ws.segment.shadow.is_none() && (!ws.segment.draining || quiet >= 24);
+        // Hand off before the ten-minute Live ceiling, only between utterances.
+        if ws.cloud.is_some() && ws.opened.elapsed() >= Duration::from_secs(510) && quiet >= 24 && packet.is_empty() {
+            renew = true;
+        }
+        if idle && renew {
+            ws.retire();
+            if ws.local.is_none() { ws.attach(open(None)?); }
             renew = false;
         }
+        ws.reconnect(idle)?;
         if gate
             .pending_stop
             .as_ref()
@@ -445,15 +590,15 @@ pub(super) fn stream(
         {
             emit(generation, t, at, gate.onset, addressed, false)
         }
-        if ws.cloud() && ws.reserve && !ws.issued && !ws.overflow && await_final.is_some_and(|at|at.elapsed()>Duration::from_millis(1600)){
-            ws.switch(LOST.into(),flushing.is_some())?;
-            if flushing.is_some(){flushing=Some(Instant::now())}
+        if ws.eof && ws.cloud.is_none() && ws.segment.shadow.is_none() {
+            if let Some((t, at)) = gate.flush_prefix() { emit(generation, t, at, gate.onset, addressed, false); }
+            return Ok(());
         }
         if let Some(flush) = flushing {
-            if flush.elapsed() >= Duration::from_millis(if ws.cloud(){2400}else{6000}) {
-                return Err(if ws.cloud(){LOST}else{"TinyASR не завершил фразу. Проверьте текст."}.into());
+            if flush.elapsed() >= Duration::from_millis(if ws.cloud.is_some(){2400}else{6000}) {
+                return Err(if ws.cloud.is_some(){LOST}else{"TinyASR не завершил фразу. Проверьте текст."}.into());
             }
-            if ws.cloud() && !pending
+            if ws.cloud.is_some() && !pending && ws.segment.shadow.is_none()
                 && gate.voiced < 2
                 && flush.elapsed() >= Duration::from_millis(450)
                 && last.elapsed() > Duration::from_millis(180)
@@ -490,6 +635,7 @@ pub(super) fn stream(
                 let speaking = !muted && gate.vad.voiced(&pcm, gate.voiced > 1);
                 quiet = if speaking { 0 } else { quiet.saturating_add(1) };
                 if speaking {
+                    ws.segment.begin(ws.cloud.is_some());
                     if gate.onset.is_none() {
                         gate.onset = Some(speech_focus(dictate))
                     }
@@ -514,21 +660,21 @@ pub(super) fn stream(
                 let block = if muted { [0; 320] } else { resample(&pcm) };
                 packet.extend(block.into_iter().flat_map(i16::to_le_bytes));
                 if packet.len() >= 1280 {
-                    ws.send(&mut packet,gate.voiced>0 || pending)?;
+                    ws.send(&mut packet)?;
                 }
                 // Google Hybrid VAD: preserve server onset and only accelerate an
                 // established phrase. Never replay audio.
-                if ws.cloud() && dictate
-                    && tail >= 13
+                if ws.cloud.is_some() && (dictate || ws.local.is_some())
+                    && (tail >= 13 || ws.local.is_some() && quiet >= 24)
                     && !prompted
                     && gate.voiced >= 6
                     && gate
                         .last_voice
                         .is_some_and(|end| at.saturating_duration_since(end) >= Duration::from_millis(280))
                 {
-                    ws.send(&mut packet,gate.voiced>0 || pending)?;
-                    ws.end(false,false)?;
-                    await_final=Some(Instant::now());
+                    ws.send(&mut packet)?;
+                    if dictate { ws.end(false,false)?; }
+                    await_final.get_or_insert_with(Instant::now);
                     prompted = true;
                 }
             }
@@ -539,9 +685,9 @@ pub(super) fn stream(
             _ => ending = true,
         }
         if ending {
-            ws.send(&mut packet,gate.voiced>0 || pending)?;
+            ws.send(&mut packet)?;
             ws.end(true,prompted)?;
-            if gate.voiced>=6 || pending {await_final.get_or_insert_with(Instant::now);}
+            if gate.voiced > 0 || pending || ws.segment.shadow.is_some() { await_final.get_or_insert_with(Instant::now); }
             flushing = Some(Instant::now());
         }
     }
@@ -657,5 +803,105 @@ mod tests {
             assert!(p.advance(t, false).is_empty());
         }
         assert!(p.written.is_empty());
+    }
+
+    #[test]
+    fn google_wins_once_and_late_local_commit_is_drained() {
+        let mut s = Segment::default();
+        s.local("пишем раст", false, "");
+        assert_eq!(s.take(true, false, false), None);
+        let cloud = json!({"inputTranscription":{"text":"Пишем Rust."}});
+        assert_eq!(s.google(&cloud), Some(("Пишем Rust.".into(), true)));
+        s.close();
+        s.begin(true);
+        s.local("пишем раст", true, "");
+        assert_eq!(s.take(false, false, false), None);
+        assert!(!s.draining);
+    }
+
+    #[test]
+    fn hot_first_phrase_and_google_returns_only_between_phrases() {
+        let mut s = Segment::default();
+        let mut retry = Retry::new(0);
+        let now = Instant::now();
+        s.local("первая фраза", true, "");
+        assert_eq!(s.take(true, false, false), None);
+        retry.fail(now, false);
+        assert_eq!(s.take(false, false, false), Some(("первая фраза".into(), true)));
+        s.close();
+        let due = now + Duration::from_secs(15);
+        assert!(!retry.due(true, due - Duration::from_millis(1)));
+        assert!(!retry.due(false, due));
+        assert!(retry.due(true, due));
+        s.begin(true);
+        s.local("вторая", true, "");
+        assert_eq!(s.take(true, false, false), None);
+        let cloud = json!({"inputTranscription":{"text":"Вторая фраза."}});
+        assert_eq!(s.google(&cloud), Some(("Вторая фраза.".into(), true)));
+        for seconds in [30, 60, 60] {
+            retry.fail(now, false);
+            assert_eq!(retry.at, Some(now + Duration::from_secs(seconds)));
+        }
+        retry.fail(now, true);
+        assert!(!retry.due(true, now + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn local_control_is_immediate_and_late_google_cannot_toggle_twice() {
+        use crate::addressed::{control, Control};
+        for (word, done, expected) in [
+            ("ракомакафо", false, Control::ToggleCommand),
+            ("стоп управление", false, Control::Stop),
+            ("стоп диктовка", true, Control::Stop),
+            ("стоп", true, Control::Stop),
+        ] {
+            let mut s = Segment::default();
+            s.local("стоп", false, "");
+            assert_eq!(s.take(true, false, false), None);
+            s.local(word, done, "");
+            let (cmd, final_) = s.take(true, false, false).unwrap();
+            assert!(final_ && control(&cmd) == Some(expected));
+            let late = json!({"inputTranscription":{"text":word}});
+            assert_eq!(s.google(&late), None);
+            s.close();
+            assert_eq!(s.google(&late), None);
+            s.local(word, true, "");
+            assert_eq!(s.take(false, true, true), None);
+        }
+    }
+
+    #[test]
+    fn offline_never_starts_a_google_connection() {
+        let mut link = Link::empty(4);
+        for idle in [true, false, true] {
+            link.reconnect(idle).unwrap();
+            assert!(link.connecting.is_none() && link.cloud.is_none());
+            link.retire();
+        }
+        link.segment.local("локально", true, "");
+        assert_eq!(link.segment.take(false, false, false), Some(("локально".into(), true)));
+    }
+
+    #[test]
+    fn timeout_takes_final_or_flushing_partial_and_preserves_written_words() {
+        for done in [true, false] {
+            let mut s = Segment::default();
+            let mut p = Prefix { written: "Проверяем Rust".into(), ..Prefix::default() };
+            s.local("ракомакафо", false, &p.written);
+            assert_eq!(s.take(true, false, false), None);
+            s.local("проверяем Rust, сегодня", done, &p.written);
+            if !done {
+                assert_eq!(s.take(true, true, false), None);
+                assert_eq!(s.take(true, false, true), None);
+            }
+            let (text, complete) = s.take(true, true, !done).unwrap();
+            assert!(complete && p.agrees(&text));
+            assert_eq!(p.advance(&text, true), "сегодня");
+            assert_eq!(s.take(false, true, true), None);
+        }
+        let mut s = Segment::default();
+        s.local("хвост", false, "");
+        assert_eq!(s.take(false, false, true), None);
+        assert_eq!(s.take(false, true, true), Some(("хвост".into(), true)));
     }
 }

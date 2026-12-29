@@ -117,7 +117,12 @@ impl Local {
         match self.output.try_recv(){
             Ok(v)=>Ok(Some(v)),
             Err(mpsc::TryRecvError::Empty)=>Ok(None),
-            Err(_) if self.input.is_none()&&self.child.wait().is_ok_and(|s|s.success())=>Ok(Some(serde_json::Value::Null)),
+            // The reader can close before process exit. Never stall the Google poll loop.
+            Err(_) if self.input.is_none() => match self.child.try_wait() {
+                Ok(Some(status)) if status.success() => Ok(Some(Value::Null)),
+                Ok(None) => Ok(None),
+                _ => Err(FAILED.into()),
+            },
             Err(_)=>Err(FAILED.into()),
         }
     }
