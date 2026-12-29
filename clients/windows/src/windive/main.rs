@@ -54,7 +54,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.7.1";
+const VERSION: &str = "5.7.2";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";

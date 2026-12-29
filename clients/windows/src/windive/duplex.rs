@@ -947,9 +947,13 @@ impl Session {
             self.active = true;
             self.typing.store(true, SeqCst);
         }
-        self.insert(engine, text, end)
+        // Skip redundant UIA check inside insert_verified: dictate() already bound/validated above.
+        self.insert_inner(engine, text, end, true)
     }
     pub fn insert(&mut self, engine: &mut Drive, text: &str, end: Instant) -> Result<(), String> {
+        self.insert_inner(engine, text, end, false)
+    }
+    fn insert_inner(&mut self, engine: &mut Drive, text: &str, end: Instant, preverified: bool) -> Result<(), String> {
         let Some(recipient) = self.recipient.as_mut() else {
             return Err(CHANGED.into());
         };
@@ -958,7 +962,7 @@ impl Session {
             self.suspend();
             return Err(LEASE_CHANGED.into());
         }
-        if !recipient.current() {
+        if !preverified && !recipient.current() {
             if bound && engine.origin.as_ref().is_some_and(Origin::same_window) {
                 return self.undelivered(text);
             }
@@ -973,7 +977,9 @@ impl Session {
             self.suspend();
             return Err(CHANGED.into());
         };
-        let mut expected = recipient.prefix.take().and_then(|(mut prefix, suffix)| {
+        // Only perform whole-field UIA prefix polling on non-hotkey edits; during streaming
+        // hotkey dictation, per-word UIA FindFirst + 45ms sleep adds 150-400ms lag per word.
+        let mut expected = (!bound).then(|| recipient.prefix.take()).flatten().and_then(|(mut prefix, suffix)| {
             if prefix.len() + literal.len() > 8192 || !recipient.field.equals(&format!("{prefix}{suffix}")) {
                 return None;
             }
@@ -986,7 +992,7 @@ impl Session {
         } else {
             engine.insert_literal(&literal)
         };
-        if outcome.is_ok() && let Some((expected, suffix)) = expected {
+        if outcome.is_ok() && !bound && let Some((expected, suffix)) = expected {
             // A provider may keep the empty paragraph terminator or remove it on first input.
             // Require two identical whole-field receipts, never trim arbitrary whitespace.
             let marked = format!("{expected}{suffix}");

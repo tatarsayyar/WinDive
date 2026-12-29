@@ -13,7 +13,28 @@ fn dir()->Result<std::path::PathBuf,String>{
 pub(crate) fn ready()->bool {
     !crate::STORE && settings::audio().tiny_speech && dir().is_ok_and(|p|p.join("tinyasr.exe").is_file())
 }
+static VERIFIED: std::sync::Mutex<Option<(std::path::PathBuf, [(u64, u128); 3])>> = std::sync::Mutex::new(None);
+fn stamp(p: &Path) -> Result<[(u64, u128); 3], String> {
+    let mut out = [(0, 0); 3];
+    for (slot, (file, len)) in out.iter_mut().zip([
+        ("tinyasr.exe", 1266176u64),
+        ("en-ru-uk.tzf", 38257705u64),
+        ("silero_vad.onnx", 2204103u64),
+    ]) {
+        let m = fs::metadata(p.join(file)).map_err(|_| BAD)?;
+        if m.len() != len { return Err(BAD.into()); }
+        let ts = m.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        *slot = (len, ts);
+    }
+    Ok(out)
+}
 fn check(p:&Path)->Result<(),String>{
+    let cur = stamp(p)?;
+    if VERIFIED.lock().ok().and_then(|g| g.clone()).is_some_and(|(dir, st)| dir == p && st == cur) {
+        return Ok(());
+    }
     for (file,len,hash) in [
         ("tinyasr.exe",1266176,"92a8e364e58d55ea154a68f529ad3cfcb5ab1e3b77fbd01e728d67935ac8b421"),
         ("en-ru-uk.tzf",38257705,"78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"),
@@ -23,6 +44,7 @@ fn check(p:&Path)->Result<(),String>{
         if fs::metadata(&path).map_err(|_|BAD)?.len()!=len ||
             settings::sha256(&fs::read(path).map_err(|_|BAD)?)?!=hash{return Err(BAD.into())}
     }
+    if let Ok(mut g) = VERIFIED.lock() { *g = Some((p.to_path_buf(), cur)); }
     Ok(())
 }
 pub(crate) fn install(stop:&AtomicBool,emit:&mut impl FnMut(String))->Result<(),String>{

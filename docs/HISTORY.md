@@ -6,6 +6,16 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.7.2 · 2026-12-29
+
+- **Быстрый гибрид диктовки без тормозов (−0,5…1,4 с на фразе + −150…400 мс на каждом слове):**
+  - Исправлен стартовый баг `Link::reconnect`: фоновое подключение Google WS больше не сбрасывается в 15-секундный бан, если вы начали говорить сразу после `Ctrl + Win`, а чисто подхватывается между фразами через `ready_cloud` (дедлайн `4,5 с`).
+  - Убрано преждевременное закрытие Google WS при локальном срабатывании `TinyASR` (`ws.poll()`), удержан 1-словный буфер стриминга вместо 2-словного (`Prefix::advance`), ускорен коммит пауз (`220 мс`) и `FINAL_WAIT` (`850 мс`).
+  - Вырезан шторм UIA + `250 мс` spin-wait + `45 мс` sleep на каждом слове потоковой диктовки в Electron/Chrome/Telegram/Word (сохранена 1 проверка пароля/фокуса перед вводом и `fast_valid()` между пакетами `SendInput`).
+  - Исправлен сбой `FAILED` при обычной остановке диктовки (`Ctrl + Win`) на фоновом шуме + кэширование SHA-256 проверки `TinyASR` по `(len, mtime)`.
+
+WinDive.exe SHA-256 `98E3403CC53D3D5BE9D0CF380A4F79F0EF64AB391A0EF204322358644BD6640A`
+
 ## 5.7.1 · 2026-12-29
 
 - **WinOCR (кириллический OCR в 1 клик):** добавлен опциональный локальный пакет `WinOCR-ru.zip` (20,2 МиБ, `oar-ocr` + `ONNX Runtime` AVX2 + `PaddleOCR v5 Cyrillic`) с жёсткой проверкой SHA-256 и переключателем в меню «Звук и клавиши». На слепых окнах (`UIA ≤ 4`) распознаёт кириллицу и латиницу за ~1,7 с при 0 МиБ фоновой RAM, с автоматическим откатом на `Windows.Media.Ocr`.

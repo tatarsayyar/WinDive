@@ -12,7 +12,7 @@ use serde_json::json;
 const MODEL: &str = "gemini-transcribe-live-1";
 const LOST: &str = "Связь с Google прервалась. Проверьте последний фрагмент.";
 const QUOTA: &str = "Лимит речи Google. Проверьте квоту в AI Studio.";
-const FINAL_WAIT: Duration = Duration::from_millis(1200);
+const FINAL_WAIT: Duration = Duration::from_millis(850);
 const DENIED: &str = "Google отклонил ключ. Проверьте доступ в AI Studio.";
 type Connection = Result<(Socket, u64), String>;
 
@@ -160,6 +160,7 @@ impl Retry {
 }
 struct Link {
     cloud: Option<Socket>,
+    ready_cloud: Option<(Socket, u64)>,
     local: Option<tiny::Local>,
     key_id: u64,
     connecting: Option<(mpsc::Receiver<Connection>, Instant)>,
@@ -171,7 +172,7 @@ struct Link {
 impl Link {
     fn empty(route: u8) -> Self {
         Self {
-            cloud: None, local: None, key_id: 0, connecting: None,
+            cloud: None, ready_cloud: None, local: None, key_id: 0, connecting: None,
             retry: Retry::new(route), opened: Instant::now(),
             segment: Segment::default(), eof: false,
         }
@@ -205,7 +206,9 @@ impl Link {
         }
     }
     fn reconnect(&mut self, idle: bool) -> Result<(), String> {
-        if self.cloud.is_some() || !idle { return Ok(()); }
+        if self.cloud.is_some() { return Ok(()); }
+        // Always harvest an in-flight connect even while speaking so it never
+        // times out behind a first phrase; promote it to active cloud once idle.
         if let Some((rx, deadline)) = &self.connecting {
             let result = match rx.try_recv() {
                 Ok(r) => r,
@@ -214,12 +217,17 @@ impl Link {
             };
             self.connecting = None;
             match result {
-                Ok(pair) => self.attach(pair),
+                Ok(pair) => if idle { self.attach(pair); } else { self.ready_cloud = Some(pair); },
                 Err(e) => self.failed(e)?,
             }
-        } else if self.retry.due(idle, Instant::now()) {
+        }
+        if idle && let Some(pair) = self.ready_cloud.take() {
+            self.attach(pair);
+            return Ok(());
+        }
+        if self.ready_cloud.is_none() && self.retry.due(idle, Instant::now()) {
             let (tx, rx) = mpsc::sync_channel(1);
-            let deadline = Instant::now() + Duration::from_millis(1800);
+            let deadline = Instant::now() + Duration::from_millis(4500);
             self.connecting = Some((rx, deadline));
             let _ = thread::Builder::new().name("Speech connect".into()).spawn(move || {
                 let _ = tx.send(open(Some(deadline)));
@@ -228,6 +236,7 @@ impl Link {
         Ok(())
     }
     fn retire(&mut self) {
+        self.ready_cloud.take();
         if let Some(ws) = self.cloud.take() {
             // Socket::drop can wait for the writer. Keep that wait off the PCM path.
             if self.local.is_some() {
@@ -278,7 +287,9 @@ impl Link {
     {
         loop {
             if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing) {
-                self.retire();
+                if self.cloud.is_some() && expired {
+                    self.retire();
+                }
                 return Ok(Some(result));
             }
             if !self.eof && let Some(local) = &mut self.local {
@@ -349,9 +360,8 @@ impl Prefix {
                 .count();
             self.previous.clear();
             self.previous.push_str(text);
-            // The inflection of a word can still change as its neighbour
-            // arrives. Keep an extra word of context after the first packet.
-            common.min(words.len().saturating_sub(if self.written.is_empty() { 1 } else { 2 }))
+            // Hold only the last active word so inflection settles without 2-word visual lag.
+            common.min(words.len().saturating_sub(1))
         };
         let mut pos = self.written.split_whitespace().count();
         if !done && pos == 0 {
@@ -602,18 +612,20 @@ pub(super) fn stream(
             return Ok(());
         }
         if let Some(flush) = flushing {
-            if flush.elapsed() >= Duration::from_millis(if ws.cloud.is_some(){2400}else{6000}) {
-                return Err(if ws.cloud.is_some(){LOST}else{"TinyASR не завершил фразу. Проверьте текст."}.into());
-            }
-            if ws.cloud.is_some() && !pending && ws.segment.shadow.is_none()
-                && gate.voiced < 2
-                && flush.elapsed() >= Duration::from_millis(450)
-                && last.elapsed() > Duration::from_millis(180)
+            if !pending && ws.segment.shadow.is_none()
+                && (ws.eof || (flush.elapsed() >= Duration::from_millis(350) && last.elapsed() > Duration::from_millis(150)))
             {
                 if let Some((t, at)) = gate.flush_prefix() {
                     emit(generation, t, at, gate.onset, addressed, false)
                 }
                 return Ok(());
+            }
+            if flush.elapsed() >= Duration::from_millis(if ws.cloud.is_some(){1800}else{4000}) {
+                if !pending && ws.segment.shadow.is_none() {
+                    if let Some((t, at)) = gate.flush_prefix() { emit(generation, t, at, gate.onset, addressed, false) }
+                    return Ok(());
+                }
+                return Err(if ws.cloud.is_some(){LOST}else{"TinyASR не завершил фразу. Проверьте текст."}.into());
             }
             thread::sleep(Duration::from_millis(8));
             continue;
@@ -672,12 +684,12 @@ pub(super) fn stream(
                 // Google Hybrid VAD: preserve server onset and only accelerate an
                 // established phrase. Never replay audio.
                 if ws.cloud.is_some() && (dictate || ws.local.is_some())
-                    && (tail >= 13 || ws.local.is_some() && quiet >= 24)
+                    && (tail >= 10 || ws.local.is_some() && quiet >= 20)
                     && !prompted
-                    && gate.voiced >= 6
+                    && gate.voiced >= 5
                     && gate
                         .last_voice
-                        .is_some_and(|end| at.saturating_duration_since(end) >= Duration::from_millis(280))
+                        .is_some_and(|end| at.saturating_duration_since(end) >= Duration::from_millis(220))
                 {
                     ws.send(&mut packet)?;
                     if dictate { ws.end(false,false)?; }
@@ -775,10 +787,10 @@ mod tests {
         let mut p = Prefix::default();
         assert_eq!(p.advance("Над лугом", false), "");
         assert_eq!(p.advance("Над лесом", false), "Над");
-        assert_eq!(p.advance("Над лесом плывёт", false), "");
-        assert_eq!(p.advance("Над лесом плывёт туман", false), "лесом");
+        assert_eq!(p.advance("Над лесом плывёт", false), "лесом");
+        assert_eq!(p.advance("Над лесом плывёт туман", false), "плывёт");
         assert_eq!(p.advance("Над лесом плывёт туман", false), "");
-        assert_eq!(p.advance("Над лесом плывёт туман.", true), "плывёт туман.");
+        assert_eq!(p.advance("Над лесом плывёт туман.", true), "туман.");
         assert_eq!(p.advance("Над лесом плывёт туман.", true), "");
     }
     #[test]

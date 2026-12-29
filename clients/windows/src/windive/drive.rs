@@ -662,7 +662,7 @@ impl Drive {
         self.check(false)?;
         let preflight = self.local_only && !self.stop.load(SeqCst)
             && self.origin.as_ref().is_some_and(|o| o.hotkey && o.same_window())
-            && self.generation.load(SeqCst) == self.epoch && field.valid();
+            && self.generation.load(SeqCst) == self.epoch && field.fast_valid();
         if !preflight { return Err("Поле ввода изменилось.".into()); }
         let valid = || self.local_only && !self.stop.load(SeqCst)
             && self.generation.load(SeqCst) == self.epoch && field.fast_valid();

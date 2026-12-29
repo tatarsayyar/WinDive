@@ -433,7 +433,11 @@ impl TextWitness {
     // prompt the planner to insert the same URL again.
     pub(crate) const ADDRESS_BUSY: &'static str = "Адресная строка занята. Адрес не введён.";
     pub(super) fn bound(r: &super::Recipient, text: &str, prefix: &mut Option<(String, &'static str)>) -> Self {
-        let mut expected = Expectation::new(&r.field, text);
+        let mut expected = if r.hotkey && !matches!(r.field, Field::Native(_)) {
+            Expectation::Unsupported
+        } else {
+            Expectation::new(&r.field, text)
+        };
         if prefix.is_some() {
             // A real selection takes precedence over an assumed append. Otherwise
             // the caller alone verifies the known whole prefix twice after dispatch.
@@ -573,6 +577,12 @@ impl TextWitness {
     }
 
     pub fn confirmed(&self, text: &str) -> bool {
+        // On streaming hotkey dictation into UIA/Electron/Chromium fields, skip the 250ms
+        // post-type UIA spin-wait (fast_valid already guarded every SendInput packet).
+        // Native Win32 Edit/RichEdit readback (EM_GETSEL) is < 0.1ms and stays verified.
+        if self.lease.is_some() && !matches!(self.field, Field::Native(_)) {
+            return false;
+        }
         self.verify(text) == Some(true)
     }
 
