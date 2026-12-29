@@ -23,7 +23,12 @@ fn query<T>(id: u32, f: impl FnOnce(HANDLE) -> Option<T>) -> Option<T> {
 }
 pub fn image_path(id: u32) -> Option<String> {
     query(id, |p| unsafe {
-        let mut buf = vec![0; 32768];
+        let mut stack = [0u16; 512];
+        let mut n = stack.len() as u32;
+        if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(stack.as_mut_ptr()), &mut n).is_ok() {
+            return String::from_utf16(&stack[..n as usize]).ok();
+        }
+        let mut buf = vec![0u16; 32768];
         let mut n = buf.len() as u32;
         QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).ok()?;
         String::from_utf16(&buf[..n as usize]).ok()
@@ -96,6 +101,19 @@ pub fn raw_windows() -> Vec<Window> {
         let _ = EnumWindows(Some(append), LPARAM((&mut list as *mut Vec<HWND>) as _));
         list.into_iter()
             .map(|h| {
+                let visible = IsWindowVisible(h).as_bool();
+                if !visible {
+                    return Window {
+                        hwnd: h.0 as _,
+                        pid: pid_of(h),
+                        class: String::new(),
+                        visible: false,
+                        iconic: false,
+                        tool: false,
+                        cloaked: false,
+                        bounds: [0; 4],
+                    };
+                }
                 let mut cloak = 0u32;
                 let mut r = RECT::default();
                 let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4);
@@ -113,7 +131,7 @@ pub fn raw_windows() -> Vec<Window> {
                     hwnd: h.0 as _,
                     pid: pid_of(h),
                     class: class_name(h),
-                    visible: IsWindowVisible(h).as_bool(),
+                    visible: true,
                     iconic: IsIconic(h).as_bool(),
                     tool: GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0,
                     cloaked: cloak != 0,

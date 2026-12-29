@@ -447,10 +447,17 @@ impl Session {
         if base_slot.protocol == "google-live" {
             let mut keys = crate::brain::key_pool::split_keys(&base_slot.key);
             // When rotating after 429/GoAway, move the previously used key to the back of the rotation.
+            // On GoAway with a resume handle, keep the same key FIRST so server-side
+            // sessionResumption preserves continuity; rotate away only when no handle exists
+            // (key quota/auth error) and >= 2 keys are configured.
             if let Some(prev) = prefer_other_key && keys.len() > 1 {
                 let n = keys.len();
                 if let Some(pos) = keys.iter().position(|k| k == prev) {
-                    keys.rotate_left((pos + 1) % n);
+                    if resume_handle.is_some() {
+                        keys.rotate_left(pos);
+                    } else {
+                        keys.rotate_left((pos + 1) % n);
+                    }
                 }
             }
             let mut models = vec![base_slot.model.trim_start_matches("models/").to_owned()];
@@ -480,9 +487,13 @@ impl Session {
         let mut last_err = String::from("Live WS недоступен.");
         let mut live = None;
         let mut connected_idx = 0usize;
+        let mut dead_models = std::collections::HashSet::<String>::new();
         for (idx, slot) in candidates.into_iter().enumerate() {
             if stop.load(SeqCst) {
                 return Err("Остановлено".into());
+            }
+            if dead_models.contains(&slot.model) {
+                continue;
             }
             let origin = if slot.protocol == "google-live" {
                 crate::settings::routes::REST
@@ -505,6 +516,12 @@ impl Session {
                 }
                 Err(e) => {
                     crate::brain::key_pool::record(origin, &slot.key, &slot.model, Some(&e));
+                    // Failure-scope split: a 5xx/timeout/backend outage is model-wide —
+                    // jump immediately to the fallback model instead of burning 4x12s across keys.
+                    let key_scoped = e.contains("401") || e.contains("403") || crate::brain::key_pool::is_quota_error(&e);
+                    if !key_scoped {
+                        dead_models.insert(slot.model.clone());
+                    }
                     last_err = e;
                 }
             }

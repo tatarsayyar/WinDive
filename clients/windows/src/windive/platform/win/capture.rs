@@ -262,7 +262,7 @@ impl WinCapture {
                 let _ = frame.Close();
                 return result.map_err(message);
             }
-            if s.last.is_some() && start.elapsed() >= Duration::from_millis(18) {
+            if s.last.is_some() && start.elapsed() >= Duration::from_millis(4) {
                 return Ok(());
             }
             if start.elapsed() > Duration::from_millis(900) {

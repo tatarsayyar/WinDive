@@ -32,7 +32,7 @@ pub(crate) struct Reserve(pub(super) Vec<(usize, Planner)>);
 impl Reserve {
     // Preserve signed order on transport failure. A high-confidence
     // complexity signal may instead start the configured spatial provider.
-    fn next(&self, complex: bool) -> Option<&(usize, Planner)> {
+    fn next(&self, primary: &Planner, complex: bool) -> Option<&(usize, Planner)> {
         let ready = self
             .0
             .iter()
@@ -40,18 +40,15 @@ impl Reserve {
         if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
             return Some(hit);
         }
-        // When racing a slow primary, prefer a DIFFERENT origin/model over another key
-        // on the same stalled model so an overloaded backend never blocks hedging.
-        if let Some(first) = ready.clone().next() {
-            if let Some(diff) = ready.clone().find(|(_, p)| {
-                super::origin(&p.cfg.endpoint) != super::origin(&first.1.cfg.endpoint)
-                    || p.cfg.model != first.1.cfg.model
-            }) {
-                return Some(diff);
-            }
-            return Some(first);
+        // When racing a slow primary, prefer a DIFFERENT origin/model from `primary`
+        // over another key on the same stalled model so an overloaded backend never blocks hedging.
+        if let Some(diff) = ready.clone().find(|(_, p)| {
+            super::origin(&p.cfg.endpoint) != super::origin(&primary.cfg.endpoint)
+                || p.cfg.model != primary.cfg.model
+        }) {
+            return Some(diff);
         }
-        None
+        ready.clone().next()
     }
 }
 
@@ -101,6 +98,7 @@ impl Cascade {
                     let used = alternate.clone();
                     let signal = complex.clone();
                     let lane = crate::brain::meter::lane(&primary.cfg.endpoint, &primary.cfg.model, false);
+                    let primary_ref = primary.clone();
                     let (i, result) = race(
                         (super::registry::hedge(crate::brain::meter::delay(lane)), &complex),
                         halt,
@@ -110,7 +108,7 @@ impl Cascade {
                             if cancel.load(Ordering::Acquire) {
                                 return Err(STOP.into());
                             }
-                            let Some((i, p)) = options.next(signal.load(Ordering::Acquire)) else {
+                            let Some((i, p)) = options.next(&primary_ref, signal.load(Ordering::Acquire)) else {
                                 return Err("Резерв временно недоступен.".into());
                             };
                             used.store(*i, Ordering::Release);

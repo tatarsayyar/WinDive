@@ -1421,6 +1421,7 @@ impl Drive {
             last_pointer = last_pointer.filter(|(owner, _)| *owner == view && !original);
             let pointer = last_pointer.map(|(_, at)| at);
 
+            let early_grid = !original && (!is_browser || multi_step || pointer.is_some());
             let (ax, scaled, uia_ms, scale_ms) = match prepared {
                 Some((_, scaled)) if is_browser => {
                     let t = Instant::now();
@@ -1428,7 +1429,7 @@ impl Drive {
                 }
                 Some((ax, scaled)) => (ax, scaled, 0, 0),
                 None => {
-                    let scale = if original || pointer.is_some() { None } else {
+                    let scale = if original || early_grid { None } else {
                         Some(scene.start_scale(limit, true)?)
                     };
                     let t = Instant::now();
@@ -1748,7 +1749,7 @@ impl Drive {
                     Err(e) => return Err(e),
                 };
                 if matches!(act, "focus_window" | "restore_window") {
-                    self.wait(140)?;
+                    self.wait(40)?;
                 }
                 let now_hwnd = crate::scene::window();
                 if matches!(act, "focus_window" | "restore_window") {

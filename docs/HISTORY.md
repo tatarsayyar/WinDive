@@ -6,6 +6,15 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.7.3 · 2026-12-29
+
+- **Ускорение всех 4 основных блоков по результатам глубокого аудита (голос, зрение/OCR, мозг/Live/агент, память/мост):**
+  - **Голос и диктовка:** Google Hybrid VAD переведён на `AdaptiveVad` (`quiet >= 11`, `220 мс`) вместо жёсткого `55 RMS` (−0,6…1,2 с на конце каждой фразы на реальных ноутбучных/RDP-микрофонах); `possibly_code` больше не замораживает 1–2-буквенные русские слова (`«я»`, `«в»`, `«на»`, `«не»`); отключён фоновый UIA-краулер в чистой диктовке; `PostMessageW` будит UI за `< 1 мс`; мгновенный стоп при тишине/старте и асинхронный drop сокета; кэш DPAPI-профилей и `ui_route` по `(len, mtime)` (−12–16 вызовов `lsass.exe` на команду); COM-инициализация `microphones()` и бесшовный `WaitForSingleObject` в WASAPI.
+  - **Мозг, каскад, Live, агент и `SurrealKV`:** исправлен пропуск первого резерва в `Reserve::next`; в Live включён failure-scope split на `5xx`/таймаут (без `4 × 12 с` перебора ключей) и сохранён ключ для `sessionResumption` на `GoAway`; Google Free больше не отравляет `FAILURES` в `stream::respond`; снят жёсткий потолок WinHTTP `12,5 с` для `Standard` и добавлен маркер `daily` при 429; убраны двойной JPEG-кодек, лишние `wait(140)`/`260 мс` и пустой `fsync` при открытии `SurrealKV`.
+  - **Зрение, OCR, захват и MCP-мост:** кэш SHA-256 для `40 МБ` `WinOCR` по `(len, mtime)`, исключён повторный Windows OCR на пустом холсте, `CAMERA` держит D3D11/WGC тёплым 60 с без утечки второго потока, многопоточный именованный канал (`nMaxInstances=8`) не блокируется на 60-секундном `windive_wait_change`, `capture.rs` сократил ожидание статичного кадра `18 → 4 мс`, `probe.rs` отсеивает скрытые окна до DWM и использует стек `[u16; 512]`.
+
+WinDive.exe SHA-256 `453490B0606D7B51C97AA450837DD2C62FD0BA2297A2991528F46339E38BED68`
+
 ## 5.7.2 · 2026-12-29
 
 - **Быстрый гибрид диктовки без тормозов (−0,5…1,4 с на фразе + −150…400 мс на каждом слове):**

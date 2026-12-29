@@ -66,7 +66,7 @@ fn peer(file: &File, server: bool) -> bool {
         && crate::platform::win::probe::image_path(pid)
             .is_some_and(|s| std::env::current_exe().is_ok_and(|path| path.to_string_lossy().eq_ignore_ascii_case(&s)))
 }
-fn pipe() -> Option<File> {
+fn pipe(first: bool) -> Option<File> {
     let name: Vec<_> = name().encode_utf16().chain([0]).collect();
     let mut sa = Security {
         size: size_of::<Security>() as u32,
@@ -74,7 +74,9 @@ fn pipe() -> Option<File> {
         inherit: 0,
     };
     unsafe {
-        // Protected owner-only DACL. Reject remote clients and pre-existing instances.
+        // Protected owner-only DACL. Reject remote clients; FILE_FLAG_FIRST_PIPE_INSTANCE
+        // guards the first server instance while nMaxInstances=8 prevents head-of-line
+        // blocking when windive_wait_change holds a connection open.
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             windows::core::w!("D:P(A;;GA;;;OW)").0,
             1,
@@ -84,7 +86,8 @@ fn pipe() -> Option<File> {
         {
             return None;
         }
-        let h = CreateNamedPipeW(name.as_ptr(), 3 | 0x80000, 8, 1, 65536, 65536, 1000, &sa);
+        let open_mode = if first { 3 | 0x80000 } else { 3 };
+        let h = CreateNamedPipeW(name.as_ptr(), open_mode, 8, 8, 65536, 65536, 1000, &sa);
         LocalFree(sa.descriptor);
         if h as isize == -1 {
             None
@@ -111,8 +114,7 @@ fn recv(f: &mut File, max: usize) -> Option<Value> {
 }
 pub(crate) fn listen() {
     let _ = std::thread::Builder::new().name("WinDive bridge".into()).spawn(|| {
-        let Some(mut f) = pipe() else { return };
-        let Ok(_apt) = crate::Apartment::new() else { return };
+        let Some(mut f) = pipe(true) else { return };
         loop {
             let h = f.as_raw_handle();
             if unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } == 0
@@ -120,16 +122,26 @@ pub(crate) fn listen() {
             {
                 break;
             }
-            if peer(&f, true)
-                && let Some(q) = recv(&mut f, LIMIT)
-            {
-                let r = invoke(&q, true);
-                if send(&mut f, &r).is_some() {
-                    let _ = f.read_exact(&mut [0]);
+            let client = f;
+            let _ = std::thread::Builder::new().name("WinDive bridge req".into()).spawn(move || {
+                let mut client = client;
+                let Ok(_apt) = crate::Apartment::new() else { return };
+                if peer(&client, true)
+                    && let Some(q) = recv(&mut client, LIMIT)
+                {
+                    let r = invoke(&q, true);
+                    if send(&mut client, &r).is_some() {
+                        let _ = client.read_exact(&mut [0]);
+                    }
                 }
-            }
-            unsafe {
-                DisconnectNamedPipe(h);
+                unsafe { DisconnectNamedPipe(client.as_raw_handle()); }
+            });
+            loop {
+                if let Some(next) = pipe(false) {
+                    f = next;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
     });

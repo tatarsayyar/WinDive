@@ -104,7 +104,7 @@ pub(in crate::drive) fn relative_tab_task(drive: &mut Drive, task: &str) -> Resu
                 && !browser_tabs(&current.nodes, owner).any(|n| n.focus && n.runtime_id != destination)
         });
         if confirmed {
-            if selected_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(260) { break; }
+            if selected_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(80) { break; }
         } else {
             selected_since = None;
         }

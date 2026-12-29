@@ -497,8 +497,33 @@ fn empty(endpoint: &str) -> Settings {
         ui_lang: None,
     }
 }
+static PROFILE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (u64, u128, Settings)>>> =
+    std::sync::Mutex::new(None);
+static ROUTE_CACHE: std::sync::Mutex<Option<(PathBuf, u64, u128, u8)>> = std::sync::Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let m = fs::metadata(path).ok()?;
+    let ts = m.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((m.len(), ts))
+}
+
 fn read(path: &Path) -> Option<Settings> {
-    decode(&fs::read(path).ok()?).ok()
+    let (len, ts) = file_stamp(path)?;
+    if let Ok(guard) = PROFILE_CACHE.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some((clen, cts, cached)) = map.get(path)
+        && *clen == len
+        && *cts == ts
+    {
+        return Some(cached.clone());
+    }
+    let decoded = decode(&fs::read(path).ok()?).ok()?;
+    if let Ok(mut guard) = PROFILE_CACHE.lock() {
+        guard.get_or_insert_with(Default::default).insert(path.to_path_buf(), (len, ts, decoded.clone()));
+    }
+    Some(decoded)
 }
 fn api_path(root: &Path, endpoint: &str) -> Result<PathBuf, String> {
     Ok(root
@@ -842,18 +867,47 @@ fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
         drop(f);
         fs::rename(&tmp, path)
     };
-    write().map_err(|_| {
+    let res = write().map_err(|_| {
         let _ = fs::remove_file(&tmp);
         "Не удалось сохранить настройки Windows".into()
-    })
+    });
+    if let Ok(mut guard) = PROFILE_CACHE.lock()
+        && let Some(map) = guard.as_mut()
+    {
+        map.remove(path);
+    }
+    if path.file_name().is_some_and(|n| n == "ui-route")
+        && let Ok(mut guard) = ROUTE_CACHE.lock()
+    {
+        *guard = None;
+    }
+    res
 }
 
 // Keep the selected UI route independent of the user's encrypted provider profiles.
 // If the selection cannot be read, stay local rather than silently enable cloud work.
 pub(crate) fn ui_route() -> u8 {
     let Ok(root) = local() else { return 4 };
-    match fs::read(root.join(r"WinDive/ui-route")) {
-        Ok(v) if v.len()==1 && v[0]<=4 => v[0],
+    let path = root.join(r"WinDive/ui-route");
+    let stamp = file_stamp(&path);
+    if let Some((len, ts)) = stamp
+        && let Ok(guard) = ROUTE_CACHE.lock()
+        && let Some((cpath, clen, cts, v)) = guard.as_ref()
+        && *cpath == path
+        && *clen == len
+        && *cts == ts
+    {
+        return *v;
+    }
+    match fs::read(&path) {
+        Ok(v) if v.len()==1 && v[0]<=4 => {
+            if let Some((len, ts)) = stamp
+                && let Ok(mut guard) = ROUTE_CACHE.lock()
+            {
+                *guard = Some((path, len, ts, v[0]));
+            }
+            v[0]
+        }
         Err(e) if e.kind()==std::io::ErrorKind::NotFound => 0,
         _=>4,
     }

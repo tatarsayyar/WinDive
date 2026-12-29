@@ -706,6 +706,9 @@ impl Recipient {
         } else {
             Field::bind(pid, true).or_else(|| Field::bind_canvas(focus.0, pid))?
         };
+        let prefix = (!origin.hotkey)
+            .then(|| ["", "\n", "\r\n"].into_iter().find(|v| field.equals(v)).map(|v| (String::new(), v)))
+            .flatten();
         let recipient = Self {
             focus,
             hotkey: origin.hotkey,
@@ -716,10 +719,15 @@ impl Recipient {
             },
             pid,
             birth,
-            prefix: ["", "\n", "\r\n"].into_iter().find(|v| field.equals(v)).map(|v| (String::new(), v)),
+            prefix,
             field,
         };
-        (origin.valid() && recipient.current()).then_some(recipient)
+        let ok = if origin.hotkey {
+            origin.valid() && recipient.live()
+        } else {
+            origin.valid() && recipient.current()
+        };
+        ok.then_some(recipient)
     }
     fn live(&self) -> bool {
         let same_window = if self.hotkey {

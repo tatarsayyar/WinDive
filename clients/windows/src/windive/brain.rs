@@ -2162,6 +2162,9 @@ fn request_stream(
         ))?;
         if quick {
             check(WinHttpSetTimeouts(request.0, 1800, 2000, 2500, 3200))?;
+        } else {
+            let recv_ms = (timeout.as_millis() as i32).clamp(12500, 45000);
+            check(WinHttpSetTimeouts(request.0, 3000, 4000, 5000, recv_ms))?;
         }
         // WINHTTP_OPTION_DISABLE_FEATURE: cookies | redirects | Windows auth.
         let disable = 1u32 | 2 | 4;
@@ -2331,7 +2334,10 @@ fn request_stream(
             200 => Ok(out),
             300..=399 => Err("Перенаправление API запрещено. Проверьте адрес сервера.".into()),
             401 | 403 => Err(format!("HTTP {status}. Проверьте ключ API и доступ к модели.")),
-            429 => Err(format!("HTTP 429 {}. Превышен лимит API.", quota_scope(ep.go(), &out))),
+            429 => {
+                let daily = if key_pool::is_daily_quota(&String::from_utf8_lossy(&out)) { " daily" } else { "" };
+                Err(format!("HTTP 429 {}{daily}. Превышен лимит API.", quota_scope(ep.go(), &out)))
+            }
             402 => Err("HTTP 402. Проверьте баланс API.".into()),
             _ => Err(format!("Сервер API вернул HTTP {status}. Проверьте модель и адрес.")),
         }

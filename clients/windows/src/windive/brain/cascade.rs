@@ -557,6 +557,11 @@ impl Cascade {
             })
             .map(|(i, p)| (i, p.clone()))
     }
+    pub(crate) fn skip(&mut self, i: usize) {
+        if !self.attempted.contains(&i) {
+            self.attempted.push(i);
+        }
+    }
     pub fn failed(&mut self, i: usize, e: &str) -> bool {
         let p = &self.plans[i].cfg;
         if p.provider != Provider::Api

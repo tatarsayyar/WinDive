@@ -184,9 +184,10 @@ pub(super) fn possibly_code(raw:&str)->bool {
     let code=compact_word(audio.control_word_display());
     let spoken=compact_word(raw);
     let n=spoken.chars().count();
-    if n>code.chars().count()+2 {return false}
+    if n==0 || n>code.chars().count()+2 {return false}
     let part=code.chars().take(n).collect::<String>();
-    distance(&spoken,&part)<=2
+    let limit = match n { 1..=2 => 0, 3 => 1, _ => 2 };
+    distance(&spoken,&part)<=limit
 }
 pub(crate) fn inline(raw: &str) -> Option<&str> {
     if raw.chars().any(char::is_control) { return None; }

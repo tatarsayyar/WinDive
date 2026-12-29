@@ -116,6 +116,7 @@ fn selected(en: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
 // UI thread already owns an OleInitialize guard. Never open an input stream for a menu.
 pub(crate) fn microphones() -> Vec<(String, String)> {
     use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantClear};
+    let Ok(_com) = ComGuard::enter_mta() else { return Vec::new() };
     let key = windows::Win32::Foundation::PROPERTYKEY {
         fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14,
     };
@@ -411,30 +412,29 @@ impl Capture {
     }
 
     fn next(&mut self) -> Result<Option<Samples>, String> {
-        if self.pending.len() < FRAME {
-            self.drain_packets()?;
-        }
-        if self.pending.len() >= FRAME {
-            let mut out = [0i16; FRAME];
-            for sample in &mut out {
-                *sample = self.pending.pop_front().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(24);
+        loop {
+            if self.pending.len() < FRAME {
+                self.drain_packets()?;
             }
-            return Ok(Some(out));
-        }
-        // Wait briefly on the WASAPI buffer-ready event instead of blind polling.
-        // SAFETY: valid Win32 event handle owned by self.
-        unsafe {
-            let _ = WaitForSingleObject(self.event, 12);
-        }
-        self.drain_packets()?;
-        if self.pending.len() >= FRAME {
-            let mut out = [0i16; FRAME];
-            for sample in &mut out {
-                *sample = self.pending.pop_front().unwrap();
+            if self.pending.len() >= FRAME {
+                let mut out = [0i16; FRAME];
+                for sample in &mut out {
+                    *sample = self.pending.pop_front().unwrap();
+                }
+                return Ok(Some(out));
             }
-            return Ok(Some(out));
+            let remain = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if remain == 0 {
+                return Ok(None);
+            }
+            // Wait directly on the WASAPI buffer-ready event across 10ms sub-packets
+            // instead of returning early into a 15.6ms OS timer tick sleep.
+            // SAFETY: valid Win32 event handle owned by self.
+            unsafe {
+                let _ = WaitForSingleObject(self.event, remain.min(12));
+            }
         }
-        Ok(None)
     }
 }
 

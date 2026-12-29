@@ -238,10 +238,8 @@ impl Link {
     fn retire(&mut self) {
         self.ready_cloud.take();
         if let Some(ws) = self.cloud.take() {
-            // Socket::drop can wait for the writer. Keep that wait off the PCM path.
-            if self.local.is_some() {
-                let _ = thread::Builder::new().name("Speech close".into()).spawn(move || drop(ws));
-            }
+            // Socket::drop can wait up to 120ms for the writer. Always drop off the PCM/stop path.
+            let _ = thread::Builder::new().name("Speech close".into()).spawn(move || drop(ws));
             self.retry.at = Some(Instant::now());
         }
     }
@@ -612,8 +610,11 @@ pub(super) fn stream(
             return Ok(());
         }
         if let Some(flush) = flushing {
-            if !pending && ws.segment.shadow.is_none()
-                && (ws.eof || (flush.elapsed() >= Duration::from_millis(350) && last.elapsed() > Duration::from_millis(150)))
+            let clean_idle = !pending && ws.segment.shadow.is_none();
+            if clean_idle
+                && (gate.voiced == 0
+                    || (ws.eof && ws.cloud.is_none())
+                    || (flush.elapsed() >= Duration::from_millis(350) && last.elapsed() > Duration::from_millis(150)))
             {
                 if let Some((t, at)) = gate.flush_prefix() {
                     emit(generation, t, at, gate.onset, addressed, false)
@@ -621,7 +622,7 @@ pub(super) fn stream(
                 return Ok(());
             }
             if flush.elapsed() >= Duration::from_millis(if ws.cloud.is_some(){1800}else{4000}) {
-                if !pending && ws.segment.shadow.is_none() {
+                if clean_idle {
                     if let Some((t, at)) = gate.flush_prefix() { emit(generation, t, at, gate.onset, addressed, false) }
                     return Ok(());
                 }
@@ -681,10 +682,11 @@ pub(super) fn stream(
                 if packet.len() >= 1280 {
                     ws.send(&mut packet)?;
                 }
-                // Google Hybrid VAD: preserve server onset and only accelerate an
-                // established phrase. Never replay audio.
+                // Google Hybrid VAD: gate on AdaptiveVad quiet frames (>= 220ms) as well as
+                // absolute low-RMS tail so real laptop/RDP microphones (70-250 RMS noise floor)
+                // commit phrases promptly instead of stalling for server VAD.
                 if ws.cloud.is_some() && (dictate || ws.local.is_some())
-                    && (tail >= 10 || ws.local.is_some() && quiet >= 20)
+                    && (tail >= 10 || quiet >= 11)
                     && !prompted
                     && gate.voiced >= 5
                     && gate

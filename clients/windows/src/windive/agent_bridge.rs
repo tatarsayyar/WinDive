@@ -132,11 +132,13 @@ fn snapshot_with_luma(owner: isize, tray: bool, region: Option<[i32; 4]>) -> R<O
     static CAMERA: Mutex<Option<mpsc::SyncSender<Shot>>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel();
     let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
+    // Queue onto the existing warm D3D11/WGC worker instead of spawning a duplicate
+    // capture thread when a second request arrives mid-frame; keep warm for 60s across LLM turns.
     if !slot
         .as_ref()
-        .is_some_and(|c| c.try_send((owner, tray, region, tx.clone())).is_ok())
+        .is_some_and(|c| c.send((owner, tray, region, tx.clone())).is_ok())
     {
-        let (sender, requests) = mpsc::sync_channel::<Shot>(1);
+        let (sender, requests) = mpsc::sync_channel::<Shot>(4);
         sender.send((owner, tray, region, tx)).map_err(|_| "Camera offline")?;
         std::thread::Builder::new()
             .spawn(move || {
@@ -144,7 +146,7 @@ fn snapshot_with_luma(owner: isize, tray: bool, region: Option<[i32; 4]>) -> R<O
                 let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
                     return;
                 };
-                while let Ok((owner, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(3)) {
+                while let Ok((owner, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(60)) {
                     let _ = reply.send((|| {
                         if scene::window() != owner {
                             return Err("Focus changed".into());

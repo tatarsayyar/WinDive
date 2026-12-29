@@ -54,7 +54,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.7.2";
+const VERSION: &str = "5.7.3";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -534,6 +534,7 @@ fn live(
                     dictation::reset();
                     engine.origin = None;
                     engine.local_only = commands_offline || dictate;
+                    if !dictate { engine.nav.start(); }
                     emit(if dictate { READY_DICTATE } else if commands_offline { READY_LOCAL } else { READY_AI }.into());
                     health(format_args!("dictation={dictate} switch_us={}", started.elapsed().as_micros()));
                     #[cfg(feature="desktop-lab")]
@@ -913,7 +914,11 @@ pub fn work(
         voice::check_input(&stop)?;
         engine.local_only = local_only;
         engine.nav.restore_speech();
-        engine.nav.start();
+        // Pure dictation never uses the background TreeScope_Subtree UIA crawler;
+        // skipping it avoids UIA contention with Chrome/Electron/Word while dictating.
+        if mode != Listening::Dictate {
+            engine.nav.start();
+        }
         let outcome = live(engine, &cfg, mode, &mut emit, None);
         if mode != Listening::Choose {
             feedback::quiet();

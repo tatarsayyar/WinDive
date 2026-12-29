@@ -183,6 +183,10 @@ pub(crate) fn respond(
 ) -> Result<(), String> {
     let mut cascade = Cascade::new(cfg)?;
     while let Some((slot, planner)) = cascade.pick() {
+        if planner.native {
+            cascade.skip(slot);
+            continue;
+        }
         let mut received = false;
         let result = turn(&planner, prompt, stop, &mut |s| {
             received = true;

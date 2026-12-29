@@ -21,7 +21,30 @@ pub(crate) fn ready() -> bool {
     !crate::STORE && crate::settings::audio().win_ocr && dir().is_ok_and(|p| p.join("winocr.exe").is_file())
 }
 
+static VERIFIED: std::sync::Mutex<Option<(PathBuf, [(u64, u128); 4])>> = std::sync::Mutex::new(None);
+fn stamp(p: &Path) -> Result<[(u64, u128); 4], String> {
+    let mut out = [(0, 0); 4];
+    for (slot, (file, len)) in out.iter_mut().zip([
+        ("winocr.exe", 27_332_608u64),
+        ("det.onnx", 4_826_518u64),
+        ("rec.onnx", 8_048_799u64),
+        ("dict.txt", 3_631u64),
+    ]) {
+        let m = fs::metadata(p.join(file)).map_err(|_| BAD)?;
+        if m.len() != len { return Err(BAD.into()); }
+        let ts = m.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        *slot = (len, ts);
+    }
+    Ok(out)
+}
+
 fn check(p: &Path) -> Result<(), String> {
+    let cur = stamp(p)?;
+    if VERIFIED.lock().ok().and_then(|g| g.clone()).is_some_and(|(dir, st)| dir == p && st == cur) {
+        return Ok(());
+    }
     for (file, len, hash) in [
         ("winocr.exe", 27_332_608, "9bb2f14624c973b5ba4296866cf3366504815c6f19d49e1bda0ded4803b8a1fa"),
         ("det.onnx", 4_826_518, "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d"),
@@ -35,6 +58,7 @@ fn check(p: &Path) -> Result<(), String> {
             return Err(BAD.into());
         }
     }
+    if let Ok(mut g) = VERIFIED.lock() { *g = Some((p.to_path_buf(), cur)); }
     Ok(())
 }
 
@@ -224,8 +248,13 @@ pub(crate) fn scan_blind(bgra: &[u8], w: u32, h: u32, origin: (i32,i32), uia_nod
         return Vec::new();
     }
     let mut scan = Scan { w:w as i32, h:h as i32, origin, lines: Vec::new() };
-    if let Some(output) = sidecar(bgra,w,h) { scan.parse(&output); }
-    if scan.lines.is_empty() && scan.native(bgra).is_err() { return Vec::new(); }
+    // Only fall back to Windows.Media.Ocr if the sidecar was disabled, missing, or failed —
+    // never double-OCR a legitimately blank canvas where winocr returned 0 lines.
+    if let Some(output) = sidecar(bgra,w,h) {
+        scan.parse(&output);
+    } else if scan.native(bgra).is_err() {
+        return Vec::new();
+    }
     scan.lines
 }
 

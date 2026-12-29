@@ -63,12 +63,16 @@ impl MemoryStore {
         let mut tx = s.tree.begin().map_err(db)?;
         if rows(&tx, "sess:", false)?.is_empty() {
             let old = legacy(root).unwrap_or(Value::Null);
+            let mut migrated = false;
             for h in HARNESS {
                 if let Some(id) = old[h].as_str().filter(|id| valid_session(id)) {
                     put(&mut tx, &format!("sess:{h}"), &json!(id))?;
+                    migrated = true;
                 }
             }
-            s.commit(&mut tx)?;
+            if migrated {
+                s.commit(&mut tx)?;
+            }
         }
         Ok(s)
     }
@@ -236,6 +240,7 @@ fn recall(tx: &Transaction, a: &Value, limit: usize) -> R<Value> {
     let mut total = 0_u64;
     let mut docs = Vec::new();
     for v in active(tx,"mem:")? {
+        if ["kind","app"].iter().any(|k| a.get(*k).is_some_and(|x| x != &v[*k])) { continue; }
         let mut tf = HashMap::new();
         let mut len = 0;
         for w in words(string(&v,"text")).chain(words(string(&v,"app"))).chain(words(string(&v,"id")))
@@ -251,7 +256,7 @@ fn recall(tx: &Transaction, a: &Value, limit: usize) -> R<Value> {
     let avg = total.max(1) as f64 / n.max(1.);
     let mut hits = Vec::new();
     for (mut v, tf, len) in docs {
-        if tf.is_empty() || ["kind","app"].iter().any(|k| a.get(*k).is_some_and(|x| x != &v[*k])) { continue; }
+        if tf.is_empty() { continue; }
         let norm = 1.2 * (0.25 + 0.75 * f64::from(len) / avg);
         let score: f64 = tf.into_iter().map(|(w, count)| {
             let f = f64::from(count);

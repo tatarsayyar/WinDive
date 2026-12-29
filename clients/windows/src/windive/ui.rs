@@ -97,6 +97,12 @@ const QUIET: i32 = 172;
 // The current worker drains text and releases its microphone and held keys.
 // Only finish() on the owning UI thread can start the next mode.
 const VOICE_MODE: u32 = WM_APP + 94;
+const JOB_WAKE: u32 = WM_APP + 95;
+fn wake_ui(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), JOB_WAKE, WPARAM(0), LPARAM(0)); }
+    }
+}
 pub(super) fn voice_mode(dictate: bool) {
     let owner = SETTINGS_OWNER.load(std::sync::atomic::Ordering::Acquire);
     if owner != 0 {
@@ -1952,6 +1958,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         } else { "" };
         crate::overlay::show(crate::scene::window(), hint, None);
     }
+    let ui_hwnd = hwnd.0 as isize;
     if thread::Builder::new()
         .name("WinDive".into())
         .spawn(move || {
@@ -1963,6 +1970,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                     crate::diagnostic::step(stage, "listening");
                 }
                 let _ = tx.send(Event::Status(value));
+                wake_ui(ui_hwnd);
             };
             let result = if next==Mode::Download && task=="::tiny"{
                 crate::voice::tiny::install(&stop,&mut emit)
@@ -1972,11 +1980,13 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
                 let models = super::brain::list_models(&cfg.endpoint, &cfg.key, &stop);
                 models.map(|ids| {
                     let _ = tx.send(Event::Models(ids));
+                    wake_ui(ui_hwnd);
                 })
             } else {
                 super::work(cfg, task, stop, local_only, &mut emit)
             };
             let _ = tx.send(Event::Finished(result));
+            wake_ui(ui_hwnd);
         })
         .is_err()
     {
@@ -2030,14 +2040,14 @@ fn own_protected_edit(hwnd: HWND) -> bool {
 fn toggle_dictation(hwnd: HWND) {
     tour::close(hwnd);
     if MODE.get() == Mode::Live && DICTATING.get() {
-        if crate::voice::finish_dictation() {
+        let listening = JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.listening));
+        if listening && crate::voice::finish_dictation() {
             mode(hwnd, Mode::Stopping);
             status(hwnd, bi("Finishing dictation…", "Завершаю диктовку…"), false);
         } else {
-            let starting = JOB.with_borrow(|j| j.as_ref().is_some_and(|job| !job.listening));
-            // During reconnect there is no live PCM cutoff. Never ignore Stop.
+            // Cancel immediately while starting or when no live PCM cutoff exists.
             stop(hwnd);
-            if starting {
+            if !listening {
                 crate::diagnostic::step("dictate", "not_ready");
                 crate::overlay::answer(crate::scene::window(), super::dictation_result(false, false, false, 0, 0).1, None);
             }
@@ -2318,6 +2328,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
             WM_TIMER if wp.0 == 1 => receive(hwnd),
+            JOB_WAKE => receive(hwnd),
             WM_TIMER if wp.0 == 2 && matches!(MODE.get(), Mode::Idle | Mode::Live) => {
                 super::update::background();
 
