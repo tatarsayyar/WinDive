@@ -6,6 +6,15 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 5.8.1 · 2026-12-30
+
+- **Стабильность старта/выхода, ноль фантомной печати на `Ctrl+Win`, быстрый `WinOCR`, параллельный MCP и полная ротация ключей Google:**
+  - **Чистый старт и выход:** добавлен флаг `SHUTTING_DOWN` в `voice/tiny.rs` и повторный `tiny::shutdown()` после остановки `JOB` в `WM_DESTROY` (ноль сирот `tinyasr.exe`); `tray::invalidate()` перед `sync()` в `WM_TIMER(RETRY)` и `TaskbarCreated` восстанавливает пропавшую иконку трея; повторный `Ctrl+Win` принудительно сбрасывает зависший `Mode::Stopping` (> 3 с).
+  - **Ноль самопроизвольной печати на `Ctrl+Win`:** синхронизация модификаторов `Chord::sync_mods(live_ctrl_win())` + сброс застрявших битов `others` после RDP/UAC; подавление 100 мс клика клавиш на старте живого микрофона; запрет 8× усиления тишины до начала речи; жёсткий VAD-гейт `gate.voiced >= 2 && gate.onset.is_some()` на `final`; возвращён в прод фильтр `rnnt_noise_hallucination()`.
+  - **Безопасный `RichEdit`:** микропакеты откалиброваны на `2` Unicode-скаляра / `4 мс` (`platform/win/input.rs`).
+  - **Быстрое зрение, параллельный MCP и разделённый UIA:** даунскейл BGRA до `1280px` перед передачей в `winocr.exe` pipe с обратным пересчётом экранных `rect`; параллельные read-only вызовы MCP внутри одного stdio-клиента (`serve()`) и отправка в `CAMERA` вне mutex; разделение фонового UIA `Watcher` и выделенного потока `WinDive-UIA-Act`; кэш `IUIAutomationCacheRequest` на потоке в `duplex.rs`.
+  - **Ротация всех ключей Google и гигиена:** `Cascade::decision()`, `stream::classify()`, `google_file()` и `google_tts()` подключены к `key_pool` с разделением сбоев ключа (`429/401/403`) и модели (`5xx/timeout`); пересоздание D3D11 `readback` при смене разрешения в `capture.rs`; проверка `ws.can_write()/can_read()` в CDP `session_browser.rs`; дедупликация рёбер `HashSet` в `memory.rs`.
+
 ## 5.8.0 · 2026-12-29
 
 - **Мгновенная и непрерывная диктовка без потери и дублей слов:**

@@ -706,8 +706,14 @@ fn checked_plan(
         stop,
         |result| {
             if let Some(error) = result {
-                cascade::pause_decision(&slot.url, &slot.model, error);
+                let key_fault = error.contains("401") || error.contains("403") || key_pool::is_quota_error(error);
+                if key_fault {
+                    key_pool::record(settings::routes::REST, &slot.key, &slot.model, Some(error));
+                } else {
+                    cascade::pause_decision(&slot.url, &slot.model, error);
+                }
             } else {
+                key_pool::record(settings::routes::REST, &slot.key, &slot.model, None);
                 cascade::decision_ok(&slot.url, &slot.model);
             }
             format!("Decision {} ms", start.elapsed().as_millis())
@@ -2049,6 +2055,29 @@ fn quota_scope(go: bool, body: &[u8]) -> &'static str {
     }
 }
 
+fn google_post_rotating(path: &str, model: &str, body: &[u8], stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    let cfg = settings::for_endpoint(settings::GOOGLE);
+    let keys = key_pool::split_keys(&cfg.key);
+    if keys.is_empty() { return Err(BAD_REPLY.into()); }
+    let ep = Endpoint::parse(settings::routes::REST)?;
+    let mut last_err = BAD_REPLY.to_owned();
+    for key in keys {
+        if !key_pool::available(settings::routes::REST, &key, model) { continue; }
+        let res = request(&ep, path, &key, Some(body), stop, true, false);
+        let key_fault = res.as_ref().err().is_some_and(|e|
+            e.contains("401") || e.contains("403") || key_pool::is_quota_error(e));
+        if res.is_ok() || key_fault {
+            key_pool::record(settings::routes::REST, &key, model, res.as_ref().err().map(String::as_str));
+        }
+        match res {
+            Ok(raw) => return Ok(raw),
+            Err(e) if key_fault => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
 /// Only send a selected file segment when the user has enabled cloud speech.
 pub(crate) fn google_file(pcm:&[i16],stop:&AtomicBool)->Result<String,String>{
     settings::require_speech()?;
@@ -2062,20 +2091,18 @@ pub(crate) fn google_file(pcm:&[i16],stop:&AtomicBool)->Result<String,String>{
     wav.extend(bytes.to_le_bytes());
     wav.extend(pcm.iter().flat_map(|v|v.to_le_bytes()));
     let body=json!({"contents":[{"parts":[{"inlineData":{"mimeType":"audio/wav","data":data_encoding::BASE64.encode(&wav)}}]}]});
-    let cfg=settings::for_endpoint(settings::GOOGLE);
-    let raw=request(&Endpoint::parse(settings::routes::REST)?,"/v1beta/models/gemini-transcribe-1:generateContent",&cfg.key,Some(body.to_string().as_bytes()),stop,true,false)?;
+    let raw=google_post_rotating("/v1beta/models/gemini-transcribe-1:generateContent","gemini-transcribe-1",body.to_string().as_bytes(),stop)?;
     let obj:Value=serde_json::from_slice(&raw).map_err(|_|BAD_REPLY)?;
     let c=&obj["candidates"][0];
     if c["finishReason"]!="STOP"{return Err(BAD_REPLY.into())}
     Ok(c["content"]["parts"].as_array().ok_or(BAD_REPLY)?.iter().filter_map(|v|v["text"].as_str()).collect::<Vec<_>>().join(" "))
 }
 pub(crate) fn google_tts(text:&str,voice:settings::TtsVoice)->Result<Vec<i16>,String>{
-    let cfg=settings::for_endpoint(settings::GOOGLE);
-    if cfg.key.is_empty() || text.is_empty() || text.chars().count()>500 {return Err(BAD_REPLY.into())}
+    if text.is_empty() || text.chars().count()>500 {return Err(BAD_REPLY.into())}
     let name=match voice {settings::TtsVoice::Female=>"Kore",settings::TtsVoice::Male=>"Puck"};
     let body=json!({"contents":[{"parts":[{"text":text}]}],
         "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}}}});
-    let data=request(&Endpoint::parse(settings::routes::REST)?,"/v1beta/models/gemini-3.8-flash-lite-tts:generateContent",&cfg.key,Some(body.to_string().as_bytes()),&false.into(),true,false)?;
+    let data=google_post_rotating("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent","gemini-3.8-flash-lite-tts",body.to_string().as_bytes(),&false.into())?;
     let result:Value=serde_json::from_slice(&data).map_err(|_|BAD_REPLY)?;
     let blob=&result["candidates"][0]["content"]["parts"][0]["inlineData"];
     let decoded=data_encoding::BASE64.decode(blob["data"].as_str().ok_or(BAD_REPLY)?.as_bytes()).map_err(|_|BAD_REPLY)?;

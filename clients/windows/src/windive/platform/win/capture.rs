@@ -130,6 +130,13 @@ impl Gpu {
                 .Surface()?
                 .cast::<IDirect3DDxgiInterfaceAccess>()?
                 .GetInterface()?;
+            if let Some(existing) = stream.readback.as_ref() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                existing.GetDesc(&mut desc);
+                if desc.Width != w || desc.Height != h {
+                    stream.readback = None;
+                }
+            }
             if stream.readback.is_none() {
                 let mut layout = D3D11_TEXTURE2D_DESC::default();
                 source.GetDesc(&mut layout);
@@ -145,7 +152,7 @@ impl Gpu {
             let target = stream.readback.as_ref().unwrap();
             self.queue.CopyResource(target, &source);
             let dst = stream.last.get_or_insert_with(|| Arc::new(Bgra::black(w, h)));
-            if Arc::get_mut(dst).is_none() {
+            if dst.width != w || dst.height != h || Arc::get_mut(dst).is_none() {
                 *dst = Arc::new(Bgra::black(w, h))
             }
             let pixels = &mut Arc::get_mut(dst).unwrap().data;

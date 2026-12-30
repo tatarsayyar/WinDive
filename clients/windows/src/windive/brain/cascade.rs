@@ -521,11 +521,13 @@ impl Cascade {
 
     pub fn decision(&mut self, history:&[serde_json::Value], has_controls:bool)->Option<Slot>{
         if self.decision_used || !history.is_empty() || !has_controls {return None;}
-        let slot = self.decision.as_ref().filter(|slot| available_for(&slot.url, &slot.key, &slot.model)
-            && decision_available(&slot.url,&slot.model))?;
+        let slot = self.decision.as_ref().filter(|slot| decision_available(&slot.url, &slot.model))?;
+        let key = super::key_pool::split_keys(&slot.key)
+            .into_iter()
+            .find(|k| available_for(&slot.url, k, &slot.model))?;
         self.decision_used = true;
         let mut s = slot.clone();
-        s.key = super::key_pool::primary_key(&s.key);
+        s.key = key;
         Some(s)
     }
     pub fn go_only(&self) -> bool {

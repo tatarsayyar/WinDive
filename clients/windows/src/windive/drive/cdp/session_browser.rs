@@ -22,7 +22,7 @@ impl Browser {
     pub(in crate::drive) fn active(&self) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|t| t.owned.as_ref().is_some_and(|b| !b.exited()))
+            .is_some_and(|t| t.ws.can_write() && t.ws.can_read() && t.owned.as_ref().is_some_and(|b| !b.exited()))
     }
     pub(in crate::drive) fn run(
         &mut self,

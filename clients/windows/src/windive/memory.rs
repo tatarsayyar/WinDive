@@ -275,11 +275,12 @@ fn recall(tx: &Transaction, a: &Value, limit: usize) -> R<Value> {
     }
     let edges = active(tx,"edge:")?;
     let mut related = Vec::new();
+    let mut seen_edges = HashSet::new();
     for _ in 0..2 {
         let mut next = HashSet::new();
         for e in &edges {
             let (src,dst) = (string(e,"src"),string(e,"dst"));
-            if (seen.contains(src) || seen.contains(dst)) && !related.contains(&e) {
+            if (seen.contains(src) || seen.contains(dst)) && seen_edges.insert(edge_key(e)) {
                 related.push(e);
                 next.extend([src,dst]);
                 if related.len() == 100 { break; }
