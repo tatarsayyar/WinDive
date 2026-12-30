@@ -15,6 +15,8 @@ The link above points to the stable build. The TinyASR archive remains available
   - **Быстрое зрение, параллельный MCP и разделённый UIA:** даунскейл BGRA до `1280px` перед передачей в `winocr.exe` pipe с обратным пересчётом экранных `rect`; параллельные read-only вызовы MCP внутри одного stdio-клиента (`serve()`) и отправка в `CAMERA` вне mutex; разделение фонового UIA `Watcher` и выделенного потока `WinDive-UIA-Act`; кэш `IUIAutomationCacheRequest` на потоке в `duplex.rs`.
   - **Ротация всех ключей Google и гигиена:** `Cascade::decision()`, `stream::classify()`, `google_file()` и `google_tts()` подключены к `key_pool` с разделением сбоев ключа (`429/401/403`) и модели (`5xx/timeout`); пересоздание D3D11 `readback` при смене разрешения в `capture.rs`; проверка `ws.can_write()/can_read()` в CDP `session_browser.rs`; дедупликация рёбер `HashSet` в `memory.rs`.
 
+WinDive.exe SHA-256 `903B4629D2CBEB30B42E6E1CDDB60B04C0DD9948B5B613A27A5DFDAF3D68DF73`
+
 ## 5.8.0 · 2026-12-29
 
 - **Мгновенная и непрерывная диктовка без потери и дублей слов:**
