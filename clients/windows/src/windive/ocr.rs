@@ -179,20 +179,64 @@ impl Scan {
         Ok(())
     }
 
-    fn parse(&mut self, output: &str) {
+    fn parse_scaled(&mut self, output: &str, sw: u32, sh: u32) {
+        let sx = if sw > 0 && sw as i32 != self.w { f64::from(self.w) / f64::from(sw) } else { 1.0 };
+        let sy = if sh > 0 && sh as i32 != self.h { f64::from(self.h) / f64::from(sh) } else { 1.0 };
         for row in output.lines() {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(row)
                 && let Some(text) = value["text"].as_str()
-                && let Ok(rect) = serde_json::from_value(value["rect"].clone()) {
+                && let Ok([rx, ry, rw, rh]) = serde_json::from_value::<[i32; 4]>(value["rect"].clone()) {
+                let rect = if sx == 1.0 && sy == 1.0 {
+                    [rx, ry, rw, rh]
+                } else {
+                    let x = (f64::from(rx) * sx).floor() as i32;
+                    let y = (f64::from(ry) * sy).floor() as i32;
+                    let w = (f64::from(rw) * sx).ceil().max(1.0) as i32;
+                    let h = (f64::from(rh) * sy).ceil().max(1.0) as i32;
+                    [x.clamp(0, self.w - 1), y.clamp(0, self.h - 1), w.min(self.w - x.clamp(0, self.w - 1)), h.min(self.h - y.clamp(0, self.h - 1))]
+                };
                 self.push(text, rect);
             }
             if self.lines.len() == 40 { break; }
         }
     }
+
+    #[cfg(test)]
+    fn parse(&mut self, output: &str) {
+        self.parse_scaled(output, self.w as u32, self.h as u32);
+    }
+}
+
+const OCR_MAX_SIDE: u32 = 1280;
+
+// Downscale large BGRA frames before piping to winocr.exe to cut pipe traffic and
+// PaddleOCR detection latency without touching the original masked buffer.
+fn downscale_bgra(src: &[u8], w: u32, h: u32, max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let long = w.max(h);
+    if w == 0 || h == 0 || long <= max_side {
+        return None;
+    }
+    let scale = f64::from(max_side) / f64::from(long);
+    let nw = ((f64::from(w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    let stride = w as usize * 4;
+    for y in 0..nh as usize {
+        let sy = (y * h as usize) / nh as usize;
+        let row = &src[sy * stride..sy * stride + stride];
+        let dst_row = &mut out[y * nw as usize * 4..(y + 1) * nw as usize * 4];
+        for x in 0..nw as usize {
+            let sx = (x * w as usize) / nw as usize;
+            let s = sx * 4;
+            let d = x * 4;
+            dst_row[d..d + 4].copy_from_slice(&row[s..s + 4]);
+        }
+    }
+    Some((out, nw, nh))
 }
 
 // winocr.exe --bgra WIDTH HEIGHT: tightly packed BGRA on stdin, UTF-8 JSONL on stdout.
-fn sidecar(bgra: &[u8], w: u32, h: u32) -> Option<String> {
+fn sidecar(data: Vec<u8>, w: u32, h: u32) -> Option<String> {
     if !ready() { return None; }
     let deadline = Instant::now() + Duration::from_millis(4000);
     let mut path = crate::settings::local().ok()?;
@@ -214,7 +258,6 @@ fn sidecar(bgra: &[u8], w: u32, h: u32) -> Option<String> {
     let result = (|| {
         let mut input = child.stdin.take()?;
         let output = child.stdout.take()?;
-        let data = bgra.to_vec();
         let writer = thread::Builder::new().spawn(move || input.write_all(&data)).ok()?;
         let reader = thread::Builder::new().spawn(move || {
             let mut s = String::new();
@@ -250,9 +293,15 @@ pub(crate) fn scan_blind(bgra: &[u8], w: u32, h: u32, origin: (i32,i32), uia_nod
     let mut scan = Scan { w:w as i32, h:h as i32, origin, lines: Vec::new() };
     // Only fall back to Windows.Media.Ocr if the sidecar was disabled, missing, or failed —
     // never double-OCR a legitimately blank canvas where winocr returned 0 lines.
-    if let Some(output) = sidecar(bgra,w,h) {
-        scan.parse(&output);
-    } else if scan.native(bgra).is_err() {
+    if ready() {
+        let (buf, sw, sh) = downscale_bgra(bgra, w, h, OCR_MAX_SIDE)
+            .unwrap_or_else(|| (bgra.to_vec(), w, h));
+        if let Some(output) = sidecar(buf, sw, sh) {
+            scan.parse_scaled(&output, sw, sh);
+            return scan.lines;
+        }
+    }
+    if scan.native(bgra).is_err() {
         return Vec::new();
     }
     scan.lines
@@ -301,6 +350,19 @@ mod tests {
         for _ in 0..45 { scan.push(&long, [1,2,3,4]); }
         assert_eq!(scan.lines.len(), 40);
         assert_eq!(scan.lines[39].text.chars().count(), 120);
+    }
+
+    #[test]
+    fn downscale_bgra_caps_longest_side_and_scales_rects_back() {
+        assert!(downscale_bgra(&[0; 1280 * 720 * 4], 1280, 720, 1280).is_none());
+        let src = vec![42u8; 1920 * 1080 * 4];
+        let (scaled, sw, sh) = downscale_bgra(&src, 1920, 1080, 1280).unwrap();
+        assert_eq!((sw, sh), (1280, 720));
+        assert_eq!(scaled.len(), 1280 * 720 * 4);
+        let mut scan = Scan { w: 1920, h: 1080, origin: (100, 50), lines: vec![] };
+        scan.parse_scaled(r#"{"text":"Файл","rect":[100,200,80,20]}"#, sw, sh);
+        assert_eq!(scan.lines.len(), 1);
+        assert_eq!(scan.lines[0].rect, [250, 350, 120, 30]);
     }
 
     #[test]

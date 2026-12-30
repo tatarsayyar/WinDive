@@ -146,9 +146,13 @@ fn native_edit(pid: u32) -> Result<Option<isize>, ()> {
 thread_local! {
     // Apartment-local, never cache an element or an edit's contents.
     static FOCUS_API: std::cell::RefCell<Option<IUIAutomation>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_CACHE: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>> = const { std::cell::RefCell::new(None) };
+    static FOCUSED_CACHE: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn clear_focus_cache() {
+    let _=SNAPSHOT_CACHE.try_with(|cell| drop(cell.take()));
+    let _=FOCUSED_CACHE.try_with(|cell| drop(cell.take()));
     let _=FOCUS_API.try_with(|cell| drop(cell.take()));
 }
 
@@ -230,13 +234,18 @@ fn focused_snapshot(api:&IUIAutomation,window:isize,pid:u32)->Option<crate::plat
     // SAFETY: caller owns the UIA client on this thread. Only inspect the name
     // after an affirmative focus/writable check, then validate foreground again.
     unsafe {
-        let properties=api.CreateCacheRequest().ok()?;
-        properties.SetTreeScope(TreeScope_Element).ok()?;
-        for id in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
-                   UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId,
-                   UIA_BoundingRectanglePropertyId] {
-            properties.AddProperty(id).ok()?;
-        }
+        let properties = SNAPSHOT_CACHE.with(|cell| {
+            if let Some(c) = cell.borrow().as_ref() { return Some(c.clone()); }
+            let req = api.CreateCacheRequest().ok()?;
+            req.SetTreeScope(TreeScope_Element).ok()?;
+            for id in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
+                       UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId,
+                       UIA_BoundingRectanglePropertyId] {
+                req.AddProperty(id).ok()?;
+            }
+            *cell.borrow_mut() = Some(req.clone());
+            Some(req)
+        })?;
         let e=api.GetFocusedElementBuildCache(&properties).ok()?;
         if e.CachedProcessId().ok()? as u32!=pid || ![UIA_EditControlTypeId,UIA_DocumentControlTypeId].contains(&e.CachedControlType().ok()?)
             || !e.CachedHasKeyboardFocus().ok()?.as_bool() || !e.CachedIsEnabled().ok()?.as_bool()
@@ -479,12 +488,17 @@ impl Field {
         // One focused-element snapshot replaces six cross-process calls.
         // No element, name, text or Value is cached across verifications.
         unsafe {
-            let cache=api.CreateCacheRequest().ok()?;
-            cache.SetTreeScope(TreeScope_Element).ok()?;
-            for key in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
-                        UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId] {
-                cache.AddProperty(key).ok()?;
-            }
+            let cache = FOCUSED_CACHE.with(|cell| {
+                if let Some(c) = cell.borrow().as_ref() { return Some(c.clone()); }
+                let req = api.CreateCacheRequest().ok()?;
+                req.SetTreeScope(TreeScope_Element).ok()?;
+                for key in [UIA_ProcessIdPropertyId,UIA_ControlTypePropertyId,UIA_HasKeyboardFocusPropertyId,
+                            UIA_IsPasswordPropertyId,UIA_IsEnabledPropertyId,UIA_IsOffscreenPropertyId] {
+                    req.AddProperty(key).ok()?;
+                }
+                *cell.borrow_mut() = Some(req.clone());
+                Some(req)
+            })?;
             let el=api.GetFocusedElementBuildCache(&cache).or_else(|e| {
                 // Chromium can briefly time out while rebuilding its accessibility tree.
                 // Query again once, never retry input or relax any field checks.

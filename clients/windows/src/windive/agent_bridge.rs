@@ -104,22 +104,64 @@ fn rpc(q: Value) -> Option<Value> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
+fn parallel_readonly(q: &Value) -> bool {
+    if q["method"].as_str() != Some("tools/call") { return false; }
+    let p = &q["params"];
+    match p["name"].as_str().unwrap_or("") {
+        "windive_status" | "windive_see" | "windive_wait_change" => true,
+        "windive_memory" => matches!(p["arguments"]["op"].as_str(), Some("recall" | "timeline" | "stats")),
+        _ => false,
+    }
+}
+
 pub(crate) fn serve() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let Ok(_apt) = crate::Apartment::new() else { return };
     let mut input = std::io::stdin().lock();
-    let mut out = std::io::stdout().lock();
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let write_reply = |out: &Arc<Mutex<std::io::Stdout>>, v: Value| -> bool {
+        out.lock()
+            .is_ok_and(|mut w| writeln!(w, "{v}").is_ok() && w.flush().is_ok())
+    };
     loop {
         let mut line = String::new();
         if !matches!(input.by_ref().take(LIMIT as u64 + 1).read_line(&mut line), Ok(1..)) || line.len() > LIMIT {
             break;
         }
-        let reply = match serde_json::from_str(&line) {
+        let parsed = serde_json::from_str::<Value>(&line);
+        if let Ok(v) = &parsed
+            && parallel_readonly(v)
+            && inflight.load(Ordering::Acquire) < 4
+        {
+            let v = v.clone();
+            let out_c = out.clone();
+            let active = inflight.clone();
+            active.fetch_add(1, Ordering::AcqRel);
+            if std::thread::Builder::new()
+                .name("WinDive-MCP-RO".into())
+                .spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+                    }
+                    let _g = Guard(active);
+                    let Ok(_apt) = crate::Apartment::new() else { return };
+                    if let Some(reply) = rpc(v) {
+                        let _ = out_c.lock().map(|mut w| { let _ = writeln!(w, "{reply}"); let _ = w.flush(); });
+                    }
+                })
+                .is_ok()
+            {
+                continue;
+            }
+            inflight.fetch_sub(1, Ordering::AcqRel);
+        }
+        let reply = match parsed {
             Ok(v) => rpc(v),
             Err(_) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})),
         };
-        if let Some(v) = reply
-            && (writeln!(out, "{v}").is_err() || out.flush().is_err())
-        {
+        if let Some(v) = reply && !write_reply(&out, v) {
             break;
         }
     }
@@ -131,42 +173,44 @@ type Shot = (isize, bool, Option<[i32; 4]>, mpsc::Sender<R<Observation>>);
 fn snapshot_with_luma(owner: isize, tray: bool, region: Option<[i32; 4]>) -> R<Observation> {
     static CAMERA: Mutex<Option<mpsc::SyncSender<Shot>>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel();
-    let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
-    // Queue onto the existing warm D3D11/WGC worker instead of spawning a duplicate
-    // capture thread when a second request arrives mid-frame; keep warm for 60s across LLM turns.
-    if !slot
-        .as_ref()
-        .is_some_and(|c| c.send((owner, tray, region, tx.clone())).is_ok())
-    {
-        let (sender, requests) = mpsc::sync_channel::<Shot>(4);
+    // Clone the sender and release CAMERA mutex BEFORE blocking on send/recv so
+    // concurrent windive_see/wait_change requests never serialize on the mutex.
+    let existing = CAMERA.lock().map_err(|_| "Camera busy")?.clone();
+    let sent = existing.is_some_and(|c| c.send((owner, tray, region, tx.clone())).is_ok());
+    if !sent {
+        let sender = {
+            let mut slot = CAMERA.lock().map_err(|_| "Camera busy")?;
+            let (sender, requests) = mpsc::sync_channel::<Shot>(4);
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let Ok(_apt) = crate::Apartment::new() else { return };
+                    let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
+                        return;
+                    };
+                    while let Ok((owner, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(60)) {
+                        let _ = reply.send((|| {
+                            if scene::window() != owner {
+                                return Err("Focus changed".into());
+                            }
+                            let (scene, frame) = if tray { crate::panorama::Scene::tray(&mut cap)? }
+                                else { crate::panorama::Scene::planner(&mut cap, 0)? };
+                            let pixels = scene.bridge_pixels()?;
+                            let luma = scene.region_luma(&pixels, region);
+                            if scene.window != owner || !scene.current() {
+                                return Err("Focus changed".into());
+                            }
+                            Ok((
+                                json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height],"tray_target":scene.tray.map(|v|v.0)}),
+                                pixels, luma,
+                            ))
+                        })());
+                    }
+                })
+                .map_err(|_| "Camera unavailable")?;
+            *slot = Some(sender.clone());
+            sender
+        };
         sender.send((owner, tray, region, tx)).map_err(|_| "Camera offline")?;
-        std::thread::Builder::new()
-            .spawn(move || {
-                let Ok(_apt) = crate::Apartment::new() else { return };
-                let Ok(mut cap) = crate::platform::win::capture::WinCapture::new() else {
-                    return;
-                };
-                while let Ok((owner, tray, region, reply)) = requests.recv_timeout(Duration::from_secs(60)) {
-                    let _ = reply.send((|| {
-                        if scene::window() != owner {
-                            return Err("Focus changed".into());
-                        }
-                        let (scene, frame) = if tray { crate::panorama::Scene::tray(&mut cap)? }
-                            else { crate::panorama::Scene::planner(&mut cap, 0)? };
-                        let pixels = scene.bridge_pixels()?;
-                        let luma = scene.region_luma(&pixels, region);
-                        if scene.window != owner || !scene.current() {
-                            return Err("Focus changed".into());
-                        }
-                        Ok((
-                            json!({"hwnd":owner,"bounds":scene.image_bounds,"pixels":[frame.width,frame.height],"tray_target":scene.tray.map(|v|v.0)}),
-                            pixels, luma,
-                        ))
-                    })());
-                }
-            })
-            .map_err(|_| "Camera unavailable")?;
-        *slot = Some(sender);
     }
     rx.recv_timeout(Duration::from_secs(4))
         .map_err(|_| "Camera unavailable".to_string())?

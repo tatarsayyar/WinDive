@@ -76,24 +76,44 @@ impl Guard {
 }
 enum Request {
     Refresh(SyncSender<Result<Frame, String>>),
-    Act(
-        LiveControl,
-        LiveAction,
-        Guard,
-        Instant,
-        SyncSender<Result<bool, String>>,
-    ),
 }
+type ActRequest = (
+    LiveControl,
+    LiveAction,
+    Guard,
+    Instant,
+    SyncSender<Result<bool, String>>,
+);
 pub struct Watcher {
     channel: SyncSender<Request>,
+    action: SyncSender<ActRequest>,
     latest: Arc<Mutex<Option<Frame>>>,
 }
 pub(super) const BUSY: &str = "Элементы окна пока недоступны. Попробуйте команду «Покажи сетку».";
 impl Watcher {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
+        let (act_tx, act_rx) = mpsc::sync_channel::<ActRequest>(1);
         let latest = Arc::new(Mutex::new(None::<Frame>));
         let slot = latest.clone();
+        // Separate background UIA crawler from interactive act/verify so a slow
+        // TreeScope_Subtree scan never blocks or times out an immediate click/verify.
+        let act_slot = latest.clone();
+        let _ = std::thread::Builder::new().name("WinDive-UIA-Act".into()).spawn(move || {
+            let Ok(_com) = super::Apartment::new() else { return };
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let Ok(mut tree) = LiveTree::new() else { return };
+            while let Ok((n, operation, guard, deadline, reply)) = act_rx.recv() {
+                let valid = || Instant::now() < deadline && guard.valid();
+                let answer = tree.perform(&n, operation, valid);
+                if let Ok(mut slot) = act_slot.lock() {
+                    *slot = None;
+                }
+                let _ = reply.send(answer);
+            }
+        });
         std::thread::spawn(move || {
             let Ok(_com) = super::Apartment::new() else { return };
             unsafe {
@@ -104,16 +124,6 @@ impl Watcher {
             loop {
                 let wait = Duration::from_millis(if quiet < 6 { 180 } else { 650 });
                 let req = match rx.recv_timeout(wait) {
-                    Ok(Request::Act(n, operation, guard, deadline, reply)) => {
-                        let valid = || Instant::now() < deadline && guard.valid();
-                        let answer = tree.perform(&n, operation, valid);
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = None;
-                        }
-                        let _ = reply.send(answer);
-                        quiet = 0;
-                        continue;
-                    }
                     Ok(Request::Refresh(reply)) => Some(reply),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -133,7 +143,7 @@ impl Watcher {
                 }
             }
         });
-        Self { channel: tx, latest }
+        Self { channel: tx, action: act_tx, latest }
     }
     pub fn cached(&self) -> Option<Frame> {
         self.latest
@@ -156,8 +166,8 @@ impl Watcher {
     }
     fn request(&self, n: LiveControl, operation: LiveAction, g: Guard) -> Result<bool, String> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.channel
-            .try_send(Request::Act(
+        self.action
+            .try_send((
                 n,
                 operation,
                 g,
