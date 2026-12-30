@@ -332,14 +332,14 @@ fn classic_packets(
 }
 
 #[test]
-fn richedit_micro_batches_four_scalars_and_stops_on_invalid() {
+fn richedit_micro_batches_two_scalars_and_stops_on_invalid() {
     let mut chunks = Vec::new();
     text_packets("Привет, мир!", TypingMode::RichEdit, || Ok(()), |records| {
         chunks.push(records.len());
         records.len()
     }).unwrap();
-    // 12 chars -> 3 packets of 4 Unicode scalars (each scalar = down + up = 8 records).
-    assert_eq!(chunks, vec![8, 8, 8]);
+    // 12 chars -> 6 packets of 2 Unicode scalars (each scalar = down + up = 4 records).
+    assert_eq!(chunks, vec![4, 4, 4, 4, 4, 4]);
     let sent = std::cell::Cell::new(0usize);
     let err = text_packets("АБВГДЕЖЗ", TypingMode::RichEdit, || if sent.get() == 0 { Ok(()) } else { Err("changed".into()) }, |r| {
         sent.set(sent.get() + 1);
@@ -356,7 +356,7 @@ fn text_packets(
 ) -> Result<(), String> {
     let (size, gap) = match mode {
         TypingMode::Paced => (1, Duration::from_millis(15)),
-        TypingMode::RichEdit => (4, Duration::from_millis(2)),
+        TypingMode::RichEdit => (2, Duration::from_millis(4)),
         TypingMode::VerifiedEdit => (CLASSIC_PACKET, Duration::from_millis(1)),
     };
     let mut chars = text.chars().peekable();

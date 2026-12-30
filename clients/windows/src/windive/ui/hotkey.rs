@@ -55,6 +55,16 @@ struct Chord {
     others: [u64; 4],
 }
 impl Chord {
+    fn sync_mods(&mut self, real: u8) {
+        // Clear any stale Ctrl/Win bit whose keyup was dropped by an elevated window or RDP switch.
+        self.modifiers &= real;
+        if self.modifiers == 0 {
+            self.armed = false;
+            self.blocked = false;
+            self.others = [0; 4];
+        }
+    }
+
     fn transition(&mut self, vk: u32, down: bool, tag: usize) -> (bool, Option<VIRTUAL_KEY>) {
         let clean = self.armed && !self.blocked;
         let held = self.modifiers;
@@ -207,6 +217,17 @@ struct Custom { mods:u16, pending:u16, blocked:bool, swallowed:bool }
 thread_local! {
     static CUSTOM: Cell<Custom> = Cell::new(Custom::default());
     static WORD: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn live_ctrl_win() -> u8 {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+    let mut m = 0u8;
+    if down(162) { m |= 1; }
+    if down(163) { m |= 2; }
+    if (m & 3) == 0 && down(17) { m |= 1; }
+    if down(91) { m |= 4; }
+    if down(92) { m |= 8; }
+    m
 }
 
 fn live_mods() -> u16 {
@@ -387,7 +408,10 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             if eat {return LRESULT(1);}
             (false,None)
-        }else{chord.transition(event.vkCode, down, event.dwExtraInfo)};
+        }else{
+            if down { chord.sync_mods(live_ctrl_win()); }
+            chord.transition(event.vkCode, down, event.dwExtraInfo)
+        };
         CHORD.set(chord);
         // Publish state before SendInput can re-enter this hook. On failure
         // (e.g. UIPI) always forward the original Win-up to avoid a stuck key.
@@ -892,6 +916,24 @@ mod tests {
             assert_eq!(calls, if accepted == 1 { 2 } else { 1 });
             assert_eq!(replaced, accepted == 3);
         }
+    }
+
+    #[test]
+    fn chord_sync_clears_stale_modifiers_and_others_after_dropped_keyup() {
+        let mut c = Chord::default();
+        // Simulate Ctrl+D where key-up events were lost in an elevated window or over RDP.
+        assert_eq!(c.transition(VK_LCONTROL.0.into(), true, 0), (false, None));
+        assert_eq!(c.transition(VK_D.0.into(), true, 0), (false, None));
+        // Real OS state has no Ctrl/Win held: sync_mods must clear stale Ctrl and `others`.
+        c.sync_mods(0);
+        // Pressing only Win later must NOT fire a phantom Ctrl+Win toggle.
+        assert_eq!(c.transition(VK_LWIN.0.into(), true, 0), (false, None));
+        assert_eq!(c.transition(VK_LWIN.0.into(), false, 0), (false, None));
+        // A real Ctrl+Win chord works cleanly right after recovery.
+        assert_eq!(c.transition(VK_LCONTROL.0.into(), true, 0), (false, None));
+        assert_eq!(c.transition(VK_LWIN.0.into(), true, 0), (false, None));
+        assert_eq!(c.transition(VK_LCONTROL.0.into(), false, 0), (false, None));
+        assert_eq!(c.transition(VK_LWIN.0.into(), false, 0), (true, Some(VK_LWIN)));
     }
 
     #[test]

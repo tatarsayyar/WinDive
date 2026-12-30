@@ -634,12 +634,14 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // A closed overflow flyout may not have a rectangle. NIM_MODIFY
             // distinguishes that case from a genuinely missing registration.
             if !available() || !icon_rect(hwnd, IDENTITY.get()).is_ok_and(|r| r.right > r.left && r.bottom > r.top) {
+                invalidate();
                 sync(hwnd);
             }
         }
         WM_TIMER if wp.0 == MENU_TIMER && PENDING_MENU.get() => open_menu(hwnd, WPARAM(0), false),
         id if id != 0 && id == CREATED.get() => {
             PRESENT.set(false);
+            invalidate();
             sync(hwnd);
         }
         // A failed update does not invalidate callbacks from a surviving icon.

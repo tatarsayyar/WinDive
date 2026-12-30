@@ -493,6 +493,7 @@ pub(super) fn stream(
     let mut recovered = false;
     let mut await_final=None::<Instant>;
     let mut quiet = 0u32;
+    let mut frames_seen = 0u32;
     // Recover very low digital levels before both endpoint detection and
     // transmission. A loud frame reduces gain immediately, even mid-word.
     let mut envelope = 0.0_f32;
@@ -643,7 +644,15 @@ pub(super) fn stream(
                     "asr_final_ms={} streamed={streamed}",
                     start.elapsed().as_millis()
                 ));
-                let reply = if mismatch {
+                let phantom = !streamed && (gate.voiced < 2 || gate.onset.is_none());
+                let hallucinated = !streamed && rnnt_noise_hallucination(t, gate.voiced, peak, gate.vad.noise);
+                let reply = if phantom {
+                    crate::health(format_args!("asr_phantom_dropped voiced={}", gate.voiced));
+                    None
+                } else if hallucinated {
+                    crate::health(format_args!("asr_hallucination_dropped voiced={}", gate.voiced));
+                    None
+                } else if mismatch {
                     if let Some(tail) = prefix.fuzzy_tail(t) {
                         crate::health(format_args!("asr_fuzzy_tail_recovered"));
                         Some((tail, end))
@@ -749,13 +758,18 @@ pub(super) fn stream(
                     ws.segment.close();
                     ws.retire();
                 }
-                let muted = crate::feedback::suppress(at, remote, &pcm);
+                frames_seen = frames_seen.saturating_add(1);
+                // Suppress the opening 100ms (5 frames) on live mic against mechanical
+                // Ctrl+Win release clicks so hotkey tapping never triggers phantom typing.
+                let click_guard = l.live_mic && frames_seen <= 5;
+                let muted = click_guard || crate::feedback::suppress(at, remote, &pcm);
                 if gate.voiced < 2 && gate.wake.is_some_and(|w| w.expired(at)) {
                     gate.wake = None;
                 }
                 let raw = rms(&pcm);
                 envelope = raw.max(envelope * 0.94);
-                if !muted && raw > 0. && envelope < 180. && gate.vad.noise < 18. {
+                // Never amplify dead silence/room floor by 8x before speech onset.
+                if !muted && (gate.voiced > 0 || raw >= 25.) && envelope < 180. && gate.vad.noise < 18. {
                     let max = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
                     let gain = (180. / envelope).min(8.).min(32000. / f32::from(max));
                     if gain > 1. {

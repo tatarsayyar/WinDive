@@ -2052,6 +2052,11 @@ fn toggle_dictation(hwnd: HWND) {
                 crate::overlay::answer(crate::scene::window(), super::dictation_result(false, false, false, 0, 0).1, None);
             }
         }
+    } else if MODE.get() == Mode::Stopping
+        && JOB.with_borrow(|j| j.as_ref().is_some_and(|job| job.progress.elapsed().as_secs() >= 3))
+    {
+        // Force-cancel a stalled stop (e.g. hung network/audio unwind) on repeated Ctrl+Win.
+        stop(hwnd);
     } else if MODE.get() == Mode::Idle {
         ACTION.set("dictate");
         start_session(hwnd, Mode::Live, "::dictate".into(), true);
@@ -2369,6 +2374,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                 }
+                // Reap any standby spawned while the active voice worker was unwinding.
+                crate::voice::tiny::shutdown();
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),

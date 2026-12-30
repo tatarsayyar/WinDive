@@ -118,19 +118,19 @@ fn zcr(frame: &[i16]) -> f32 {
     crossings as f32 / (frame.len() - 1) as f32
 }
 
-// RNN-T trained on bilingual conversational audio occasionally emits
-// short isolated English backchannels ("Okay.", "Mm-hmm.") on brief low-SNR
-// breaths/AGC ramps. Reject only isolated ASCII filler tokens on short/weak clips;
-// real Russian words or full English sentences pass untouched.
-#[cfg(test)]
-fn rnnt_noise_hallucination(text: &str, voiced_frames: u32, peak_rms: f32, noise_floor: f32) -> bool {
+// ASR models trained on conversational audio occasionally emit short isolated
+// backchannels or caption artifacts ("Okay.", "Mm-hmm.", "Субтитры") on brief
+// low-SNR breaths/key-clicks/AGC ramps. Reject only on short/weak clips; real
+// Russian words or full sentences pass untouched.
+pub(super) fn rnnt_noise_hallucination(text: &str, voiced_frames: u32, peak_rms: f32, noise_floor: f32) -> bool {
     let clean = text
         .trim()
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
-        .to_ascii_lowercase();
+        .to_lowercase();
     let filler = matches!(
         clean.as_str(),
         "okay" | "ok" | "mm-hmm" | "mmhmm" | "uh-huh" | "uhhuh" | "hmm" | "mmm" | "um" | "uh" | "oh" | "ah"
+            | "субтитры" | "продолжение следует" | "подписывайтесь"
     );
     filler && (voiced_frames < 32 || peak_rms < (noise_floor * 4.5).max(900.0))
 }
@@ -265,7 +265,7 @@ impl Gate {
     }
 
     fn dictate_segment(&mut self, text:String, end:Instant)->Option<(String,Instant)> {
-        let Some(focus)=self.onset else {return Some((text,end));};
+        let focus = self.onset?;
         if let Some((first,_,owner))=self.pending_stop.take() && owner==focus {
             return Some((format!("{first} {text}"), end));
         }

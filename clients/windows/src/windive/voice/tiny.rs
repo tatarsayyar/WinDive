@@ -110,6 +110,7 @@ impl Drop for Standby {
 }
 static STANDBY: std::sync::Mutex<Option<Standby>> = std::sync::Mutex::new(None);
 static STANDBY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn spawn_raw(path: &Path, word: &str) -> Result<Child, String> {
     Command::new(path.join("tinyasr.exe")).current_dir(path).env_clear()
@@ -130,6 +131,7 @@ fn take_standby(path: &Path, word: &str) -> Option<Child> {
 }
 
 pub(crate) fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
     STANDBY_SEQ.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut slot) = STANDBY.lock() {
         slot.take();
@@ -137,7 +139,7 @@ pub(crate) fn shutdown() {
 }
 
 fn warm_standby() {
-    if cfg!(test) || !ready() || std::env::args_os().nth(1).is_some() { return; }
+    if cfg!(test) || SHUTTING_DOWN.load(Ordering::Acquire) || !ready() || std::env::args_os().nth(1).is_some() { return; }
     let Ok(path) = dir() else { return };
     if check(&path).is_err() { return; }
     let word = settings::audio().control_word_display().to_owned();
@@ -150,7 +152,7 @@ fn warm_standby() {
         }
         let born = Instant::now();
         if let Ok(mut slot) = STANDBY.lock() {
-            if STANDBY_SEQ.load(Ordering::Acquire) != seq {
+            if SHUTTING_DOWN.load(Ordering::Acquire) || STANDBY_SEQ.load(Ordering::Acquire) != seq {
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
@@ -187,6 +189,7 @@ impl Drop for Local {
 }
 impl Local {
     pub(super) fn start()->Result<Self,String>{
+        if SHUTTING_DOWN.load(Ordering::Acquire) { return Err(FAILED.into()); }
         let path=dir()?;
         check(&path)?;
         let word = settings::audio().control_word_display().to_owned();
