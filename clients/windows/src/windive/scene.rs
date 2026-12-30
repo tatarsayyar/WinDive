@@ -104,7 +104,7 @@ impl Watcher {
             unsafe {
                 let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
-            let Ok(mut tree) = LiveTree::new() else { return };
+            let Ok(tree) = LiveTree::new() else { return };
             while let Ok((n, operation, guard, deadline, reply)) = act_rx.recv() {
                 let valid = || Instant::now() < deadline && guard.valid();
                 let answer = tree.perform(&n, operation, valid);
