@@ -103,10 +103,11 @@ fn tools() -> Value {
         ),
         tool(
             "windive_browser",
-            "Background managed headless Chromium co-pilot (0 OS focus/mouse steals). ops: nav (url), read (@b1..@b60 elements + text), act (target @bN, optional text/enter), scroll (dy), tab (new/prev), close.",
+            "Background managed headless Chromium co-pilot (0 OS focus/mouse steals). Optional `session` isolates concurrent callers (max 4). ops: nav (url, UTF-8/query supported), read (@b1..@b60 elements + text), act (target @bN, optional text/enter), scroll (dy), tab (new/prev), close.",
             json!({
                 "op":{"enum":["nav","read","act","scroll","tab","close"]},
-                "url":{"type":"string","maxLength":512},
+                "session":{"type":"string","maxLength":48},
+                "url":{"type":"string","maxLength":1500},
                 "target":{"type":"string","maxLength":12},
                 "text":{"type":"string","maxLength":2048},
                 "enter":{"type":"boolean"},
@@ -578,16 +579,14 @@ fn invoke(q: &Value, tray: bool) -> Value {
                 } else {
                     crate::overlay::Mark::Arrow(x, y)
                 };
-                crate::overlay::answer(scene::window(), label()?, Some(mark));
-                Ok(content(json!({"requested":true})))
+                let owner = scene::window();
+                let shown = crate::overlay::answer(owner, label()?, Some(mark));
+                Ok(content(json!({"requested":true,"shown":shown,"owner":owner,"x":x,"y":y,"excluded_from_capture":true})))
             }
             "windive_speak" => {
                 let text = label()?;
-                let spoken = crate::settings::audio().spoken;
-                if spoken {
-                    crate::feedback::say(text)?;
-                }
-                Ok(content(json!({"requested":true,"spoken":spoken})))
+                let backend = crate::feedback::say_explicit(text)?;
+                Ok(content(json!({"requested":true,"spoken":true,"backend":backend,"chars":text.chars().count()})))
             }
             "windive_inbox" => {
                 let hwnd = scene::window();

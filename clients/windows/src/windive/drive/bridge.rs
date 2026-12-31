@@ -38,12 +38,14 @@ impl Drive {
         let deadline = Instant::now() + Duration::from_secs(45);
         let before = monitor::user_input_count();
         let owner = crate::scene::window();
+        let mut bg_mode = false;
+        let mut bg_results = Vec::new();
         let outcome = (|| -> Result<(), String> {
             let steps = args["steps"]
                 .as_array()
                 .filter(|a| (1..=32).contains(&a.len()))
                 .ok_or("steps")?;
-            let bg_mode = args["background"] == true
+            bg_mode = args["background"] == true
                 || (steps.len() == 1 && steps[0]["action"].as_str() == Some("bg_ax"));
             if bg_mode {
                 let target_hwnd = args["hwnd"].as_i64().map(|x| x as isize).unwrap_or(owner);
@@ -54,13 +56,16 @@ impl Drive {
                         return Err("unsupported".into());
                     }
                     let op = step["op"].as_str().ok_or("action")?;
-                    let _ = tree.bg_perform(
+                    let dy = step["dy"].as_i64().and_then(|v| i32::try_from(v).ok());
+                    let res = tree.bg_perform(
                         target_hwnd,
                         step["name"].as_str(),
                         step["id"].as_str(),
                         op,
                         step["text"].as_str(),
+                        dy,
                     )?;
+                    bg_results.push(res);
                     count += 1;
                 }
                 return Ok(());
@@ -213,10 +218,15 @@ impl Drive {
         let released = self.input.release_all().is_ok();
         let reason = outcome.err().map(|e| match e.as_str() {
             "outside" | "target" | "capture" | "focus" | "protected" | "takeover" | "foreground" | "timeout"
-            | "control_not_found" | "ambiguous_control" => e,
+            | "control_not_found" | "ambiguous_control" | "no_scrollable_container" => e,
             _ => "action failed".into(),
         });
-        json!({"reason":reason,"dispatched":count,"held":self.input.held().len(),"ok":reason.is_none()&&released&&self.input.held().is_empty(),
-               "stopped":self.stop.load(SeqCst),"interrupted":before!=monitor::user_input_count(),"verify_before_continuing":true})
+        let mut out = json!({"reason":reason,"dispatched":count,"held":self.input.held().len(),"ok":reason.is_none()&&released&&self.input.held().is_empty(),
+               "stopped":self.stop.load(SeqCst),"interrupted":!bg_mode && before!=monitor::user_input_count(),"verify_before_continuing":true});
+        if bg_mode {
+            out["background"] = json!(true);
+            out["results"] = json!(bg_results);
+        }
+        out
     }
 }

@@ -14,8 +14,8 @@ fn build_ocr() -> Result<OAROCR, Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(4);
     let dir = std::env::current_exe()?.parent().ok_or("dir")?.to_owned();
     let det_cfg = TextDetectionConfig {
-        max_candidates: 48,
-        limit_side_len: Some(1280),
+        max_candidates: 128,
+        limit_side_len: Some(1600),
         limit_type: Some(LimitType::Max),
         ..TextDetectionConfig::default()
     };
@@ -31,7 +31,7 @@ fn recognize(ocr: &OAROCR, w: u32, h: u32, bgra: &[u8]) -> Result<Vec<(String, [
     for (dst, px) in rgb.pixels_mut().zip(bgra.chunks_exact(4)) {
         *dst = Rgb([px[2], px[1], px[0]]);
     }
-    let max_dim = 1280u32;
+    let max_dim = 1600u32;
     let (img, sx, sy) = if w > max_dim || h > max_dim {
         let ratio = (max_dim as f64 / w as f64).min(max_dim as f64 / h as f64);
         let nw = ((w as f64 * ratio).round() as u32).max(1);
@@ -43,8 +43,8 @@ fn recognize(ocr: &OAROCR, w: u32, h: u32, bgra: &[u8]) -> Result<Vec<(String, [
     let mut lines = Vec::new();
     for page in ocr.predict(&[img])? {
         for r in page.text_regions {
-            if lines.len() >= 40 { break; }
-            if r.confidence.unwrap_or(0.0) < 0.45 { continue; }
+            if lines.len() >= 80 { break; }
+            if r.confidence.unwrap_or(0.0) < 0.35 { continue; }
             let Some(t) = r.text else { continue };
             let text = t.trim();
             if text.is_empty() { continue; }

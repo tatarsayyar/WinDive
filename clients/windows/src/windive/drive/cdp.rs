@@ -13,10 +13,7 @@ use std::{
 use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebSocketConfig};
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
-    System::{
-        JobObjects::*,
-        Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
-    },
+    System::{JobObjects::*, Threading::{CREATE_NO_WINDOW, WaitForSingleObject}},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -41,13 +38,7 @@ impl OwnedBrowser {
             owned.job = Some(std::os::windows::io::OwnedHandle::from_raw_handle(job.0));
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&info) as u32,
-            )
-            .map_err(|_| BAD)?;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&info) as u32).map_err(|_| BAD)?;
             AssignProcessToJobObject(job, HANDLE(owned.child.as_raw_handle())).map_err(|_| BAD)?;
         }
         Ok(owned)
@@ -92,28 +83,10 @@ fn spawn() -> Result<OwnedBrowser> {
     std::fs::create_dir(&profile).map_err(|_| BAD)?;
     let child = Command::new(exe)
         .arg(format!("--user-data-dir={}", profile.display()))
-        .args([
-            "--headless=new",
-            "--window-size=1280,850",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-mode",
-            "--disable-background-networking",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--remote-debugging-address=127.0.0.1",
-            "--remote-debugging-port=0",
-            "about:blank",
-        ])
-        .env("TEMP", run.path())
-        .env("TMP", run.path())
-        .current_dir(run.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .map_err(|_| BAD)?;
+        .args(["--headless=new", "--window-size=1280,850", "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--disable-background-networking", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "about:blank"])
+        .env("TEMP", run.path()).env("TMP", run.path()).current_dir(run.path())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(|_| BAD)?;
     OwnedBrowser::new(child, run)
 }
 
@@ -284,15 +257,36 @@ const BG_DOM_JS: &str = r#"(() => {
     const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\s+/g,' ').slice(0,80);
     els.push({id: '@b' + (++n), role, name: label, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]});
   }
-  const text = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g,' ').trim().slice(0, 2400);
+  const root = document.querySelector('main,article,#mw-content-text,[role=main]') || document.body;
+  const raw = (root && root.innerText ? root.innerText : (document.body && document.body.innerText ? document.body.innerText : ''));
+  const text = raw.split(/\r?\n+/).map(l => l.replace(/\s+/g,' ').trim()).filter(Boolean).join('\n').slice(0, 3200);
   return {url: location.href, title: document.title || '', text, elements: els};
 })()"#;
 
+fn percent_encode_url(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 24);
+    for b in s.as_bytes() {
+        if *b >= 0x80 {
+            out.push_str(&format!("%{:02X}", b));
+        } else {
+            out.push(*b as char);
+        }
+    }
+    out
+}
+
 fn web_url(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else { return false; };
-    let host = rest.split('/').next().unwrap_or_default();
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let mut bytes = s.as_bytes().iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'%' {
+            let (Some(&h1), Some(&h2)) = (bytes.next(), bytes.next()) else { return false; };
+            if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() { return false; }
+        }
+    }
     s.len() <= 1500
-        && !s.contains(['\\', '@', '?', '#', '"', '%'])
+        && !s.contains(['\\', '@', '"'])
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
         && host.contains('.')
         && host.split('.').all(|p| !p.is_empty() && !p.starts_with('-') && !p.ends_with('-') && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
@@ -313,91 +307,117 @@ fn plain(v: &str, max: usize) -> String {
         .collect()
 }
 
-static BG_TAB: std::sync::Mutex<(Option<Tab>, Vec<Value>)> = std::sync::Mutex::new((None, Vec::new()));
+struct BgSlot { tab: Tab, els: Vec<Value>, touched: Instant }
+static BG_SESSIONS: std::sync::Mutex<Option<std::collections::HashMap<String, BgSlot>>> = std::sync::Mutex::new(None);
+
+fn session_key(a: &Value) -> String {
+    a["session"].as_str().or_else(|| a["tab_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 48 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .unwrap_or("default")
+        .to_owned()
+}
 
 pub(crate) fn bg_invoke(a: &Value) -> Result<Value> {
     let op = a["op"].as_str().ok_or("browser op")?;
-    let mut guard = BG_TAB.lock().map_err(|_| "browser busy")?;
+    let sid = session_key(a);
+    let mut guard = BG_SESSIONS.lock().map_err(|_| "browser busy")?;
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    map.retain(|_, s| s.tab.ws.can_write() && s.tab.ws.can_read() && !s.tab.owned.exited());
     if op == "close" {
-        guard.0 = None;
-        guard.1.clear();
-        return Ok(json!({"ok": true, "background": true, "closed": true}));
+        map.remove(&sid);
+        return Ok(json!({"ok": true, "background": true, "session": sid, "closed": true}));
     }
     let mut noop = || Ok(());
-    fn ensure_tab<'a>(slot: &'a mut Option<Tab>, noop: &mut impl FnMut() -> Result<()>) -> Result<&'a mut Tab> {
-        let alive = slot.as_ref().is_some_and(|t| t.ws.can_write() && t.ws.can_read() && !t.owned.exited());
-        if !alive { *slot = Some(Tab::launch(noop)?); }
-        slot.as_mut().ok_or_else(|| BAD.into())
+    fn ensure_slot<'a>(map: &'a mut std::collections::HashMap<String, BgSlot>, sid: &str, noop: &mut impl FnMut() -> Result<()>) -> Result<&'a mut BgSlot> {
+        if !map.contains_key(sid) {
+            if map.len() >= 4
+                && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.touched).map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+            map.insert(sid.to_owned(), BgSlot { tab: Tab::launch(noop)?, els: Vec::new(), touched: Instant::now() });
+        }
+        let slot = map.get_mut(sid).ok_or_else(|| BAD.to_string())?;
+        slot.touched = Instant::now();
+        Ok(slot)
     }
     match op {
         "nav" => {
-            let url = a["url"].as_str().filter(|u| web_url(u)).ok_or(DENIED)?;
-            let tab = ensure_tab(&mut guard.0, &mut noop)?;
-            tab.load(url, &mut noop)?;
-            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let raw = a["url"].as_str().filter(|u| web_url(u)).ok_or(DENIED)?;
+            let url = percent_encode_url(raw);
+            let slot = ensure_slot(map, &sid, &mut noop)?;
+            slot.tab.load(&url, &mut noop)?;
+            let snap = slot.tab.eval(BG_DOM_JS, &mut noop)?;
             let els = snap["elements"].as_array().cloned().unwrap_or_default();
-            guard.1 = els.clone();
-            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 1600)}))
+            slot.els = els.clone();
+            Ok(json!({"ok": true, "background": true, "session": sid, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 1600)}))
         }
         "read" => {
-            let tab = guard.0.as_mut().ok_or("No active background browser tab; call op=nav first.")?;
-            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let slot = map.get_mut(&sid).ok_or("No active background browser tab; call op=nav first.")?;
+            slot.touched = Instant::now();
+            let snap = slot.tab.eval(BG_DOM_JS, &mut noop)?;
             let els = snap["elements"].as_array().cloned().unwrap_or_default();
-            guard.1 = els.clone();
-            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 2000)}))
+            slot.els = els.clone();
+            Ok(json!({"ok": true, "background": true, "session": sid, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 2000)}))
         }
         "tab" => {
-            let tab = ensure_tab(&mut guard.0, &mut noop)?;
+            let slot = ensure_slot(map, &sid, &mut noop)?;
             match a["action"].as_str().unwrap_or("new") {
                 "new" => {
-                    tab.add(&mut noop)?;
-                    if let Some(url) = a["url"].as_str().filter(|u| web_url(u)) { tab.load(url, &mut noop)?; }
-                    Ok(json!({"ok": true, "background": true, "tabs": tab.others.len() + 1}))
+                    slot.tab.add(&mut noop)?;
+                    if let Some(raw) = a["url"].as_str().filter(|u| web_url(u)) {
+                        let url = percent_encode_url(raw);
+                        slot.tab.load(&url, &mut noop)?;
+                    }
+                    Ok(json!({"ok": true, "background": true, "session": sid, "tabs": slot.tab.others.len() + 1}))
                 }
                 "prev" => {
-                    let other = tab.others.pop().ok_or("No previous background tab")?;
-                    tab.others.push(tab.session.replace(other).ok_or(BAD)?);
-                    Ok(json!({"ok": true, "background": true, "tabs": tab.others.len() + 1}))
+                    let other = slot.tab.others.pop().ok_or("No previous background tab")?;
+                    slot.tab.others.push(slot.tab.session.replace(other).ok_or(BAD)?);
+                    Ok(json!({"ok": true, "background": true, "session": sid, "tabs": slot.tab.others.len() + 1}))
                 }
                 _ => Err("Unknown tab action".into()),
             }
         }
         "act" => {
             let target = a["target"].as_str().ok_or("target @bN required")?;
-            let el = guard.1.iter().find(|e| e["id"].as_str() == Some(target)).cloned()
+            let slot = map.get_mut(&sid).ok_or("No active background browser tab")?;
+            slot.touched = Instant::now();
+            let el = slot.els.iter().find(|e| e["id"].as_str() == Some(target)).cloned()
                 .ok_or("Unknown @bN target; call op=read first")?;
             let r: [i32; 4] = serde_json::from_value(el["rect"].clone()).map_err(|_| BAD)?;
             let (cx, cy) = (f64::from(r[0] + r[2] / 2), f64::from(r[1] + r[3] / 2));
-            let tab = guard.0.as_mut().ok_or("No active background browser tab")?;
             for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
                 let mut params = json!({"type": kind, "x": cx, "y": cy, "button": "left"});
                 if kind != "mouseMoved" { params["clickCount"] = json!(1); }
-                tab.call("Input.dispatchMouseEvent", params, &mut noop)?;
+                slot.tab.call("Input.dispatchMouseEvent", params, &mut noop)?;
             }
             if let Some(text) = a["text"].as_str() {
                 if text.len() > 2048 || crate::drive::private_text(text) { return Err(DENIED.into()); }
-                tab.call("Input.insertText", json!({"text": text}), &mut noop)?;
+                slot.tab.call("Input.insertText", json!({"text": text}), &mut noop)?;
                 if a["enter"] == true {
                     for kind in ["keyDown", "keyUp"] {
-                        tab.call("Input.dispatchKeyEvent", json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}), &mut noop)?;
+                        slot.tab.call("Input.dispatchKeyEvent", json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}), &mut noop)?;
                     }
                 }
             }
             sleep(Duration::from_millis(120));
-            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let snap = slot.tab.eval(BG_DOM_JS, &mut noop)?;
             let els = snap["elements"].as_array().cloned().unwrap_or_default();
-            guard.1 = els.clone();
-            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els}))
+            slot.els = els.clone();
+            Ok(json!({"ok": true, "background": true, "session": sid, "url": snap["url"], "title": snap["title"], "elements": els}))
         }
         "scroll" => {
-            let tab = guard.0.as_mut().ok_or("No active background browser tab")?;
+            let slot = map.get_mut(&sid).ok_or("No active background browser tab")?;
+            slot.touched = Instant::now();
             let dy = a["dy"].as_i64().unwrap_or(480).clamp(-4000, 4000);
-            tab.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": 640, "y": 360, "deltaX": 0, "deltaY": dy}), &mut noop)?;
+            slot.tab.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": 640, "y": 360, "deltaX": 0, "deltaY": dy}), &mut noop)?;
             sleep(Duration::from_millis(80));
-            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let snap = slot.tab.eval(BG_DOM_JS, &mut noop)?;
             let els = snap["elements"].as_array().cloned().unwrap_or_default();
-            guard.1 = els.clone();
-            Ok(json!({"ok": true, "background": true, "dy": dy, "url": snap["url"], "title": snap["title"], "elements": els}))
+            slot.els = els.clone();
+            Ok(json!({"ok": true, "background": true, "session": sid, "dy": dy, "url": snap["url"], "title": snap["title"], "elements": els}))
         }
         _ => Err("Unknown browser op".into()),
     }
@@ -417,10 +437,16 @@ mod tests {
             assert!(endpoint(1234, bad).is_err());
         }
         assert!(web_url("https://example.org/docs"));
-        for bad in ["http://example.org", "file:///C:/", "https://127.0.0.1/a", "https://a@b.org"] {
+        assert!(web_url("https://ru.wikipedia.org/wiki/Облепиха"));
+        assert!(web_url("https://ru.wikipedia.org/wiki/%D0%9E%D0%B1%D0%BB%D0%B5%D0%BF%D0%B8%D1%85%D0%B0?old=1#top"));
+        assert_eq!(percent_encode_url("https://ru.wikipedia.org/wiki/Облепиха"), "https://ru.wikipedia.org/wiki/%D0%9E%D0%B1%D0%BB%D0%B5%D0%BF%D0%B8%D1%85%D0%B0");
+        assert_eq!(session_key(&json!({"session":"child_1"})), "child_1");
+        assert_eq!(session_key(&json!({})), "default");
+        for bad in ["http://example.org", "file:///C:/", "https://127.0.0.1/a", "https://a@b.org", "https://example.org/%ZZ"] {
             assert!(!web_url(bad), "{bad}");
         }
         assert!(READY_JS.contains("input[type=password]") && !BG_DOM_JS.contains(".value"));
         assert_eq!(plain("Hello\npassword: redacted\nworld", 40), "Hello world");
+        assert_eq!(plain("Войти\nБайкал — глубочайшее озеро", 60), "Байкал — глубочайшее озеро");
     }
 }

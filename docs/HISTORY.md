@@ -6,6 +6,17 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 6.3.0 · 2026-12-31
+
+- **Закрытие реальных слепых зон по результатам 3-персонной слепой приёмки (Ребёнок, Взрослый, Пожилой; `26 498` строк `.rs`, `0` предупреждений кода, `122` юнит-теста):**
+  - **Изолированные многосессионные вкладки `windive_browser` + кириллические/query URL (`drive/cdp.rs`, `agent_bridge.rs`):** заменена общая глобальная вкладка на изолированные сессии `session` (до 4 параллельных `BrowserContext`, `op=close` закрывает только свою сессию); разрешены percent-encoded UTF-8, `?` и `#` при сохранении жёсткой HTTPS/public-host/password защиты; `BG_DOM_JS` переведён на многострочное чтение `main/article/#mw-content-text`, чтобы служебные ссылки навигации («Войти») не отфильтровывали текст статьи.
+  - **Фоновый UIA без кражи фокуса и оконный `bg_ax scroll` (`platform/win/ax/live.rs`, `drive/bridge.rs`):** добавлены RAII `LockSetForegroundWindow(LSFW_LOCK)` + восстановление `AttachThreadInput` на случай активации классическими Win32-провайдерами; добавлена фоновая прокрутка контейнеров UWP/XAML (`FindAll(TreeScope_Subtree, IsScrollPatternAvailable)` без указания `name`/`id` и стабилизация `after_pct`); `bridge_steps` возвращает `results` и не выставляет ложный `interrupted=true` в режиме `background=true`.
+  - **Явная озвучка `windive_speak` и честный `windive_hint` (`feedback.rs`, `overlay.rs`, `agent_bridge.rs`):** `say_explicit()` всегда выполняет явный запрос озвучки (`google_tts` с офлайн-откатом на Windows SAPI); `windive_hint` поддерживает явные десктопные метки (`Ring`/`Arrow`/`Drag`) и возвращает честные `shown` и `excluded_from_capture`.
+  - **Чёткий `winocr.exe --daemon` и пакет `WinOCR-ru-daemon.zip` (`winocr/src/main.rs`, `ocr.rs`):** повышены `max_candidates` (`48 → 128`), `limit_side_len` (`1280 → 1600`), лимит строк (`40 → 80`) и опубликован модельный пакет `WinOCR-ru-daemon.zip` в релизе `v6.3.0` (пины `v5.6.12` и `v5.7.1` не тронуты).
+  - **Голосовой зонд `--lab-voice-wav` (`livecheck.rs`, `runtime.rs`):** закрыта живая проверка многопаузной речи (2,0 с тишины) и быстрой разговорной речи в `desktop-lab`.
+
+WinDive.exe SHA-256 `FD40043B2BD42FBE44631AB0E252216811D4401736ED07DE13B2925A863F2C34`
+
 ## 6.2.0 · 2026-12-31
 
 - **Тонкое ядро (`Thin-Core Halving`, `47 956 → 26 508` строк `.rs`, `−44,7%`, `0` предупреждений):**

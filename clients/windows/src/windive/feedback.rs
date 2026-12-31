@@ -279,6 +279,48 @@ pub(crate) fn narrate_delta(summary: &str) {
     let _ = Sentences::new().push(&short);
 }
 
+fn windows_sapi_speak(text: &str) -> Result<(), &'static str> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let clean: String = text.trim().chars().filter(|c| !c.is_control()).take(360).collect();
+    if clean.is_empty() { return Ok(()); }
+    let ps = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or(FAILED)?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "[Console]::InputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $t=[Console]::In.ReadToEnd(); if($t){$s.Speak($t)}";
+    let mut child = Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn().map_err(|_| FAILED)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(clean.as_bytes());
+    }
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        if let Ok(Some(st)) = child.try_wait() {
+            return if st.success() { Ok(()) } else { Err(FAILED) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(FAILED)
+}
+
+/// Explicit agent/user speech request (bypasses passive auto-narration mute):
+/// uses Google streaming TTS when configured, falling back cleanly to local Windows SAPI.
+pub(crate) fn say_explicit(message: &str) -> Result<&'static str, String> {
+    let clean: String = message.trim().chars().filter(|c| !c.is_control()).take(480).collect();
+    if clean.is_empty() { return Err("Empty text".into()); }
+    if settings::require_speech().is_ok() {
+        Sentences::new().push(&clean)?;
+        return Ok("google_tts");
+    }
+    windows_sapi_speak(&clean).map_err(|e| e.to_owned())?;
+    Ok("windows_sapi")
+}
+
 pub fn say(message: &str) -> Result<(), String> {
     if !settings::audio().spoken { return Ok(()); }
     Sentences::new().push(message)

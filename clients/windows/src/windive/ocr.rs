@@ -4,11 +4,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-        process::CommandExt,
-    },
+    os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Mutex, atomic::{AtomicBool, Ordering}},
@@ -19,22 +15,27 @@ use windows::{
     Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::JobObjects::*,
-    },
+    Win32::{Foundation::{CloseHandle, HANDLE}, System::JobObjects::*},
 };
 
-const PIN: &str = "905312a7110aa36844ee79c38b1cc9998af434e5a9528d6dd89a08e590cb2a96";
-const URL: &str = "/tatarsayyar/WinDive/releases/download/v5.7.1/WinOCR-ru.zip";
+const PIN: &str = "c27d6750527330621481f035fe7f7466da033978ed92564cbcaef4810e3cb980";
+const LEGACY_PIN: &str = "905312a7110aa368";
+const URL: &str = "/tatarsayyar/WinDive/releases/download/v6.3.0/WinOCR-ru-daemon.zip";
+const ZIP_BYTES: usize = 21_176_315;
 const BAD: &str = "WinOCR недоступен. Обновите его в меню «Звук и клавиши».";
-const WINOCR_PINS: [(u64, &str); 2] = [
+const WINOCR_PINS: [(u64, &str); 3] = [
     (27_332_608, "9bb2f14624c973b5ba4296866cf3366504815c6f19d49e1bda0ded4803b8a1fa"), // v5.7.1 one-shot
     (27_425_280, "7ead9830f7d0dcc6e61d0926fd72c8b8ef0571a75f4888ffb4deb5897c14180c"), // v6.2.0 --daemon
+    (27_425_280, "b3fb57ebbb318cc85d9c9c8c6f8f84e766a35eb81a51765d1eea7c0d1ed2c253"), // v6.3.0 sharp --daemon
 ];
 
 fn dir() -> Result<PathBuf, String> {
-    Ok(crate::settings::local()?.join(r"WinDive\Models\WinOCR").join(&PIN[..16]))
+    let base = crate::settings::local()?.join(r"WinDive\Models\WinOCR");
+    let modern = base.join(&PIN[..16]);
+    if modern.join("winocr.exe").is_file() { return Ok(modern); }
+    let legacy = base.join(LEGACY_PIN);
+    if legacy.join("winocr.exe").is_file() { return Ok(legacy); }
+    Ok(modern)
 }
 
 pub(crate) fn ready() -> bool {
@@ -96,8 +97,9 @@ pub(crate) fn install(stop: &AtomicBool, emit: &mut impl FnMut(String)) -> Resul
 
 pub(crate) fn refresh(stop: &AtomicBool) -> Result<(), String> {
     if crate::STORE || crate::settings::ui_route() == 4 { return Err(BAD.into()); }
-    let data = crate::update::get(URL, 21_149_013, stop)?.ok_or(BAD)?;
-    unpack(&dir()?, data, stop)
+    let data = crate::update::get(URL, ZIP_BYTES, stop)?.ok_or(BAD)?;
+    let dest = crate::settings::local()?.join(r"WinDive\Models\WinOCR").join(&PIN[..16]);
+    unpack(&dest, data, stop)
 }
 
 fn unpack(dest: &Path, data: Vec<u8>, stop: &AtomicBool) -> Result<(), String> {
@@ -179,18 +181,24 @@ fn bind_job(child: &Child) -> usize {
 }
 
 fn pinned_exe() -> Option<(PathBuf, Vec<fs::File>)> {
-    let mut path = crate::settings::local().ok()?;
-    let mut handles = Vec::new();
-    for name in ["WinDive", "Models", "WinOCR", &PIN[..16], "winocr.exe"] {
-        path.push(name);
-        let file = fs::OpenOptions::new().read(true).share_mode(1)
-            .custom_flags(0x02000000 | 0x00200000).open(&path).ok()?;
-        let m = file.metadata().ok()?;
-        if m.file_attributes() & 0x400 != 0 || m.is_file() != (name == "winocr.exe") { return None; }
-        handles.push(file);
+    let base = crate::settings::local().ok()?;
+    for sub in [&PIN[..16], LEGACY_PIN] {
+        let mut path = base.clone();
+        let mut handles = Vec::new();
+        let mut ok = true;
+        for name in ["WinDive", "Models", "WinOCR", sub, "winocr.exe"] {
+            path.push(name);
+            let Ok(file) = fs::OpenOptions::new().read(true).share_mode(1)
+                .custom_flags(0x02000000 | 0x00200000).open(&path) else { ok = false; break };
+            let Ok(m) = file.metadata() else { ok = false; break };
+            if m.file_attributes() & 0x400 != 0 || m.is_file() != (name == "winocr.exe") { ok = false; break; }
+            handles.push(file);
+        }
+        if ok && path.parent().is_some_and(|p| check(p).is_ok()) {
+            return Some((path, handles));
+        }
     }
-    check(path.parent()?).ok()?;
-    Some((path, handles))
+    None
 }
 
 fn sidecar_daemon(data: &[u8], w: u32, h: u32) -> Option<String> {
@@ -283,7 +291,7 @@ struct Scan { w: i32, h: i32, origin: (i32, i32), lines: Vec<Line> }
 impl Scan {
     fn push(&mut self, text: &str, [x, y, w, h]: [i32; 4]) {
         let text = text.trim();
-        if self.lines.len() >= 40 || text.is_empty() || crate::drive::private_text(text)
+        if self.lines.len() >= 80 || text.is_empty() || crate::drive::private_text(text)
             || x < 0 || y < 0 || w <= 0 || h <= 0 || x > self.w - w || y > self.h - h { return; }
         let (Some(x), Some(y)) = (self.origin.0.checked_add(x), self.origin.1.checked_add(y)) else { return };
         if x.checked_add(w).is_none() || y.checked_add(h).is_none() { return; }
@@ -309,7 +317,7 @@ impl Scan {
                 r = r.max((rect.X + rect.Width).ceil() as i32); b = b.max((rect.Y + rect.Height).ceil() as i32);
             }
             self.push(&line.Text()?.to_string_lossy(), [l, t, r.saturating_sub(l), b.saturating_sub(t)]);
-            if self.lines.len() == 40 { break; }
+            if self.lines.len() == 80 { break; }
         }
         Ok(())
     }
@@ -334,20 +342,20 @@ impl Scan {
         if trimmed.starts_with('[') && let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(trimmed) {
             for item in &items {
                 self.push_value(item, sx, sy);
-                if self.lines.len() == 40 { break; }
+                if self.lines.len() == 80 { break; }
             }
             return;
         }
         for row in output.lines() {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(row) { self.push_value(&value, sx, sy); }
-            if self.lines.len() == 40 { break; }
+            if self.lines.len() == 80 { break; }
         }
     }
     #[cfg(test)]
     fn parse(&mut self, output: &str) { self.parse_scaled(output, self.w as u32, self.h as u32); }
 }
 
-const OCR_MAX_SIDE: u32 = 1280;
+const OCR_MAX_SIDE: u32 = 1600;
 
 fn downscale_bgra(src: &[u8], w: u32, h: u32, max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
     let long = w.max(h);

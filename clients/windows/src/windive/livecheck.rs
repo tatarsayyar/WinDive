@@ -1,41 +1,18 @@
-//! Explicit, local-only acceptance tests (`--lab-richedit-test` & `--check-dictation`).
+//! Explicit, local-only acceptance tests (`--lab-richedit-test`, `--lab-voice-wav`, `--check-dictation`).
 pub(crate) mod richedit;
 use crate::platform::win::probe;
-use std::{
-    path::Path,
-    process::{Child, Command},
-    sync::{Arc, atomic::AtomicBool},
-    thread,
-    time::{Duration, Instant},
-};
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::*,
-};
-use windows::core::{PCWSTR, w};
+use std::{path::Path, process::{Child, Command}, sync::{Arc, atomic::AtomicBool}, thread, time::{Duration, Instant}};
+use windows::{Win32::{Foundation::{HWND, LPARAM, WPARAM}, UI::WindowsAndMessaging::*}, core::{PCWSTR, w}};
 
 fn window(child: &Child) -> Option<HWND> {
-    probe::raw_windows()
-        .into_iter()
-        .find(|item| item.pid == child.id() && unsafe { IsWindowVisible(probe::hwnd(item.hwnd)).as_bool() })
-        .map(|w| probe::hwnd(w.hwnd))
+    probe::raw_windows().into_iter().find(|item| item.pid == child.id() && unsafe { IsWindowVisible(probe::hwnd(item.hwnd)).as_bool() }).map(|w| probe::hwnd(w.hwnd))
 }
 
 pub(crate) fn spawn(name: &str) -> Result<(Child, HWND), String> {
-    let child = Command::new(
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?)
-            .join("System32")
-            .join(name),
-    )
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn()
-    .map_err(|_| "launch")?;
+    let child = Command::new(std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?).join("System32").join(name))
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|_| "launch")?;
     for _ in 0..150 {
-        if let Some(h) = window(&child) {
-            return Ok((child, h));
-        }
+        if let Some(h) = window(&child) { return Ok((child, h)); }
         thread::sleep(Duration::from_millis(20));
     }
     Err("Нет отдельного тестового окна".into())
@@ -43,35 +20,21 @@ pub(crate) fn spawn(name: &str) -> Result<(Child, HWND), String> {
 
 pub(crate) fn message(h: HWND, id: u32, w: usize, l: isize) -> usize {
     let mut value = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            h,
-            id,
-            WPARAM(w),
-            LPARAM(l),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            75,
-            Some(&mut value),
-        )
-    };
+    let ok = unsafe { SendMessageTimeoutW(h, id, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG | SMTO_BLOCK, 75, Some(&mut value)) };
     if ok.0 == 0 { usize::MAX } else { value }
 }
 
 pub(crate) fn field(h: HWND) -> String {
     let mut buf = [0u16; 1024];
     let n = message(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
-    if n == usize::MAX {
-        return String::from("[unavailable]");
-    }
+    if n == usize::MAX { return String::from("[unavailable]"); }
     String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
 pub(crate) fn wait(mut ok: impl FnMut() -> bool) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_millis(1300) {
-        if ok() {
-            return true;
-        }
+        if ok() { return true; }
         thread::sleep(Duration::from_millis(5));
     }
     false
@@ -136,5 +99,24 @@ pub fn dictate(clip: &std::ffi::OsString, expected: &str) -> Result<(), String> 
     }
     result?;
     if !confirmed { return Err("Фраза не распознана.".into()); }
+    Ok(())
+}
+
+pub fn voice_wav(clip: &std::ffi::OsString) -> Result<(), String> {
+    use super::{duplex, voice};
+    if !Path::new(clip).is_file() { return Err("Нужен тестовый WAV.".into()); }
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let mut segs = Vec::new();
+    voice::replay_dictation(std::slice::from_ref(clip), &stop, |_, text, end, _| {
+        let (kind, payload) = match duplex::dictated(text) {
+            Some(duplex::Speech::Literal(s)) => ("literal", s),
+            Some(duplex::Speech::Command(s)) => ("command", s),
+            None => ("ignored", text.to_owned()),
+        };
+        segs.push(serde_json::json!({"text": text, "kind": kind, "payload": payload, "ms": end.saturating_duration_since(start).as_millis()}));
+        Ok(())
+    })?;
+    println!("{}", serde_json::json!({"ok": true, "elapsed_ms": start.elapsed().as_millis(), "segments": segs}));
     Ok(())
 }

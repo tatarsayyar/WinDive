@@ -6,7 +6,36 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_RuntimeIdPropertyId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, WindowFromPoint};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, LSFW_LOCK, LSFW_UNLOCK,
+    LockSetForegroundWindow, SetForegroundWindow, WindowFromPoint,
+};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+
+struct FgLock(bool);
+impl FgLock {
+    fn acquire() -> Self { Self(unsafe { LockSetForegroundWindow(LSFW_LOCK).is_ok() }) }
+}
+impl Drop for FgLock {
+    fn drop(&mut self) { if self.0 { unsafe { let _ = LockSetForegroundWindow(LSFW_UNLOCK); } } }
+}
+
+unsafe fn restore_fg(fg_before: windows::Win32::Foundation::HWND) -> (bool, bool) {
+    unsafe {
+        let mut fg_after = GetForegroundWindow();
+        if fg_after == fg_before || fg_before.is_invalid() { return (fg_after == fg_before, false); }
+        let cur = GetCurrentThreadId();
+        let after_tid = GetWindowThreadProcessId(fg_after, None);
+        let before_tid = GetWindowThreadProcessId(fg_before, None);
+        let a1 = after_tid != 0 && after_tid != cur && AttachThreadInput(cur, after_tid, true).as_bool();
+        let a2 = before_tid != 0 && before_tid != cur && before_tid != after_tid && AttachThreadInput(cur, before_tid, true).as_bool();
+        let _ = SetForegroundWindow(fg_before);
+        if a2 { let _ = AttachThreadInput(cur, before_tid, false); }
+        if a1 { let _ = AttachThreadInput(cur, after_tid, false); }
+        fg_after = GetForegroundWindow();
+        (fg_after == fg_before, fg_after == fg_before)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveAction {
@@ -291,22 +320,53 @@ impl LiveTree {
         id: Option<&str>,
         op: &str,
         text: Option<&str>,
+        dy: Option<i32>,
     ) -> Result<serde_json::Value, String> {
         use windows::Win32::UI::Accessibility::{
-            IUIAutomationScrollItemPattern, IUIAutomationValuePattern,
-            UIA_ScrollItemPatternId, UIA_ValuePatternId,
+            IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationValuePattern,
+            ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+            ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Subtree,
+            UIA_IsScrollPatternAvailablePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+            UIA_ValuePatternId,
         };
         let pid = probe::pid_of(probe::hwnd(window));
-        if window == 0 || pid == 0 || pid == std::process::id() {
-            return Err("Invalid target hwnd".into());
-        }
+        if window == 0 || pid == 0 || pid == std::process::id() { return Err("Invalid target hwnd".into()); }
         let fg_before = unsafe { GetForegroundWindow() };
+        let _fg_lock = FgLock::acquire();
         self.snapshot_any(window)?;
         let want_id = id.map(str::trim).filter(|s| !s.is_empty());
         let want_name = name.map(str::trim).filter(|s| !s.is_empty());
-        if want_id.is_none() && want_name.is_none() {
-            return Err("Specify name or id".into());
+        if op == "scroll" && want_id.is_none() && want_name.is_none() {
+            let delta = dy.unwrap_or(360);
+            let amt = if delta >= 300 { ScrollAmount_LargeIncrement } else if delta > 0 { ScrollAmount_SmallIncrement } else if delta <= -300 { ScrollAmount_LargeDecrement } else if delta < 0 { ScrollAmount_SmallDecrement } else { ScrollAmount_NoAmount };
+            unsafe {
+                let (_, root_h) = probe::owner_of(probe::hwnd(window));
+                let root = self.base.uia.ElementFromHandle(probe::hwnd(root_h)).map_err(err("root"))?;
+                let cond = self.base.uia.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).map_err(err("scroll_cond"))?;
+                let arr = root.FindAll(TreeScope_Subtree, &cond).map_err(err("scroll_find"))?;
+                let (mut best, mut fit) = (None, false);
+                for i in 0..arr.Length().unwrap_or(0).min(64) {
+                    let Ok(cand) = arr.GetElement(i) else { continue };
+                    if cand.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) { continue; }
+                    let Ok(p) = cand.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else { continue };
+                    if p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) { best = Some(p); break; }
+                    fit = true;
+                }
+                if let Some(p) = best {
+                    let before_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                    for _ in 0..(delta.abs() / 360).clamp(1, 4) { let _ = p.Scroll(ScrollAmount_NoAmount, amt); }
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                    let after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                    let (fg_unchanged, fg_restored) = restore_fg(fg_before);
+                    return Ok(serde_json::json!({"ok":true,"background":true,"hwnd":window,"op":"scroll","dy":delta,"before_pct":before_pct,"after_pct":after_pct,"fg_unchanged":fg_unchanged,"fg_restored":fg_restored}));
+                }
+                if fit {
+                    return Ok(serde_json::json!({"ok":true,"background":true,"hwnd":window,"op":"scroll","dy":delta,"scrolled":false,"reason":"content_fits_viewport","fg_unchanged":fg_before==GetForegroundWindow()}));
+                }
+            }
+            return Err("no_scrollable_container".into());
         }
+        if want_id.is_none() && want_name.is_none() { return Err("Specify name or id".into()); }
         let mut matches: Vec<usize> = self
             .nodes
             .iter()
@@ -399,15 +459,26 @@ impl LiveTree {
                     p.SetValue(&windows::core::BSTR::from(val)).map_err(err("set_value"))?;
                 }
                 "scroll" => {
-                    let p = e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).map_err(err("scroll"))?;
-                    p.ScrollIntoView().map_err(err("scroll"))?;
+                    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                        && p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool())
+                    {
+                        let delta = dy.unwrap_or(360);
+                        let amt = if delta >= 300 { ScrollAmount_LargeIncrement } else if delta > 0 { ScrollAmount_SmallIncrement } else if delta <= -300 { ScrollAmount_LargeDecrement } else { ScrollAmount_SmallDecrement };
+                        let before_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                        p.Scroll(ScrollAmount_NoAmount, amt).map_err(err("scroll"))?;
+                        extra.insert("before_pct".into(), serde_json::json!(before_pct));
+                        extra.insert("after_pct".into(), serde_json::json!(p.CurrentVerticalScrollPercent().unwrap_or(-1.0)));
+                    } else {
+                        let p = e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).map_err(err("scroll"))?;
+                        p.ScrollIntoView().map_err(err("scroll"))?;
+                    }
                 }
                 _ => return Err("Unsupported bg_ax op".into()),
             }
-            let fg_after = GetForegroundWindow();
+            let (fg_unchanged, fg_restored) = restore_fg(fg_before);
             let mut out = serde_json::json!({
                 "ok": true, "background": true, "hwnd": window, "op": op,
-                "name": node.name, "id": node.id, "fg_unchanged": fg_before == fg_after,
+                "name": node.name, "id": node.id, "fg_unchanged": fg_unchanged, "fg_restored": fg_restored,
             });
             if let Some(obj) = out.as_object_mut() { obj.extend(extra); }
             Ok(out)

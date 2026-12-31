@@ -105,17 +105,17 @@ pub(crate) fn working(owner: isize, target: Option<Mark>) {
     post(owner, String::new(), target, Kind::Thinking);
 }
 
-pub fn answer(owner: isize, text: &str, mark: Option<Mark>) {
+pub fn answer(owner: isize, text: &str, mark: Option<Mark>) -> bool {
     let label = if crate::drive::private_display(text) {
         i18n::bi("Private answer hidden", "Личный ответ скрыт").to_owned()
     } else {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    post(owner, label, mark, Kind::Answer);
+    post(owner, label, mark, Kind::Answer)
 }
 
 pub fn finish(owner: isize, _start: Instant) {
-    post(owner, i18n::hint(Key::Done).to_owned(), None, Kind::Done);
+    let _ = post(owner, i18n::hint(Key::Done).to_owned(), None, Kind::Done);
 }
 
 fn last_input() -> Option<u32> {
@@ -123,19 +123,20 @@ fn last_input() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
 }
 
-fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
-    if owner == 0 || owner != crate::scene::window() { return; }
-    let anchor = owner_rect(owner);
+fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) -> bool {
+    let desktop_mark = kind == Kind::Answer && matches!(target, Some(Mark::Ring(..) | Mark::Arrow(..) | Mark::Drag(..)));
+    if !desktop_mark && (owner == 0 || owner != crate::scene::window()) { return false; }
+    let anchor = if owner != 0 { owner_rect(owner) } else { None };
     let status = Status {
         owner, anchor, physical: user_input_count(),
         input: (kind == Kind::Answer).then(last_input).flatten(),
         label, target: target.and_then(|m| bounded_mark(m, anchor)), at: Instant::now(), kind,
     };
-    let Ok(mut ch) = CHANNEL.try_lock() else { return };
+    let Ok(mut ch) = CHANNEL.try_lock() else { return false };
     let mut event = Event::Show(status);
     if let Some(tx) = ch.as_ref() {
         match tx.send(event) {
-            Ok(()) => { wake_overlay(); return; }
+            Ok(()) => { wake_overlay(); return true; }
             Err(e) => event = e.0,
         }
     }
@@ -143,7 +144,9 @@ fn post(owner: isize, label: String, target: Option<Mark>, kind: Kind) {
     if thread::Builder::new().name("WinDive overlay".into()).spawn(move || { let _ = run(rx); }).is_ok() {
         let _ = tx.send(event);
         *ch = Some(tx);
+        return true;
     }
+    false
 }
 
 fn action_mark(mark: Mark, quiet: bool) -> Option<Mark> {
@@ -347,24 +350,31 @@ fn apps_light_theme() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)).is_ok() && value != 0 }
 }
 
-struct Indicator { owner: isize, anchor: RECT, mark: Mark, label: String, at: Instant, last: Option<(i32, i32, u32)>, duration_ms: u128 }
+struct Indicator { owner: isize, anchor: Option<RECT>, mark: Mark, label: String, at: Instant, last: Option<(i32, i32, u32)>, duration_ms: u128 }
 impl Indicator {
     fn new(status: &Status) -> Option<Self> {
         let mark = status.target?;
         let answer = status.kind == Kind::Answer;
+        let desktop_mark = answer && matches!(mark, Mark::Ring(..) | Mark::Arrow(..) | Mark::Drag(..));
+        if !desktop_mark && status.anchor.is_none() { return None; }
         let label = if answer {
             let text = &status.label;
             if !text.is_empty() && text != i18n::hint(Key::Here) && !crate::drive::private_text(text) {
                 text.split_whitespace().take(7).collect::<Vec<_>>().join(" ").chars().take(44).collect()
             } else { i18n::bi("Here", "Здесь").to_owned() }
         } else { String::new() };
-        Some(Self { owner: status.owner, anchor: status.anchor?, mark, label, at: status.at, last: None, duration_ms: if answer { answer_ms(&status.label).into() } else { 360 } })
+        Some(Self { owner: status.owner, anchor: status.anchor, mark, label, at: status.at, last: None, duration_ms: if answer { answer_ms(&status.label).into() } else { 360 } })
     }
     fn update(&mut self, popup: &mut Popup) -> Option<()> {
         let age = self.at.elapsed().as_millis();
-        if age >= self.duration_ms || self.owner != crate::scene::window() { return None; }
-        let r = owner_rect(self.owner)?;
-        let (dx, dy) = (r.left - self.anchor.left, r.top - self.anchor.top);
+        if age >= self.duration_ms { return None; }
+        let desktop_mark = matches!(self.mark, Mark::Ring(..) | Mark::Arrow(..) | Mark::Drag(..)) && self.duration_ms >= 5000;
+        let (dx, dy) = if let Some(anchor) = self.anchor {
+            if !desktop_mark && self.owner != crate::scene::window() { return None; }
+            if let Some(r) = owner_rect(self.owner) { (r.left - anchor.left, r.top - anchor.top) } else if desktop_mark { (0, 0) } else { return None }
+        } else {
+            (0, 0)
+        };
         let ms = age.min(render::REVEAL_MS as u128) as u32;
         if self.last != Some((dx, dy, ms)) {
             let moved = match self.mark {

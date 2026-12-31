@@ -131,6 +131,8 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         #[cfg(feature = "desktop-lab")]
         (Some("--lab-richedit-test"), []) => super::livecheck::richedit::run_test()?,
         #[cfg(feature = "desktop-lab")]
+        (Some("--lab-voice-wav"), [clip]) => super::livecheck::voice_wav(clip)?,
+        #[cfg(feature = "desktop-lab")]
         (Some("--check-dictation"), [engine, clip, expected]) if engine == "auto" || engine == "tiny" => {
             super::livecheck::dictate(clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
