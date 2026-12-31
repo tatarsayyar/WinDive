@@ -6,6 +6,20 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 6.2.0 · 2026-12-31
+
+- **Тонкое ядро (`Thin-Core Halving`, `47 956 → 26 508` строк `.rs`, `−44,7%`, `0` предупреждений):**
+  - Удалены Tier 2 и легаси-ветки (`media/`, `excel/`, `lab/`, `ui/tour.rs`, `ui/coach.rs`, `ui/catalog.rs`, `ui/tips.rs`, `live_fast.rs`, `brain/stream.rs`, `brain/cascade/`, `overlay/showcase.rs`, `::choose`), оставлено единое чистое API / Google Live + MCP ядро (`WinDive.exe` уменьшен до `7,00 МиБ`).
+- **Быстрое зрение, фоновый UIA и 60 Hz спинной мозг:**
+  - **`winocr.exe --daemon` (`ocr.rs` + `winocr/src/main.rs`):** постоянный ONNX OCR-демон с 60-с idle TTL, Job-объектом (`0` сирот) и автоматическим откатом на `--bgra`; тёплый кадр **`34,18 мс`** (в 7× быстрее целевого порога `250 мс`).
+  - **Фоновые нативные `UIA Patterns` (`bg_ax`, `platform/win/ax/live.rs` + `drive/bridge.rs`):** синхронное выполнение `invoke` / `toggle` / `select` / `expand` / `collapse` / `set_value` / `scroll` в фоновых окнах без перехвата системного фокуса (`focus_steals == 0`, fail-closed на паролях/read-only/offscreen).
+  - **`SpinalTracker` + опциональный `PT_PEN` RAII `PenGuard` (`drive/spinal.rs`):** 0-токенный 60 Гц трекер (`color_centroid` + `16×16` SAD + `AlphaBeta`-предиктор скорости для `follow` / `intercept_click` / `track_key`, `<= 5 с`, `Esc × 2`, `held == 0`) и `CreateSyntheticPointerDevice(PT_PEN)` с безопасным откатом на `SendInput`.
+- **1-RTT Gemini Live, 16-шаговый `Voice Undo` и потоковый TTS:**
+  - Убран 2-RTT барьер `observe_ui → act` в `drive/agent/live.rs`; добавлен 16-фразный стек `Voice Undo` (`VecDeque`, подтверждён 2-шаговым живым откатом в `RICHEDIT50W`) и предзагрузка следующего предложения в потоковом TTS (`feedback.rs`).
+  - Затянуты потолки [perf_baseline.json](../clients/windows/packaging/perf_baseline.json) (`max_rs_lines <= 27 000`, `idle_ws_mib <= 36.0`, `idle_priv_mib <= 6.5`, `ocr_warm_ms <= 250.0`), перегенерирована галерея (`gallery.ps1 -Check` PASS), пройдена независимая слепая 1-shot приёмка Codex Astra 6.3 (`PASS`, `retries: 0`).
+
+WinDive.exe SHA-256 `F7D99F9D24255C7D2B5C4AE2D61FEB2AAE5CAD57F0404800B34C145E7B339424`
+
 ## 6.1.0 · 2026-12-31
 
 - **Живая проводка `Voice 2.0` в трей и настройки:**

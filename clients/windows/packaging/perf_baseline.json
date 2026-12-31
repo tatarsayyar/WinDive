@@ -22,5 +22,14 @@
     "idle_priv_mib": 5.12,
     "mcp_status_ms": 1.38,
     "rs_lines": 47956
+  },
+  "measured_620": {
+    "idle_ws_mib": 35.97,
+    "idle_priv_mib": 5.9,
+    "mcp_status_ms": 1.06,
+    "ocr_warm_ms": 34.18,
+    "orphans": 0,
+    "rs_lines": 26508,
+    "exe_bytes": 7341056
   }
 }

@@ -3,16 +3,16 @@
   "campaign": "WinDive 6.2.0 Thin-Core Halving & Master-Plan Closure + nonlinear-ai-dev 10.2.0",
   "target_rs_lines": 27000,
   "items": [
-    {"id": "cut_tier2", "title": "Delete Tier 2 (media, excel, tour, coach, live_fast/stream, ::choose)", "status": "OPEN", "receipt": ""},
-    {"id": "halve_core", "title": "Halve codebase from 47,956 to <= 27,000 .rs lines (thin single API/Live + MCP core)", "status": "OPEN", "receipt": ""},
-    {"id": "winocr_daemon", "title": "winocr.exe --daemon (60s TTL, warm frame < 250ms, 0 orphans)", "status": "OPEN", "receipt": ""},
-    {"id": "bg_uia_patterns", "title": "Background native UIA Patterns (Invoke/Toggle/SelectionItem/SetValue without focus steal)", "status": "OPEN", "receipt": ""},
-    {"id": "live_no_2rtt", "title": "Remove 2-RTT observe_ui->act barrier in drive/agent/live.rs", "status": "OPEN", "receipt": ""},
-    {"id": "spinal_tracker_pen", "title": "SpinalTracker (0-token 60Hz color/SAD tracker) + PT_PEN RAII PenGuard", "status": "OPEN", "receipt": ""},
-    {"id": "undo16_stream_tts", "title": "Voice Undo 16-phrase stack (RICHEDIT50W live) + sentence-prefetch streaming TTS", "status": "OPEN", "receipt": ""},
-    {"id": "gallery_ci_green", "title": "Regenerate gallery.ps1 screenshots and confirm ALL GitHub Actions green on main & tag", "status": "OPEN", "receipt": ""},
-    {"id": "codex_blind_620", "title": "Independent blind Codex Astra 6.3 1-shot Super-Test PASS on all new VFPs", "status": "OPEN", "receipt": ""},
-    {"id": "release_620_curl", "title": "Signed CRT-static WinDive 6.2.0 release + Vitality A/B + anonymous curl HTTP 200", "status": "OPEN", "receipt": ""},
+    {"id": "cut_tier2", "title": "Delete Tier 2 (media, excel, tour, coach, live_fast/stream, ::choose)", "status": "DONE", "receipt": "commit 9e1dcb1; blind Codex Astra 6.3 confirmed deleted_paths_remaining=[]"},
+    {"id": "halve_core", "title": "Halve codebase from 47,956 to <= 27,000 .rs lines (thin single API/Live + MCP core)", "status": "DONE", "receipt": "commit a7c268e; 83 .rs files, 26,508 lines (-44.7% from 47,956, 492 under ceiling), 0 warnings, 122 unit tests PASS"},
+    {"id": "winocr_daemon", "title": "winocr.exe --daemon (60s TTL, warm frame < 250ms, 0 orphans)", "status": "DONE", "receipt": "winocr 6.2.0 (sha256 7ead9830...); blind Codex Astra 6.3: READY handshake, warm_ms=34.18ms on unseen DELTA 57, shutdown_rc=0, 0 orphans"},
+    {"id": "bg_uia_patterns", "title": "Background native UIA Patterns (Invoke/Toggle/SelectionItem/SetValue without focus steal)", "status": "DONE", "receipt": "LiveTree::bg_perform + SendMessageTimeoutW; blind Codex Astra 6.3: unseen Calc 9*4=36 in background, focus_steals=0, held=0"},
+    {"id": "live_no_2rtt", "title": "Remove 2-RTT observe_ui->act barrier in drive/agent/live.rs", "status": "DONE", "receipt": "drive/agent/live.rs 1-RTT direct act(plan); unit test live_act_is_1rtt_without_revision_or_observe_barrier PASS"},
+    {"id": "spinal_tracker_pen", "title": "SpinalTracker (0-token 60Hz color/SAD tracker) + PT_PEN RAII PenGuard", "status": "DONE", "receipt": "drive/spinal.rs + monitor::expect_pen; blind Codex Astra 6.3 MS Paint PT_PEN strokes (207.79ms) + track (418.56ms), both_ok=true, held=0"},
+    {"id": "undo16_stream_tts", "title": "Voice Undo 16-phrase stack (RICHEDIT50W live) + sentence-prefetch streaming TTS", "status": "DONE", "receipt": "duplex.rs VecDeque(16) + feedback.rs sentence-prefetch; blind Codex Astra 6.3 RICHEDIT50W live voice_undo_steps=2, voice_undo_exact=true, held=0"},
+    {"id": "gallery_ci_green", "title": "Regenerate gallery.ps1 screenshots and confirm ALL GitHub Actions green on main & tag", "status": "OPEN", "receipt": "gallery.ps1 -Check PASS locally for 6.2.0; awaiting CI green on main & v6.2.0"},
+    {"id": "codex_blind_620", "title": "Independent blind Codex Astra 6.3 1-shot Super-Test PASS on all new VFPs", "status": "DONE", "receipt": "thread 01a2c0ec-d96d-76f0-868d-dfe45fc7ef5a transfer PASS (retries=0, 63s) on a7c268e"},
+    {"id": "release_620_curl", "title": "Signed CRT-static WinDive 6.2.0 release + Vitality A/B + anonymous curl HTTP 200", "status": "OPEN", "receipt": "Built signed CRT-static WinDive 6.2.0 (7,341,056 B, sha256 F7D99F9D...); Vitality A/B ws=35.97MiB priv=5.90MiB mcp=1.06ms orphans=0; awaiting publish + curl"},
     {"id": "skill_1020", "title": "Upgrade nonlinear-ai-dev 10.1.0 -> 10.2.0 (--plan-ledger, --target-lines, CI-on-main gate) after verified backup", "status": "OPEN", "receipt": ""}
   ]
 }
