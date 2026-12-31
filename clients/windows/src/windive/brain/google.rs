@@ -53,9 +53,10 @@ pub(super) fn generate(
     let path = format!("/models/{model}:generateContent");
     let keys = super::key_pool::split_keys(&cfg.key);
     let mut last_err = BAD_REPLY.to_owned();
+    let budget = if instruction.starts_with(super::RULES) { HttpBudget::Planner } else { HttpBudget::Standard };
     for key in keys {
         if !super::key_pool::available(&cfg.endpoint, &key, model) { continue; }
-        let res = super::request_inner(&ep, &path, &key, Some(&bytes), stop, true, HttpBudget::Standard, false);
+        let res = super::request_inner(&ep, &path, &key, Some(&bytes), stop, true, budget, false);
         let key_fault = res.as_ref().err().is_some_and(|e|
             e.contains("401") || e.contains("403") || super::key_pool::is_quota_error(e));
         if res.is_ok() || key_fault {

@@ -191,6 +191,28 @@ fn quick_open_app(task: &str) -> Option<&'static str> {
     crate::apps::alias(rest)
 }
 
+/// Direct single-website local launcher ("открой сайт example.com", "зайди на habr.com")
+/// for instant <50ms navigation without typing into an address bar.
+fn quick_open_url(task: &str) -> Option<String> {
+    let trimmed = task.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    let mut rest = [
+        "открой сайт ", "открыть сайт ", "зайди на сайт ", "зайти на сайт ", "перейди на сайт ",
+        "зайди на ", "зайти на ", "перейди на ", "открой страницу ", "открой ", "открыть ",
+        "open site ", "open website ", "go to ", "open ",
+    ].iter().find_map(|p| lower.strip_prefix(p))?.trim();
+    for p in ["пожалуйста ", "сайт ", "страницу ", "please "] {
+        if let Some(next) = rest.strip_prefix(p) { rest = next.trim(); }
+    }
+    if rest.contains(' ') || rest.is_empty() || rest.len() > 240 || rest.ends_with(".exe") { return None; }
+    let raw = trimmed.split_whitespace().last()?.trim_end_matches(['.', '!', '?']);
+    let url = if raw.starts_with("https://") || raw.starts_with("http://") { raw.to_owned() }
+        else if raw.contains('.') && !raw.starts_with('.') && !raw.ends_with('.') { format!("https://{raw}") }
+        else { return None; };
+    if private_text(&url) || session::blocked(&url) { return None; }
+    Some(url)
+}
+
 /// Optional voice/text prefix routing long-horizon missions ("агент, ...", "кодекс, ...", "антигравити, ...")
 /// directly to an installed bidirectional external harness without disabling fast OpenCode Go for daily commands.
 fn split_agent_prefix(task: &str) -> (Option<String>, &str) {
@@ -509,7 +531,10 @@ impl Drive {
         let takeover = (busy && interrupted) || (input_changed && !stale);
         if let Some((reason, interrupt)) = interruption(self.stop.load(SeqCst), takeover, stale) {
             if interrupt { interrupt_typing(); }
-            crate::health(format_args!("interrupted reason={reason}"));
+            crate::health(format_args!(
+                "interrupted reason={reason} stop={} intr={} inp={} stale={} remote={}",
+                self.stop.load(SeqCst), interrupted, input_changed, stale, self.remote
+            ));
             return Err("Действие прервано".into());
         }
         if busy
@@ -763,6 +788,15 @@ impl Drive {
             let status = crate::i18n::bi("Window state verified.", "Состояние окна подтверждено.");
             self.result = Some(status.into());
             emit(status.into());
+            return Ok(());
+        }
+        if let Some(url) = quick_open_url(task)
+            && agent::start_url(&url).is_ok()
+        {
+            let label = if crate::i18n::ui() == crate::i18n::Lang::Ru { format!("Открыт сайт: {url}") } else { format!("Opened: {url}") };
+            self.caption = Some((crate::scene::window(), label.clone(), None));
+            self.result = Some(label.clone());
+            emit(label);
             return Ok(());
         }
         if let Some(target) = quick_open_app(task) {

@@ -48,7 +48,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "6.3.0";
+const VERSION: &str = "6.4.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -500,23 +500,24 @@ fn live(
                         emit("Отменено · слушаю".into());
                         continue;
                     }
-                    let invalid_origin = (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
-                    let changed_input = physical != voice::speech_input(dictate);
+                    let invalid_origin = literal && (dictate || origin.is_some()) && !origin.as_ref().is_some_and(voice::Origin::valid);
+                    let changed_input = literal && physical != voice::speech_input(dictate);
                     let recoverable = dictate && literal && origin.as_ref().is_some_and(|o| o.hotkey);
                     if (invalid_origin || changed_input) && !recoverable {
                         errors += 1;
                         missed_dictation |= dictate;
                         health(format_args!("skipped changed_origin input={changed_input} origin={invalid_origin}"));
-                        let hint = if dictate {
-                            i18n::bi("Input changed during speech. Repeat just that phrase.",
-                                "Ввод изменился во время речи. Повторите только эту фразу.")
-                        } else {
-                            i18n::bi("Input changed. Repeat the command in the target window.",
-                                "Окно или ввод изменились. Повторите команду в нужном окне.")
-                        };
+                        let hint = i18n::bi("Input changed during speech. Repeat just that phrase.",
+                            "Ввод изменился во время речи. Повторите только эту фразу.");
                         overlay::answer(scene::window(), hint, None);
                         emit(hint.into());
                         continue;
+                    }
+                    // For explicit voice commands (!literal), refresh stale origin (e.g. right after
+                    // switching to Control Mode or releasing Ctrl+Win / minimizing WinDive) so the
+                    // VERY FIRST command always executes instead of being silently dropped.
+                    if !literal && !origin.as_ref().is_some_and(voice::Origin::valid) {
+                        origin = None;
                     }
                     if dictate && literal {
                         overlay::hide();
@@ -692,6 +693,7 @@ pub fn work(
     mut emit: impl FnMut(String),
 ) -> Result<(), String> {
     let _com = Apartment::new()?;
+    let _health = HealthRun::begin();
     if task == "::update" {
         return update::check(&stop, &mut emit);
     }

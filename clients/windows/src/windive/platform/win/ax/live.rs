@@ -7,8 +7,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, LSFW_LOCK, LSFW_UNLOCK,
-    LockSetForegroundWindow, SetForegroundWindow, WindowFromPoint,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GA_ROOT, GetAncestor, GetForegroundWindow,
+    GetWindowThreadProcessId, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SetForegroundWindow,
+    SwitchToThisWindow, WindowFromPoint,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
@@ -20,20 +21,32 @@ impl Drop for FgLock {
     fn drop(&mut self) { if self.0 { unsafe { let _ = LockSetForegroundWindow(LSFW_UNLOCK); } } }
 }
 
-unsafe fn restore_fg(fg_before: windows::Win32::Foundation::HWND) -> (bool, bool) {
+unsafe fn restore_fg(fg_before: windows::Win32::Foundation::HWND, settle_ms: u64) -> (bool, bool) {
     unsafe {
+        if fg_before.is_invalid() { return (true, false); }
         let mut fg_after = GetForegroundWindow();
-        if fg_after == fg_before || fg_before.is_invalid() { return (fg_after == fg_before, false); }
+        if fg_after == fg_before && settle_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            fg_after = GetForegroundWindow();
+        }
+        if fg_after == fg_before { return (true, false); }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let cur = GetCurrentThreadId();
-        let after_tid = GetWindowThreadProcessId(fg_after, None);
-        let before_tid = GetWindowThreadProcessId(fg_before, None);
-        let a1 = after_tid != 0 && after_tid != cur && AttachThreadInput(cur, after_tid, true).as_bool();
-        let a2 = before_tid != 0 && before_tid != cur && before_tid != after_tid && AttachThreadInput(cur, before_tid, true).as_bool();
-        let _ = SetForegroundWindow(fg_before);
-        if a2 { let _ = AttachThreadInput(cur, before_tid, false); }
-        if a1 { let _ = AttachThreadInput(cur, after_tid, false); }
-        fg_after = GetForegroundWindow();
-        (fg_after == fg_before, fg_after == fg_before)
+        for attempt in 0..2 {
+            let after_tid = GetWindowThreadProcessId(fg_after, None);
+            let before_tid = GetWindowThreadProcessId(fg_before, None);
+            let a1 = after_tid != 0 && after_tid != cur && AttachThreadInput(cur, after_tid, true).as_bool();
+            let a2 = before_tid != 0 && before_tid != cur && before_tid != after_tid && AttachThreadInput(cur, before_tid, true).as_bool();
+            let _ = BringWindowToTop(fg_before);
+            let _ = SetForegroundWindow(fg_before);
+            if GetForegroundWindow() != fg_before { SwitchToThisWindow(fg_before, true); }
+            if a2 { let _ = AttachThreadInput(cur, before_tid, false); }
+            if a1 { let _ = AttachThreadInput(cur, after_tid, false); }
+            fg_after = GetForegroundWindow();
+            if fg_after == fg_before { break; }
+            if attempt == 0 { std::thread::sleep(std::time::Duration::from_millis(30)); }
+        }
+        (false, fg_after == fg_before)
     }
 }
 
@@ -354,10 +367,22 @@ impl LiveTree {
                 }
                 if let Some(p) = best {
                     let before_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
-                    for _ in 0..(delta.abs() / 360).clamp(1, 4) { let _ = p.Scroll(ScrollAmount_NoAmount, amt); }
-                    std::thread::sleep(std::time::Duration::from_millis(75));
-                    let after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
-                    let (fg_unchanged, fg_restored) = restore_fg(fg_before);
+                    let mut after_pct = before_pct;
+                    if before_pct >= 0.0 {
+                        let mag = ((delta.abs() as f64) / 30.0).clamp(if delta.abs() >= 300 { 12.0 } else { 5.0 }, 45.0);
+                        let step = if delta >= 0 { mag } else { -mag };
+                        let target = (before_pct + step).clamp(0.0, 100.0);
+                        if p.SetScrollPercent(windows::Win32::UI::Accessibility::UIA_ScrollPatternNoScroll, target).is_ok() {
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                        }
+                    }
+                    if before_pct < 0.0 || (after_pct - before_pct).abs() < 0.5 {
+                        for _ in 0..(delta.abs() / 360).clamp(1, 4) { let _ = p.Scroll(ScrollAmount_NoAmount, amt); }
+                        std::thread::sleep(std::time::Duration::from_millis(75));
+                        after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                    }
+                    let (fg_unchanged, fg_restored) = restore_fg(fg_before, 0);
                     return Ok(serde_json::json!({"ok":true,"background":true,"hwnd":window,"op":"scroll","dy":delta,"before_pct":before_pct,"after_pct":after_pct,"fg_unchanged":fg_unchanged,"fg_restored":fg_restored}));
                 }
                 if fit {
@@ -465,9 +490,22 @@ impl LiveTree {
                         let delta = dy.unwrap_or(360);
                         let amt = if delta >= 300 { ScrollAmount_LargeIncrement } else if delta > 0 { ScrollAmount_SmallIncrement } else if delta <= -300 { ScrollAmount_LargeDecrement } else { ScrollAmount_SmallDecrement };
                         let before_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
-                        p.Scroll(ScrollAmount_NoAmount, amt).map_err(err("scroll"))?;
+                        let mut after_pct = before_pct;
+                        if before_pct >= 0.0 {
+                            let mag = ((delta.abs() as f64) / 30.0).clamp(if delta.abs() >= 300 { 12.0 } else { 5.0 }, 45.0);
+                            let step = if delta >= 0 { mag } else { -mag };
+                            let target = (before_pct + step).clamp(0.0, 100.0);
+                            if p.SetScrollPercent(windows::Win32::UI::Accessibility::UIA_ScrollPatternNoScroll, target).is_ok() {
+                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                            }
+                        }
+                        if before_pct < 0.0 || (after_pct - before_pct).abs() < 0.5 {
+                            p.Scroll(ScrollAmount_NoAmount, amt).map_err(err("scroll"))?;
+                            after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+                        }
                         extra.insert("before_pct".into(), serde_json::json!(before_pct));
-                        extra.insert("after_pct".into(), serde_json::json!(p.CurrentVerticalScrollPercent().unwrap_or(-1.0)));
+                        extra.insert("after_pct".into(), serde_json::json!(after_pct));
                     } else {
                         let p = e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).map_err(err("scroll"))?;
                         p.ScrollIntoView().map_err(err("scroll"))?;
@@ -475,7 +513,7 @@ impl LiveTree {
                 }
                 _ => return Err("Unsupported bg_ax op".into()),
             }
-            let (fg_unchanged, fg_restored) = restore_fg(fg_before);
+            let (fg_unchanged, fg_restored) = restore_fg(fg_before, if op == "invoke" { 45 } else { 0 });
             let mut out = serde_json::json!({
                 "ok": true, "background": true, "hwnd": window, "op": op,
                 "name": node.name, "id": node.id, "fg_unchanged": fg_unchanged, "fg_restored": fg_restored,

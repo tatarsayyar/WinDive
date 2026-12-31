@@ -748,10 +748,11 @@ fn playback(
         let mut local = tiny::Local::start()?;
         let mut gate = Gate::new(addressed);
         gate.hotkey = dictate;
-        let mut frames = raw.chunks(FRAME * 2).chain(std::iter::repeat_n(&[][..], 52));
+        let mut frames = raw.chunks(FRAME * 2).chain(std::iter::repeat_n(&[][..], 75));
         let mut next = Instant::now();
         let mut draining = None;
         let mut count = 0;
+        let mut last_partial: Option<String> = None;
         loop {
             if stop.load(Ordering::Acquire) { return Err("Остановлено".into()); }
             if draining.is_none() && Instant::now() >= next {
@@ -779,10 +780,16 @@ fn playback(
                 continue;
             };
             let result = if msg.is_null() {
-                gate.flush_prefix()
+                gate.flush_prefix().or_else(|| {
+                    last_partial.take().and_then(|t| gate.recognized(t, Instant::now(), true, false, dictate))
+                })
             } else if let Some(text) = msg["final"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                last_partial = None;
                 let end = gate.last_voice.take().unwrap_or_else(Instant::now);
                 gate.recognized(text.into(), end, true, false, dictate)
+            } else if let Some(text) = msg["partial"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                last_partial = Some(text.to_owned());
+                continue;
             } else { continue };
             if let Some((text, end)) = result {
                 let origin = gate.onset.map(|focus| Origin {

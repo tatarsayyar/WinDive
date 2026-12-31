@@ -76,32 +76,27 @@ impl Drive {
 
     pub(super) fn leave_window(&mut self) -> Result<(), String> {
         let front = unsafe { GetForegroundWindow() };
-        let own = probe::pid_of(front) == std::process::id();
-        if !own && !front.is_invalid() {
+        let own = !front.is_invalid() && probe::pid_of(front) == std::process::id();
+        if !own {
             return Ok(());
         }
-        if own {
-            self.check(true)?;
-            unsafe {
-                let _ = ShowWindowAsync(front, SW_MINIMIZE);
-            }
-        }
+        self.check(false)?;
+        unsafe { let _ = ShowWindowAsync(front, SW_MINIMIZE); }
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(480) {
             self.check(false)?;
-            if self.physical != crate::platform::win::monitor::user_input_count() {
-                break;
-            }
             let h = unsafe { GetForegroundWindow() };
-            if !h.is_invalid() && probe::pid_of(h) != std::process::id() && unsafe { IsWindowVisible(h).as_bool() } {
+            if h.is_invalid() || (probe::pid_of(h) != std::process::id() && unsafe { IsWindowVisible(h).as_bool() }) {
                 if let Some(origin) = self.origin.as_mut() {
-                    origin.retarget(h.0 as isize)
+                    if !h.is_invalid() { origin.retarget(h.0 as isize); } else { self.origin = None; }
                 }
-                return self.check(true);
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(8));
         }
-        Err("Не удалось подтвердить фокус приложения.".into())
+        // Clear own-window origin even when desktop has no other visible window (e.g. after Minimize All).
+        self.origin = None;
+        Ok(())
     }
 }
 

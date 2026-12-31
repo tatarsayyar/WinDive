@@ -3,9 +3,9 @@
 
 pub(crate) fn id(role: &str) -> String {
     match role {
-        "live.google" => "gemini-3.1-flash-live-preview",
-        "live.fallback" => "gemini-2.5-flash-native-audio-preview-12-2025",
-        "live.openai" => "gpt-realtime-1.5",
+        "live.google" => "gemini-4-live",
+        "live.fallback" => "gemini-3.8-live",
+        "live.openai" => "gpt-realtime",
         "transcription.google" => "gemini-transcribe-live-1",
         _ => "gemini-3.5-flash-lite",
     }

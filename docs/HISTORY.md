@@ -6,6 +6,15 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 6.4.0 · 2026-12-31
+
+- **Исправление реальных сбоев режима управления, гибридный отказ без 30-с зависаний и быстрый запуск сайтов (`26 713` строк `.rs`, `122` юнит-теста):**
+  - **Исключён физический ввод слова `Enter` в адресную строку (`brain.rs`, `drive.rs`):** усилены `RULES`, `normalize_object` заменён на `expand_object()` + `split_trailing_enter()` + `looks_like_url()` (автоматически раскладывает `"Enter"` / `"{Enter}"` / `"\n"` / `"https://...Enter"` / `submit:true` в чистый `[type, press("enter")]`), добавлен мгновенный локальный путь `quick_open_url()` (`< 100 мс` через `ShellExecuteW` без печати в адресную строку).
+  - **Гибридный кросс-провайдерный failover без тайм-аутов (`brain.rs`, `brain/google.rs`, `drive/agent.rs`, `settings/registry.rs`):** введён бюджет `HttpBudget::Planner` (`11 с` вместо `25 с` ожидания одной модели), чередующийся каскад `planner_candidates()` (основная модель → лучший сохранённый альтернативный провайдер `GO`/`Google` → резервная быстрая модель → остальные DPAPI-провайдеры с `key_pool` cooldown), чёткий скриншот планировщика `1280px`, ретрай временного тайм-аута (`stagnant < 2`), немедленный выход по `step["finish"] == true` и актуальные ID Live-моделей (`gemini-4-live`, `gemini-3.8-live`, `gpt-realtime`).
+  - **Надёжная 1-я команда в режиме управления и точный фоновый UIA (`main.rs`, `drive/window.rs`, `platform/win/ax/live.rs`, `voice.rs`):** сброс устаревшего `origin` вместо тихого отбрасывания явных команд (`!literal`) после переключения режима или `Ctrl+Win`, устойчивый `leave_window()` после «Сверни все окна», глубокая фоновая прокрутка `SetScrollPercent` (`0% → 16–33%` в Explorer и Settings), усиленный возврат фокуса `restore_fg(45ms)` при асинхронных popup-диалогах (`bg_ax invoke`) и добор `last_partial` при EOF в `voice.rs`.
+
+WinDive.exe SHA-256 `6EDDA746DBC4C5E3F85AB508D8DCC13784EE4A95DBD5F59CDCA583BBF6092339`
+
 ## 6.3.0 · 2026-12-31
 
 - **Закрытие реальных слепых зон по результатам 3-персонной слепой приёмки (Ребёнок, Взрослый, Пожилой; `26 498` строк `.rs`, `0` предупреждений кода, `122` юнит-теста):**

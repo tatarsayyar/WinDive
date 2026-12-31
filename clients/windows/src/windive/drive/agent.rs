@@ -549,7 +549,7 @@ impl Drive {
             let ui = ax.map();
             let ui_count = ui.len();
             last_pointer = last_pointer.filter(|(owner, _)| *owner == view);
-            let jpeg = scene.annotated(1440, true, None, true, last_pointer.map(|(_, at)| at))
+            let jpeg = scene.annotated(1280, true, None, true, last_pointer.map(|(_, at)| at))
                 .map(|(b, _)| b)
                 .unwrap_or(frame.jpeg);
             if jpeg.is_empty() { continue; }
@@ -611,6 +611,11 @@ impl Drive {
                     last_note = Some(json!({"action":"invalid_plan","effect":"Return one valid JSON object matching schema."}));
                     continue;
                 }
+                Err(e) if stagnant < 2 && (e.contains("Истекло время") || e.contains("WinHTTP")) => {
+                    stagnant = stagnant.saturating_add(1);
+                    self.wait(150)?;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if let Some(first) = steps.first_mut().and_then(Value::as_object_mut)
@@ -625,6 +630,7 @@ impl Drive {
                 self.active()?;
                 if !scene.current() { continue 'observe; }
                 let kind = step["action"].as_str().unwrap_or_default().to_owned();
+                crate::health(format_args!("agent turn={turns} action={kind}"));
                 let v = step["value"].as_str().unwrap_or_default().to_owned();
                 if matches!(kind.as_str(), "list_windows"|"focus_window"|"minimize_window"|"maximize_window"|"restore_window"|"close_window") {
                     if guide_only { return Err(BLOCKED.into()); }
@@ -692,6 +698,9 @@ impl Drive {
                 }
                 if history.len() >= 64 { history.remove(0); }
                 history.push(json!({"action": kind, "value": if private_text(&v) { "[private]" } else { &v }}));
+                if step["finish"] == true {
+                    return Ok(());
+                }
                 transition = Some(Transition::new(window, hash, if kind == "scroll" { 150 } else { 110 }));
             }
         }
