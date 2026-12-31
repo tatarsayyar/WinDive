@@ -327,10 +327,6 @@ pub(super) struct Origin {
     epoch: Arc<AtomicU64>,
     generation: u64,
 }
-#[cfg(feature = "desktop-lab")]
-pub(super) fn track_for_check(done: &AtomicBool) {
-    capture::track_owners(done)
-}
 impl Origin {
     #[cfg(feature="desktop-lab")]
     pub(super) fn current_for_check() -> Self {

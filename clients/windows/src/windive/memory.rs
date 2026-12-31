@@ -110,7 +110,7 @@ impl MemoryStore {
                 let key = format!("mem:{id}");
                 let old = get(&tx, &key)?;
                 let kind = field(a, "kind", 8)?;
-                if !matches!(kind, "fact" | "pref" | "skill" | "episode") { return Err(BAD.into()); }
+                if !matches!(kind, "fact" | "pref" | "skill" | "episode" | "pitfall") { return Err(BAD.into()); }
                 let tags = a.get("tags").cloned().unwrap_or(json!([]));
                 if !tags.as_array().is_some_and(|v| v.len() <= 16 && v.iter().all(|t| clean(t, 64).is_ok())) {
                     return Err(BAD.into());
@@ -331,6 +331,57 @@ pub(crate) fn invoke(a: &Value) -> R<Value> {
         return Err(BAD.into());
     }
     store()?.call(a)
+}
+
+/// Record a structural `fail -> recover` pitfall into SurrealKV (0 secrets, bounded, deduped).
+pub(crate) fn record_pitfall(app: &str, failed_op: &str, recovery_op: &str) {
+    let app = app.trim();
+    let failed_op = failed_op.trim();
+    let recovery_op = recovery_op.trim();
+    if app.is_empty() || failed_op.is_empty() || recovery_op.is_empty()
+        || private(app) || private(failed_op) || private(recovery_op)
+    {
+        return;
+    }
+    let slug: String = format!("{app}_{failed_op}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .take(40)
+        .collect();
+    let text = format!("Avoid {failed_op} in {app}; use {recovery_op} instead.");
+    if text.len() > 240 || private(&text) { return; }
+    let _ = invoke(&json!({
+        "op": "remember",
+        "id": format!("pitfall_{slug}"),
+        "kind": "pitfall",
+        "app": app.chars().take(64).collect::<String>(),
+        "text": text,
+        "tags": ["pitfall", "auto"]
+    }));
+}
+
+/// Recall up to 3 relevant `pitfall` hints (<= 420 chars total) for user-message injection
+/// (NEVER mutates immutable system prompt / KV-cache prefix).
+pub(crate) fn pitfall_hints(app: &str, task: &str) -> Option<String> {
+    let query = format!("{app} {task}");
+    let q = query.trim();
+    if q.is_empty() || private(q) { return None; }
+    let res = invoke(&json!({
+        "op": "recall",
+        "kind": "pitfall",
+        "query": q.chars().take(240).collect::<String>(),
+        "limit": 3
+    })).ok()?;
+    let rows = res["memories"].as_array()?;
+    let mut out = String::new();
+    for r in rows {
+        if let Some(t) = r["text"].as_str() && !private(t) {
+            if !out.is_empty() { out.push_str(" | "); }
+            if out.len() + t.len() > 420 { break; }
+            out.push_str(t);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 pub(crate) fn maintenance(clear: bool) -> R<()> {
     let op = if clear { "clear" } else { "export" };

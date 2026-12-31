@@ -132,7 +132,7 @@ fn escape() {
         ESC_COUNT.store(1, SeqCst);
     }
 }
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(test)]
 pub fn exercise_escape() {
     on_key(27, true);
     on_key(27, false);
@@ -175,28 +175,37 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         CallNextHookEx(None, code, w, l)
     }
 }
-// RDP can echo a tagged absolute move as an untagged packet. Keep at most
-// one outstanding position, never a history of allowed pointer locations.
+// RDP can echo tagged absolute moves as delayed untagged packets. Keep at most
+// four outstanding own positions (consumed at most once each), never masking foreign moves.
 static AWAITING: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static RDP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TARGET: std::cell::Cell<Option<(i32,i32)>> = const { std::cell::Cell::new(None) };
+    static TARGETS: std::cell::RefCell<Vec<(i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 fn physical_move(point: (i32,i32), own: bool) -> bool {
     if !RDP.get() { return !own; }
-    if own {
-        TARGET.set(Some(point));
-        AWAITING.store(true,SeqCst);
-        return false;
-    }
-    let same = TARGET.take()==Some(point) && AWAITING.load(SeqCst);
-    if same { AWAITING.store(false,SeqCst); }
-    !same
+    TARGETS.with(|slot| {
+        let mut q = slot.borrow_mut();
+        if own {
+            if q.len() >= 4 { q.remove(0); }
+            q.push(point);
+            AWAITING.store(true, SeqCst);
+            return false;
+        }
+        if let Some(pos) = q.iter().position(|&p| p == point) {
+            q.remove(pos);
+            if q.is_empty() { AWAITING.store(false, SeqCst); }
+            return false;
+        }
+        q.clear();
+        AWAITING.store(false, SeqCst);
+        true
+    })
 }
 
 pub(super) fn settle_move(before: u64) -> Result<(),String> {
     let start = Instant::now();
-    while AWAITING.load(SeqCst) && start.elapsed() < Duration::from_millis(120) {
+    while AWAITING.load(SeqCst) && start.elapsed() < Duration::from_millis(45) {
         if user_input_count() != before || STOP.load(SeqCst) { return Err("Действие прервано".into()); }
         thread::sleep(Duration::from_millis(2));
     }

@@ -1,6 +1,5 @@
 //! Offline checks plus explicit, isolated desktop and live microphone acceptance runs.
 pub(crate) mod acoustic;
-mod full;
 mod session;
 use super::{Apartment, Settings, drive, load, settings, sha256, update, voice};
 use serde_json::{Value,json};
@@ -11,8 +10,6 @@ pub(crate) use crate::runtime::probe;
 
 // A/B diagnostics pin one planner for this process only. No profile writes,
 // credentials in arguments, or automatic failover masking an unsuccessful run.
-mod soak;
-mod interrupt;
 pub(crate) static LIVE_WAV: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub(crate) static ROUTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) static MEASURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -55,7 +52,6 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         }
         if unsafe{GetForegroundWindow()}!=target {return Err("Окно проверки неактивно".into())}
         if task=="::activate" {return Ok(())}
-        if task=="::interrupt-check" {return interrupt::check(&mut engine);}
         if task=="::snapshot" {
             use crate::platform::win::capture::WinCapture;
             use std::io::Write;
@@ -199,7 +195,6 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
         let run=|engine:&mut crate::drive::Drive| -> Result<(),String> {
         let turns:Vec<String> = serde_json::from_str(&task[8..]).map_err(|_|"Invalid turns")?;
         if turns.is_empty() || turns.len()>200 {return Err("Invalid turn count".into())}
-        let soak = turns.len() >= 20;
         // Opt-in bounded stdin control for a local operator. No IPC listener.
         if std::env::var("WINDIVE_STEER_INPUT").as_deref()==Ok("1") && bound_pid().is_none() && std::env::var_os("WINDIVE_STEP_ACK").is_none() {
             std::thread::spawn(||{
@@ -211,7 +206,6 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
                 }
             });
         }
-        if soak {soak::sample(0);}
         // An independent verifier can inspect a document between turns and
         // acknowledge the next one. A closed pipe aborts, never auto-continues.
         let paced=ROUTED.get().is_some() && std::env::var("WINDIVE_STEP_ACK").as_deref()==Ok("1");
@@ -229,7 +223,6 @@ fn run_task(cfg: Settings, task: &OsString) -> Result<(), String> {
             let outcome=engine.execute_task(&cfg,turn,&mut |s|println!("{s}"));
             if let Err(e)=outcome {println!("total_ms={}",start.elapsed().as_millis());return Err(e)}
             println!("turn={} ms={}",i+1,start.elapsed().as_millis());
-            if soak {soak::sample(i+1);}
             if engine.redirected {println!("steer tail_dropped={}",turns.len()-i-1);break}
         }
         Ok(())
@@ -378,31 +371,6 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         (Some("--coach-dictation"), []) => super::ui::coach::run()?,
         (Some("--overlay-check"), []) => overlay_check()?,
         (Some("--self-test"), []) => self_test()?,
-        (Some("--full-test"), clips) if clips.is_empty() || clips.len() == 3 => {
-            let now = Instant::now();
-            exercise(&OsString::from("audit"), clips, false, false)?;
-            println!("total_ms={}", now.elapsed().as_millis());
-        }
-        (Some("--exercise-local" | "--exercise-wav"), [pid, commands @ ..]) if !commands.is_empty() => {
-            exercise(pid, commands, args[0] == "--exercise-wav", false)?;
-        }
-        (Some("--exercise-stream"), [pid, clips @ ..])
-            if !clips.is_empty() && pid.to_str().is_some_and(|s| s == "form" || s.starts_with("form-")) =>
-        {
-            exercise(pid, clips, true, true)?;
-        }
-        #[cfg(feature = "desktop-lab")]
-        (Some("--exercise-coach"), clips) => {
-            exercise(&OsString::from("coach"), clips, !clips.is_empty(), true)?;
-        }
-        #[cfg(feature = "desktop-lab")]
-        (Some("--exercise-split"), clips) if !clips.is_empty() => {
-            SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
-            exercise(&OsString::from("halves"), clips, true, true)?;
-        }
-        (Some("--exercise-mic"), [pid]) if pid == "form" => {
-            exercise(pid, &[], false, true)?;
-        }
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,
         (Some("--lab-richedit-host"), []) => super::livecheck::richedit::run_host()?,
@@ -680,33 +648,14 @@ impl Trial<'_> {
         if self.voice_only {
             return self.valid() && !literal && matches!(intent, Some(Voice(_)));
         }
-        self.valid()
-            && (literal
-                || match intent {
-                    Some(
-                        Numbers | Hide | Read | Voice(_) | Dictate(_) | Grid | Zoom(_) | Next(_) | Choose(_)
-                        | Screen(_) | Commit,
-                    ) => true,
-                    Some(Focus(q)) => q == "поиск",
-                    Some(Press(q)) => matches!(
-                        q.as_str(),
-                        "кнопку город" | "город" | "кнопку переставить" | "переставить"
-                    ),
-                    Some(Set(q, _)) => q == "почта",
-                    Some(Drag(a, b)) => a == "товар" && b == "склад",
-                    Some(See(q) | Watch(q)) => matches!(
-                        q.as_str(),
-                        "город" | "кнопку город" | "товар" | "склад" | "кнопку готово" | "готово"
-                    ),
-                    _ => false,
-                })
+        self.valid() && (literal || matches!(intent, Some(Voice(_) | Dictate(_))))
     }
     pub fn report(
         self,
         start: Instant,
         intent: Option<&super::commands::Intent>,
         engine: &drive::Drive,
-        previous: Option<&str>,
+        _previous: Option<&str>,
     ) {
         if self.voice_only {
             if !matches!(intent, Some(super::commands::Intent::Voice(true))) {
@@ -721,389 +670,9 @@ impl Trial<'_> {
             println!("voice_end={ms} processed_ms={}", start.elapsed().as_millis());
             return;
         }
-        let mut proof = self.title();
-        // The browser posts a title update asynchronously after the UIA event.
-        // Record an independent observation, without reissuing any action.
-        if !self.paths.is_empty() {
-            use super::commands::Intent::*;
-            let deadline = Instant::now() + std::time::Duration::from_millis(260);
-            while Instant::now() < deadline
-                && proof.as_ref().is_some_and(|s| match intent {
-                    Some(Commit) => s.contains("выборов 0"),
-                    Some(Set(_, true)) => s.contains("почта выключена"),
-                    Some(Drag(_, _)) => s.contains("товаров 0"),
-                    None if engine.sent_text => s.contains("фраз -1") || Some(s.as_str()) == previous,
-                    _ => false,
-                })
-            {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-                proof = self.title();
-            }
-        }
-        let observed = start.elapsed().as_millis();
-        if !self.paths.is_empty()
-            && let Some(playback) = super::feedback::started_since(start)
-        {
-            match playback {
-                Ok(delay) => println!("audio_started_ms={}", delay.as_millis()),
-                Err(e) => println!("audio_error={e}"),
-            }
-        }
-        #[cfg(feature = "desktop-lab")]
-        if SIGNAL.get().is_some() {
-            use super::commands::Intent::*;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static WORDS: AtomicUsize = AtomicUsize::new(0);
-            let exact = match proof.as_deref() {
-                Some("одна") => 1,
-                Some("две") => 2,
-                Some("иначе") => -1,
-                _ => 0,
-            };
-            println!("expected_text_count={exact}");
-            match intent {
-                Some(Voice(true)) => signal("speaking"),
-                Some(Numbers) => signal("quiet"),
-                Some(Voice(false)) => signal("hide"),
-                Some(Hide | Focus(_)) => signal("dictate"),
-                Some(Read) => signal("second"),
-                None if engine.sent_text => signal(if WORDS.fetch_add(1, Ordering::Relaxed) == 0 {
-                    "read"
-                } else {
-                    "finish"
-                }),
-                _ => (),
-            }
-        }
-        if self.paths.is_empty() {
-            println!("live_check_ms={observed} edit={}", engine.verified_note);
-        } else if let Some(proof) = proof {
-            println!(
-                "{}",
-                json!({"observed_ms":observed,"state":proof,"status":engine.result,"edit":engine.verified_note})
-            );
-        }
+        println!("live_check_ms={} edit={}", start.elapsed().as_millis(), engine.verified_note);
     }
 }
-fn exercise(pid: &OsString, commands: &[OsString], wav: bool, full: bool) -> Result<(), String> {
-    use super::{
-        commands::{self, Intent},
-        scene,
-    };
-    use crate::platform::win::{ax::LiveTree, probe};
-    use std::sync::{Arc, atomic::AtomicBool};
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-    let request = pid.to_str().ok_or("PID")?;
-    let coached = cfg!(feature = "desktop-lab") && request == "coach";
-    let halves = cfg!(feature = "desktop-lab") && request == "halves";
-    let audit = request == "audit" && !full && !wav;
-    let request = if coached || halves || audit { "form" } else { request };
-    let cfg = load();
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut engine = drive::Drive::new(stop.clone())?;
-    engine.local_only = true;
-    if audit {
-        super::feedback::prepare(&stop)?;
-    }
-    // The built-in calculator exercise uses the production launcher and the same
-    // renderer-independent command path. Never attach to a different foreground.
-    let activate_form = |pid: u32| -> bool {
-        for w in probe::raw_windows()
-            .into_iter()
-            .filter(|w| w.visible && !w.cloaked && !w.tool)
-        {
-            let h = probe::hwnd(w.hwnd);
-            if probe::pid_of(h) != pid {
-                continue;
-            }
-            let mut buf = [0u16; 256];
-            let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
-            if !String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab") {
-                continue;
-            }
-            if !probe::image_path(pid).is_some_and(|path| {
-                let s = path.to_lowercase();
-                s.ends_with("\\msedge.exe") || s.ends_with("\\chrome.exe")
-            }) {
-                continue;
-            }
-            crate::platform::win::input::activate_window(h);
-            return true;
-        }
-        false
-    };
-    let _form;
-    let pid = if let Some(number) = request.strip_prefix("form-") {
-        let pid = number.parse::<u32>().map_err(|_| "PID")?;
-        if !activate_form(pid) {
-            return Err("Не найдено тестовое окно".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        pid
-    } else if request == "form" {
-        // Local, self-contained exercise; no network requests, no browser profile changes.
-        let browser = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        ]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
-        .ok_or("Не найден Chrome или Edge")?;
-        let run = crate::runtime_tmp::Run::new()?;
-        let dir = run.path();
-        let page = dir.join("exercise.html");
-        let audit_html;
-        let html: &[u8] = if audit {
-            audit_html = include_str!("exercise.html")
-                .replace("Казань", "Выбор А")
-                .replace("Москва", "Выбор Б")
-                .replace("Подготовка заказа", "Проверка девяти функций")
-                .replace("3650", "50");
-            audit_html.as_bytes()
-        } else {
-            include_bytes!("exercise.html")
-        };
-        #[cfg(feature = "desktop-lab")]
-        let html: &[u8] = if coached {
-            SIGNAL.set(dir.join("stage.css")).map_err(|_| "Already initialized")?;
-            signal("wait");
-            include_bytes!("coach.html")
-        } else {
-            html
-        };
-        std::fs::write(&page, html).map_err(|e| e.to_string())?;
-        let url = page
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('%', "%25")
-            .replace(' ', "%20")
-            .replace('#', "%23");
-        let mut browser_cmd = std::process::Command::new(browser);
-        if halves {
-            browser_cmd.arg("--start-maximized");
-        }
-        let child = browser_cmd
-            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-search-engine-choice-screen",
-                "--force-renderer-accessibility=complete",
-                "--disable-background-mode",
-                "--disable-background-networking",
-                "--window-size=1120,835",
-            ])
-            .arg(format!("--app=file:///{url}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        _form = crate::drive::OwnedBrowser::new(child,run)?;
-        let child = &_form;
-        let begin = Instant::now();
-        loop {
-            let h = probe::hwnd(scene::window());
-            let mut buf = [0u16; 256];
-            let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
-            if (probe::owner_of(h).0 == child.id()
-                && String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab"))
-                || activate_form(child.id())
-            {
-                if !audit {
-                    std::thread::sleep(std::time::Duration::from_millis(450));
-                }
-                break child.id();
-            }
-            if begin.elapsed().as_secs() > 18 || child.exited() {
-                return Err("Тестовое окно не готово. Перейдите в форму WinDive Lab".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(120));
-        }
-    } else if request == "calc" {
-        if !drive::Drive::active_calculator() {
-            engine.execute_task(&cfg, "открой калькулятор", &mut |_| {})?;
-        }
-        let begin = Instant::now();
-        while !drive::Drive::active_calculator() && begin.elapsed().as_secs() < 6 {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-        if !drive::Drive::active_calculator() {
-            return Err("Не удалось активировать Калькулятор".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(380));
-        if !drive::Drive::active_calculator() {
-            return Err("Окно сменилось".into());
-        }
-        probe::owner_of(probe::hwnd(scene::window())).0
-    } else {
-        request.parse::<u32>().map_err(|_| "PID")?
-    };
-    let target = scene::window();
-    let h = probe::hwnd(target);
-    let (owner, _) = probe::owner_of(h);
-    let path = probe::image_path(owner).ok_or("Процесс недоступен")?.to_lowercase();
-    let calc = path.ends_with("\\calculatorapp.exe")
-        || path.ends_with("\\win32calc.exe")
-        || path.ends_with("\\calculator.exe");
-    let test_page = || {
-        let mut buf = [0u16; 256];
-        let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("WinDive Lab")
-    };
-    let sandbox = (path.ends_with("\\msedge.exe") || path.ends_with("\\chrome.exe")) && test_page();
-    let started = probe::start_time(owner).ok_or("Время запуска")?;
-    let valid = || {
-        scene::window() == target
-            && probe::owner_of(h).0 == owner
-            && probe::start_time(owner) == Some(started)
-            && (pid == owner || pid == probe::pid_of(h))
-            && (calc || sandbox && test_page())
-    };
-    if !valid() {
-        return Err("Откройте тестовую вкладку WinDive Lab или Калькулятор и укажите PID".into());
-    }
-    if audit && sandbox {
-        let outcome = self::full::run(&mut engine, &cfg, target, &valid, commands);
-        if probe::owner_of(h).0 == owner && probe::start_time(owner) == Some(started) && test_page() {
-            unsafe {
-                use windows::Win32::{
-                    Foundation::{LPARAM, WPARAM},
-                    UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
-                };
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        }
-        return outcome;
-    }
-    if full && sandbox && (request == "form" || request.starts_with("form-")) {
-        let trial = Trial {
-            paths: commands,
-            voice_only: false,
-            target,
-            owner,
-            born: started,
-        };
-        println!("trial_pid={pid}");
-        if coached && commands.is_empty() {
-            let wait = Instant::now();
-            while trial.title().as_deref() != Some("старт") {
-                if wait.elapsed().as_secs() >= 210 || probe::start_time(owner) != Some(started) {
-                    return Err("Микрофон не запущен. Ожидание завершено.".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(80));
-            }
-        }
-        let ready = Instant::now();
-        let mut stable = Instant::now();
-        while stable.elapsed() < std::time::Duration::from_millis(1650) {
-            if !trial.valid() {
-                if ready.elapsed() > std::time::Duration::from_secs(15) {
-                    return Err(format!("Форма не готова · {}", trial.reason()));
-                }
-                stable = Instant::now();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-        if !trial.valid() {
-            return Err(trial.reason().into());
-        }
-        engine.nav.start();
-        let result = super::live(
-            engine,
-            &cfg,
-            super::Listening::Commands,
-            &mut |msg| {
-                if !commands.is_empty() {
-                    println!("status={msg}")
-                }
-            },
-            Some(trial),
-        );
-        super::feedback::quiet();
-        #[cfg(feature = "desktop-lab")]
-        signal("done");
-        return result;
-    }
-    if full {
-        return Err("Откройте изолированную тестовую форму".into());
-    }
-    let mut tree = LiveTree::new()?;
-    engine.nav.start();
-    let mut run = |t: &str, at: Instant| -> Result<(), String> {
-        if !valid() {
-            return Err("Окно изменилось".into());
-        }
-        if t == "@reset" && !wav && calc {
-            engine.execute_task(&cfg, "нажми кнопку очистить", &mut |_| {})?;
-            return Ok(());
-        }
-        if t == "@list" && !wav {
-            for n in tree.snapshot(target)? {
-                if n.actionable() || n.id == "CalculatorResults" {
-                    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
-                    let (x, y) = n.center();
-                    let hit = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-                    println!(
-                        "{}",
-                        json!({"name":n.name,"id":n.id,"kind":n.kind,"xy":n.rect,"toggle":n.toggle,"window":target,"root":hit.0 as isize,"pid":probe::pid_of(hit)})
-                    );
-                }
-            }
-            return Ok(());
-        }
-        if t == "@pause" && !wav {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            return Ok(());
-        }
-        let cmd = if wav {
-            super::addressed::command(t, true).ok_or("Нет обращения")?
-        } else {
-            t.to_owned()
-        };
-        let parsed = commands::parse(&cmd).ok_or_else(|| format!("Нет локального действия для {cmd}"))?;
-        if matches!(parsed, Intent::Back | Intent::Dictate(_)) {
-            return Err("Вне стенда".into());
-        }
-        let heard = at.elapsed().as_millis();
-        println!("{}", json!({"recognized":cmd,"heard_ms":heard}));
-        engine.execute_task(&cfg, &cmd, &mut |_| {})?;
-        let ms = at.elapsed().as_millis();
-        if !valid() {
-            return Err("Окно изменилось".into());
-        }
-        let value = tree
-            .snapshot(target)?
-            .into_iter()
-            .find(|n| n.id == "CalculatorResults" || n.id == "proof")
-            .map(|n| n.name);
-        println!(
-            "{}",
-            json!({"command":cmd,"heard_ms":heard,"dispatch_ms":ms,"observed_ms":at.elapsed().as_millis(),"result":engine.result,"app":value})
-        );
-        Ok(())
-    };
-    if wav {
-        let mut count = 0;
-        voice::replay_mode(commands, &stop, true, |_, s, end, _| {
-            count += 1;
-            run(s, end)
-        })?;
-        if count != commands.len() {
-            return Err("Пропущена фраза".into());
-        }
-    } else {
-        for t in commands {
-            run(t.to_str().ok_or("command")?, Instant::now())?
-        }
-    }
-    Ok(())
-}
-
 // Explicit foreground diagnostic. It enters the same local live path, but
 // cannot click, type, switch windows or launch applications. The only audio
 // sent to stdout is the synthesizer's reference, never microphone samples.

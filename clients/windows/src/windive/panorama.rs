@@ -711,7 +711,7 @@ pub(crate) fn crop_bgra(src: &Bgra, [x, y, cw, ch]: [usize; 4]) -> Option<Bgra> 
     Some(out)
 }
 
-fn upscale_2x(src: &Bgra) -> Bgra {
+pub(crate) fn upscale_2x(src: &Bgra) -> Bgra {
     let (w, h) = (src.width as usize, src.height as usize);
     let mut out = Bgra::black((w * 2) as u32, (h * 2) as u32);
     for y in 0..h {

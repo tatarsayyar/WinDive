@@ -38,10 +38,6 @@ pub(crate) struct OwnedBrowser {
     _run: Option<Run>,
 }
 impl OwnedBrowser {
-    #[cfg(feature = "desktop-lab")]
-    pub(crate) fn new(child: Child, run: Run) -> Result<Self> {
-        Self::with_mode(child, run, false)
-    }
     pub(crate) fn with_mode(child: Child, run: Run, keep_open: bool) -> Result<Self> {
         use std::os::windows::io::FromRawHandle;
         let mut owned = Self {
@@ -71,10 +67,6 @@ impl OwnedBrowser {
             AssignProcessToJobObject(job, HANDLE(owned.child.as_raw_handle())).map_err(|_| BAD)?;
         }
         Ok(owned)
-    }
-#[cfg(feature="desktop-lab")]
-    pub(crate) fn id(&self) -> u32 {
-        self.child.id()
     }
     pub(crate) fn exited(&self) -> bool {
         unsafe { WaitForSingleObject(HANDLE(self.child.as_raw_handle()), 0) == WAIT_OBJECT_0 }
@@ -139,6 +131,7 @@ fn spawn(visible: bool) -> Result<OwnedBrowser> {
             "--no-default-browser-check",
             "--disable-background-mode",
             "--disable-background-networking",
+            "--disable-backgrounding-occluded-windows",
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
             "about:blank",
@@ -739,6 +732,110 @@ fn respond(
         return Err(DENIED.into());
     }
     Ok(reply)
+}
+
+const BG_DOM_JS: &str = r#"(() => {
+  const els = [];
+  const q = document.querySelectorAll('a,button,input:not([type=password]),textarea,select,[role=button],[role=link],[role=tab],[role=textbox]');
+  let n = 0;
+  for (const el of q) {
+    if (n >= 60) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) continue;
+    const role = el.getAttribute('role') || el.tagName.toLowerCase();
+    const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\s+/g,' ').slice(0,80);
+    els.push({id: '@b' + (++n), role, name: label, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]});
+  }
+  const text = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g,' ').trim().slice(0, 2400);
+  return {url: location.href, title: document.title || '', text, elements: els};
+})()"#;
+
+static BG_TAB: std::sync::Mutex<(Option<Tab>, Vec<Value>)> = std::sync::Mutex::new((None, Vec::new()));
+
+/// Background managed headless CDP co-pilot: navigates, reads `@b1..@b60` interactive DOM
+/// targets, and clicks/types via CDP Input events with ZERO OS focus or mouse steals.
+pub(crate) fn bg_invoke(a: &Value) -> Result<Value> {
+    let op = a["op"].as_str().ok_or("browser op")?;
+    let mut guard = BG_TAB.lock().map_err(|_| "browser busy")?;
+    if op == "close" {
+        guard.0 = None;
+        guard.1.clear();
+        return Ok(json!({"ok": true, "closed": true}));
+    }
+    let mut noop = || Ok(());
+    fn ensure_tab<'a>(slot: &'a mut Option<Tab>, noop: &mut impl FnMut() -> Result<()>) -> Result<&'a mut Tab> {
+        let alive = slot.as_ref().is_some_and(|t| {
+            t.ws.can_write() && t.ws.can_read() && t.owned.as_ref().is_some_and(|b| !b.exited())
+        });
+        if !alive {
+            *slot = Some(Tab::launch(None, false, noop)?);
+        }
+        slot.as_mut().ok_or_else(|| BAD.into())
+    }
+    match op {
+        "nav" => {
+            let url = a["url"].as_str().filter(|u| web_url(u)).ok_or(DENIED)?;
+            let tab = ensure_tab(&mut guard.0, &mut noop)?;
+            let _ = tab.load(url, false, &mut noop)?;
+            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let els = snap["elements"].as_array().cloned().unwrap_or_default();
+            guard.1 = els.clone();
+            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 1600)}))
+        }
+        "read" => {
+            let tab = guard.0.as_mut().ok_or("No active background browser tab; call op=nav first.")?;
+            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let els = snap["elements"].as_array().cloned().unwrap_or_default();
+            guard.1 = els.clone();
+            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els, "text": plain(snap["text"].as_str().unwrap_or(""), 2000)}))
+        }
+        "tab" => {
+            let tab = ensure_tab(&mut guard.0, &mut noop)?;
+            match a["action"].as_str().unwrap_or("new") {
+                "new" => {
+                    tab.add(&mut noop)?;
+                    if let Some(url) = a["url"].as_str().filter(|u| web_url(u)) {
+                        let _ = tab.load(url, false, &mut noop)?;
+                    }
+                    Ok(json!({"ok": true, "tabs": tab.others.len() + 1}))
+                }
+                "prev" => {
+                    let other = tab.others.pop().ok_or("No previous background tab")?;
+                    tab.others.push(tab.session.replace(other).ok_or(BAD)?);
+                    Ok(json!({"ok": true, "tabs": tab.others.len() + 1}))
+                }
+                _ => Err("Unknown tab action".into()),
+            }
+        }
+        "act" => {
+            let target = a["target"].as_str().ok_or("target @bN required")?;
+            let el = guard.1.iter().find(|e| e["id"].as_str() == Some(target)).cloned()
+                .ok_or("Unknown @bN target; call op=read first")?;
+            let r: [i32; 4] = serde_json::from_value(el["rect"].clone()).map_err(|_| BAD)?;
+            let (cx, cy) = (f64::from(r[0] + r[2] / 2), f64::from(r[1] + r[3] / 2));
+            let tab = guard.0.as_mut().ok_or("No active background browser tab")?;
+            for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                let mut params = json!({"type": kind, "x": cx, "y": cy, "button": "left"});
+                if kind != "mouseMoved" { params["clickCount"] = json!(1); }
+                tab.call("Input.dispatchMouseEvent", params, &mut noop)?;
+            }
+            if let Some(text) = a["text"].as_str() {
+                if text.len() > 2048 || crate::drive::private_text(text) { return Err(DENIED.into()); }
+                tab.call("Input.insertText", json!({"text": text}), &mut noop)?;
+                if a["enter"] == true {
+                    for kind in ["keyDown", "keyUp"] {
+                        tab.call("Input.dispatchKeyEvent", json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}), &mut noop)?;
+                    }
+                }
+            }
+            sleep(Duration::from_millis(120));
+            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let els = snap["elements"].as_array().cloned().unwrap_or_default();
+            guard.1 = els.clone();
+            Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els}))
+        }
+        _ => Err("Unknown browser op".into()),
+    }
 }
 #[cfg(test)]
 mod tests {

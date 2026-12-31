@@ -97,6 +97,33 @@ impl Gpu {
             Ok(Self { rt, d3d, queue })
         }
     }
+    fn stream_window(&self, hwnd: HWND) -> Result<(Stream, u32, u32)> {
+        let access: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
+        let target: GraphicsCaptureItem = unsafe { access.CreateForWindow(hwnd)? };
+        retain_capture_module()?;
+        let sz = target.Size()?;
+        if sz.Width <= 0 || sz.Height <= 0 || u64::from(sz.Width as u32) * u64::from(sz.Height as u32) > 22_000_000 {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &self.rt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            sz,
+        )?;
+        let session = pool.CreateCaptureSession(&target)?;
+        let s = Stream {
+            session,
+            pool,
+            monitor: hwnd.0 as isize,
+            last: None,
+            readback: None,
+        };
+        s.session.SetIsCursorCaptureEnabled(false)?;
+        let _ = s.session.SetIsBorderRequired(false);
+        s.session.StartCapture()?;
+        Ok((s, sz.Width as u32, sz.Height as u32))
+    }
     fn stream(&self, id: isize) -> Result<Stream> {
         let access: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         let target: GraphicsCaptureItem = unsafe { access.CreateForMonitor(HMONITOR(id as _))? };
@@ -284,6 +311,25 @@ impl WinCapture {
     }
     pub fn monitor_pixels(&mut self, id: u32) -> Outcome<&Bgra> {
         Ok(self.monitor_snapshot(id)?.as_ref())
+    }
+    /// Background window capture via `CreateForWindow(HWND)` without bringing the window
+    /// to the foreground or disturbing user focus. Fails cleanly on minimized/invalid windows.
+    pub fn window_snapshot(&mut self, hwnd: HWND) -> Outcome<Arc<Bgra>> {
+        self.gpu.status().map_err(message)?;
+        let (mut s, w, h) = self.gpu.stream_window(hwnd).map_err(message)?;
+        let start = Instant::now();
+        loop {
+            if let Some(frame) = poll_frame(s.pool.TryGetNextFrame()).map_err(message)? {
+                let res = self.gpu.read(&mut s, &frame, w, h);
+                let _ = frame.Close();
+                res.map_err(message)?;
+                return s.last.clone().ok_or_else(|| "Кадр окна недоступен".into());
+            }
+            if start.elapsed() > Duration::from_millis(900) {
+                return Err("Нет фонового кадра окна".into());
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
     }
     pub fn grab(&mut self, id: u32, expected: [f64; 4]) -> Outcome<Frame> {
         if self.display_bounds(id) != Some(expected) {

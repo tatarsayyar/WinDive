@@ -12,7 +12,7 @@ Dictate in Russian, control Windows apps and move data between windows by voice 
 
 [SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
 
-Latest release: [WinDive 5.8.2](docs/HISTORY.md).
+Latest release: [WinDive 6.0.0](docs/HISTORY.md).
 
 **На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция на русском](docs/README.ru.md)
 

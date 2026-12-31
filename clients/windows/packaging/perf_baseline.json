@@ -1,0 +1,18 @@
+{
+  "schema": "WinDive-Perf-Baseline-v1",
+  "baseline_release": "5.8.1",
+  "target_release": "6.0.0",
+  "ceilings": {
+    "idle_ws_mib": 42.0,
+    "idle_priv_mib": 8.0,
+    "failover_ms": 350,
+    "mcp_status_ms": 15,
+    "orphans": 0,
+    "max_rs_lines": 48720
+  },
+  "baseline_581": {
+    "idle_ws_mib": 37.2,
+    "idle_priv_mib": 6.2,
+    "rs_lines": 48720
+  }
+}

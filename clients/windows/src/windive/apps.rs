@@ -382,10 +382,6 @@ pub(crate) fn is_browser_exe(image: &str) -> bool {
     let name = image.rsplit(['/', '\\']).next().unwrap_or_default();
     APPS.iter().any(|a| a.browser && a.exe.eq_ignore_ascii_case(name))
 }
-#[cfg(any(test, feature="desktop-lab"))]
-pub(crate) fn is_calc_exe(image: &str) -> bool {
-    alias(image.rsplit(['/', '\\']).next().unwrap_or_default()) == Some("calc.exe")
-}
 
 fn register_aliases(apps: &mut Map) {
     for app in APPS {
@@ -522,6 +518,6 @@ fn launcher_aliases_require_the_target_executable() {
     assert!(!apps.contains_key("codex"));
     assert!(!apps.contains_key("кодекс"));
     assert_eq!(apps["чат гпт"], r"C:\example\ChatGPT.exe");
-    assert!(is_calc_exe(r"C:\apps\CalculatorApp.exe"));
-    assert!(!is_calc_exe("calculator-helper.exe"));
+    assert_eq!(alias("CalculatorApp.exe"), Some("calc.exe"));
+    assert_eq!(alias("calculator-helper.exe"), None);
 }

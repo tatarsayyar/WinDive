@@ -118,7 +118,6 @@ impl Drive {
                         self.input.release_all()?;
                     }
                     "drag" | "strokes" => {
-                        let _precision = monitor::precision();
                         let lines = if kind == "drag" {
                             json!([[[step["x"], step["y"]], [step["x2"], step["y2"]]]])
                         } else {
@@ -134,65 +133,29 @@ impl Drive {
                             let mut path = Vec::new();
                             for xy in line.as_array().filter(|v| v.len() >= 2).ok_or("stroke")? {
                                 let p = point(&xy[0], &xy[1])?;
-                                if !hit(owner, p) {
-                                    return Err("outside".into());
-                                }
+                                if !hit(owner, p) { return Err("outside".into()); }
                                 total += 1;
-                                if total > 3000 {
-                                    return Err("points".into());
-                                }
+                                if total > 3000 { return Err("points".into()); }
                                 path.push(p);
                             }
                             paths.push(path);
                         }
-                        let spacing = if crate::voice::session_rdp() { 12 } else { 4 };
-                        for path in paths {
-                            self.check(true)?;
-                            let a = path[0];
-                            if crate::scene::window() != owner || !hit(owner, a) {
-                                return Err("focus".into());
-                            }
-                            self.input.pencil_move(a.x, a.y)?;
-                            self.wait(20)?;
-                            self.check(true)?;
-                            if crate::scene::window()!=owner || !hit(owner,a){return Err("focus".into());}
-                            self.input.post(&[E::MouseDown { button: Button::Left }])?;
-                            for pair in path.windows(2) {
-                                let (a, b) = (pair[0], pair[1]);
-                                let n = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y)).div_ceil(spacing).max(1) as i32;
-                                for i in 1..=n {
-                                    self.check(true)?;
-                                    if Instant::now() > deadline {
-                                        return Err("timeout".into());
-                                    }
-                                    let p = POINT {
-                                        x: a.x + (b.x - a.x) * i / n,
-                                        y: a.y + (b.y - a.y) * i / n,
-                                    };
-                                    if crate::scene::window() != owner || !hit(owner, p) {
-                                        return Err("focus".into());
-                                    }
-                                    self.input.pencil_move(p.x, p.y)?;
-                                    std::thread::sleep(Duration::from_millis(2));
+                        let stop_ref = self.stop.clone();
+                        let before_in = before;
+                        super::spinal::execute_strokes(
+                            &mut self.input,
+                            &paths,
+                            |p| {
+                                if stop_ref.load(SeqCst) || before_in != monitor::user_input_count() {
+                                    return Err("takeover".into());
                                 }
-                            }
-                            self.input.release_all()?;
-                            // Drawing surfaces can sample the current cursor while
-                            // processing button-up. Wait for capture to return before
-                            // moving the pointer to a disconnected stroke.
-                            if kind == "strokes" {
-                                self.wait(24)?;
-                                let mut info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO::default();
-                                info.cbSize = std::mem::size_of_val(&info) as u32;
-                                for _ in 0..12 {
-                                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(0, &mut info) }
-                                        .map_err(|_|"capture")?;
-                                    if info.hwndCapture.is_invalid() { break; }
-                                    self.wait(10)?;
+                                if crate::scene::window() != owner || !hit(owner, p) {
+                                    return Err("focus".into());
                                 }
-                                if !info.hwndCapture.is_invalid() { return Err("capture".into()); }
-                            }
-                        }
+                                Ok(())
+                            },
+                            deadline,
+                        )?;
                     }
                     _ => return Err("unsupported".into()),
                 }

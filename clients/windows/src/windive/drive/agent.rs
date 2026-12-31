@@ -1192,25 +1192,21 @@ impl Drive {
                 let arr = a["points"].as_array().ok_or(STALE)?;
                 let mut raw = Vec::with_capacity(arr.len() / 2);
                 for pair in arr.chunks_exact(2) {
-                    raw.push(targets.point(&json!({"x": pair[0], "y": pair[1]}), false)?);
+                    let (x, y) = targets.point(&json!({"x": pair[0], "y": pair[1]}), false)?;
+                    raw.push(windows::Win32::Foundation::POINT { x, y });
                 }
-                let mut dense = Vec::with_capacity(raw.len() * 4);
-                for seg in raw.windows(2) {
-                    let (x0, y0) = seg[0];
-                    let (x1, y1) = seg[1];
-                    let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64) / 10.0).ceil().clamp(1.0, 40.0) as i32;
-                    if dense.is_empty() {
-                        dense.push((x0, y0));
-                    }
-                    for k in 1..=dist {
-                        dense.push((x0 + (x1 - x0) * k / dist, y0 + (y1 - y0) * k / dist));
-                    }
-                }
-                if dense.len() > 1200 {
-                    let stride = (dense.len() + 1199) / 1200;
-                    dense = dense.into_iter().step_by(stride).collect();
-                }
-                navigator::pencil(&mut self.input, g, &dense)
+                let deadline = Instant::now() + Duration::from_secs(5);
+                super::spinal::execute_strokes(
+                    &mut self.input,
+                    &[raw],
+                    |p| {
+                        if !g.valid() || !g.view.is_some_and(|v| v.contains((p.x, p.y))) {
+                            return Err(STALE.into());
+                        }
+                        Ok(())
+                    },
+                    deadline,
+                )
             }
             "drag" => {
                 if let Some(id) = a.get("from_id") {
@@ -1318,6 +1314,7 @@ impl Drive {
         let mut done_verified = false;
         let mut completed_steps = 0u32;
         let mut changed_at: Option<u32> = None;
+        let mut last_failure: Option<(u32, String, String)> = None;
         let mut planner_requests = 0u32;
         let mut previous_slot = None;
         #[cfg(feature="desktop-lab")]
@@ -1523,6 +1520,14 @@ impl Drive {
             if !working_memo.is_empty() {
                 context.push(json!({"action":"memo","text":working_memo}));
             }
+            if turns == 1
+                && let Some(app_name) = probe::image_path(probe::owner_of(probe::hwnd(window)).0)
+                    .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+                && let Some(hints) = crate::memory::pitfall_hints(&app_name, task)
+            {
+                // User-turn injection only; system prompt remains immutable for KV-cache hits.
+                context.push(json!({"action":"hints","text":hints}));
+            }
             if !is_browser && !guide_only && let Some(cell) = crate::excel::active_address() {
                 context.push(json!({"action":"excel_cell","active_cell":cell,"hint":"Type value then press Enter to commit."}));
             }
@@ -1716,8 +1721,17 @@ impl Drive {
                     let selected = crate::duplex::select_unique(window, value, || guard.valid() && self.active().is_ok());
                     if selected != Ok(true) {
                         stagnant_turns = stagnant_turns.saturating_add(1);
+                        let app_name = probe::image_path(probe::owner_of(probe::hwnd(window)).0)
+                            .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+                            .unwrap_or_default();
+                        last_failure = Some((turns, app_name, "select_text".into()));
                         last_note = Some(json!({"action":"select_text","effect":"Could not select exact phrase via native edit. Try click/double_click or keyboard selection instead."}));
                         continue 'observe;
+                    }
+                    if let Some((fail_turn, app, failed_op)) = last_failure.take()
+                        && turns.saturating_sub(fail_turn) <= 3
+                    {
+                        crate::memory::record_pitfall(&app, &failed_op, "select_text");
                     }
                     self.check(true)?;
                     crate::diagnostic::effect(crate::diagnostic::Effect::SelectionVerified);
@@ -1730,6 +1744,10 @@ impl Drive {
                     Ok(r) => r,
                     Err(e) if act == "browser_read" && e.starts_with("CDP:") => {
                         stagnant_turns = stagnant_turns.saturating_add(1);
+                        let app_name = probe::image_path(probe::owner_of(probe::hwnd(window)).0)
+                            .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+                            .unwrap_or_default();
+                        last_failure = Some((turns, app_name, "browser_read".into()));
                         last_note = Some(json!({"action":"unavailable","effect":"browser_read (CDP) unavailable in this window. Read from screenshot and UIA instead."}));
                         continue 'observe;
                     }

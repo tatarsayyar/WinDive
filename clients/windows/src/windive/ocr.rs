@@ -296,9 +296,10 @@ pub(crate) fn scan_blind(bgra: &[u8], w: u32, h: u32, origin: (i32,i32), uia_nod
 }
 
 /// Run OCR directly on a small pixel sub-crop (e.g. Action-Effect Diff Crop or zoomed ROI)
-/// without the full-frame `uia_nodes > 4` barrier.
+/// without the full-frame `uia_nodes > 4` barrier. Upscales tiny crops (<180x120) by 2x
+/// so single-digit / compact UI changes (e.g. Calculator display) read cleanly.
 pub(crate) fn scan_crop(p: &crate::platform::frame::Bgra, [x, y, w, h]: [f64; 4], crop_px: [usize; 4]) -> Vec<Line> {
-    let Some(crop) = crate::panorama::crop_bgra(p, crop_px) else { return Vec::new() };
+    let Some(mut crop) = crate::panorama::crop_bgra(p, crop_px) else { return Vec::new() };
     let sx = w / f64::from(p.width.max(1));
     let sy = h / f64::from(p.height.max(1));
     let bounds = [
@@ -307,6 +308,9 @@ pub(crate) fn scan_crop(p: &crate::platform::frame::Bgra, [x, y, w, h]: [f64; 4]
         crop.width as f64 * sx,
         crop.height as f64 * sy,
     ];
+    if crop.width < 180 || crop.height < 120 {
+        crop = crate::panorama::upscale_2x(&crop);
+    }
     frame(&crop, bounds, 0)
 }
 

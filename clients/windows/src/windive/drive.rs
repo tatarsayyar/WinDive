@@ -1,9 +1,8 @@
 pub(crate) mod agent;
 mod cdp;
-pub(crate) use cdp::browser_path;
+pub(crate) use cdp::{bg_invoke as browser_bg, browser_path};
+pub(crate) mod spinal;
 pub(crate) mod steer;
-#[cfg(feature="desktop-lab")]
-pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;
 mod draft;
@@ -591,12 +590,6 @@ impl Drive {
             thread::sleep(Duration::from_millis(10))
         }
         Ok(())
-    }
-    #[cfg(feature="desktop-lab")]
-    pub(super) fn active_calculator() -> bool {
-        let hwnd = unsafe { GetForegroundWindow() };
-        let pid = crate::platform::win::probe::owner_of(hwnd).0;
-        crate::platform::win::probe::image_path(pid).is_some_and(|p|crate::apps::is_calc_exe(&p))
     }
     // A previous step may have moved focus. Never reuse a batch's starting
     // target to authorize Enter or Space on a different control.
