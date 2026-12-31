@@ -12,6 +12,7 @@ mod platform;
 mod duplex;
 mod excel;
 mod feedback;
+mod fusion;
 mod live_fast;
 mod settings_cmd;
 mod i18n;
@@ -271,6 +272,7 @@ fn live(
         Ready,
         Paused,
         FinishDictation,
+        Undo,
         Mode(bool, Instant),
         Text(
             u64,
@@ -349,16 +351,30 @@ fn live(
                 }
                 if let Some(next) = command.filter(|v| *v != Control::Stop) {
                     if feedback::reject_echo(end, false, &text) { return; }
-                    if fast || next == Control::Live {
-                        if fast && next == Control::Live { return; }
-                        if trial.is_none() { ui::switch_voice(if next == Control::ToggleCommand { Control::Command } else { next }); }
+                    if next == Control::Undo {
+                        let _ = tx.send(Event::Undo);
+                        return;
+                    }
+                    if next == Control::Pause {
+                        feedback::earcon(feedback::Earcon::Done);
                         finished.store(true, SeqCst);
                         if dictate { let _ = tx.send(Event::FinishDictation); }
                         else { flag.store(true, SeqCst); win::monitor::interrupt_typing(); }
                         return;
                     }
-                    let target = if next == Control::ToggleCommand { !dictate } else { next == Control::Dictate };
+                    if fast || next == Control::Live {
+                        if fast && next == Control::Live { return; }
+                        if trial.is_none() { ui::switch_voice(if matches!(next, Control::ToggleCommand | Control::Agent) { Control::Command } else { next }); }
+                        finished.store(true, SeqCst);
+                        if dictate { let _ = tx.send(Event::FinishDictation); }
+                        else { flag.store(true, SeqCst); win::monitor::interrupt_typing(); }
+                        return;
+                    }
+                    let target = if next == Control::ToggleCommand { !dictate }
+                        else if next == Control::Agent { false }
+                        else { next == Control::Dictate };
                     if target != dictate || wake_required.load(SeqCst) != target {
+                        feedback::earcon(if target { feedback::Earcon::Start } else { feedback::Earcon::Command });
                         correction = None;
                         // Drain the preceding literal FIFO before switching. A
                         // command-to-dictation switch still cancels active work.
@@ -569,6 +585,21 @@ fn live(
                         }
                         .into(),
                     )
+                }
+                Ok(Event::Undo) => {
+                    match duplex.undo_last(&mut engine) {
+                        Ok(n) => {
+                            feedback::earcon(feedback::Earcon::Undo);
+                            health(format_args!("voice_undo chars={n}"));
+                            overlay::answer(scene::window(), i18n::bi("Last phrase undone.", "Последняя фраза отменена."), None);
+                            emit("Фраза отменена".into());
+                        }
+                        Err(e) => {
+                            feedback::earcon(feedback::Earcon::Error);
+                            overlay::answer(scene::window(), &e, None);
+                            emit(e);
+                        }
+                    }
                 }
                 Ok(Event::Paused) => {
                     overlay::hide();

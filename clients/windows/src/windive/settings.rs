@@ -139,6 +139,9 @@ pub(crate) fn valid_word(s: &str) -> bool {
 }
 
 pub(crate) const DEFAULT_CONTROL_WORD: &str = "Ракомакафо";
+pub(crate) const DEFAULT_PAUSE_WORD: &str = "пауза диктовки";
+pub(crate) const DEFAULT_AGENT_WORD: &str = "спроси агента";
+pub(crate) const DEFAULT_UNDO_WORD: &str = "отмени фразу";
 
 #[derive(Clone)]
 pub(crate) struct AudioPrefs {
@@ -157,6 +160,12 @@ pub(crate) struct AudioPrefs {
     pub mission_isolated: bool,
     pub hotkey_mode_set: bool,
     pub control_word: String,
+    pub pause_word: String,
+    pub agent_word: String,
+    pub undo_word: String,
+    pub earcons: bool,
+    pub narrate_delta: bool,
+    pub always_on_kws: bool,
     pub mic: String,
     pub tts_voice: TtsVoice,
 }
@@ -177,6 +186,12 @@ impl Default for AudioPrefs {
             hotkey_mode: 1,
             hotkey_mode_set: false,
             control_word: DEFAULT_CONTROL_WORD.to_owned(),
+            pause_word: DEFAULT_PAUSE_WORD.to_owned(),
+            agent_word: DEFAULT_AGENT_WORD.to_owned(),
+            undo_word: DEFAULT_UNDO_WORD.to_owned(),
+            earcons: false,
+            narrate_delta: false,
+            always_on_kws: false,
             mic: String::new(),
             tts_voice: TtsVoice::default(),
         }
@@ -186,6 +201,26 @@ impl AudioPrefs {
     pub(crate) fn control_word_display(&self) -> &str {
         let trimmed = self.control_word.trim();
         if trimmed.is_empty() { DEFAULT_CONTROL_WORD } else { trimmed }
+    }
+    pub(crate) fn pause_word_display(&self) -> &str {
+        let trimmed = self.pause_word.trim();
+        if trimmed.is_empty() { DEFAULT_PAUSE_WORD } else { trimmed }
+    }
+    pub(crate) fn agent_word_display(&self) -> &str {
+        let trimmed = self.agent_word.trim();
+        if trimmed.is_empty() { DEFAULT_AGENT_WORD } else { trimmed }
+    }
+    pub(crate) fn undo_word_display(&self) -> &str {
+        let trimmed = self.undo_word.trim();
+        if trimmed.is_empty() { DEFAULT_UNDO_WORD } else { trimmed }
+    }
+    pub(crate) fn all_codewords(&self) -> Vec<String> {
+        vec![
+            self.control_word_display().to_owned(),
+            self.pause_word_display().to_owned(),
+            self.agent_word_display().to_owned(),
+            self.undo_word_display().to_owned(),
+        ]
     }
     /// Active external harness ID ("" = built-in Fast API cascade).
     pub(crate) fn active_harness(&self) -> &str {
@@ -233,12 +268,18 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         (Some(2), false) => 2,
         _ => 1,
     };
-    let control_word = parsed["control_word"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| valid_word(s))
-        .unwrap_or(DEFAULT_CONTROL_WORD)
-        .to_owned();
+    let read_word = |key: &str, default: &str| {
+        parsed[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| valid_word(s))
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let control_word = read_word("control_word", DEFAULT_CONTROL_WORD);
+    let pause_word = read_word("pause_word", DEFAULT_PAUSE_WORD);
+    let agent_word = read_word("agent_word", DEFAULT_AGENT_WORD);
+    let undo_word = read_word("undo_word", DEFAULT_UNDO_WORD);
     let spoken_explicit = parsed["spoken_explicit"].as_bool().unwrap_or(false);
     // Spoken narration is strictly OFF by default until explicitly opted in.
     let spoken = spoken_explicit && parsed["spoken"].as_bool().unwrap_or(false);
@@ -268,6 +309,12 @@ fn audio_from_json(parsed: &Value) -> AudioPrefs {
         hotkey_mode,
         hotkey_mode_set: explicit,
         control_word,
+        pause_word,
+        agent_word,
+        undo_word,
+        earcons: parsed["earcons"].as_bool().unwrap_or(false),
+        narrate_delta: parsed["narrate_delta"].as_bool().unwrap_or(false),
+        always_on_kws: parsed["always_on_kws"].as_bool().unwrap_or(false),
         spoken,
         spoken_explicit,
         mic: parsed["mic"].as_str().unwrap_or_default().to_owned(),
@@ -309,6 +356,12 @@ fn audio_json(p: &AudioPrefs) -> Value {
         "hotkey_mode": p.hotkey_mode,
         "hotkey_mode_set": p.hotkey_mode_set,
         "control_word": p.control_word_display(),
+        "pause_word": p.pause_word_display(),
+        "agent_word": p.agent_word_display(),
+        "undo_word": p.undo_word_display(),
+        "earcons": p.earcons,
+        "narrate_delta": p.narrate_delta,
+        "always_on_kws": p.always_on_kws,
         "tts_voice": p.tts_voice.id(),
     })
 }

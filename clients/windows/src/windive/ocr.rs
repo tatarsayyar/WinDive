@@ -209,8 +209,8 @@ impl Scan {
 
 const OCR_MAX_SIDE: u32 = 1280;
 
-// Downscale large BGRA frames before piping to winocr.exe to cut pipe traffic and
-// PaddleOCR detection latency without touching the original masked buffer.
+// Box-filtered downscale of large BGRA frames before piping to winocr.exe
+// using platform::frame::downscale_ref for sharper small-glyph retention.
 fn downscale_bgra(src: &[u8], w: u32, h: u32, max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
     let long = w.max(h);
     if w == 0 || h == 0 || long <= max_side {
@@ -218,21 +218,9 @@ fn downscale_bgra(src: &[u8], w: u32, h: u32, max_side: u32) -> Option<(Vec<u8>,
     }
     let scale = f64::from(max_side) / f64::from(long);
     let nw = ((f64::from(w) * scale).round() as u32).max(1);
-    let nh = ((f64::from(h) * scale).round() as u32).max(1);
-    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
-    let stride = w as usize * 4;
-    for y in 0..nh as usize {
-        let sy = (y * h as usize) / nh as usize;
-        let row = &src[sy * stride..sy * stride + stride];
-        let dst_row = &mut out[y * nw as usize * 4..(y + 1) * nw as usize * 4];
-        for x in 0..nw as usize {
-            let sx = (x * w as usize) / nw as usize;
-            let s = sx * 4;
-            let d = x * 4;
-            dst_row[d..d + 4].copy_from_slice(&row[s..s + 4]);
-        }
-    }
-    Some((out, nw, nh))
+    let bgra = crate::platform::frame::Bgra { width: w, height: h, data: src.to_vec() };
+    let small = crate::platform::frame::downscale_ref(&bgra, nw);
+    Some((small.data, small.width, small.height))
 }
 
 // winocr.exe --bgra WIDTH HEIGHT: tightly packed BGRA on stdin, UTF-8 JSONL on stdout.
@@ -305,6 +293,21 @@ pub(crate) fn scan_blind(bgra: &[u8], w: u32, h: u32, origin: (i32,i32), uia_nod
         return Vec::new();
     }
     scan.lines
+}
+
+/// Run OCR directly on a small pixel sub-crop (e.g. Action-Effect Diff Crop or zoomed ROI)
+/// without the full-frame `uia_nodes > 4` barrier.
+pub(crate) fn scan_crop(p: &crate::platform::frame::Bgra, [x, y, w, h]: [f64; 4], crop_px: [usize; 4]) -> Vec<Line> {
+    let Some(crop) = crate::panorama::crop_bgra(p, crop_px) else { return Vec::new() };
+    let sx = w / f64::from(p.width.max(1));
+    let sy = h / f64::from(p.height.max(1));
+    let bounds = [
+        x + crop_px[0] as f64 * sx,
+        y + crop_px[1] as f64 * sy,
+        crop.width as f64 * sx,
+        crop.height as f64 * sy,
+    ];
+    frame(&crop, bounds, 0)
 }
 
 pub(crate) fn frame(p: &crate::platform::frame::Bgra, [x,y,w,h]: [f64;4], nodes: usize) -> Vec<Line> {

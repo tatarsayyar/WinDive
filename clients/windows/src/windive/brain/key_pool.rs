@@ -76,7 +76,21 @@ struct SlotKey {
     model: String,
 }
 
-static COOLDOWNS: LazyLock<Mutex<HashMap<SlotKey, Instant>>> = LazyLock::new(Mutex::default);
+struct Entry {
+    until: Instant,
+    open: bool,
+    strikes: u8,
+}
+
+static COOLDOWNS: LazyLock<Mutex<HashMap<SlotKey, Entry>>> = LazyLock::new(Mutex::default);
+
+fn backoff(strikes: u8, denied: bool) -> Duration {
+    if denied || strikes >= 4 {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(1 << strikes)
+    }
+}
 
 pub(crate) fn is_quota_error(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
@@ -98,39 +112,84 @@ pub(crate) fn is_daily_quota(msg: &str) -> bool {
 }
 
 pub(crate) fn available(origin: &str, key: &str, model: &str) -> bool {
-    let kh = key_id(key);
+    let kh = if key.is_empty() { 0 } else { key_id(key) };
     let now = Instant::now();
     let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, until| *until > now);
-    let key_wide = SlotKey { origin: origin.to_owned(), key_hash: kh, model: String::new() };
-    if map.get(&key_wide).is_some_and(|u| *u > now) {
+    map.retain(|_, e| e.until + Duration::from_secs(90) > now);
+    let check = |k: SlotKey| map.get(&k).is_some_and(|e| e.open && e.until > now);
+    // Check model-wide (key_hash=0) outages and key-wide/exact cooldowns in one table.
+    if check(SlotKey { origin: origin.to_owned(), key_hash: 0, model: String::new() })
+        || (!model.is_empty() && check(SlotKey { origin: origin.to_owned(), key_hash: 0, model: model.to_owned() }))
+    {
         return false;
     }
-    let exact = SlotKey { origin: origin.to_owned(), key_hash: kh, model: model.to_owned() };
-    !map.get(&exact).is_some_and(|u| *u > now)
+    if kh != 0 {
+        if check(SlotKey { origin: origin.to_owned(), key_hash: kh, model: String::new() })
+            || (!model.is_empty() && check(SlotKey { origin: origin.to_owned(), key_hash: kh, model: model.to_owned() }))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn record(origin: &str, key: &str, model: &str, error: Option<&str>) {
-    let kh = key_id(key);
+    let now = Instant::now();
     let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
-    let key_wide = SlotKey { origin: origin.to_owned(), key_hash: kh, model: String::new() };
-    let exact = SlotKey { origin: origin.to_owned(), key_hash: kh, model: model.to_owned() };
     let Some(err) = error else {
-        map.remove(&key_wide);
-        map.remove(&exact);
+        let kh = if key.is_empty() { 0 } else { key_id(key) };
+        map.retain(|k, _| {
+            !(k.origin == origin
+                && (kh == 0 || k.key_hash == kh || k.key_hash == 0)
+                && (model.is_empty() || k.model == model || k.model.is_empty()))
+        });
         return;
     };
     let lower = err.to_ascii_lowercase();
-    let now = Instant::now();
-    if lower.contains("401") || lower.contains("403") || lower.contains("unauthenticated") || lower.contains("invalid_api_key") {
-        map.insert(key_wide, now + KEY_DENIED_COOLDOWN);
+    let network = err.contains("WinHTTP") || err.starts_with("Истекло время") || err.contains("HTTP 408");
+    let server_5xx = err.contains("HTTP 5");
+    let model_outage = network || server_5xx;
+    let denied = lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid_api_key")
+        || err.contains("HTTP 429 key");
+    let kh = if key.is_empty() || model_outage { 0 } else { key_id(key) };
+    let slot = SlotKey {
+        origin: origin.to_owned(),
+        key_hash: kh,
+        model: if denied { String::new() } else { model.to_owned() },
+    };
+    let strikes = map
+        .get(&slot)
+        .filter(|e| e.until + Duration::from_secs(90) > now)
+        .map_or(1, |e| e.strikes.saturating_add(1));
+    let dur = if denied {
+        KEY_DENIED_COOLDOWN
     } else if is_quota_error(err) {
-        let dur = if is_daily_quota(err) {
+        if is_daily_quota(err) {
             Duration::from_secs(seconds_until_pt_midnight(now_unix()))
         } else {
             MINUTE_COOLDOWN
-        };
-        map.insert(exact, now + dur);
+        }
+    } else if model_outage {
+        Duration::from_secs(25)
+    } else {
+        backoff(strikes, false)
+    };
+    let open = denied || strikes > 1 || model_outage || is_quota_error(err);
+    map.insert(slot, Entry { until: now + dur, open, strikes });
+}
+
+#[cfg(test)]
+pub(crate) fn expire_for_test(origin: &str) {
+    let now = Instant::now();
+    if let Ok(mut map) = COOLDOWNS.lock() {
+        for (k, v) in map.iter_mut() {
+            if k.origin == origin {
+                v.until = now;
+            }
+        }
     }
 }
 

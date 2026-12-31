@@ -672,6 +672,15 @@ impl Drive {
         self.verified_note = field.confirmed(text);
         Ok(())
     }
+    pub(super) fn backspace_bound(&mut self, count: usize, field: &super::duplex::TextWitness) -> Result<(), String> {
+        self.remote = false;
+        self.check(false)?;
+        let valid = || self.local_only && !self.stop.load(SeqCst)
+            && self.generation.load(SeqCst) == self.epoch && field.fast_valid();
+        if !valid() { return Err("Поле ввода изменилось.".into()); }
+        self.edit_risk = Some(crate::scene::window());
+        self.input.backspace_dictation(count, field.dictation_mode(), valid)
+    }
     pub fn insert_literal(&mut self, text: &str) -> Result<(), String> {
         self.remote = false;
         self.verified_note = false;

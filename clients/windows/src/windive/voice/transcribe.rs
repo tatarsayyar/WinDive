@@ -62,7 +62,8 @@ fn connect(key: String, deadline: Option<Instant>) -> Result<Socket, String> {
         url: WS.into(),
         model: MODEL.into(),
     })?;
-    ws.send(json!({"setup":{"model":format!("models/{MODEL}"),"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":[settings::audio().control_word_display()]}}}))?;
+    let vocab = super::vocab::merged(crate::scene::window());
+    ws.send(json!({"setup":{"model":format!("models/{MODEL}"),"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["ru-RU"],"customVocabulary":vocab}}}))?;
     let timeout = deadline.map_or(Duration::from_secs(6), |at| at.saturating_duration_since(Instant::now()));
     let reply = ws.recv(timeout).map_err(|_| LOST)??;
     if let Some(error) = reply.get("error") { return Err(service_error(error)); }

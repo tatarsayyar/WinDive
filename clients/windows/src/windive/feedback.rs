@@ -1,7 +1,5 @@
-//! Google speech, gated by the audio privacy setting.
-//! Only short status messages are accepted. Never interpret phrases as XML.
-mod resample;
-use super::{settings::{self, TtsVoice}};
+//! Google speech, tactile Earcons, and opt-in delta narration gated by audio privacy settings.
+use super::settings::{self, TtsVoice};
 use std::{
     collections::VecDeque,
     sync::{
@@ -14,7 +12,7 @@ use std::{
 };
 use windows::Win32::{
     Media::Audio::*,
-    System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
+    System::Com::{CLSCTX_ALL, CoCreateInstance},
 };
 // The last mixer read precedes playback on the RDP client. Keep an
 // acoustic tail after drain, not after enqueue. Explicit stop stays first.
@@ -222,7 +220,6 @@ struct Audio {
     sent: u32,
     started: bool,
     confirmed: bool,
-    resampler: Option<resample::Sinc>,
 }
 impl Drop for Audio {
     fn drop(&mut self) {
@@ -262,42 +259,14 @@ impl Audio {
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
-            let direct = client.Initialize(
+            client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 22_000_000,
                 0,
                 &format,
                 None,
-            );
-            let resampler = if direct.is_ok() {
-                None
-            } else {
-                let rate = client.GetMixFormat().map(|mix| {
-                    let rate = (*mix).nSamplesPerSec;
-                    CoTaskMemFree(Some(mix.cast()));
-                    rate
-                }).unwrap_or(24_000u32);
-                let rate = if (8000..=192000).contains(&rate) {rate} else {24_000u32};
-                let fallback = WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_PCM as u16,
-                    nChannels: 1,
-                    nSamplesPerSec: rate,
-                    nAvgBytesPerSec: rate * 2,
-                    nBlockAlign: 2,
-                    wBitsPerSample: 16,
-                    cbSize: 0,
-                };
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                    22_000_000,
-                    0,
-                    &fallback,
-                    None,
-                )?;
-                resample::Sinc::new(24_000u32, rate)
-            };
+            )?;
             let render = client.GetService()?;
             let capacity = client.GetBufferSize()?;
             Ok(Self {
@@ -307,7 +276,6 @@ impl Audio {
                 sent: 0,
                 started: false,
                 confirmed: false,
-                resampler,
             })
         }
     }
@@ -330,12 +298,7 @@ impl Audio {
             let excess=tape.len().saturating_sub(24_000u32 as usize);
             tape.drain(..excess);
         }
-        if let Some(resampler)=self.resampler.as_mut() {
-            let output=resampler.push(data);
-            self.write_device(&output,req)
-        } else {
-            self.write_device(data,req)
-        }
+        self.write_device(data,req)
     }
 
     fn write_device(&mut self, mut data: &[i16], req: &Request) -> Result<(), &'static str> {
@@ -573,6 +536,72 @@ pub fn warm() -> Result<mpsc::Receiver<Result<Vec<i16>, String>>, String> {
 
 fn plain(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(180).collect()
+}
+
+// Tactile pure-Rust Earcons (opt-in via settings::audio().earcons, zero network).
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum Earcon { Start, Command, Undo, Error, Done }
+
+fn synthesize_earcon(kind: Earcon) -> Vec<i16> {
+    let notes: &[(f32, usize)] = match kind {
+        Earcon::Start => &[(660.0, 960)],
+        Earcon::Command => &[(587.0, 720), (880.0, 960)],
+        Earcon::Undo => &[(784.0, 720), (523.0, 960)],
+        Earcon::Error => &[(330.0, 1100)],
+        Earcon::Done => &[(523.0, 640), (659.0, 640), (784.0, 960)],
+    };
+    let mut pcm = Vec::with_capacity(2400);
+    for &(freq, samples) in notes {
+        for i in 0..samples {
+            let env = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / samples as f32).cos());
+            let s = (2.0 * std::f32::consts::PI * freq * i as f32 / 24_000.0).sin() * env * 4200.0;
+            pcm.push(s as i16);
+        }
+    }
+    pcm
+}
+
+pub(crate) fn earcon(kind: Earcon) {
+    if !settings::audio().earcons {
+        return;
+    }
+    let pcm = synthesize_earcon(kind);
+    let _ = thread::Builder::new().name("WinDive-Earcon".into()).spawn(move || {
+        let Ok(_com) = super::Apartment::new() else { return };
+        let Ok(audio) = Audio::open() else { return };
+        let mut s = Stream { audio: Some(audio), pending: VecDeque::from(pcm) };
+        let deadline = Instant::now() + Duration::from_millis(240);
+        while s.queued() && Instant::now() < deadline {
+            if s.pump().is_err() { break; }
+            thread::sleep(Duration::from_millis(6));
+        }
+        thread::sleep(Duration::from_millis(60));
+        s.clear();
+    });
+}
+
+/// 1-line opt-in delta narrator (fires only when BOTH `narrate_delta` and `spoken` are enabled).
+pub(crate) fn narrate_delta(summary: &str) {
+    let prefs = settings::audio();
+    if !prefs.narrate_delta || !prefs.spoken {
+        return;
+    }
+    let short: String = summary.trim().chars().filter(|c| !c.is_control()).take(90).collect();
+    if short.is_empty() || crate::drive::private_text(&short) {
+        return;
+    }
+    let queue = Sentences::new();
+    let _ = queue.push(&short);
+}
+
+#[test]
+fn earcon_synthesizes_bounded_non_clipping_chimes() {
+    for kind in [Earcon::Start, Earcon::Command, Earcon::Undo, Earcon::Error, Earcon::Done] {
+        let pcm = synthesize_earcon(kind);
+        assert!((800..=3000).contains(&pcm.len()));
+        assert!(pcm.iter().all(|s| s.unsigned_abs() <= 5000));
+    }
 }
 
 pub fn say(message: &str) -> Result<(), String> {

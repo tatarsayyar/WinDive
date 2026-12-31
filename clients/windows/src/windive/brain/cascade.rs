@@ -5,26 +5,13 @@ use super::{
     settings::{self, Provider, Settings, routes::REST},
 };
 use settings::registry;
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 const TERRA: &str = "gpt-6.1-terra";
 const HELIUM: &str = "gemini-helium";
 const LIGHT: &str = "gemini-3.5-flash-lite";
 const STRONG: &str = "gemini-4-hydrogen";
-const COOLDOWN: Duration = Duration::from_secs(90);
-
-struct Failure {
-    endpoint: String,
-    key_id: u64,
-    model: String,
-    until: Instant,
-    open: bool,
-    strikes: u8,
-}
-static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 
 fn origin(endpoint: &str) -> &str {
     match endpoint.trim_end_matches('/') {
@@ -39,21 +26,7 @@ fn available(endpoint: &str, model: &str) -> bool {
     available_for(endpoint, "", model)
 }
 fn available_for(endpoint: &str, key: &str, model: &str) -> bool {
-    let endpoint = origin(endpoint);
-    let kh = if key.is_empty() { 0 } else { super::key_pool::key_id(key) };
-    if !key.is_empty() && !super::key_pool::available(endpoint, key, model) {
-        return false;
-    }
-    let now = Instant::now();
-    let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
-    slots.retain(|s| s.until + COOLDOWN > now);
-    !slots.iter().any(|s| {
-        s.open
-            && s.until > now
-            && s.endpoint == endpoint
-            && (s.key_id == 0 || kh == 0 || s.key_id == kh)
-            && (s.model.is_empty() || s.model == model)
-    })
+    super::key_pool::available(origin(endpoint), key, model)
 }
 
 fn transient(e:&str)->bool {
@@ -68,41 +41,10 @@ pub(super) fn record(endpoint: &str, model: &str, error: Option<&str>) {
 }
 pub(super) fn record_for(endpoint: &str, key: &str, model: &str, error: Option<&str>) {
     if error.is_some_and(super::is_reset) { return; }
-    let endpoint = origin(endpoint);
-    let model_outage = error.is_some_and(|e| network(e) || e.contains("HTTP 5"));
-    // Per-key quota/auth errors (429/401/403) cool down ONLY that account so the
-    // other 3 Google accounts take over immediately; 5xx/timeout outages cool down
-    // the model across ALL keys (key_id=0) so we jump straight to a different model
-    // or OpenAI instead of burning 45s retrying 4 keys on the same broken model.
-    let kh = if key.is_empty() || model_outage { 0 } else { super::key_pool::key_id(key) };
-    if !key.is_empty() && !model_outage {
-        super::key_pool::record(endpoint, key, model, error);
-    }
-    let mut slots = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let denied = error.is_some_and(|e| ["HTTP 401","HTTP 403","HTTP 429 key"].iter().any(|code|e.contains(code)));
-    let previous = slots.iter().find(|s| s.endpoint==endpoint && s.key_id==kh && s.model==model && s.until+COOLDOWN>now);
-    let strikes = previous.map_or(1, |s| s.strikes.saturating_add(1));
-    slots.retain(|s| s.until+COOLDOWN > now && !(s.endpoint == endpoint && s.key_id == kh && (s.model == model || model.is_empty() || denied)));
-    if let Some(e) = error {
-        slots.push(Failure {
-            endpoint: endpoint.into(),
-            key_id: kh,
-            model: if denied { String::new() } else { model.into() },
-            until: now + if model_outage { Duration::from_secs(25) } else { backoff(strikes,denied) },
-            open: denied || strikes > 1 || network(e) || e.contains("HTTP 429") || e.contains("HTTP 5"),
-            strikes,
-        });
-    }
-}
-fn backoff(strikes: u8, denied:bool) -> Duration {
-    if denied || strikes >= 4 { COOLDOWN } else { Duration::from_secs(1 << strikes) }
+    super::key_pool::record(origin(endpoint), key, model, error);
 }
 #[test]
 fn short_backoff_is_per_model_unless_key_denied() {
-    assert_eq!(backoff(1,false), Duration::from_secs(2));
-    assert!(backoff(1,false)<backoff(2,false));
-    assert_eq!(backoff(1,true), COOLDOWN);
     let url="https://backoff.invalid";
     record(url,"a",Some("WinHTTP 12002"));
     assert!(!available(url,"a") && available(url,"b"));
@@ -776,9 +718,7 @@ fn failover_and_cancel() {
         assert_eq!(call().unwrap(), b"ok");
         c.commit(i, second);
         assert_eq!(c.pick().unwrap().0, i);
-        for slot in FAILURES.lock().unwrap().iter_mut().filter(|s| s.endpoint == url) {
-            slot.until = Instant::now();
-        }
+        super::key_pool::expire_for_test(&url);
         // Expiry of the primary cooldown must not undo a successful handoff.
         assert_eq!(c.pick().unwrap().0, i);
         assert!(call().unwrap_err().contains("отменён"));

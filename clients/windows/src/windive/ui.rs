@@ -113,7 +113,7 @@ static NEXT_VOICE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 pub(crate) fn switch_voice(mode: crate::addressed::Control) {
     use crate::addressed::Control::*;
     NEXT_VOICE.store(match mode {
-        Dictate => DICTATE, Command | ToggleCommand => LIVE, Live => CONVERSE, Stop => 0,
+        Dictate => DICTATE, Command | ToggleCommand | Agent => LIVE, Live => CONVERSE, Stop | Pause | Undo => 0,
     }, std::sync::atomic::Ordering::SeqCst);
 }
 fn quiet_label() -> &'static str {

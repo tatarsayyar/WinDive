@@ -531,6 +531,25 @@ impl WinInput {
         )
     }
 
+    /// Safe Voice Undo via exact `VK_BACK` down/up micro-batches (never `Ctrl+Z`).
+    /// Stops immediately on focus/input change with `held == 0`.
+    pub fn backspace_dictation(&self, count: usize, mode: TypingMode, valid: impl Fn() -> bool) -> Result<(), String> {
+        if !self.held.is_empty() || count == 0 || count > 256 {
+            return Err("Отмена недоступна.".into());
+        }
+        backspace_packets(
+            count,
+            mode,
+            || {
+                if !valid() {
+                    return Err("Отмена прервана. Проверьте поле.".into());
+                }
+                keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
+            },
+            send,
+        )
+    }
+
     /// Explicit insertion: no simulated Return, Tab, clipboard or microphone.
     pub fn type_text(&self, text: &str, batch: bool, valid: impl Fn() -> bool) -> Result<(), String> {
         if !self.held.is_empty()
@@ -559,6 +578,54 @@ impl WinInput {
             send,
         )
     }
+}
+
+#[test]
+fn backspace_packets_sends_exact_vk_back_pairs_and_stops_on_invalid() {
+    let mut sent = Vec::new();
+    backspace_packets(5, TypingMode::RichEdit, || Ok(()), |records| {
+        sent.push(records.len());
+        assert!(records.chunks_exact(2).all(|p| p == [Record::Key(0x08, true), Record::Key(0x08, false)]));
+        records.len()
+    }).unwrap();
+    assert_eq!(sent, vec![4, 4, 2]);
+    let calls = std::cell::Cell::new(0usize);
+    let err = backspace_packets(6, TypingMode::RichEdit, || if calls.get() == 0 { Ok(()) } else { Err("changed".into()) }, |r| {
+        calls.set(calls.get() + 1);
+        r.len()
+    });
+    assert!(err.is_err() && calls.get() == 1);
+}
+
+fn backspace_packets(
+    count: usize,
+    mode: TypingMode,
+    mut check: impl FnMut() -> Result<(), String>,
+    mut post: impl FnMut(&[Record]) -> usize,
+) -> Result<(), String> {
+    let (batch_size, delay_ms) = match mode {
+        TypingMode::VerifiedEdit => (8, 0),
+        TypingMode::RichEdit => (2, 4),
+        TypingMode::Paced => (1, 12),
+    };
+    let mut remaining = count;
+    while remaining > 0 {
+        let take = remaining.min(batch_size);
+        check()?;
+        let mut records = Vec::with_capacity(take * 2);
+        for _ in 0..take {
+            records.push(Record::Key(0x08, true));
+            records.push(Record::Key(0x08, false));
+        }
+        if post(&records) != records.len() {
+            return Err("Отмена прервана Windows.".into());
+        }
+        remaining -= take;
+        if delay_ms > 0 && remaining > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Ok(())
 }
 
 #[test]

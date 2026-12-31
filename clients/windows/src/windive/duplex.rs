@@ -681,6 +681,8 @@ struct Recipient {
     birth: u64,
     // Cached typing mode for the lifetime of this bound Recipient.
     pace: crate::platform::win::input::TypingMode,
+    // Last inserted phrase metadata for safe 0-input Voice Undo: (char_count, input_count, hwnd).
+    last_inserted: Option<(usize, u64, isize)>,
     // Only our own prefix and the empty editor’s original line terminator.
     prefix: Option<(String, &'static str)>,
     field: Field,
@@ -717,6 +719,7 @@ impl Recipient {
             pid,
             birth,
             pace,
+            last_inserted: None,
             prefix,
             field,
         };
@@ -998,6 +1001,16 @@ impl Session {
         } else {
             engine.insert_literal(&literal)
         };
+        if outcome.is_ok() {
+            let chars = literal.chars().count();
+            if chars > 0 && chars <= 256 {
+                recipient.last_inserted = Some((
+                    chars,
+                    crate::platform::win::monitor::user_input_count(),
+                    recipient.focus.0,
+                ));
+            }
+        }
         if outcome.is_ok() && !bound && let Some((expected, suffix)) = expected {
             // A provider may keep the empty paragraph terminator or remove it on first input.
             // Require two identical whole-field receipts, never trim arbitrary whitespace.
@@ -1021,9 +1034,33 @@ impl Session {
         }
         outcome
     }
+    pub fn undo_last(&mut self, engine: &mut Drive) -> Result<usize, String> {
+        let Some(recipient) = self.recipient.as_mut() else {
+            return Err("Нет фразы для отмены.".into());
+        };
+        let Some((chars, saved_input, saved_hwnd)) = recipient.last_inserted.take() else {
+            return Err("Нет фразы для отмены.".into());
+        };
+        let now_input = crate::platform::win::monitor::user_input_count();
+        if chars == 0
+            || chars > 256
+            || saved_hwnd != crate::scene::window()
+            || now_input == u64::MAX
+            || now_input != saved_input
+            || !recipient.current()
+        {
+            return Err("Поле или курсор изменились — отмена отменена.".into());
+        }
+        let mut none = None;
+        let proof = TextWitness::bound(recipient, " ", &mut none);
+        engine.backspace_bound(chars, &proof)?;
+        recipient.prefix = None;
+        Ok(chars)
+    }
     pub fn boundary(&mut self) {
         if let Some(r) = self.recipient.as_mut() {
             r.prefix = None;
+            r.last_inserted = None;
             r.stream.append = false
         }
     }

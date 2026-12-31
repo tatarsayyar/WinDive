@@ -1,7 +1,9 @@
 //! Russian speech input. No microphone access from the WAV test path.
 mod capture;
+pub(crate) mod kws;
 pub(crate) mod transcribe;
 pub(crate) mod tiny;
+pub(crate) mod vocab;
 pub(super) use capture::{session_rdp, microphones};
 // Only a pulse crosses the audio boundary, never an unfinished transcript.
 pub(crate) static PARTIAL:AtomicU64=AtomicU64::new(0);

@@ -9,9 +9,9 @@ use crate::{
 use data_encoding::BASE64;
 use crate::platform::win::monitor;
 
-// Explicit WAV and measurement modes can bind two test windows. The WAV
-// fixture further restricts allowed actions to Select All and switch.
+#[cfg(any(test, feature = "desktop-lab"))]
 type Binding = (u32, isize);
+#[cfg(any(test, feature = "desktop-lab"))]
 fn parse_pair(raw: &str, initial: u32) -> Option<[Binding; 2]> {
     fn pair(s: &str) -> Option<Binding> {
         let (pid, hwnd) = s.split_once(':')?;
@@ -23,6 +23,7 @@ fn parse_pair(raw: &str, initial: u32) -> Option<[Binding; 2]> {
     (pair[0].0 == initial && pair[0].1 != pair[1].1).then_some(pair)
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn fixture_pair() -> Option<Option<[Binding; 2]>> {
     let name = if crate::lab::LIVE_WAV.get().is_some() {
         "WINDIVE_LIVE_WINDOWS"
@@ -33,6 +34,9 @@ fn fixture_pair() -> Option<Option<[Binding; 2]>> {
     Some(crate::lab::bound_pid().and_then(|pid| parse_pair(raw.to_str()?, pid)))
 }
 
+#[cfg(not(any(test, feature = "desktop-lab")))]
+pub(crate) fn fixture_window(_h: windows::Win32::Foundation::HWND) -> Option<bool> { None }
+#[cfg(any(test, feature = "desktop-lab"))]
 pub(crate) fn fixture_window(h: windows::Win32::Foundation::HWND) -> Option<bool> {
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let pair = fixture_pair()?;
@@ -40,11 +44,13 @@ pub(crate) fn fixture_window(h: windows::Win32::Foundation::HWND) -> Option<bool
         && unsafe { IsWindowVisible(h) }.as_bool())
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn expected_peer(pair: [Binding; 2], owner: isize) -> Option<Binding> {
     let [a,b] = pair;
     if a.1 == owner {Some(b)} else if b.1 == owner {Some(a)} else {None}
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn fixture_action(a: &Value, owner: isize) -> Result<(), &'static str> {
     let Some(pair) = fixture_pair() else { return Ok(()) };
     let pair = pair.ok_or("fixture_invalid_binding")?;
@@ -61,12 +67,16 @@ fn fixture_action(a: &Value, owner: isize) -> Result<(), &'static str> {
 }
 
 pub(in crate::drive) fn check_switch(a: &Value, owner: isize) -> Result<(), String> {
+    #[cfg(any(test, feature = "desktop-lab"))]
     if a["action"] == "switch" {
         fixture_action(a, owner).map_err(str::to_owned)?;
     }
+    #[cfg(not(any(test, feature = "desktop-lab")))]
+    let _ = (a, owner);
     Ok(())
 }
 
+#[cfg(any(test, feature = "desktop-lab"))]
 fn switched(owner: isize, actual: Binding, fixture: Option<Option<[Binding; 2]>>) -> bool {
     if actual.0 == 0 || actual.1 == 0 || actual.1 == owner {return false;}
     match fixture {
@@ -78,7 +88,11 @@ fn switched(owner: isize, actual: Binding, fixture: Option<Option<[Binding; 2]>>
 pub(super) fn confirm_switch(owner: isize) -> Result<(), String> {
     let now = unsafe { GetForegroundWindow() };
     let actual = (probe::pid_of(now), now.0 as isize);
-    if switched(owner, actual, fixture_pair()) {Ok(())} else {Err("focus change refused".into())}
+    #[cfg(any(test, feature = "desktop-lab"))]
+    let ok = switched(owner, actual, fixture_pair());
+    #[cfg(not(any(test, feature = "desktop-lab")))]
+    let ok = actual.0 != 0 && actual.1 != 0 && actual.1 != owner;
+    if ok {Ok(())} else {Err("focus change refused".into())}
 }
 
 #[test]

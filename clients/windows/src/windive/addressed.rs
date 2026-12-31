@@ -89,7 +89,7 @@ fn trim_marks(s: &str) -> &str {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Control { Stop, Dictate, Command, ToggleCommand, Live }
+pub(crate) enum Control { Stop, Dictate, Command, ToggleCommand, Live, Pause, Agent, Undo }
 
 // Compare entire command words, never replace substrings in the transcript.
 // A Russian decoder sometimes emits one English word inside a Russian phrase.
@@ -181,13 +181,18 @@ fn prefix<'a>(raw: &'a str, configured: &str) -> Option<&'a str> {
 // A prefix can still be a control word split across multiple ASR tokens.
 pub(super) fn possibly_code(raw:&str)->bool {
     let audio=crate::settings::audio();
-    let code=compact_word(audio.control_word_display());
     let spoken=compact_word(raw);
     let n=spoken.chars().count();
-    if n==0 || n>code.chars().count()+2 {return false}
-    let part=code.chars().take(n).collect::<String>();
+    if n==0 {return false}
     let limit = match n { 1..=2 => 0, 3 => 1, _ => 2 };
-    distance(&spoken,&part)<=limit
+    [audio.control_word_display(), audio.pause_word_display(), audio.agent_word_display(), audio.undo_word_display()]
+        .into_iter()
+        .any(|cw| {
+            let code = compact_word(cw);
+            if n > code.chars().count() + 2 { return false; }
+            let part: String = code.chars().take(n).collect();
+            distance(&spoken, &part) <= limit
+        })
 }
 pub(crate) fn inline(raw: &str) -> Option<&str> {
     if raw.chars().any(char::is_control) { return None; }
@@ -217,8 +222,22 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
         Some(("vklyuchi"|"start"|"enable",tail))=>(false,tail,words.split_once(' ').map_or("", |x| x.1)),
         _=>(false,normalized.as_str(),words.as_str()),
     };
-    if !stop && prefix(raw_mode, crate::settings::audio().control_word_display()) == Some("") {
-        return Some(ToggleCommand);
+    let audio = crate::settings::audio();
+    if !stop {
+        if prefix(raw_mode, audio.control_word_display()) == Some("") {
+            return Some(ToggleCommand);
+        }
+        if prefix(raw_mode, audio.pause_word_display()) == Some("") {
+            return Some(Pause);
+        }
+        if prefix(raw_mode, audio.agent_word_display()) == Some("") {
+            return Some(Agent);
+        }
+        if prefix(raw_mode, audio.undo_word_display()) == Some("")
+            || matches!(raw_mode, "отмени фразу" | "отмени последнее" | "удали последнее" | "удали фразу")
+        {
+            return Some(Undo);
+        }
     }
     // Normalize graphemes only after an explicit stop word. ASR can
     // produce English “ck” for /k/ and confuse unstressed Russian vowels.
@@ -258,6 +277,10 @@ fn control_requires_a_complete_utterance(){
         assert_eq!(control(easter), Some(ToggleCommand), "{easter}");
     }
     assert_eq!(control("Напиши ракомакафо в чат"), None);
+    assert_eq!(control("Отмени фразу."), Some(Undo));
+    assert_eq!(control("удали последнее"), Some(Undo));
+    assert_eq!(control("пауза диктовки"), Some(Pause));
+    assert_eq!(control("спроси агента"), Some(Agent));
 }
 
 pub(super) fn stop_word(raw: &str) -> bool {
