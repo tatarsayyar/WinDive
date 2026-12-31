@@ -222,7 +222,13 @@ impl Local {
     pub(super) fn send(&mut self,bytes:&[u8])->Result<(),String>{
         self.input.as_ref().ok_or(FAILED)?.try_send(bytes.to_vec()).map_err(|_|FAILED.into())
     }
-    pub(super) fn finish(&mut self){self.input.take();}
+    pub(super) fn finish(&mut self){
+        // Flush 400ms of trailing silence before closing stdin so TinyASR's
+        // internal endpoint VAD commits short clipped words (e.g. 1-word dictation).
+        if let Some(tx) = self.input.take() {
+            let _ = tx.try_send(vec![0u8; 12800]);
+        }
+    }
     pub(super) fn poll(&mut self)->Result<Option<Value>,String>{
         match self.output.try_recv(){
             Ok(v)=>Ok(Some(v)),

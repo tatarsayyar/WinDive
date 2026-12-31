@@ -112,8 +112,11 @@ impl Segment {
     }
     fn local(&mut self, text: &str, done: bool, written: &str) {
         use crate::addressed::{Control, bare_stop, control, inline};
-        if self.draining || self.owner == SegmentOwner::Closed {
+        if self.draining {
             self.draining = !done;
+            return;
+        }
+        if self.owner == SegmentOwner::Closed {
             return;
         }
         self.local_open = !done;
@@ -136,16 +139,17 @@ impl Segment {
             self.shadow = Some((text.to_owned(), done || fast));
         }
     }
-    fn take(&mut self, cloud: bool, expired: bool, flushing: bool, written_empty: bool) -> Option<(String, bool)> {
+    fn take(&mut self, cloud: bool, expired: bool, flushing: bool, eof: bool, written_empty: bool) -> Option<(String, bool)> {
         if self.owner == SegmentOwner::Closed { return None; }
+        let ready_flush = flushing && (expired || (eof && !cloud));
         let may_usurp = !cloud || (expired && (written_empty || flushing) && self.shadow.as_ref().is_some_and(|(_, done)| *done || flushing));
         if may_usurp {
             self.owner = SegmentOwner::Local;
         }
         if self.owner != SegmentOwner::Local { return None; }
-        // At EOF keep the last partial until commit or the flush deadline.
-        if flushing && !expired && self.shadow.as_ref().is_some_and(|(_, done)| !done) { return None; }
-        self.shadow.take().map(|(text, done)| (text, done || flushing && expired))
+        // At EOF keep the last partial until commit, local EOF, or the flush deadline.
+        if flushing && !ready_flush && self.shadow.as_ref().is_some_and(|(_, done)| !done) { return None; }
+        self.shadow.take().map(|(text, done)| (text, done || ready_flush))
     }
 }
 
@@ -301,7 +305,7 @@ impl Link {
         -> Result<Option<(String, bool)>, String>
     {
         loop {
-            if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing, written.is_empty()) {
+            if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing, self.eof, written.is_empty()) {
                 if self.cloud.is_some() && expired && (written.is_empty() || flushing) {
                     self.retire();
                 }
@@ -356,7 +360,9 @@ impl Prefix {
         tail.reverse();
         Self{tail,..Self::default()}
     }
-    fn word(s:&str)->String{s.trim_matches(|c:char|!c.is_alphanumeric()).to_lowercase()}
+    fn word(s:&str)->String{
+        s.trim_matches(|c:char|!c.is_alphanumeric()).to_lowercase().replace('ё', "е")
+    }
     fn similar(a: &str, b: &str) -> bool {
         let (a, b) = (Self::word(a), Self::word(b));
         if a == b { return true; }
@@ -409,6 +415,14 @@ impl Prefix {
         let mut words=text.split_whitespace();
         self.written.split_whitespace().all(|word|words.next().is_some_and(|w|Self::word(w)==Self::word(word)))
     }
+    fn agrees_similar(&self, text: &str) -> bool {
+        let written: Vec<_> = self.written.split_whitespace().collect();
+        if written.is_empty() { return true; }
+        let words: Vec<_> = text.split_whitespace().collect();
+        if words.len() < written.len() { return false; }
+        let matched = written.iter().zip(&words).filter(|(a, b)| Self::similar(a, b)).count();
+        matched * 5 >= written.len() * 3
+    }
     fn advance(&mut self, text: &str, done: bool) -> String {
         let words: Vec<_> = text.split_whitespace().collect();
         let n = if done {
@@ -447,18 +461,34 @@ impl Prefix {
                 return String::new();
             }
         }
-        // Realign around the last stable words if the final revised earlier
-        // punctuation, case, or the number of words (dates and numerals).
+        // Realign around the last stable words if Google/TinyASR revised earlier
+        // punctuation, case, ё/е, inflection, or word count (dates and numerals).
         if pos > 0 {
             let written: Vec<_> = self.written.split_whitespace().collect();
             let anchor = written.iter().rev().take(3).copied().collect::<Vec<_>>();
-            let at = (pos.saturating_sub(3)..=words.len().min(pos + 3))
+            let lo = pos.saturating_sub(8);
+            let hi = words.len().min(pos + 8);
+            let at = (lo..=hi)
                 .filter(|&j| j >= anchor.len() && anchor.iter().zip(words[..j].iter().rev()).all(|(a, b)| Self::word(a)==Self::word(b)))
-                .min_by_key(|j| j.abs_diff(pos));
+                .min_by_key(|j| j.abs_diff(pos))
+                .or_else(|| {
+                    let fuzzy_k = written.len().min(2);
+                    let f_anchor = written.iter().rev().take(fuzzy_k).copied().collect::<Vec<_>>();
+                    (lo..=hi)
+                        .filter(|&j| j >= f_anchor.len() && f_anchor.iter().zip(words[..j].iter().rev()).all(|(a, b)| Self::similar(a, b)))
+                        .min_by_key(|j| j.abs_diff(pos))
+                });
             if let Some(j) = at {
                 pos = j
             } else if !done {
-                return String::new();
+                let lcp = written.iter().zip(&words)
+                    .take_while(|(a, b)| Self::similar(a, b))
+                    .count();
+                if lcp * 5 >= written.len() * 3 && n > pos {
+                    pos = pos.max(lcp);
+                } else {
+                    return String::new();
+                }
             } else {
                 // On a revised final where the last emitted word changed inflection
                 // (e.g. "декабря используй" -> "декабря используем"), anchor on the
@@ -513,6 +543,8 @@ pub(super) fn stream(
     let mut tail = 0u32;
     let mut peak = 0f32;
     let mut ending = false;
+    #[cfg(feature = "desktop-lab")]
+    let mut lab_dropped = false;
     let mut prefix = Prefix::default();
     let mut last_emit = start;
     let mut renew = false;
@@ -588,9 +620,10 @@ pub(super) fn stream(
             crate::health(format_args!("asr_mode_ready_ms={}", start.elapsed().as_millis()));
         }
         #[cfg(feature="desktop-lab")]
-        if l.mic.is_none() && ws.cloud.is_some()
+        if !lab_dropped && l.mic.is_none() && ws.cloud.is_some()
             && std::env::args_os().nth(1).is_some_and(|s| s == "--test-google-wav")
             && std::env::var("WINDIVE_LAB_DROP").ok().is_some_and(|v| !prefix.written.is_empty() || (v == "mid" && gate.voiced >= 50)) {
+            lab_dropped = true;
             ws.failed(LOST.into())?;
         }
         // Only arm await_final from TinyASR shadow before streaming starts or during explicit stop flush;
@@ -614,7 +647,7 @@ pub(super) fn stream(
             let t = text.as_str();
             let local = ws.segment.owner == SegmentOwner::Local;
             if !done {
-                if !meaningful(t) || local && !prefix.agrees(t) { continue; }
+                if !meaningful(t) || local && !prefix.agrees_similar(t) { continue; }
                 // Active cloud streaming proves Google is alive; don't let an earlier
                 // TinyASR shadow timer expire and kill a live streaming cloud turn.
                 if !local { await_final = None; }
@@ -708,6 +741,9 @@ pub(super) fn stream(
                 pending = false;
                 prompted = false;
                 recovered = false;
+                // Yield back to the audio loop after closing a segment so any next queued
+                // TinyASR clause sees `ws.segment.begin(...)` on the incoming PCM frame.
+                break;
             }
         }
         // A short noise pulse with no hypothesis must not prevent a later retry.
@@ -737,6 +773,20 @@ pub(super) fn stream(
             emit(generation, t, at, gate.onset, addressed, false)
         }
         if ws.eof && ws.cloud.is_none() && ws.segment.shadow.is_none() {
+            if pending && !prefix.previous.trim().is_empty() && gate.voiced >= 2 && gate.onset.is_some() {
+                let prev = prefix.previous.clone();
+                if !rnnt_noise_hallucination(&prev, gate.voiced, peak, gate.vad.noise) {
+                    let rest = if !prefix.written.is_empty() {
+                        prefix.advance(&prev, true)
+                    } else {
+                        prev
+                    };
+                    if !rest.is_empty() {
+                        let at = gate.last_voice.take().unwrap_or_else(Instant::now);
+                        emit(generation, rest, at, gate.onset, addressed, !prefix.written.is_empty());
+                    }
+                }
+            }
             if let Some((t, at)) = gate.flush_prefix() { emit(generation, t, at, gate.onset, addressed, false); }
             return Ok(());
         }
@@ -1008,13 +1058,13 @@ mod tests {
     fn google_wins_once_and_late_local_commit_is_drained() {
         let mut s = Segment::default();
         s.local("пишем раст", false, "");
-        assert_eq!(s.take(true, false, false, true), None);
+        assert_eq!(s.take(true, false, false, false, true), None);
         let cloud = json!({"inputTranscription":{"text":"Пишем Rust."}});
         assert_eq!(s.google(&cloud), Some(("Пишем Rust.".into(), true)));
         s.close();
         s.begin(true);
         s.local("пишем раст", true, "");
-        assert_eq!(s.take(false, false, false, true), None);
+        assert_eq!(s.take(false, false, false, false, true), None);
         assert!(!s.draining);
     }
 
@@ -1024,16 +1074,16 @@ mod tests {
         let mut retry = Retry::new(0);
         let now = Instant::now();
         s.local("первая фраза", true, "");
-        assert_eq!(s.take(true, false, false, true), None);
+        assert_eq!(s.take(true, false, false, false, true), None);
         retry.fail(now, false);
-        assert_eq!(s.take(false, false, false, true), Some(("первая фраза".into(), true)));
+        assert_eq!(s.take(false, false, false, false, true), Some(("первая фраза".into(), true)));
         s.close();
         let due = now + Duration::from_secs(15);
         assert!(!retry.due(due - Duration::from_millis(1)));
         assert!(retry.due(due));
         s.begin(true);
         s.local("вторая", true, "");
-        assert_eq!(s.take(true, false, false, true), None);
+        assert_eq!(s.take(true, false, false, false, true), None);
         let cloud = json!({"inputTranscription":{"text":"Вторая фраза."}});
         assert_eq!(s.google(&cloud), Some(("Вторая фраза.".into(), true)));
         for seconds in [30, 60, 60] {
@@ -1051,13 +1101,13 @@ mod tests {
         // TinyASR commits early at 5 words while Google is actively streaming words 6..8.
         s.local("давай подходить из понимания достаточности", true, streamed);
         // Even if expired is true mid-monologue, shadow must NOT usurp active Google streaming.
-        assert_eq!(s.take(true, true, false, false), None);
+        assert_eq!(s.take(true, true, false, false, false), None);
         assert_eq!(s.owner, SegmentOwner::Google);
         // A newer TinyASR chunk replaces the stale earlier shadow instead of freezing.
         s.local("давай подходить из понимания достаточности и простоты кода", true, streamed);
         // Only explicit flush or actual cloud disconnect transfers to local.
         assert_eq!(
-            s.take(false, false, false, false),
+            s.take(false, false, false, false, false),
             Some(("давай подходить из понимания достаточности и простоты кода".into(), true))
         );
         // A shorter local chunk already covered by streamed Google text must not trigger mismatch warning.
@@ -1072,9 +1122,9 @@ mod tests {
         // Partial wake-word must not truncate a one-breath "Ракомакафо, открой браузер" command.
         let mut wake = Segment::default();
         wake.local("ракомакафо", false, "");
-        assert_eq!(wake.take(true, false, false, true), None);
+        assert_eq!(wake.take(true, false, false, false, true), None);
         wake.local("ракомакафо, открой браузер", true, "");
-        let (full, complete) = wake.take(true, false, false, true).unwrap();
+        let (full, complete) = wake.take(true, false, false, false, true).unwrap();
         assert!(complete && inline(&full).as_deref() == Some("открой браузер"));
         for (word, done, expected) in [
             ("ракомакафо", true, Control::ToggleCommand),
@@ -1084,16 +1134,16 @@ mod tests {
         ] {
             let mut s = Segment::default();
             s.local("стоп", false, "");
-            assert_eq!(s.take(true, false, false, true), None);
+            assert_eq!(s.take(true, false, false, false, true), None);
             s.local(word, done, "");
-            let (cmd, final_) = s.take(true, false, false, true).unwrap();
+            let (cmd, final_) = s.take(true, false, false, false, true).unwrap();
             assert!(final_ && control(&cmd) == Some(expected));
             let late = json!({"inputTranscription":{"text":word}});
             assert_eq!(s.google(&late), None);
             s.close();
             assert_eq!(s.google(&late), None);
             s.local(word, true, "");
-            assert_eq!(s.take(false, true, true, true), None);
+            assert_eq!(s.take(false, true, true, false, true), None);
         }
     }
 
@@ -1106,7 +1156,7 @@ mod tests {
             link.retire();
         }
         link.segment.local("локально", true, "");
-        assert_eq!(link.segment.take(false, false, false, true), Some(("локально".into(), true)));
+        assert_eq!(link.segment.take(false, false, false, false, true), Some(("локально".into(), true)));
     }
 
     #[test]
@@ -1134,21 +1184,48 @@ mod tests {
             let mut s = Segment::default();
             let mut p = Prefix { written: "Проверяем Rust".into(), ..Prefix::default() };
             s.local("ракомакафо", false, &p.written);
-            assert_eq!(s.take(true, false, false, false), None);
+            assert_eq!(s.take(true, false, false, false, false), None);
             s.local("проверяем Rust, сегодня", done, &p.written);
             if !done {
-                assert_eq!(s.take(true, true, false, false), None);
-                assert_eq!(s.take(true, false, true, false), None);
+                assert_eq!(s.take(true, true, false, false, false), None);
+                assert_eq!(s.take(true, false, true, false, false), None);
             }
             // Only during explicit flush (or after real cloud drop) does expired shadow take over.
-            let (text, complete) = s.take(true, true, true, false).unwrap();
+            let (text, complete) = s.take(true, true, true, false, false).unwrap();
             assert!(complete && p.agrees(&text));
             assert_eq!(p.advance(&text, true), "сегодня");
-            assert_eq!(s.take(false, true, true, false), None);
+            assert_eq!(s.take(false, true, true, false, false), None);
         }
         let mut s = Segment::default();
         s.local("хвост", false, "");
-        assert_eq!(s.take(false, false, true, true), None);
-        assert_eq!(s.take(false, true, true, true), Some(("хвост".into(), true)));
+        assert_eq!(s.take(false, false, true, false, true), None);
+        // Local EOF immediately promotes a remaining short partial to final.
+        assert_eq!(s.take(false, false, true, true, true), Some(("хвост".into(), true)));
+    }
+
+    #[test]
+    fn closed_segment_never_poisons_draining_and_monologue_streams_past_revisions() {
+        // D2 regression: an early partial arriving while owner==Closed & !draining must NOT poison draining.
+        let mut s = Segment::default();
+        s.begin(false);
+        s.local("У причала", true, "");
+        assert_eq!(s.take(false, false, false, false, true), Some(("У причала".into(), true)));
+        s.close();
+        assert!(!s.draining);
+        s.local("уже", false, "");
+        assert!(!s.draining, "closed segment must never poison draining on a new clause");
+        s.begin(false);
+        s.local("уже ждали школьники", true, "");
+        assert_eq!(s.take(false, false, false, false, true), Some(("уже ждали школьники".into(), true)));
+
+        // D3 regression: mid-monologue ё/е or inflected revision must NOT freeze streaming.
+        let mut p = Prefix::default();
+        p.advance("С высоты птичьего полёта", false);
+        assert_eq!(p.advance("С высоты птичьего полёта открывается", false), "С высоты птичьего полёта");
+        // Now Google revises "полёта" -> "полета" and "птичьего" -> "птичьих" while continuing.
+        p.advance("С высоты птичьих полета открывается вид на море", false);
+        let delta = p.advance("С высоты птичьих полета открывается вид на море и горы", false);
+        assert!(!delta.is_empty(), "streaming must resume immediately after ё/е or inflection revision");
+        assert!(!delta.contains("высоты"), "must never re-emit already written words: {delta}");
     }
 }
