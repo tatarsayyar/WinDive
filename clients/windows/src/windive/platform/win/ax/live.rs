@@ -346,7 +346,9 @@ impl LiveTree {
             match op {
                 "invoke" => {
                     use windows::Win32::Foundation::{LPARAM, WPARAM};
-                    use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent, PostMessageW, WM_COMMAND};
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetDlgCtrlID, GetParent, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND,
+                    };
                     let ctrl_h = e.CurrentNativeWindowHandle().ok().unwrap_or_default();
                     let sent_cmd = if !ctrl_h.is_invalid()
                         && probe::class_name(ctrl_h).eq_ignore_ascii_case("Button")
@@ -354,7 +356,12 @@ impl LiveTree {
                         && !parent.is_invalid()
                     {
                         let cid = GetDlgCtrlID(ctrl_h);
-                        cid > 0 && PostMessageW(Some(parent), WM_COMMAND, WPARAM(cid as usize), LPARAM(ctrl_h.0 as isize)).is_ok()
+                        let mut out = 0usize;
+                        cid > 0
+                            && SendMessageTimeoutW(
+                                parent, WM_COMMAND, WPARAM(cid as usize), LPARAM(ctrl_h.0 as isize),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut out),
+                            ).0 != 0
                     } else {
                         false
                     };
