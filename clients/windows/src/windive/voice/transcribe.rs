@@ -274,6 +274,7 @@ impl Link {
         self.retire();
         self.retry.fail(Instant::now(), fatal);
         crate::health(format_args!("asr_local_handoff=1 fatal={fatal}"));
+        crate::diagnostic::anomaly(crate::diagnostic::Subsystem::Voice, 0, 0, "asr_local_handoff", u32::from(fatal), [0; 4]);
         Ok(())
     }
     fn local_failed(&mut self, error: String) -> Result<(), String> {
@@ -666,6 +667,7 @@ pub(super) fn stream(
                 let hallucinated = !streamed && rnnt_noise_hallucination(t, gate.voiced, peak, gate.vad.noise);
                 let reply = if phantom {
                     crate::health(format_args!("asr_phantom_dropped voiced={}", gate.voiced));
+                    crate::diagnostic::anomaly(crate::diagnostic::Subsystem::Voice, 0, 0, "asr_phantom_dropped", gate.voiced, [0; 4]);
                     None
                 } else if hallucinated {
                     crate::health(format_args!("asr_hallucination_dropped voiced={}", gate.voiced));
@@ -679,6 +681,7 @@ pub(super) fn stream(
                         None
                     } else {
                         crate::health(format_args!("asr_prefix_mismatch"));
+                        crate::diagnostic::anomaly(crate::diagnostic::Subsystem::Voice, 0, 0, "asr_prefix_mismatch", 1, [prefix.written.len() as i32, t.len() as i32, 0, 0]);
                         if l.live_mic {
                             crate::overlay::answer(crate::scene::window(),
                                 "Проверьте конец фразы. Уже введённый текст сохранён.", None);

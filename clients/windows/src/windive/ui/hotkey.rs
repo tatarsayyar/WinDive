@@ -57,7 +57,11 @@ struct Chord {
 impl Chord {
     fn sync_mods(&mut self, real: u8) {
         // Clear any stale Ctrl/Win bit whose keyup was dropped by an elevated window or RDP switch.
+        let before = self.modifiers;
         self.modifiers &= real;
+        if self.modifiers != before {
+            crate::diagnostic::anomaly(crate::diagnostic::Subsystem::Hotkey, 0, 0, "hotkey_sync_dirty", u32::from(before), [real as i32, 0, 0, 0]);
+        }
         if self.modifiers == 0 {
             self.armed = false;
             self.blocked = false;

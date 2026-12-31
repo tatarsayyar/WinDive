@@ -366,7 +366,7 @@ fn invoke(q: &Value, tray: bool) -> Value {
     let call = || -> R<Value> {
         match q["name"].as_str().unwrap_or("") {
             "windive_status" => Ok(content(
-                json!({"version":crate::VERSION,"tray":tray,"pid":std::process::id(),"hwnd":scene::window(),"agent":SESSION.lock().is_ok_and(|s|s.is_some())}),
+                json!({"version":crate::VERSION,"tray":tray,"pid":std::process::id(),"hwnd":scene::window(),"agent":SESSION.lock().is_ok_and(|s|s.is_some()),"anomalies":crate::diagnostic::recent_anomalies()}),
             )),
             "windive_memory" => Ok(crate::memory::invoke(a).map(content).unwrap_or_else(|e| failure(&e))),
             "windive_see" => see(a),

@@ -1,4 +1,5 @@
 //! Explicit, local-only acceptance test. Never send keys to an existing document.
+pub(crate) mod richedit;
 use crate::platform::win::probe;
 use std::{
     path::Path,

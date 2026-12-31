@@ -413,6 +413,8 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         }
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,
+        (Some("--lab-richedit-host"), []) => super::livecheck::richedit::run_host()?,
+        (Some("--lab-richedit-test"), []) => super::livecheck::richedit::run_test()?,
         (Some("--check-address"), [engine, clip, expected]) if (engine == "auto" || engine == "tiny") => {
             super::voice::check_address(clip, expected.to_str().ok_or("Ожидаемый текст")?)?;
         }
