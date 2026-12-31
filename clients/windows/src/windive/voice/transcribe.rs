@@ -386,26 +386,50 @@ impl Prefix {
         }
         prev[bc.len()] <= 2
     }
-    // Recover only the missing closing tail after a mid-sentence cloud->local takeover
-    // when minor spelling/inflection diffs (e.g. "глянцевого" vs "глинцевого") break exact agrees().
+    // Recover only the missing closing tail after a mid-sentence cloud->local takeover:
+    // handles both full-prefix inflection diffs AND shorter suffix-overlapping local chunks
+    // (e.g. written="... под окнами поют", local="под окнами поют птицы.").
     fn fuzzy_tail(&self, text: &str) -> Option<String> {
         let written: Vec<_> = self.written.split_whitespace().collect();
         let words: Vec<_> = text.split_whitespace().collect();
         let pos = written.len();
-        if pos == 0 || words.len() <= pos {
+        if pos == 0 || words.is_empty() {
             return None;
         }
-        let matched = written.iter().zip(&words).filter(|(a, b)| Self::similar(a, b)).count();
-        if matched * 5 < pos * 3 || !Self::similar(written[pos - 1], words[pos - 1]) {
-            return None;
+        if words.len() > pos {
+            let matched = written.iter().zip(&words).filter(|(a, b)| Self::similar(a, b)).count();
+            if matched * 5 >= pos * 3 && Self::similar(written[pos - 1], words[pos - 1]) {
+                return Some(words[pos..].join(" "));
+            }
         }
-        Some(words[pos..].join(" "))
+        // Suffix-overlap recovery: align 2..=6 trailing words of `written` inside `words`
+        // (or 1 trailing word when `written` has only 1 word) and emit only the new unseen tail.
+        let max_k = written.len().min(6).min(words.len());
+        let min_k = if written.len() == 1 { 1 } else { 2 };
+        for k in (min_k..=max_k).rev() {
+            let tail = &written[written.len() - k..];
+            for start in 0..=words.len() - k {
+                if tail.iter().zip(&words[start..start + k]).all(|(a, b)| Self::similar(a, b)) {
+                    let after = start + k;
+                    if after < words.len() {
+                        return Some(words[after..].join(" "));
+                    }
+                    return None;
+                }
+            }
+        }
+        None
     }
-    // True when a shorter local fallback chunk is already covered by Google's streamed prefix.
+    // True only when a shorter local fallback chunk is FULLY covered by Google's streamed
+    // prefix, including its closing word (never swallow a newly spoken closing word!).
     fn covered(&self, text: &str) -> bool {
         let written: Vec<_> = self.written.split_whitespace().collect();
         let words: Vec<_> = text.split_whitespace().collect();
         if written.is_empty() || words.is_empty() || words.len() > written.len() {
+            return false;
+        }
+        let last = words[words.len() - 1];
+        if !written.iter().rev().take(8).any(|a| Self::similar(a, last)) {
             return false;
         }
         let matched = words.iter().filter(|w| written.iter().any(|a| Self::similar(a, w))).count();
@@ -424,6 +448,9 @@ impl Prefix {
         matched * 5 >= written.len() * 3
     }
     fn advance(&mut self, text: &str, done: bool) -> String {
+        self.advance_hold(text, done, 1)
+    }
+    fn advance_hold(&mut self, text: &str, done: bool, hold: usize) -> String {
         let words: Vec<_> = text.split_whitespace().collect();
         let n = if done {
             words.len()
@@ -436,8 +463,9 @@ impl Prefix {
                 .count();
             self.previous.clear();
             self.previous.push_str(text);
-            // Hold only the last active word so inflection settles without 2-word visual lag.
-            common.min(words.len().saturating_sub(1))
+            // Hold 1 word for Google Live (low lag) and 2 words for local TinyASR RNN-T
+            // so incomplete subwords ("масть" -> "мастера") or lone boundary words never leak.
+            common.min(words.len().saturating_sub(hold))
         };
         let mut pos = self.written.split_whitespace().count();
         if !done && pos == 0 {
@@ -665,7 +693,7 @@ pub(super) fn stream(
                     && mode() == (dictate, addressed)
                     && can_flush(&l.cancel, &l.epoch, generation)
                 {
-                    let delta = prefix.advance(t.trim(), false);
+                    let delta = prefix.advance_hold(t.trim(), false, if local { 2 } else { 1 });
                     if !delta.is_empty() {
                         last_emit = Instant::now();
                         crate::health(format_args!("dictation_delta_ms={}", start.elapsed().as_millis()));
@@ -1227,5 +1255,13 @@ mod tests {
         let delta = p.advance("С высоты птичьих полета открывается вид на море и горы", false);
         assert!(!delta.is_empty(), "streaming must resume immediately after ё/е or inflection revision");
         assert!(!delta.contains("высоты"), "must never re-emit already written words: {delta}");
+
+        // T2/T3 regressions: suffix-overlap closing word recovery + covered() never swallows new closing word + local hold=2.
+        let p_end = Prefix { written: "Здесь гуляют соседи, а по утрам под окнами поют".into(), ..Prefix::default() };
+        assert!(!p_end.covered("по утрам под окнами поют птицы."));
+        assert_eq!(p_end.fuzzy_tail("по утрам под окнами поют птицы.").as_deref(), Some("птицы."));
+        let mut p_loc = Prefix::default();
+        assert_eq!(p_loc.advance_hold("приехали масть", false, 2), "");
+        assert_eq!(p_loc.advance_hold("приехали мастера из", false, 2), "приехали");
     }
 }

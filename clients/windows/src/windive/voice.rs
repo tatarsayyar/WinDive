@@ -330,7 +330,7 @@ pub(super) fn track_for_check(done: &AtomicBool) {
     capture::track_owners(done)
 }
 impl Origin {
-    #[cfg(any(test, feature="desktop-lab"))]
+    #[cfg(feature="desktop-lab")]
     pub(super) fn current_for_check() -> Self {
         Self {
             hotkey: false,

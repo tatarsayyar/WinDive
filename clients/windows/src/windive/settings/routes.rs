@@ -27,7 +27,7 @@ impl Slot {
             self.key=read_api(root,endpoint).key;
         }
     }
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature="desktop-lab")]
     fn json(&self) -> Value {
         json!({"protocol":self.protocol,"base_url":self.url,"api_key":self.key,"model_id":self.model})
     }
@@ -184,7 +184,7 @@ impl Routes {
         }
         Ok(())
     }
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature="desktop-lab")]
     pub fn save(&self, cfg: &Settings) -> Result<(), String> {
         self.validate()?;
         let root = local()?;
@@ -196,7 +196,7 @@ impl Routes {
 }
 
 /// Import explicit credentials from a pipe. Never reuse a stored secret for an imported URL.
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature="desktop-lab")]
 pub fn import(profile: &Value) -> Result<(), String> {
     let planner = Slot::parse(&profile["planner"])?;
     if !planner.url.starts_with("https://") || !matches!(planner.protocol.as_str(), "google-rest" | "openai") {

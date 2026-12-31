@@ -257,6 +257,7 @@ fn browser_witness_requires_an_exact_label(){
 
 // QA only. Compare the proposed literal inside UIA, never retrieve field contents.
 #[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature = "desktop-lab")]
 pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
     let Some(edit) = focused_edit(window) else {return false};
     let name = edit.name.to_lowercase();

@@ -514,6 +514,7 @@ impl Connection {
 }
 // Keep the dictation lease fresh during real-time WAV replay in offline tests.
 #[cfg(any(feature = "desktop-lab", test))]
+#[cfg(feature = "desktop-lab")]
 pub(super) fn track_owners(done: &std::sync::atomic::AtomicBool) {
     while !done.load(std::sync::atomic::Ordering::Acquire) {
         super::super::dictation::observe(true);
