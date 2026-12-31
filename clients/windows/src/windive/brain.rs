@@ -996,13 +996,9 @@ fn main_plan_inner(
     report: &mut impl FnMut(String),
 ) -> Result<Vec<Value>, String> {
     let cfg = &planner.cfg;
-    let extended;
-    let instructions = if view.history.iter().rev().take(12).any(|h| h["action"] == "finish_check") {
-        extended = format!("{} Review the NEW frame, not memo or dispatch. Check actual selection, whole edited value, destination, heading or breadcrumb and preserved items. If complete return done alone NOW, or answer with requested facts. Otherwise perform only the missing safe step. Never replay a submission; report uncertainty.", rules(cfg.lang));
-        extended.as_str()
-    } else {
-        rules(cfg.lang)
-    };
+    // Keep the system prefix strictly immutable so OpenAI/Google/Go KV caches stay hot;
+    // finish_check context is already passed in the user payload by drive/agent.rs.
+    let instructions = rules(cfg.lang);
     let ui = if crate::lab::baseline() {
         json!(view.ui)
     } else {
@@ -2097,12 +2093,12 @@ pub(crate) fn google_file(pcm:&[i16],stop:&AtomicBool)->Result<String,String>{
     if c["finishReason"]!="STOP"{return Err(BAD_REPLY.into())}
     Ok(c["content"]["parts"].as_array().ok_or(BAD_REPLY)?.iter().filter_map(|v|v["text"].as_str()).collect::<Vec<_>>().join(" "))
 }
-pub(crate) fn google_tts(text:&str,voice:settings::TtsVoice)->Result<Vec<i16>,String>{
+pub(crate) fn google_tts(text:&str,voice:settings::TtsVoice,stop:&AtomicBool)->Result<Vec<i16>,String>{
     if text.is_empty() || text.chars().count()>500 {return Err(BAD_REPLY.into())}
     let name=match voice {settings::TtsVoice::Female=>"Kore",settings::TtsVoice::Male=>"Puck"};
     let body=json!({"contents":[{"parts":[{"text":text}]}],
         "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}}}});
-    let data=google_post_rotating("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent","gemini-3.8-flash-lite-tts",body.to_string().as_bytes(),&false.into())?;
+    let data=google_post_rotating("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent","gemini-3.8-flash-lite-tts",body.to_string().as_bytes(),stop)?;
     let result:Value=serde_json::from_slice(&data).map_err(|_|BAD_REPLY)?;
     let blob=&result["candidates"][0]["content"]["parts"][0]["inlineData"];
     let decoded=data_encoding::BASE64.decode(blob["data"].as_str().ok_or(BAD_REPLY)?.as_bytes()).map_err(|_|BAD_REPLY)?;

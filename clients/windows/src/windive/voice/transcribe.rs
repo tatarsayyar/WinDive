@@ -127,13 +127,19 @@ impl Segment {
         // The main loop treats an isolated "стоп" as prose in dictation.
         // Route an explicit local final through the existing mode-stop path.
         let text = if fast && stop { "стоп управление" } else { text };
-        if self.owner == SegmentOwner::Local || self.shadow.as_ref().is_none_or(|(_, final_)| !final_) {
+        // While Google is actively streaming words, never freeze shadow on an earlier
+        // short chunk; always keep the freshest local segment in case the socket drops.
+        if self.owner == SegmentOwner::Local
+            || !written.is_empty()
+            || self.shadow.as_ref().is_none_or(|(_, final_)| !final_)
+        {
             self.shadow = Some((text.to_owned(), done || fast));
         }
     }
-    fn take(&mut self, cloud: bool, expired: bool, flushing: bool) -> Option<(String, bool)> {
+    fn take(&mut self, cloud: bool, expired: bool, flushing: bool, written_empty: bool) -> Option<(String, bool)> {
         if self.owner == SegmentOwner::Closed { return None; }
-        if !cloud || expired && self.shadow.as_ref().is_some_and(|(_, done)| *done || flushing) {
+        let may_usurp = !cloud || (expired && (written_empty || flushing) && self.shadow.as_ref().is_some_and(|(_, done)| *done || flushing));
+        if may_usurp {
             self.owner = SegmentOwner::Local;
         }
         if self.owner != SegmentOwner::Local { return None; }
@@ -151,8 +157,8 @@ impl Retry {
     fn new(route: u8) -> Self {
         Self { at: (route != 4).then(Instant::now), delay: 15 }
     }
-    fn due(&self, idle: bool, now: Instant) -> bool {
-        idle && self.at.is_some_and(|at| now >= at)
+    fn due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now >= at)
     }
     fn fail(&mut self, now: Instant, fatal: bool) {
         self.at = (!fatal).then(|| now + Duration::from_secs(self.delay));
@@ -161,7 +167,7 @@ impl Retry {
 }
 struct Link {
     cloud: Option<Socket>,
-    ready_cloud: Option<(Socket, u64)>,
+    ready_cloud: Option<(Socket, u64, Instant)>,
     local: Option<tiny::Local>,
     key_id: u64,
     connecting: Option<(mpsc::Receiver<Connection>, Instant)>,
@@ -218,15 +224,24 @@ impl Link {
             };
             self.connecting = None;
             match result {
-                Ok(pair) => if idle { self.attach(pair); } else { self.ready_cloud = Some(pair); },
+                Ok((ws, kid)) => if idle { self.attach((ws, kid)); } else { self.ready_cloud = Some((ws, kid, Instant::now())); },
                 Err(e) => self.failed(e)?,
             }
         }
-        if idle && let Some(pair) = self.ready_cloud.take() {
-            self.attach(pair);
+        // Discard a parked socket before Google's 120s idle cutoff.
+        if self.ready_cloud.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(90)) {
+            if let Some((ws, _, _)) = self.ready_cloud.take() {
+                let _ = thread::Builder::new().name("Speech close".into()).spawn(move || drop(ws));
+            }
+            self.retry.at = Some(Instant::now());
+        }
+        if idle && let Some((ws, kid, _)) = self.ready_cloud.take() {
+            self.attach((ws, kid));
             return Ok(());
         }
-        if self.ready_cloud.is_none() && self.retry.due(idle, Instant::now()) {
+        // Dial Google in the background even while TinyASR handles the current clause,
+        // so the very first 0ms boundary between clauses promotes the warm cloud socket.
+        if self.ready_cloud.is_none() && self.retry.due(Instant::now()) {
             let (tx, rx) = mpsc::sync_channel(1);
             let deadline = Instant::now() + Duration::from_millis(4500);
             self.connecting = Some((rx, deadline));
@@ -285,8 +300,8 @@ impl Link {
         -> Result<Option<(String, bool)>, String>
     {
         loop {
-            if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing) {
-                if self.cloud.is_some() && expired {
+            if let Some(result) = self.segment.take(self.cloud.is_some(), expired, flushing, written.is_empty()) {
+                if self.cloud.is_some() && expired && (written.is_empty() || flushing) {
                     self.retire();
                 }
                 return Ok(Some(result));
@@ -378,6 +393,16 @@ impl Prefix {
             return None;
         }
         Some(words[pos..].join(" "))
+    }
+    // True when a shorter local fallback chunk is already covered by Google's streamed prefix.
+    fn covered(&self, text: &str) -> bool {
+        let written: Vec<_> = self.written.split_whitespace().collect();
+        let words: Vec<_> = text.split_whitespace().collect();
+        if written.is_empty() || words.is_empty() || words.len() > written.len() {
+            return false;
+        }
+        let matched = words.iter().filter(|w| written.iter().any(|a| Self::similar(a, w))).count();
+        matched * 5 >= words.len() * 3
     }
     fn agrees(&self,text:&str)->bool {
         let mut words=text.split_whitespace();
@@ -567,7 +592,9 @@ pub(super) fn stream(
             && std::env::var("WINDIVE_LAB_DROP").ok().is_some_and(|v| !prefix.written.is_empty() || (v == "mid" && gate.voiced >= 50)) {
             ws.failed(LOST.into())?;
         }
-        if ws.segment.shadow.as_ref().is_some_and(|(_, done)| *done || flushing.is_some()) {
+        // Only arm await_final from TinyASR shadow before streaming starts or during explicit stop flush;
+        // never let an early local VAD chunk kill an actively streaming Google Live turn mid-monologue.
+        if ws.segment.shadow.as_ref().is_some_and(|(_, done)| (*done && prefix.written.is_empty()) || flushing.is_some()) {
             await_final.get_or_insert_with(Instant::now);
         }
         let wait_limit = if !prefix.written.is_empty() && flushing.is_none() { FINAL_WAIT_STREAMING } else { FINAL_WAIT };
@@ -605,15 +632,6 @@ pub(super) fn stream(
                     && can_flush(&l.cancel, &l.epoch, generation)
                 {
                     let delta = prefix.advance(t.trim(), false);
-                    if prefix.wait_final && !local && ws.local.is_some() && !ws.segment.draining
-                        && prefix.written.is_empty()
-                    {
-                        ws.retire();
-                        prefix = Prefix::default();
-                        pending = false;
-                        renew = false;
-                        continue;
-                    }
                     if !delta.is_empty() {
                         last_emit = Instant::now();
                         crate::health(format_args!("dictation_delta_ms={}", start.elapsed().as_millis()));
@@ -656,6 +674,9 @@ pub(super) fn stream(
                     if let Some(tail) = prefix.fuzzy_tail(t) {
                         crate::health(format_args!("asr_fuzzy_tail_recovered"));
                         Some((tail, end))
+                    } else if prefix.covered(t) {
+                        crate::health(format_args!("asr_local_already_covered"));
+                        None
                     } else {
                         crate::health(format_args!("asr_prefix_mismatch"));
                         if l.live_mic {
@@ -676,7 +697,7 @@ pub(super) fn stream(
                     last_emit = at;
                     emit(generation, text, at, gate.onset, addressed, streamed)
                 }
-                prefix = Prefix::after(t);
+                prefix = Prefix::after(if mismatch && !prefix.written.is_empty() { &prefix.written } else { t });
                 if gate.pending_stop.is_none() {
                     gate.onset = None
                 }
@@ -808,16 +829,17 @@ pub(super) fn stream(
                 if packet.len() >= 1280 {
                     ws.send(&mut packet)?;
                 }
-                // Google Hybrid VAD: gate on AdaptiveVad quiet frames (>= 220ms) as well as
-                // absolute low-RMS tail so real laptop/RDP microphones (70-250 RMS noise floor)
-                // commit phrases promptly instead of stalling for server VAD.
+                // Google Hybrid VAD: in continuous dictation wait for a natural phrase pause
+                // (680ms / quiet>=34) so brief 220ms Russian breaths don't chop monologues;
+                // keep 220ms (quiet>=11) for snappy voice commands.
+                let (min_quiet, min_pause_ms) = if dictate { (34, 680) } else { (11, 220) };
                 if ws.cloud.is_some() && (dictate || ws.local.is_some())
-                    && (tail >= 10 || quiet >= 11)
+                    && (tail >= min_quiet || quiet >= min_quiet)
                     && !prompted
                     && gate.voiced >= 5
                     && gate
                         .last_voice
-                        .is_some_and(|end| at.saturating_duration_since(end) >= Duration::from_millis(220))
+                        .is_some_and(|end| at.saturating_duration_since(end) >= Duration::from_millis(min_pause_ms))
                 {
                     ws.send(&mut packet)?;
                     if dictate { ws.end(false,false)?; }
@@ -983,13 +1005,13 @@ mod tests {
     fn google_wins_once_and_late_local_commit_is_drained() {
         let mut s = Segment::default();
         s.local("пишем раст", false, "");
-        assert_eq!(s.take(true, false, false), None);
+        assert_eq!(s.take(true, false, false, true), None);
         let cloud = json!({"inputTranscription":{"text":"Пишем Rust."}});
         assert_eq!(s.google(&cloud), Some(("Пишем Rust.".into(), true)));
         s.close();
         s.begin(true);
         s.local("пишем раст", true, "");
-        assert_eq!(s.take(false, false, false), None);
+        assert_eq!(s.take(false, false, false, true), None);
         assert!(!s.draining);
     }
 
@@ -999,17 +1021,16 @@ mod tests {
         let mut retry = Retry::new(0);
         let now = Instant::now();
         s.local("первая фраза", true, "");
-        assert_eq!(s.take(true, false, false), None);
+        assert_eq!(s.take(true, false, false, true), None);
         retry.fail(now, false);
-        assert_eq!(s.take(false, false, false), Some(("первая фраза".into(), true)));
+        assert_eq!(s.take(false, false, false, true), Some(("первая фраза".into(), true)));
         s.close();
         let due = now + Duration::from_secs(15);
-        assert!(!retry.due(true, due - Duration::from_millis(1)));
-        assert!(!retry.due(false, due));
-        assert!(retry.due(true, due));
+        assert!(!retry.due(due - Duration::from_millis(1)));
+        assert!(retry.due(due));
         s.begin(true);
         s.local("вторая", true, "");
-        assert_eq!(s.take(true, false, false), None);
+        assert_eq!(s.take(true, false, false, true), None);
         let cloud = json!({"inputTranscription":{"text":"Вторая фраза."}});
         assert_eq!(s.google(&cloud), Some(("Вторая фраза.".into(), true)));
         for seconds in [30, 60, 60] {
@@ -1017,7 +1038,29 @@ mod tests {
             assert_eq!(retry.at, Some(now + Duration::from_secs(seconds)));
         }
         retry.fail(now, true);
-        assert!(!retry.due(true, now + Duration::from_secs(600)));
+        assert!(!retry.due(now + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn long_monologue_never_retires_live_google_on_early_tinyasr_final() {
+        let mut s = Segment::default();
+        let streamed = "Давай подходить из понимания достаточности и простоты";
+        // TinyASR commits early at 5 words while Google is actively streaming words 6..8.
+        s.local("давай подходить из понимания достаточности", true, streamed);
+        // Even if expired is true mid-monologue, shadow must NOT usurp active Google streaming.
+        assert_eq!(s.take(true, true, false, false), None);
+        assert_eq!(s.owner, SegmentOwner::Google);
+        // A newer TinyASR chunk replaces the stale earlier shadow instead of freezing.
+        s.local("давай подходить из понимания достаточности и простоты кода", true, streamed);
+        // Only explicit flush or actual cloud disconnect transfers to local.
+        assert_eq!(
+            s.take(false, false, false, false),
+            Some(("давай подходить из понимания достаточности и простоты кода".into(), true))
+        );
+        // A shorter local chunk already covered by streamed Google text must not trigger mismatch warning.
+        let p = Prefix { written: streamed.into(), ..Prefix::default() };
+        assert!(p.covered("давай подходить из понимания достаточности"));
+        assert!(!p.covered("совершенно другая фраза из пяти слов"));
     }
 
     #[test]
@@ -1026,9 +1069,9 @@ mod tests {
         // Partial wake-word must not truncate a one-breath "Ракомакафо, открой браузер" command.
         let mut wake = Segment::default();
         wake.local("ракомакафо", false, "");
-        assert_eq!(wake.take(true, false, false), None);
+        assert_eq!(wake.take(true, false, false, true), None);
         wake.local("ракомакафо, открой браузер", true, "");
-        let (full, complete) = wake.take(true, false, false).unwrap();
+        let (full, complete) = wake.take(true, false, false, true).unwrap();
         assert!(complete && inline(&full).as_deref() == Some("открой браузер"));
         for (word, done, expected) in [
             ("ракомакафо", true, Control::ToggleCommand),
@@ -1038,16 +1081,16 @@ mod tests {
         ] {
             let mut s = Segment::default();
             s.local("стоп", false, "");
-            assert_eq!(s.take(true, false, false), None);
+            assert_eq!(s.take(true, false, false, true), None);
             s.local(word, done, "");
-            let (cmd, final_) = s.take(true, false, false).unwrap();
+            let (cmd, final_) = s.take(true, false, false, true).unwrap();
             assert!(final_ && control(&cmd) == Some(expected));
             let late = json!({"inputTranscription":{"text":word}});
             assert_eq!(s.google(&late), None);
             s.close();
             assert_eq!(s.google(&late), None);
             s.local(word, true, "");
-            assert_eq!(s.take(false, true, true), None);
+            assert_eq!(s.take(false, true, true, true), None);
         }
     }
 
@@ -1060,7 +1103,7 @@ mod tests {
             link.retire();
         }
         link.segment.local("локально", true, "");
-        assert_eq!(link.segment.take(false, false, false), Some(("локально".into(), true)));
+        assert_eq!(link.segment.take(false, false, false, true), Some(("локально".into(), true)));
     }
 
     #[test]
@@ -1088,20 +1131,21 @@ mod tests {
             let mut s = Segment::default();
             let mut p = Prefix { written: "Проверяем Rust".into(), ..Prefix::default() };
             s.local("ракомакафо", false, &p.written);
-            assert_eq!(s.take(true, false, false), None);
+            assert_eq!(s.take(true, false, false, false), None);
             s.local("проверяем Rust, сегодня", done, &p.written);
             if !done {
-                assert_eq!(s.take(true, true, false), None);
-                assert_eq!(s.take(true, false, true), None);
+                assert_eq!(s.take(true, true, false, false), None);
+                assert_eq!(s.take(true, false, true, false), None);
             }
-            let (text, complete) = s.take(true, true, !done).unwrap();
+            // Only during explicit flush (or after real cloud drop) does expired shadow take over.
+            let (text, complete) = s.take(true, true, true, false).unwrap();
             assert!(complete && p.agrees(&text));
             assert_eq!(p.advance(&text, true), "сегодня");
-            assert_eq!(s.take(false, true, true), None);
+            assert_eq!(s.take(false, true, true, false), None);
         }
         let mut s = Segment::default();
         s.local("хвост", false, "");
-        assert_eq!(s.take(false, false, true), None);
-        assert_eq!(s.take(false, true, true), Some(("хвост".into(), true)));
+        assert_eq!(s.take(false, false, true, true), None);
+        assert_eq!(s.take(false, true, true, true), Some(("хвост".into(), true)));
     }
 }

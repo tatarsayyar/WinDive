@@ -23,7 +23,7 @@ const REMOTE_TAIL: Duration = Duration::from_millis(320);
 const MAX_PLAYBACK: Duration = Duration::from_secs(14);
 // Only the worker publishes readiness. A cold first reply needs time to
 // load and verify the TTS models; warm feedback retains its short deadline.
-static READY: AtomicBool = AtomicBool::new(false);
+static TTS_STOP: AtomicBool = AtomicBool::new(false);
 static SPEAKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
 static PLAYED: Mutex<VecDeque<Interval>> = Mutex::new(VecDeque::new());
 
@@ -251,31 +251,53 @@ impl Audio {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            let rate = client.GetMixFormat().map(|mix| {
-                let rate = (*mix).nSamplesPerSec;
-                CoTaskMemFree(Some(mix.cast()));
-                rate
-            }).unwrap_or(24_000u32);
-            let rate = if (8000..=192000).contains(&rate) {rate} else {24_000u32};
+            // Initialize directly at 24 kHz mono with OS SRC so both Voice::play and
+            // Live Stream::pump() render at exact 1x speed on 48 kHz devices.
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 1,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * 2,
+                nSamplesPerSec: 24_000,
+                nAvgBytesPerSec: 48_000,
                 nBlockAlign: 2,
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
-            client.Initialize(
+            let direct = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                // Queue the complete activation phrase before starting. A
-                // smaller device buffer still works via partial writes.
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 22_000_000,
                 0,
                 &format,
                 None,
-            )?;
+            );
+            let resampler = if direct.is_ok() {
+                None
+            } else {
+                let rate = client.GetMixFormat().map(|mix| {
+                    let rate = (*mix).nSamplesPerSec;
+                    CoTaskMemFree(Some(mix.cast()));
+                    rate
+                }).unwrap_or(24_000u32);
+                let rate = if (8000..=192000).contains(&rate) {rate} else {24_000u32};
+                let fallback = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM as u16,
+                    nChannels: 1,
+                    nSamplesPerSec: rate,
+                    nAvgBytesPerSec: rate * 2,
+                    nBlockAlign: 2,
+                    wBitsPerSample: 16,
+                    cbSize: 0,
+                };
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    22_000_000,
+                    0,
+                    &fallback,
+                    None,
+                )?;
+                resample::Sinc::new(24_000u32, rate)
+            };
             let render = client.GetService()?;
             let capacity = client.GetBufferSize()?;
             Ok(Self {
@@ -285,7 +307,7 @@ impl Audio {
                 sent: 0,
                 started: false,
                 confirmed: false,
-                resampler: resample::Sinc::new(24_000u32,rate),
+                resampler,
             })
         }
     }
@@ -381,7 +403,7 @@ impl Voice {
         mut emit: impl FnMut(&[i16]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         settings::require_speech().map_err(|_|FAILED)?;
-        let pcm=crate::brain::google_tts(message,voice).map_err(|_|FAILED)?;
+        let pcm=crate::brain::google_tts(message,voice,&TTS_STOP).map_err(|_|FAILED)?;
         emit(&pcm)
     }
     fn play(&mut self, req: &Request, previous: &mut Option<Held>) -> Result<Audio, &'static str> {
@@ -446,7 +468,6 @@ fn worker(rx: mpsc::Receiver<Job>) {
                 Ok(job) => job,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    READY.store(false, Ordering::Release);
                     voice = None;
                     continue;
                 }
@@ -466,7 +487,6 @@ fn worker(rx: mpsc::Receiver<Job>) {
             match Voice::new() {
                 Ok(v) => {
                     voice = Some(v);
-                    READY.store(true, Ordering::Release);
                 }
                 Err(e) => {
                     match job {
@@ -576,11 +596,7 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
     } else {
         Duration::from_secs(8)
     };
-    if message.chars().count() > 180
-        || message
-            .chars()
-            .any(|c| c.is_alphabetic() && !matches!(c, 'А'..='я' | 'ё' | 'Ё'))
-    {
+    if message.chars().count() > 450 {
         return Ok(());
     }
     let text = plain(message);
@@ -592,6 +608,7 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
     // Serialize with quiet() so leaving a lesson during model startup cannot
     // start stale audio after the next lesson or microphone session begins.
     if canceled.load(Ordering::Acquire) { return Err(STOPPED.into()); }
+    TTS_STOP.store(false, Ordering::Release);
     let ticket = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     *slot = Some(Playback {
         ticket,
@@ -638,6 +655,7 @@ fn speak(message: &str, canceled: &std::sync::atomic::AtomicBool, start_budget: 
 }
 
 pub fn quiet() {
+    TTS_STOP.store(true, Ordering::Release);
     if let Ok(mut last) = LAST.lock() {
         GENERATION.fetch_add(1, Ordering::AcqRel);
         if let Some(v) = last.as_mut()
