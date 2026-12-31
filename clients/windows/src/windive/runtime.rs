@@ -136,10 +136,6 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     if args[0].to_str().is_some_and(|s|s.starts_with("--media-")){return crate::media::cli(args);}
     match (args[0].to_str(), &args[1..]) {
         (Some("--version"), []) => println!("WinDive {}", super::VERSION),
-        (Some("--verify-models"),[path])=>{
-            crate::models::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
-            println!("models.json Ed25519 + RSA OK");
-        }
         (Some("--verify-update"), [feed, exe]) => {
             let (version, hash) = update::authenticate(&std::fs::read(feed).map_err(|_| "Нет манифеста")?)?;
             if sha256(&std::fs::read(exe).map_err(|_| "Нет EXE")?)? != hash {
@@ -155,7 +151,7 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             if !cfg.key.is_empty() && task.contains(&cfg.key){return Err("Protected input".into())}
             crate::work(cfg,task.to_owned(),Default::default(),false,|status|println!("{status}"))?;
         }
-        _=>return Err("WinDive --version | --task | --self-test | --verify-update | --verify-models".into()),
+        _=>return Err("WinDive --version | --task | --self-test | --verify-update".into()),
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Share observations only with configured provider profiles, each using its own key.
 mod hedge;
 use super::{
-    BAD_REPLY, INVALID_ACTION, Routes, Slot,
+    BAD_REPLY, INVALID_ACTION, Routes,
     settings::{self, Provider, Settings, routes::REST},
 };
 use settings::registry;
@@ -25,59 +25,6 @@ struct Failure {
     strikes: u8,
 }
 static FAILURES: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
-// An advisory timeout must never quarantine slot 0, even when the two
-// services share an origin, credential or model.
-static PAUSED_DECISIONS: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
-
-fn pause_interval(error: &str, strikes: u8) -> Duration {
-    if ["HTTP 401", "HTTP 403", "HTTP 429 key"].iter().any(|code|error.contains(code)) {
-        return COOLDOWN;
-    }
-    if error.contains("HTTP 429") { Duration::from_secs(20) }
-    else if strikes >= 2 { Duration::from_secs(25) }
-    else { Duration::ZERO }
-}
-
-pub(super) fn pause_decision(endpoint: &str, model: &str, error: &str) {
-    let mut slots = PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let strikes=slots.iter().find(|s|s.endpoint==endpoint && s.model==model
-        && s.until+Duration::from_secs(30)>now).map_or(1,|s|s.strikes.saturating_add(1));
-    slots.retain(|s| s.until + Duration::from_secs(30) > now && !(s.endpoint == endpoint && s.model == model));
-    slots.push(Failure {
-        endpoint: endpoint.into(),
-        key_id: 0,
-        model: model.into(),
-        until: now + pause_interval(error,strikes),
-        open: true,
-        strikes,
-    });
-}
-
-pub(super) fn decision_ok(endpoint: &str, model: &str) {
-    PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner())
-        .retain(|s| s.endpoint != endpoint || s.model != model);
-}
-
-pub(super) fn decision_available(endpoint: &str, model: &str) -> bool {
-    let now = Instant::now();
-    !PAUSED_DECISIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .any(|s| s.until > now && s.endpoint == endpoint && s.model == model)
-}
-
-#[test]
-fn decision_failure_does_not_suppress_planner() {
-    let origin = "https://example.invalid/advice";
-    assert_eq!(pause_interval("WinHTTP 12002",1),Duration::ZERO);
-    assert_eq!(pause_interval("HTTP 429 key",1),COOLDOWN);
-    assert!(pause_interval("HTTP 429 model",1)<COOLDOWN);
-    pause_decision(origin, "model","WinHTTP 12002");
-    assert!(decision_available(origin,"model"));
-    pause_decision(origin, "model","WinHTTP 12002");
-    assert!(!decision_available(origin, "model"));
-    assert!(available(origin, "model"));
-    assert!(decision_available(origin, "another"));
-}
 
 fn origin(endpoint: &str) -> &str {
     match endpoint.trim_end_matches('/') {
@@ -299,8 +246,6 @@ fn fast_plans(cfg: &Settings, mut read: impl FnMut(&str) -> Settings) -> Result<
 
 pub(crate) struct Cascade {
     plans: Vec<Planner>,
-    decision: Option<Slot>,
-    decision_used: bool,
     attempted: Vec<usize>,
     escalate: bool,
     committed: Vec<(usize, [u8; 32])>,
@@ -331,8 +276,6 @@ impl Cascade {
     fn configured(cfg: &Settings) -> Result<Self, String> {
         let mut c = Self {
             plans: Vec::new(),
-            decision: super::router(cfg),
-            decision_used: false,
             attempted: Vec::new(),
             escalate: false,
             committed: Vec::new(),
@@ -341,7 +284,6 @@ impl Cascade {
             manual: false,
         };
         if let Some(level) = crate::lab::MEASURE.get().filter(|_|crate::lab::ROUTED.get().is_none()) {
-            c.decision = None;
             c.plans.push(Planner {
                 cfg: cfg.clone(),
                 native: cfg.endpoint == settings::GOOGLE,
@@ -411,15 +353,6 @@ impl Cascade {
             let mut google = settings::for_endpoint(settings::GOOGLE);
             if google.key.is_empty() {
                 google = settings::for_endpoint(REST);
-            }
-            if google.key.is_empty()
-                && let Some(slot) = c
-                    .decision
-                    .as_ref()
-                    .filter(|s| s.protocol == "google-decisions" && origin(&s.url) == REST)
-            {
-                google.endpoint = REST.into();
-                google.key = slot.key.clone();
             }
             c.reserves(&google, cfg, &settings::for_endpoint(settings::OPENAI), false);
         }
@@ -505,8 +438,7 @@ impl Cascade {
     pub(crate) fn warm_targets(&self) -> Vec<String> {
         let mut hosts: Vec<&str> = Vec::new();
         let mut extra = Vec::new();
-        for endpoint in self.plans.iter().map(|p| p.cfg.endpoint.as_str())
-            .chain(self.decision.iter().map(|s| s.url.as_str())) {
+        for endpoint in self.plans.iter().map(|p| p.cfg.endpoint.as_str()) {
             let Ok(ep) = super::Endpoint::parse(endpoint) else { continue };
             if !super::warmable(&ep) || hosts.iter().any(|host| ep.host.eq_ignore_ascii_case(host)) {
                 continue;
@@ -519,17 +451,6 @@ impl Cascade {
         extra
     }
 
-    pub fn decision(&mut self, history:&[serde_json::Value], has_controls:bool)->Option<Slot>{
-        if self.decision_used || !history.is_empty() || !has_controls {return None;}
-        let slot = self.decision.as_ref().filter(|slot| decision_available(&slot.url, &slot.model))?;
-        let key = super::key_pool::split_keys(&slot.key)
-            .into_iter()
-            .find(|k| available_for(&slot.url, k, &slot.model))?;
-        self.decision_used = true;
-        let mut s = slot.clone();
-        s.key = key;
-        Some(s)
-    }
     pub fn go_only(&self) -> bool {
         self.plans.iter().all(|p| origin(&p.cfg.endpoint) == settings::GO)
     }
@@ -758,8 +679,6 @@ fn failover_and_cancel() {
     };
     let mut c = Cascade {
         plans: vec![slot(HELIUM), slot(LIGHT)],
-        decision: None,
-        decision_used: false,
         attempted: vec![],
         escalate: false,
         committed: Vec::new(),

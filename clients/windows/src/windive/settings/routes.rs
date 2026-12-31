@@ -63,7 +63,6 @@ impl Slot {
 }
 #[derive(Clone)]
 pub struct Routes {
-    pub router: Slot,
     pub live: Slot,
     pub native: bool,
     pub level: String,
@@ -100,22 +99,6 @@ impl Routes {
                 if slot.resolved(cfg).is_ok(){routes.live=slot;break;}
             }
         }
-        // A hand-configured route (including explicit "off") always wins.
-        // Only the built-in Google host may receive its own provider key.
-        if cfg.provider==Provider::Api && !matches!(cfg.endpoint.as_str(),GOOGLE|REST)
-            && !self::path(&root,cfg.endpoint.trim_end_matches('/'))?.try_exists().map_err(|_|"Профиль маршрутов недоступен")?
-        {
-            let profile=super::for_endpoint(GOOGLE);
-            // Decision and planner always retain independently bound hosts.
-            let router = if cfg.endpoint == ROUTER {cfg.clone()} else {super::for_endpoint(ROUTER)};
-            if matches!(cfg.endpoint.as_str(),GO | ROUTER) && router.provider==Provider::Api
-                && router.endpoint==ROUTER && !router.key.is_empty() {
-                routes.router=Slot{protocol:"google-decisions-bearer".into(),url:ROUTER.into(),
-                    key:router.key,model:format!("google/{}",registry::id("decision.default",DECISION))};
-            } else if profile.provider==Provider::Api && profile.endpoint==GOOGLE && !profile.key.is_empty(){
-                routes.router=Slot{protocol:"google-decisions".into(),url:REST.into(),key:profile.key,model:registry::id("decision.default",DECISION)};
-            }
-        }
         Ok(routes)
     }
     fn resolve_auto(&mut self, choice: Option<(&str, &str)>) {
@@ -132,9 +115,6 @@ impl Routes {
                 _=>"auto".into(),
             };
         }
-        if self.router.model.eq_ignore_ascii_case("auto") && self.router.url==REST && self.router.protocol=="google-decisions" {
-            self.router.model=registry::id("decision.default",DECISION);
-        }
     }
     pub(super) fn load_at(root: &Path, cfg: &Settings) -> Result<Self, String> {
         let endpoint = cfg.endpoint.trim_end_matches('/');
@@ -142,12 +122,6 @@ impl Routes {
         let google = endpoint == GOOGLE || endpoint == REST;
         if !file.try_exists().map_err(|_| "Профиль маршрутов недоступен")? {
             return Ok(Self {
-                router: Slot {
-                    protocol: if google { "google-decisions" } else { "off" }.into(),
-                    url: REST.into(),
-                    key: String::new(),
-                    model: registry::id("decision.default",DECISION),
-                },
                 live: Slot {
                     protocol: "google-live".into(),
                     url: WS.into(),
@@ -173,8 +147,8 @@ impl Routes {
         if j["endpoint"] != endpoint {
             return Err(invalid.into());
         }
+        // Ignore legacy `"router"` keys from older routes-v3 profiles cleanly.
         let r = Self {
-            router: Slot::parse(&j["router"])?,
             live: Slot::parse(&j["live"])?,
             native: j["native"] == true,
             level: j["level"].as_str().ok_or(invalid)?.into(),
@@ -183,18 +157,13 @@ impl Routes {
         Ok(r)
     }
     fn validate(&self) -> Result<(), String> {
-        if !matches!(
-            self.router.protocol.as_str(),
-            "google-decisions" | "google-decisions-bearer" | "openai-router-fallback" | "off"
-        ) || !matches!(self.live.protocol.as_str(), "google-live" | "openai-realtime")
+        if !matches!(self.live.protocol.as_str(), "google-live" | "openai-realtime")
             || !matches!(self.level.as_str(), "none" | "low" | "minimal" | "medium" | "high")
         {
             return Err("Выберите протокол и уровень рассуждения".into());
         }
-        for s in [&self.router, &self.live] {
-            if s.protocol == "off" {
-                continue;
-            }
+        let s = &self.live;
+        if s.protocol != "off" {
             if s.key.len() > 8192
                 || !s.key.bytes().all(|b| b.is_ascii_graphic())
                 || s.model.is_empty()
@@ -207,16 +176,10 @@ impl Routes {
             {
                 return Err("Проверьте ключ и ID модели".into());
             }
-            if s.protocol == self.live.protocol {
-                let addr = s.url.strip_prefix("wss://").ok_or("Нужен защищённый адрес wss://")?;
-                crate::brain::validate_endpoint(&format!("https://{}", addr.split('?').next().unwrap_or_default()))?;
-                if !addr.bytes().all(|c| c.is_ascii_graphic() && !b"#\\\"".contains(&c)) {
-                    return Err("Проверьте WSS адрес".into());
-                }
-            } else if s.url.starts_with("https://") {
-                crate::brain::validate_endpoint(&s.url)?;
-            } else {
-                return Err("Нужен адрес HTTPS".into());
+            let addr = s.url.strip_prefix("wss://").ok_or("Нужен защищённый адрес wss://")?;
+            crate::brain::validate_endpoint(&format!("https://{}", addr.split('?').next().unwrap_or_default()))?;
+            if !addr.bytes().all(|c| c.is_ascii_graphic() && !b"#\\\"".contains(&c)) {
+                return Err("Проверьте WSS адрес".into());
             }
         }
         Ok(())
@@ -227,7 +190,7 @@ impl Routes {
         let root = local()?;
         check_cloud_key(&root, cfg, false)?;
         let endpoint = cfg.endpoint.trim_end_matches('/');
-        let body = json!({"endpoint":endpoint,"router":self.router.json(),"live":self.live.json(),"native":self.native,"level":self.level});
+        let body = json!({"endpoint":endpoint,"live":self.live.json(),"native":self.native,"level":self.level});
         write_bytes(&path(&root, endpoint)?, dpapi(body.to_string().as_bytes(), true)?)
     }
 }
@@ -244,7 +207,6 @@ pub fn import(profile: &Value) -> Result<(), String> {
     cfg.model = planner.model;
     validate(&cfg)?;
     let routes = Routes {
-        router: Slot::parse(&profile["router"])?,
         live: Slot::parse(&profile["live"])?,
         native: planner.protocol == "google-rest",
         level: profile["level"].as_str().ok_or("Нужен уровень рассуждения")?.into(),
@@ -256,20 +218,16 @@ pub fn import(profile: &Value) -> Result<(), String> {
 #[test]
 fn saved_ids_survive_auto_resolution_and_switching_provider_drops_credentials() {
     let mut r = Routes {
-        router: Slot { protocol:"google-decisions".into(), url:REST.into(), model:"manual-decision".into(), ..Slot::default() },
         live: Slot { protocol:"google-live".into(), url:WS.into(), model:"manual-live".into(), key:"test-only".into() },
         native: false,
         level: "none".into(),
     };
     r.resolve_auto(Some(("google-live",WS)));
     assert_eq!(r.live.model, "manual-live");
-    assert_eq!(r.router.model, "manual-decision");
     assert!(!r.live.key.is_empty());
-    r.router.model="Auto".into();
     r.resolve_auto(Some(("openai-realtime",REALTIME)));
     assert!(r.live.key.is_empty());
     assert_eq!(r.live.model, registry::id("live.openai","gpt-realtime"));
-    assert_eq!(r.router.model, registry::id("decision.default",DECISION));
 }
 
 #[test]

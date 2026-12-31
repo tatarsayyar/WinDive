@@ -5,24 +5,41 @@ use crate::platform::uia::control;
 use crate::platform::win::ax::{DataRole, LiveControl};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    #[cfg(feature = "desktop-lab")]
     See(String),
+    #[cfg(feature = "desktop-lab")]
     Press(String),
+    #[cfg(feature = "desktop-lab")]
     Focus(String),
+    #[cfg(feature = "desktop-lab")]
     Set(String, bool),
+    #[cfg(feature = "desktop-lab")]
     Drag(String, String),
+    #[cfg(feature = "desktop-lab")]
     Numbers,
+    #[cfg(feature = "desktop-lab")]
     Hide,
+    #[cfg(feature = "desktop-lab")]
     Next(i32),
+    #[cfg(feature = "desktop-lab")]
     Choose(usize),
+    #[cfg(feature = "desktop-lab")]
     Commit,
+    #[cfg(feature = "desktop-lab")]
     Back,
+    #[cfg(feature = "desktop-lab")]
     Read,
     Voice(bool),
     Dictate(bool),
+    #[cfg(feature = "desktop-lab")]
     Screen(usize),
+    #[cfg(feature = "desktop-lab")]
     Watch(String),
+    #[cfg(feature = "desktop-lab")]
     Grid,
+    #[cfg(feature = "desktop-lab")]
     Zoom(usize),
+    #[cfg(feature = "desktop-lab")]
     Point(usize),
 }
 use Intent::*;
@@ -87,6 +104,7 @@ pub fn number(s: &str) -> Option<usize> {
     };
     (1..=99).contains(&n).then_some(n)
 }
+#[cfg(feature = "desktop-lab")]
 fn strip<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes
         .iter()
@@ -96,6 +114,34 @@ fn strip<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 pub fn parse(s: &str) -> Option<Intent> {
     let s = norm(s);
     let s = s.strip_prefix("компьютер ").unwrap_or(&s);
+    match s {
+        "включи голосовые ответы" | "отвечай голосом" | "включи озвучку" | "включи голос" => {
+            return Some(Voice(true));
+        }
+        "выключи голосовые ответы" | "выключи озвучку" | "без озвучки" | "выключи голос" => {
+            return Some(Voice(false));
+        }
+        "начни диктовку" | "включи диктовку" | "непрерывная диктовка" => {
+            return Some(Dictate(true));
+        }
+        "закончи диктовку"
+        | "выключи диктовку"
+        | "заверши диктовку"
+        | "останови диктовку"
+        | "отключи диктовку"
+        | "режим команд"
+        | "перейди в режим команд" => return Some(Dictate(false)),
+        _ => {}
+    }
+    #[cfg(feature = "desktop-lab")]
+    {
+        return parse_lab(s);
+    }
+    #[cfg(not(feature = "desktop-lab"))]
+    None
+}
+#[cfg(feature = "desktop-lab")]
+fn parse_lab(s: &str) -> Option<Intent> {
     Some(match s {
         "покажи номера" | "покажи кнопки" | "покажи элементы" | "номера" | "пронумеруй кнопки" => {
             Numbers
@@ -117,22 +163,6 @@ pub fn parse(s: &str) -> Option<Intent> {
         "что выбрано" | "что выделено" | "проверь результат" | "что изменилось" => {
             Read
         }
-        "включи голосовые ответы" | "отвечай голосом" | "включи озвучку" | "включи голос" => {
-            Voice(true)
-        }
-        "выключи голосовые ответы" | "выключи озвучку" | "без озвучки" | "выключи голос" => {
-            Voice(false)
-        }
-        "начни диктовку" | "включи диктовку" | "непрерывная диктовка" => {
-            Dictate(true)
-        }
-        "закончи диктовку"
-        | "выключи диктовку"
-        | "заверши диктовку"
-        | "останови диктовку"
-        | "отключи диктовку"
-        | "режим команд"
-        | "перейди в режим команд" => Dictate(false),
         _ => {
             if let Some(v) = strip(s, &["перетащи ", "перемести элемент "]) {
                 let (a, b) = v.split_once(" на ").or_else(|| v.split_once(" в "))?;

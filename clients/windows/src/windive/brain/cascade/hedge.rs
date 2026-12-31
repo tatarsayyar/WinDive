@@ -1,5 +1,5 @@
 //! A hedge only plans. Neither request owns desktop input or dispatch.
-use super::{Cascade, Planner, Slot};
+use super::{Cascade, Planner};
 use crate::brain::{Observation, checked_plan, main_plan, plan_steps};
 use serde_json::Value;
 use std::{
@@ -30,16 +30,11 @@ impl Drop for Cancel {
 pub(crate) struct Reserve(pub(super) Vec<(usize, Planner)>);
 
 impl Reserve {
-    // Preserve signed order on transport failure. A high-confidence
-    // complexity signal may instead start the configured spatial provider.
-    fn next(&self, primary: &Planner, complex: bool) -> Option<&(usize, Planner)> {
+    fn next(&self, primary: &Planner) -> Option<&(usize, Planner)> {
         let ready = self
             .0
             .iter()
             .filter(|(_, p)| super::available_for(&p.cfg.endpoint, &p.cfg.key, &p.cfg.model));
-        if complex && let Some(hit) = ready.clone().find(|(_, p)| p.spatial()) {
-            return Some(hit);
-        }
         // When racing a slow primary, prefer a DIFFERENT origin/model from `primary`
         // over another key on the same stalled model so an overloaded backend never blocks hedging.
         if let Some(diff) = ready.clone().find(|(_, p)| {
@@ -68,13 +63,12 @@ impl Cascade {
         slot: usize,
         primary: Planner,
         backup: Option<Reserve>,
-        decision: Option<Slot>,
         input: Observation,
         stop: &AtomicBool,
         log: &mut Vec<String>,
     ) -> (usize, Steps) {
         let Some(routes) = backup else {
-            return (slot, plan_steps(&primary, decision, input, stop, &mut |s| log.push(s)));
+            return (slot, plan_steps(&primary, input, stop, &mut |s| log.push(s)));
         };
         if input.exposes(&primary.cfg.key) || routes.0.iter().any(|(_, p)| input.exposes(&p.cfg.key)) {
             return (slot, Err(crate::brain::VETO.into()));
@@ -82,11 +76,10 @@ impl Cascade {
         let winner = Arc::new(AtomicUsize::new(slot));
         let selected = winner.clone();
         let result = checked_plan(
-            decision,
             input,
             stop,
             &mut |s| log.push(s),
-            move |view, halt, lines, complex| {
+            move |view, halt, lines| {
                 // All providers inspect one immutable capture. HTTP failures do
                 // not consume an observation or invalidate a UIA witness.
                 let routes = Arc::new(routes);
@@ -96,11 +89,10 @@ impl Cascade {
                     let second = view.clone();
                     let options = routes.clone();
                     let used = alternate.clone();
-                    let signal = complex.clone();
-                    let lane = crate::brain::meter::lane(&primary.cfg.endpoint, &primary.cfg.model, false);
+                    let lane = crate::brain::meter::lane(&primary.cfg.endpoint, &primary.cfg.model);
                     let primary_ref = primary.clone();
                     let (i, result) = race(
-                        (super::registry::hedge(crate::brain::meter::delay(lane)), &complex),
+                        super::registry::hedge(crate::brain::meter::delay(lane)),
                         halt,
                         lines,
                         (slot, move |cancel, out| attempt(&primary, &first, cancel, out)),
@@ -108,7 +100,7 @@ impl Cascade {
                             if cancel.load(Ordering::Acquire) {
                                 return Err(STOP.into());
                             }
-                            let Some((i, p)) = options.next(&primary_ref, signal.load(Ordering::Acquire)) else {
+                            let Some((i, p)) = options.next(&primary_ref) else {
                                 return Err("Резерв временно недоступен.".into());
                             };
                             used.store(*i, Ordering::Release);
@@ -121,7 +113,7 @@ impl Cascade {
                         && let Some((_, p)) = routes.0.iter().find(|(k, _)| *k == other)
                     {
                         crate::brain::meter::lost(if i == slot {
-                            crate::brain::meter::lane(&p.cfg.endpoint, &p.cfg.model, false)
+                            crate::brain::meter::lane(&p.cfg.endpoint, &p.cfg.model)
                         } else {
                             lane
                         });
@@ -173,7 +165,7 @@ fn launch(
 }
 
 fn race(
-    (delay, complex): (Duration, &AtomicBool),
+    delay: Duration,
     stop: &AtomicBool,
     log: &mut Vec<String>,
     primary: (
@@ -242,7 +234,7 @@ fn race(
                 return failure.unwrap_or_else(|| (slot, Err("Прерван запрос к модели".into())));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if (Instant::now() >= deadline || complex.load(Ordering::Acquire))
+                if Instant::now() >= deadline
                     && !stop.load(Ordering::Acquire)
                     && let Some((backup, tx)) = pending.take()
                 {
@@ -305,7 +297,7 @@ mod tests {
         });
         let mut log = vec![];
         let (winner, result) = race(
-            (DELAY, &false.into()),
+            DELAY,
             &false.into(),
             &mut log,
             (0, move |cancel, _| {
@@ -330,7 +322,7 @@ mod tests {
         let start = Instant::now();
         let delay = Duration::from_millis(25);
         let (lane, got) = race(
-            (delay, &false.into()),
+            delay,
             &false.into(),
             &mut log,
             (0, move |stop, _| {
@@ -355,7 +347,7 @@ mod tests {
     fn no_duplicate_when_fast_and_no_loss_on_hedge_error() {
         let mut log = vec![];
         let (lane, got) = race(
-            (DELAY, &false.into()),
+            DELAY,
             &false.into(),
             &mut log,
             (0, |_, _| Ok(vec![])),
@@ -365,7 +357,7 @@ mod tests {
         assert!(got.is_ok() && log.is_empty());
         let (tx, rx) = mpsc::channel();
         let (lane, got) = race(
-            (Duration::from_millis(5), &false.into()),
+            Duration::from_millis(5),
             &false.into(),
             &mut log,
             (0, move |_, _| {
@@ -386,7 +378,7 @@ mod tests {
 fn retryable_error_does_not_wait_for_hedge_deadline_or_recapture() {
     let mut log = vec![];
     let (i, result) = race(
-        (Duration::from_secs(30), &false.into()),
+        Duration::from_secs(30),
         &false.into(),
         &mut log,
         (0, |_, _| Err("HTTP 429 key".into())),

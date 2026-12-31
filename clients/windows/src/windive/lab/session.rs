@@ -76,7 +76,6 @@ fn check() -> Result<(), String> {
         vec![],
         vec![],
         fixture()?,
-        None,
     );
     let payload: Value = serde_json::from_str(&input.prompt(&json!([]))).map_err(|_| "context")?;
     if payload["session_memory"].as_array().map(Vec::len) != Some(1)
@@ -98,7 +97,7 @@ fn check() -> Result<(), String> {
     }
     d.execute_task(&cfg, "новая задача", &mut |_| {})?;
     if !d
-        .observation("", vec![], vec![], vec![], None)
+        .observation("", vec![], vec![], vec![])
         .session_memory
         .is_empty()
     {
@@ -108,7 +107,7 @@ fn check() -> Result<(), String> {
     if drive::ai_configured(&cfg) {
         let (_, planner) = brain::Cascade::new(&cfg)?.pick().ok_or("no planner")?;
         let start = Instant::now();
-        let steps = brain::plan_steps(&planner, None, input, &false.into(), &mut |_| {})?;
+        let steps = brain::plan_steps(&planner, input, &false.into(), &mut |_| {})?;
         let answer = steps[0]["value"].as_str().unwrap_or("").to_lowercase();
         if !answer.contains("браузер") && !answer.contains("browser") {
             return Err("context answer failed".into());

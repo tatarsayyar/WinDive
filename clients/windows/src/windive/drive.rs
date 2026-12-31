@@ -2,7 +2,7 @@ pub(crate) mod agent;
 mod cdp;
 pub(crate) use cdp::browser_path;
 pub(crate) mod steer;
-#[cfg(any(test,feature="desktop-lab"))]
+#[cfg(feature="desktop-lab")]
 pub(crate) use cdp::OwnedBrowser;
 pub(crate) mod session;
 mod window;

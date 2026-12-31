@@ -468,7 +468,6 @@ pub(crate) fn model_id<'a>(endpoint: &str, id: &'a str) -> &'a str {
 pub const GOOGLE_FREE: [&str; 4] = [
     GOOGLE_MODELS[0], "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3-flash-preview",
 ];
-pub const DECISION: &str = "gemini-decision-2";
 const PRESETS: &[(&str, &str, &str)] = &[
     ("RouterAI · routerai.ru", ROUTER, DEFAULT_MODEL),
     ("RouterAPI · routerapi.ru", ROUTER_API, ""),

@@ -1263,9 +1263,9 @@ impl Drive {
     }
 
     pub(crate) fn observation(&self, task: &str, history: Vec<Value>, ui: Vec<Value>,
-        jpeg: Vec<u8>, preview: Option<Vec<u8>>) -> brain::Observation {
+        jpeg: Vec<u8>) -> brain::Observation {
         brain::Observation { task: task.to_owned(), history,
-            session_memory: self.session_memory.snapshot(), ui, jpeg, preview, windows: Value::Null,
+            session_memory: self.session_memory.snapshot(), ui, jpeg, windows: Value::Null,
             encoded:Default::default() }
     }
 
@@ -1494,9 +1494,6 @@ impl Drive {
             let (slot, planner) = cascade
                 .pick()
                 .ok_or("Модели временно недоступны. Дождитесь восстановления связи.")?;
-            // Never let single-step advisory `decision` race and truncate multi-step tasks.
-            let decision = if guide_only || multi_step { None } else { cascade.decision(&history, !ax.nodes.is_empty()) };
-            let preview = if decision.is_some() { scene.scale(&frame, 768).ok() } else { None };
             let ui = ax.map();
             let ui_count = ui.len();
             let marks = ui.len() >= 10 && std::env::var("WINDIVE_SET_OF_MARK").as_deref() == Ok("1");
@@ -1540,7 +1537,7 @@ impl Drive {
             }
 
             let registry = window::WindowRegistry::read();
-            let mut input = self.observation(task, context, ui, jpeg, preview);
+            let mut input = self.observation(task, context, ui, jpeg);
             crate::diagnostic::progress(turns as usize, history.len(), None);
             input.windows = registry.context(&cfg.key);
             if ui_count <= 4 && let Ok(pixels) = scene.bridge_pixels() {
@@ -1565,8 +1562,8 @@ impl Drive {
                 return Err(BLOCKED.into());
             }
             if self.trace {
-                println!("capture_ms={} ui={} preview={} total_ms={}",
-                    turn.elapsed().as_millis(), input.ui.len(), input.preview.is_some(), started.elapsed().as_millis());
+                println!("capture_ms={} ui={} total_ms={}",
+                    turn.elapsed().as_millis(), input.ui.len(), started.elapsed().as_millis());
             }
             if previous_slot.replace(slot).is_some_and(|old| old != slot) && self.trace {
                 println!("planner_switch slot={slot}");
@@ -1600,7 +1597,7 @@ impl Drive {
             let hedge = cascade.hedge(slot);
             thread::spawn(move || {
                 let mut log = Vec::new();
-                let (slot, plan) = brain::Cascade::plan(slot, planner, hedge, decision, input, &stop, &mut log);
+                let (slot, plan) = brain::Cascade::plan(slot, planner, hedge, input, &stop, &mut log);
                 let _ = tx.send((slot, plan, log));
             });
             let (slot, result, log) = loop {

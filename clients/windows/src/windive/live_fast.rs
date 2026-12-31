@@ -6,11 +6,7 @@ use crate::{
     feedback, settings,
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::atomic::Ordering,
     time::Instant,
 };
 
@@ -153,17 +149,6 @@ impl Session {
             return Err("Команда отменена".into());
         }
         let start = Instant::now();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let classifier = Arc::new(AtomicBool::new(false));
-        if let Some(slot) = brain::router(cfg) {
-            let cancel = classifier.clone();
-            let question = task.to_owned();
-            let _ = std::thread::Builder::new().name("voice-intent".into()).spawn(move || {
-                if let Some(is_action) = brain::stream::classify(&slot, &question, &cancel) {
-                    let _ = tx.send(is_action);
-                }
-            });
-        }
         let facts = engine.recent_facts();
         let prompt = serde_json::json!({"voice":task,"history":&facts[facts.len().saturating_sub(4)..]}).to_string();
         let mut answer = Answer::default();
@@ -175,7 +160,6 @@ impl Session {
                 audio = false;
             }
         };
-        let mut desktop = false;
         let result = brain::stream::respond(cfg, &prompt, &stop, |piece| {
             if canceled() || queue.canceled() {
                 return Err("Прервано".into());
@@ -188,12 +172,6 @@ impl Session {
                 first = false;
             }
             answer.wire.push_str(piece);
-            // An advisory decision may accelerate an ACT answer but never
-            // authorize a gesture or override a conversational sentence.
-            if answer.wire.trim() == "ACT" && rx.try_recv() == Ok(true) {
-                desktop = true;
-                return Err("desktop".into());
-            }
             if (!cfg.key.is_empty() && answer.wire.contains(&cfg.key)) || drive::private_text(&answer.wire) {
                 return Err("Конфиденциальный ответ скрыт".into());
             }
@@ -204,11 +182,10 @@ impl Session {
         crate::health(format_args!("llm_total_ms={total}"));
         #[cfg(feature="desktop-lab")]
         if crate::lab::MEASURE.get().is_some() {println!("llm_total_ms={total}");}
-        classifier.store(true, Ordering::Release);
         if canceled() || queue.canceled() {
             return Err("Прервано".into());
         }
-        if desktop || (result.is_ok() && answer.wire.trim() == "ACT") || (answer.wire.is_empty() && result.is_err()) {
+        if (result.is_ok() && answer.wire.trim() == "ACT") || (answer.wire.is_empty() && result.is_err()) {
             // No text from the remote answer crosses this boundary.
             return self.desktop(engine, cfg, task, emit);
         }

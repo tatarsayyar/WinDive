@@ -383,10 +383,6 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
             exercise(&OsString::from("audit"), clips, false, false)?;
             println!("total_ms={}", now.elapsed().as_millis());
         }
-        #[cfg(feature = "desktop-lab")]
-        (Some("--exercise-excel"), [path, clips @ ..]) => super::excel::exercise(Path::new(path), clips)?,
-        #[cfg(feature = "desktop-lab")]
-        (Some("--exercise-ribbon"), [path, clips @ ..]) => super::excel::ribbon(Path::new(path), clips)?,
         (Some("--exercise-local" | "--exercise-wav"), [pid, commands @ ..]) if !commands.is_empty() => {
             exercise(pid, commands, args[0] == "--exercise-wav", false)?;
         }
@@ -406,10 +402,6 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         }
         (Some("--exercise-mic"), [pid]) if pid == "form" => {
             exercise(pid, &[], false, true)?;
-        }
-        (Some("--verify-models"),[path])=>{
-            crate::models::Registry::parse(&std::fs::read(path).map_err(|_|"models.json")?)?;
-            println!("models.json Ed25519 + RSA OK");
         }
         (Some("--check-desktop"), []) => super::livecheck::desktop(load(), &mut |s| println!("{s}"))?,
         (Some("--live-check"), []) => super::livecheck::run()?,

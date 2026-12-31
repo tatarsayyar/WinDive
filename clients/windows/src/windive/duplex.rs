@@ -1,5 +1,5 @@
 //! Local dictation with an explicit recipient and a bounded insertion lease.
-use super::{addressed, commands::Intent, dictation, drive::Drive, voice::Origin};
+use super::{addressed, dictation, drive::Drive, voice::Origin};
 use crate::platform::win::probe;
 use std::sync::{
     Arc,
@@ -82,27 +82,6 @@ fn named_voice_stops_never_become_text_or_plans() {
     for raw in ["стоп", "напиши стоп диктовка", "Стоп управление проектом", "Не говори стоп живой"] {
         assert_eq!(dictated(raw), Some(Speech::Literal(raw.into())));
     }
-}
-
-pub(super) fn passive(intent: Option<&Intent>) -> bool {
-    use Intent::*;
-    matches!(
-        intent,
-        Some(
-            See(_)
-                | Numbers
-                | Hide
-                | Read
-                | Voice(_)
-                | Dictate(_)
-                | Grid
-                | Zoom(_)
-                | Next(_)
-                | Choose(_)
-                | Watch(_)
-                | Screen(_)
-        )
-    )
 }
 
 fn native_edit(pid: u32) -> Result<Option<isize>, ()> {

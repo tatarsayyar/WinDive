@@ -24,47 +24,43 @@ struct Counts {
 // These are accounting lanes, NOT the task-dependent planner slot order.
 // Only literal, public identifiers can leave this module. An arbitrary custom
 // endpoint/model may contain user information and is never interpolated.
-const LABELS: [(&str,&str); 17] = [
-    ("google", settings::DECISION),
+const LABELS: [(&str,&str); 14] = [
     ("opencode_go", settings::GO_MODELS[0]), ("opencode_go", settings::GO_MODELS[1]),
     ("opencode_go", settings::GO_MODELS[2]), ("opencode_go", settings::GO_MODELS[3]),
     ("opencode_go", settings::GO_MODELS[4]), ("opencode_go", settings::GO_MODELS[5]),
     ("openai", "gpt-6.1-terra"), ("routerai", settings::DEFAULT_MODEL),
     ("google","other"), ("custom","other"), ("openai","gpt-6-luna"),
-    ("custom","decision"), ("google","other_decision"),
     ("opencode_go","researcher"),("opencode_go","media"),
     ("opencode_go", settings::GO_MODELS[6]),
 ];
+pub(super) const LANE_RESEARCHER: usize = 11;
+pub(super) const LANE_MEDIA: usize = 12;
 pub(super) fn label(i:usize)->&'static str { LABELS[i].1 }
 static COUNTS: Mutex<[Counts; LABELS.len()]> = Mutex::new([Counts {
     sent:0, responses:0, input:0, cached:0, output:0, reasoning:0,
     unknown:0, canceled:0, losers:0, latency:0, recent_ms:[0;12], missing:[0;6]
 }; LABELS.len()]);
-pub(super) fn lane(endpoint:&str, model: &str, decision: bool) -> usize {
-    let Ok(ep)=super::Endpoint::parse(endpoint) else {return 10};
+pub(super) fn lane(endpoint:&str, model: &str) -> usize {
+    let Ok(ep)=super::Endpoint::parse(endpoint) else {return 9};
     let google=ep.tls && ep.port==443 && ep.host.eq_ignore_ascii_case("generativelanguage.googleapis.com");
-    if decision {
-        return if !google {12} else if model==settings::DECISION {0} else {13};
-    }
-    if google {return 9;}
+    if google {return 8;}
     if ep.go() {
-        return settings::GO_MODELS.iter().position(|m|*m==model).map_or(10,|i| if i < 6 { i+1 } else { 16 });
+        return settings::GO_MODELS.iter().position(|m|*m==model).map_or(9,|i| if i < 6 { i } else { 13 });
     }
-    if super::is_router(endpoint) && model==settings::DEFAULT_MODEL {return 8;}
+    if super::is_router(endpoint) && model==settings::DEFAULT_MODEL {return 7;}
     if ep.responses(model) {
-        match model {"gpt-6.1-terra"=>7, "gpt-6-luna"=>11, _=>10}
-    } else {10}
+        match model {"gpt-6.1-terra"=>6, "gpt-6-luna"=>10, _=>9}
+    } else {9}
 }
 
 #[test]
 fn usage_lanes_distinguish_hosts_even_with_identical_names() {
-    assert_eq!(lane(settings::GOOGLE, settings::DECISION, true),0);
-    assert_eq!(lane(settings::GO, settings::GO_MODELS[2],false),3);
-    assert_eq!(lane(settings::GO,"gpt-6-luna",false),5);
-    assert_eq!(lane(settings::OPENAI,"gpt-6-luna",false),11);
-    assert_eq!(lane("https://example.invalid","gpt-6-luna",false),10);
-    assert_eq!(lane(settings::ROUTER,settings::DEFAULT_MODEL,false),8);
-    assert_eq!(lane(settings::ROUTER,settings::DEFAULT_MODEL,true),12);
+    assert_eq!(lane(settings::GOOGLE, settings::GOOGLE_MODELS[0]),8);
+    assert_eq!(lane(settings::GO, settings::GO_MODELS[2]),2);
+    assert_eq!(lane(settings::GO,"gpt-6-luna"),4);
+    assert_eq!(lane(settings::OPENAI,"gpt-6-luna"),10);
+    assert_eq!(lane("https://example.invalid","gpt-6-luna"),9);
+    assert_eq!(lane(settings::ROUTER,settings::DEFAULT_MODEL),7);
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -181,7 +177,7 @@ fn usage(doc: &Value) -> [Option<u64>; 4] {
     ]
 }
 #[test]
-fn decision_usage_distinguishes_unreported_and_zero() {
+fn usage_distinguishes_unreported_and_zero() {
     use serde_json::json;
     for doc in [
         json!({"usage":{"total_input_tokens":30,"total_cached_tokens":8}}),
@@ -212,16 +208,6 @@ impl<'a> Meter<'a> {
     pub fn record(&mut self, doc: &Value) {
         let [tokens, cached, output, reasoning] = usage(doc);
         let ms = self.start.elapsed().as_millis() as u64;
-        if matches!(self.index,0|12|13) && crate::lab::MEASURE.get().is_some() {
-            let field = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-            println!(
-                "decision_ms={ms} input_tokens={} cached_tokens={} output_tokens={} reasoning_tokens={}",
-                field(tokens),
-                field(cached),
-                field(output),
-                field(reasoning)
-            );
-        }
         let mut stats = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
         let v = &mut stats[self.index];
         let pos=v.responses as usize%v.recent_ms.len();

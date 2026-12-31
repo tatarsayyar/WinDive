@@ -10,18 +10,17 @@ use std::{
 const BASE: &[u8] = include_bytes!("models-routes.json");
 const PATH: &str = "/tatarsayyar/WinDive/releases/latest/download/models-routes.json";
 const CAP: usize = 65536;
-const REQUIRED: usize = 7;
-const ROLES: [(&str, &str, &str); 17] = [
+const REQUIRED: usize = 6;
+const LEGACY_ROLES: &[&str] = &["decision.default", "decision.fallback"];
+const ROLES: [(&str, &str, &str); 15] = [
     ("planner.fast", GO, "chat"),
     ("planner.fast_fallback", ROUTER, "chat"),
     ("planner.escalate", GO, "chat"),
     ("planner.spatial", OPENAI, "responses"),
-    ("decision.default", REST, "google-decisions"),
     ("live.google", REST, "google-live"),
     ("live.openai", OPENAI, "openai-realtime"),
     // Optional in v1 so older offline bundles remain valid.
     ("planner.google", REST, "google-native"),
-    ("decision.fallback", REST, "google-decisions"),
     ("planner.escalate_alt", GO, "chat"),
     ("planner.standard", GO, "chat"),
     ("planner.luna", GO, "responses"),
@@ -86,7 +85,9 @@ fn valid(data: &Value, after: u64, time: u64) -> bool {
             .and_then(version)
             .is_some_and(|v| Some(v) <= version(crate::VERSION))
         && data["roles"].as_object().is_some_and(|m| {
-            m.keys().all(|role| ROLES.iter().any(|p| p.0 == role.as_str()))
+            m.keys().all(|role| {
+                ROLES.iter().any(|p| p.0 == role.as_str()) || LEGACY_ROLES.contains(&role.as_str())
+            })
         })
         && ROLES.iter().enumerate().all(|(i, &(role, endpoint, protocol))| {
             if i >= REQUIRED && data["roles"].get(role).is_none() {
@@ -160,9 +161,6 @@ impl State {
         {
             return &self.previous["roles"][role];
         }
-        if role == "decision.default" && live(&self.active) && self.active["roles"]["decision.fallback"].is_object() {
-            return &self.active["roles"]["decision.fallback"];
-        }
         // Neither a stale download nor its expired predecessor can suppress
         // the signed offline bundle. Keep its own expiry check.
         if live(bundled()) { &bundled()["roles"][role] } else { &Value::Null }
@@ -187,9 +185,8 @@ impl State {
         for (i, &(role, url, _)) in ROLES.iter().enumerate() {
             let active = &self.active["roles"][role];
             let prior = &self.previous["roles"][role];
-            let fallback = role == "decision.default" && self.active["roles"]["decision.fallback"].is_object();
             if endpoint == url && active["model_id"] == model && self.failures[i] < 2
-                && ((prior.is_object() && active != prior) || fallback || (i >= REQUIRED && !prior.is_object()))
+                && ((prior.is_object() && active != prior) || (i >= REQUIRED && !prior.is_object()))
             {
                 self.failures[i] = match outcome {
                     Outcome::Success => 0,
@@ -371,7 +368,7 @@ pub(crate) fn deprecated(endpoint: &str, model: &str) -> bool {
 }
 #[test]
 fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
-    assert!(parse(include_bytes!("models.json")).is_none());
+    assert!(parse(b"{}").is_none());
     let mut d = parse(BASE).expect("signed bundled routes");
     assert!(valid(&d, 0, now()));
     assert!(!valid(&d, d["revision"].as_u64().unwrap(), now()));
@@ -383,18 +380,17 @@ fn signed_aliases_reject_tampering_downgrade_and_cross_origin() {
     assert!(!valid(&d, 0, now()));
 }
 #[test]
-fn decision_fallback_and_expired_cache_stay_on_signed_ids() {
+fn expired_cache_stays_on_signed_ids() {
     let mut s = State::default();
-    let mut d = parse(BASE).unwrap();
-    let mut fallback = d["roles"]["decision.default"].clone();
-    fallback["model_id"] = Value::from("decision-alt");
-    d["roles"]["decision.fallback"] = fallback;
-    assert!(valid(&d, 0, now()));
-    s.update(d);
-    s.observe(REST, super::DECISION, Outcome::NotFound);
-    assert_eq!(s.current(4)["model_id"], "decision-alt");
+    let d = parse(BASE).unwrap();
+    let bundled_live = d["roles"]["live.google"]["model_id"].as_str().unwrap().to_owned();
+    let mut updated = d;
+    updated["roles"]["live.google"]["model_id"] = Value::from("live-alt");
+    assert!(valid(&updated, 0, now()));
+    s.update(updated);
+    assert_eq!(s.current(4)["model_id"], "live-alt");
     s.active["not_after"] = Value::from(1);
-    assert_eq!(s.current(4)["model_id"], super::DECISION);
+    assert_eq!(s.current(4)["model_id"], bundled_live);
 }
 #[test]
 fn rollback_is_limited_to_failed_alias() {

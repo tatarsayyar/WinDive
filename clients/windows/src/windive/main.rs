@@ -33,7 +33,6 @@ mod memory;
 mod panorama;
 mod scene;
 mod settings;
-mod models;
 mod ui;
 mod update;
 mod voice;
@@ -54,7 +53,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "5.8.1";
+const VERSION: &str = "5.8.2";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_CHOOSE: &str = "Управление или диктовка?";
 const READY_LIVE: &str = "Живой разговор · говорите";
@@ -693,7 +692,6 @@ fn live(
                             .and_then(|plan| plan.first().and_then(|v| v["action"].as_str().map(str::to_string)))
                             .unwrap_or_else(|| "context".into())
                     };
-                    let passive = duplex::passive(intent.as_ref());
                     #[cfg(feature="desktop-lab")]
                     let previous = trial.filter(|t| literal && !t.paths.is_empty()).and_then(|t| t.title());
                     let outcome = if literal {
@@ -703,9 +701,7 @@ fn live(
                             duplex.insert(&mut engine, &task, start)
                         }
                     } else {
-                        if !passive {
-                            duplex.boundary()
-                        }
+                        duplex.boundary();
                         emit(i18n::bi("Running command…", "Выполняю команду…").into());
                         if fast { fast_session.run(&mut engine, cfg, &task, emit) }
                         else { engine.execute_task(cfg, &task, emit) }

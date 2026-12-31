@@ -43,7 +43,7 @@ fn selector_provider_and_minimal_routes_survive_language_changes() {
         &route,
         json!({
             "endpoint":GOOGLE, "native":true, "level":"minimal",
-            "router":{"protocol":"google-decisions","base_url":routes::REST,"api_key":"","model_id":DECISION},
+            "router":{"protocol":"google-decisions","base_url":routes::REST,"api_key":"","model_id":"gemini-decision-2"},
             "live":{"protocol":"google-live","base_url":routes::WS,"api_key":"","model_id":"gemini-4-live"}
         }),
     );
@@ -97,7 +97,7 @@ fn optional_provider_and_routes_can_be_absent() {
     assert!(cfg.provider == Provider::OpenCode && cfg.opencode_model == "service/model");
     assert!(cfg.key.is_empty() && cfg.speech == "existing-pack");
     let routes = Routes::load_at(root, &cfg).unwrap();
-    assert!(routes.router.protocol == "off" && routes.level == "low");
+    assert!(routes.level == "low");
     assert!(routes.live.resolved(&cfg).is_err());
     assert!(profile_warning_at(root).is_none());
     assert!(!root.join(r"WinDive\routes-v3").exists());
