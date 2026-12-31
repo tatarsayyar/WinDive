@@ -1,6 +1,6 @@
 **English**　/　[Русский](docs/README.ru.md)　·　[WinDive website](https://windive.sayyar.space/en/)　·　[User guide](clients/windows/PORTABLE.en.md)　·　[Release notes](https://github.com/tatarsayyar/WinDive/releases/latest)
 
-[![WinDive 5.8 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
+[![WinDive 6.0 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
 
 <a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="docs/github/en-download.png" width="277" alt="Download WinDive.exe for Windows x64"></a> <a href="https://windive.sayyar.space/en/#guide"><img src="docs/github/en-guide.png" width="209" alt="How WinDive works — interactive tutorial"></a>
 
