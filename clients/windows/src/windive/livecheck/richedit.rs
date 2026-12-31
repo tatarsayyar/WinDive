@@ -165,7 +165,7 @@ pub(crate) fn run_test() -> Result<(), String> {
         let _ = unsafe { PostMessageW(Some(host), FOCUS_EDIT, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(80));
 
-        // Case 1: Verify focused_edit binds RICHEDIT50W cleanly.
+        // Case 1: Verify focused_edit & TextWitness bind RICHEDIT50W with TypingMode::RichEdit.
         if duplex::focused_edit(host_hwnd).is_none() {
             return Err("focused_edit returned None on RICHEDIT50W".into());
         }
@@ -174,17 +174,35 @@ pub(crate) fn run_test() -> Result<(), String> {
             return Err(format!("unexpected class: {cls}"));
         }
 
-        // Case 2: Type Cyrillic + Emoji + Punctuation via verified Drive insert_literal.
+        // Case 2: Type Cyrillic + Punctuation via verified Drive + TypingMode::RichEdit.
         let sample = "Привет, мир! Тест — 123.";
         let stop = Arc::new(AtomicBool::new(false));
         let mut engine = Drive::new(stop)?;
         engine.local_only = true;
-        engine.insert_literal(sample)?;
+        thread::sleep(Duration::from_millis(60));
+        let witness = duplex::TextWitness::begin(sample, false)?;
+        let pace = witness.dictation_mode();
+        if pace != input::TypingMode::RichEdit {
+            return Err(format!("expected TypingMode::RichEdit, got {pace:?}"));
+        }
+        engine.origin = Some(crate::voice::Origin::current_for_check());
+        let pre_input = crate::platform::win::monitor::user_input_count();
+        if let Err(e) = engine.insert_literal(sample) {
+            let post_input = crate::platform::win::monitor::user_input_count();
+            let fg = unsafe { GetForegroundWindow().0 as isize };
+            let got = super::field(edit);
+            return Err(format!(
+                "{e} [fg={fg} host={host_hwnd} in={pre_input}->{post_input} w_valid={} o_valid={} got={got:?}]",
+                witness.valid(),
+                engine.origin.as_ref().is_some_and(|o| o.valid()),
+            ));
+        }
         let actual = super::field(edit);
         if actual.trim_end_matches(['\r', '\n']) != sample {
             return Err(format!("RICHEDIT50W text mismatch: got={actual:?} want={sample:?}"));
         }
-        if !engine.verified_note {
+        let verified_note = engine.verified_note;
+        if !verified_note {
             return Err("EM_GETSEL readback was not verified on RICHEDIT50W".into());
         }
         if engine.held_count() != 0 {
@@ -200,6 +218,7 @@ pub(crate) fn run_test() -> Result<(), String> {
         // Case 4: Password RICHEDIT50W MUST fail closed.
         let _ = unsafe { PostMessageW(Some(host), FOCUS_PW, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(120));
+        engine.origin = Some(crate::voice::Origin::current_for_check());
         if duplex::bridge_safe(host_hwnd) {
             return Err("bridge_safe returned true on ES_PASSWORD RICHEDIT50W".into());
         }
@@ -215,8 +234,9 @@ pub(crate) fn run_test() -> Result<(), String> {
         }
         println!("{}", json!({
             "richedit_class": cls,
+            "typing_mode": format!("{pace:?}"),
             "typed_exact": true,
-            "verified_note": engine.verified_note,
+            "verified_note": verified_note,
             "select_unique": selected,
             "password_blocked": true,
             "held": engine.held_count(),

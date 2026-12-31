@@ -160,9 +160,6 @@ impl Planner {
         self.cfg.model=planner_id(endpoint,&self.cfg.model);
         if let Some(effort)=registry::effort(endpoint,&self.cfg.model) {self.level=effort.into();}
     }
-    pub(crate) fn spatial(&self)->bool {
-        role_matches(settings::OPENAI,TERRA,&self.cfg.model)
-    }
     fn fast(&self) -> bool {
         let m = self.cfg.model.as_str();
         self.cfg.provider == Provider::Api && (role_matches(settings::ROUTER,settings::DEFAULT_MODEL,m)

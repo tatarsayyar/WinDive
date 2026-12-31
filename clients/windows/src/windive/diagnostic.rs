@@ -34,6 +34,7 @@ pub fn released(count: usize) { HELD.store(count, Relaxed); }
 // 1) Causal span graph (span_id -> parent_span) in fixed static ring (~18 KiB, 0 heap on hot path).
 // 2) Zoom-on-Anomaly: 0 disk I/O while healthy; 30s elevated micro-detail window on first anomaly.
 // 3) Fingerprint deduplication + compact MCP exposure (`recent_anomalies`) for agent self-diagnosis.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Subsystem {
@@ -148,6 +149,7 @@ impl FlightRing {
 
 static FLIGHT: Mutex<FlightRing> = Mutex::new(FlightRing::new());
 static SEQ: AtomicU64 = AtomicU64::new(1);
+#[allow(dead_code)]
 static SPAN: AtomicU32 = AtomicU32::new(1);
 static ZOOM_UNTIL_US: AtomicU64 = AtomicU64::new(0);
 
@@ -161,6 +163,7 @@ fn now_ms() -> u64 {
 pub fn zoom_active() -> bool {
     mono_us() < ZOOM_UNTIL_US.load(Relaxed)
 }
+#[allow(dead_code)]
 pub fn next_span() -> u32 {
     SPAN.fetch_add(1, Relaxed).max(1)
 }

@@ -315,7 +315,7 @@ fn classic_focus(top: HWND, pid: u32) -> Option<HWND> {
 
 const CLASSIC_PACKET: usize = 12;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TypingMode {
     Paced,
     RichEdit,
