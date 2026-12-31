@@ -129,6 +129,8 @@ impl LiveTree {
                 UIA_SelectionItemPatternId,
                 UIA_ExpandCollapsePatternId,
                 UIA_RangeValuePatternId,
+                UIA_ValuePatternId,
+                UIA_ScrollItemPatternId,
             ] {
                 base.cache.AddPattern(pattern).map_err(err("live pattern"))?;
             }
@@ -245,15 +247,28 @@ impl LiveTree {
     }
 
     pub fn snapshot(&mut self, window: isize) -> Result<Vec<LiveControl>, String> {
+        let h = probe::hwnd(window);
+        if h.is_invalid() || unsafe { GetForegroundWindow() } != h {
+            return Err("Сменилось окно".into());
+        }
+        let nodes = self.snapshot_any(window)?;
+        if unsafe { GetForegroundWindow() } != h {
+            self.front = 0;
+            return Err("Сменилось окно".into());
+        }
+        Ok(nodes)
+    }
+
+    /// Snapshot any top-level window (foreground OR background) without changing OS focus.
+    pub fn snapshot_any(&mut self, window: isize) -> Result<Vec<LiveControl>, String> {
         self.front = 0;
         self.base.store.clear();
         self.nodes.clear();
         let h = probe::hwnd(window);
-        // SAFETY: foreground handles are checked before and after each read.
+        if h.is_invalid() || probe::pid_of(h) == 0 {
+            return Err("Окно недоступно".into());
+        }
         unsafe {
-            if h.is_invalid() || h != GetForegroundWindow() {
-                return Err("Сменилось окно".into());
-            }
             let (_, root) = probe::owner_of(h);
             let node = self
                 .base
@@ -261,12 +276,135 @@ impl LiveTree {
                 .ElementFromHandleBuildCache(probe::hwnd(root), &self.base.cache)
                 .map_err(err("live tree"))?;
             self.visit(&node, 0, &mut 1800);
-            if h != GetForegroundWindow() {
-                return Err("Сменилось окно".into());
-            }
         }
         self.front = window;
         Ok(self.nodes.clone())
+    }
+
+    /// Execute a native UIA Pattern directly on a background (or foreground) window
+    /// WITHOUT activating it or stealing OS foreground focus. Fails closed on password,
+    /// read-only, disabled, offscreen, or ambiguous controls.
+    pub fn bg_perform(
+        &mut self,
+        window: isize,
+        name: Option<&str>,
+        id: Option<&str>,
+        op: &str,
+        text: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationScrollItemPattern, IUIAutomationValuePattern,
+            UIA_ScrollItemPatternId, UIA_ValuePatternId,
+        };
+        let pid = probe::pid_of(probe::hwnd(window));
+        if window == 0 || pid == 0 || pid == std::process::id() {
+            return Err("Invalid target hwnd".into());
+        }
+        let fg_before = unsafe { GetForegroundWindow() };
+        self.snapshot_any(window)?;
+        let want_id = id.map(str::trim).filter(|s| !s.is_empty());
+        let want_name = name.map(str::trim).filter(|s| !s.is_empty());
+        if want_id.is_none() && want_name.is_none() {
+            return Err("Specify name or id".into());
+        }
+        let mut matches: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.enabled
+                    && want_id.is_none_or(|wi| n.id.eq_ignore_ascii_case(wi))
+                    && want_name.is_none_or(|wn| n.name.eq_ignore_ascii_case(wn))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matches.len() > 1 {
+            let act: Vec<usize> = matches.iter().copied().filter(|&i| self.nodes[i].actionable()).collect();
+            if act.len() == 1 { matches = act; }
+        }
+        let idx = match matches.as_slice() {
+            [i] => *i,
+            [] => return Err("control_not_found".into()),
+            _ => return Err("ambiguous_control".into()),
+        };
+        let node = self.nodes[idx].clone();
+        let e = self.base.store.get(idx).ok_or("Control stale")?;
+        unsafe {
+            if probe::pid_of(probe::hwnd(window)) != pid {
+                return Err("Target closed".into());
+            }
+            if !e.CurrentIsEnabled().map_err(err("enabled"))?.as_bool() {
+                return Err("Control disabled".into());
+            }
+            if e.CurrentIsPassword().map_err(err("password"))?.as_bool() {
+                return Err("Protected password field".into());
+            }
+            if op != "scroll" && e.CurrentIsOffscreen().map_err(err("offscreen"))?.as_bool() {
+                return Err("Control offscreen".into());
+            }
+            let mut extra = serde_json::Map::new();
+            match op {
+                "invoke" => {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent, PostMessageW, WM_COMMAND};
+                    let ctrl_h = e.CurrentNativeWindowHandle().ok().unwrap_or_default();
+                    let sent_cmd = if !ctrl_h.is_invalid()
+                        && probe::class_name(ctrl_h).eq_ignore_ascii_case("Button")
+                        && let Ok(parent) = GetParent(ctrl_h)
+                        && !parent.is_invalid()
+                    {
+                        let cid = GetDlgCtrlID(ctrl_h);
+                        cid > 0 && PostMessageW(Some(parent), WM_COMMAND, WPARAM(cid as usize), LPARAM(ctrl_h.0 as isize)).is_ok()
+                    } else {
+                        false
+                    };
+                    if !sent_cmd {
+                        let p = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).map_err(err("invoke"))?;
+                        p.Invoke().map_err(err("invoke"))?;
+                    }
+                }
+                "toggle" => {
+                    let p = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).map_err(err("toggle"))?;
+                    let before = p.CurrentToggleState().map_err(err("state"))?.0;
+                    p.Toggle().map_err(err("toggle"))?;
+                    let after = p.CurrentToggleState().ok().map(|s| s.0);
+                    extra.insert("before".into(), serde_json::json!(before));
+                    extra.insert("after".into(), serde_json::json!(after));
+                }
+                "select" => {
+                    let p = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).map_err(err("select"))?;
+                    p.Select().map_err(err("select"))?;
+                }
+                "expand" => {
+                    let p = e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).map_err(err("expand"))?;
+                    p.Expand().map_err(err("expand"))?;
+                }
+                "collapse" => {
+                    let p = e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).map_err(err("collapse"))?;
+                    p.Collapse().map_err(err("collapse"))?;
+                }
+                "set_value" => {
+                    let val = text.filter(|s| s.len() <= 8192 && !crate::drive::private_text(s)).ok_or("Invalid or protected value")?;
+                    let p = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).map_err(err("value"))?;
+                    if p.CurrentIsReadOnly().map_err(err("readonly"))?.as_bool() {
+                        return Err("Control is read-only".into());
+                    }
+                    p.SetValue(&windows::core::BSTR::from(val)).map_err(err("set_value"))?;
+                }
+                "scroll" => {
+                    let p = e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).map_err(err("scroll"))?;
+                    p.ScrollIntoView().map_err(err("scroll"))?;
+                }
+                _ => return Err("Unsupported bg_ax op".into()),
+            }
+            let fg_after = GetForegroundWindow();
+            let mut out = serde_json::json!({
+                "ok": true, "background": true, "hwnd": window, "op": op,
+                "name": node.name, "id": node.id, "fg_unchanged": fg_before == fg_after,
+            });
+            if let Some(obj) = out.as_object_mut() { obj.extend(extra); }
+            Ok(out)
+        }
     }
 
     fn owns_point(&self, target: &IUIAutomationElement, pt: POINT) -> bool {

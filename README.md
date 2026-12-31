@@ -1,6 +1,6 @@
 **English**　/　[Русский](docs/README.ru.md)　·　[WinDive website](https://windive.sayyar.space/en/)　·　[User guide](clients/windows/PORTABLE.en.md)　·　[Release notes](https://github.com/tatarsayyar/WinDive/releases/latest)
 
-[![WinDive 6.1 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
+[![WinDive 6.2 for Windows — control desktop apps by voice](docs/github/en-banner.png)](https://windive.sayyar.space/en/)
 
 <a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="docs/github/en-download.png" width="277" alt="Download WinDive.exe for Windows x64"></a> <a href="https://windive.sayyar.space/en/#guide"><img src="docs/github/en-guide.png" width="209" alt="How WinDive works — interactive tutorial"></a>
 
@@ -12,7 +12,7 @@ Dictate in Russian, control Windows apps and move data between windows by voice 
 
 [SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](docs/SIGNING.md) · [Privacy policy](docs/PRIVACY.md)
 
-Latest release: [WinDive 6.1.0](docs/HISTORY.md).
+Latest release: [WinDive 6.2.0](docs/HISTORY.md).
 
 **На русском** · [Скачать WinDive.exe](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe) · [Как установить и что нажимать](https://windive.sayyar.space/ru/#guide) · [Инструкция на русском](docs/README.ru.md)
 

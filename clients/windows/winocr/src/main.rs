@@ -1,28 +1,36 @@
 // Fast AVX2/SIMD Rust Cyrillic+Latin OCR sidecar for WinDive (oar-ocr + ONNX Runtime).
-// Protocol: winocr.exe --bgra WIDTH HEIGHT  (stdin: raw BGRA, stdout: UTF-8 JSONL {"text":...,"rect":[x,y,w,h]})
+// One-shot: winocr.exe --bgra WIDTH HEIGHT  (stdin: raw BGRA, stdout: JSONL {"text":...,"rect":[x,y,w,h]})
+// Daemon:   winocr.exe --daemon             (stdout "READY\n", stdin frames [u32 flags][u32 w][u32 h][BGRA], 60s idle TTL)
 use image::{Rgb, RgbImage, imageops::FilterType};
 use oar_ocr::core::config::OrtSessionConfig;
-use oar_ocr::oarocr::OAROCRBuilder;
+use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
 use oar_ocr::predictors::TextDetectionConfig;
 use oar_ocr::processors::LimitType;
 use std::io::{self, Read, Write};
+use std::sync::mpsc;
+use std::time::Duration;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 || args[1] != "--bgra" {
-        return Err("usage: winocr --bgra WIDTH HEIGHT".into());
-    }
-    let w: u32 = args[2].parse()?;
-    let h: u32 = args[3].parse()?;
-    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("size")?;
-    let mut bgra = vec![0u8; expected];
-    io::stdin().lock().read_exact(&mut bgra)?;
+fn build_ocr() -> Result<OAROCR, Box<dyn std::error::Error>> {
+    let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(4);
+    let dir = std::env::current_exe()?.parent().ok_or("dir")?.to_owned();
+    let det_cfg = TextDetectionConfig {
+        max_candidates: 48,
+        limit_side_len: Some(1280),
+        limit_type: Some(LimitType::Max),
+        ..TextDetectionConfig::default()
+    };
+    Ok(OAROCRBuilder::new(dir.join("det.onnx"), dir.join("rec.onnx"), dir.join("dict.txt"))
+        .ort_session(OrtSessionConfig::new().with_intra_threads(threads).with_inter_threads(1))
+        .text_detection_config(det_cfg)
+        .region_batch_size(4)
+        .build()?)
+}
 
+fn recognize(ocr: &OAROCR, w: u32, h: u32, bgra: &[u8]) -> Result<Vec<(String, [i32; 4])>, Box<dyn std::error::Error>> {
     let mut rgb = RgbImage::new(w, h);
     for (dst, px) in rgb.pixels_mut().zip(bgra.chunks_exact(4)) {
         *dst = Rgb([px[2], px[1], px[0]]);
     }
-
     let max_dim = 1280u32;
     let (img, sx, sy) = if w > max_dim || h > max_dim {
         let ratio = (max_dim as f64 / w as f64).min(max_dim as f64 / h as f64);
@@ -32,27 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         (rgb, 1.0, 1.0)
     };
-
-    let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(4);
-    let dir = std::env::current_exe()?.parent().ok_or("dir")?.to_owned();
-    let det_cfg = TextDetectionConfig {
-        max_candidates: 48,
-        limit_side_len: Some(1280),
-        limit_type: Some(LimitType::Max),
-        ..TextDetectionConfig::default()
-    };
-    let ocr = OAROCRBuilder::new(dir.join("det.onnx"), dir.join("rec.onnx"), dir.join("dict.txt"))
-        .ort_session(OrtSessionConfig::new().with_intra_threads(threads).with_inter_threads(1))
-        .text_detection_config(det_cfg)
-        .region_batch_size(4)
-        .build()?;
-
-    let results = ocr.predict(&[img])?;
-    let mut out = io::stdout().lock();
-    let mut emitted = 0usize;
-    for page in results {
+    let mut lines = Vec::new();
+    for page in ocr.predict(&[img])? {
         for r in page.text_regions {
-            if emitted >= 40 { break; }
+            if lines.len() >= 40 { break; }
             if r.confidence.unwrap_or(0.0) < 0.45 { continue; }
             let Some(t) = r.text else { continue };
             let text = t.trim();
@@ -69,15 +60,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let y = (min_y.floor() as i32).clamp(0, h as i32 - 1);
             let rw = ((max_x.ceil() as i32) - x).clamp(1, w as i32 - x);
             let rh = ((max_y.ceil() as i32) - y).clamp(1, h as i32 - y);
-
-            write!(out, "{{\"text\":\"")?;
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if matches!(c, '"' | '\\') { write!(out, "\\")?; }
-                write!(out, "{c}")?;
-            }
-            writeln!(out, "\",\"rect\":[{x},{y},{rw},{rh}]}}")?;
-            emitted += 1;
+            lines.push((text.chars().filter(|c| !c.is_control()).collect(), [x, y, rw, rh]));
         }
+    }
+    Ok(lines)
+}
+
+fn write_json_item(out: &mut impl Write, text: &str, [x, y, rw, rh]: [i32; 4]) -> io::Result<()> {
+    write!(out, "{{\"text\":\"")?;
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') { write!(out, "\\")?; }
+        write!(out, "{c}")?;
+    }
+    write!(out, "\",\"rect\":[{x},{y},{rw},{rh}]}}")
+}
+
+fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
+    let ocr = build_ocr()?;
+    let (tx, rx) = mpsc::sync_channel::<Option<(u32, u32, Vec<u8>)>>(1);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut hdr = [0u8; 12];
+        while stdin.read_exact(&mut hdr).is_ok() {
+            let _flags = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            let h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            if w == 0 || h == 0 {
+                let _ = tx.send(None);
+                break;
+            }
+            let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else { break };
+            if bytes > 64 * 1024 * 1024 { break; }
+            let mut bgra = vec![0u8; bytes];
+            if stdin.read_exact(&mut bgra).is_err() { break; }
+            if tx.send(Some((w, h, bgra))).is_err() { break; }
+        }
+        let _ = tx.send(None);
+    });
+    let mut out = io::stdout().lock();
+    writeln!(out, "READY")?;
+    out.flush()?;
+    while let Ok(Some((w, h, bgra))) = rx.recv_timeout(Duration::from_secs(60)) {
+        let lines = recognize(&ocr, w, h, &bgra).unwrap_or_default();
+        write!(out, "[")?;
+        for (i, (text, rect)) in lines.iter().enumerate() {
+            if i > 0 { write!(out, ",")?; }
+            write_json_item(&mut out, text, *rect)?;
+        }
+        writeln!(out, "]")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--daemon" {
+        return run_daemon();
+    }
+    if args.len() != 4 || args[1] != "--bgra" {
+        return Err("usage: winocr --bgra WIDTH HEIGHT | --daemon".into());
+    }
+    let w: u32 = args[2].parse()?;
+    let h: u32 = args[3].parse()?;
+    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("size")?;
+    let mut bgra = vec![0u8; expected];
+    io::stdin().lock().read_exact(&mut bgra)?;
+    let ocr = build_ocr()?;
+    let lines = recognize(&ocr, w, h, &bgra)?;
+    let mut out = io::stdout().lock();
+    for (text, rect) in lines {
+        write_json_item(&mut out, &text, rect)?;
+        writeln!(out)?;
     }
     out.flush()?;
     Ok(())

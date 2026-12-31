@@ -170,6 +170,12 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 // RDP can echo tagged absolute moves as delayed untagged packets. Keep at most
 // four outstanding own positions (consumed at most once each), never masking foreign moves.
 static AWAITING: AtomicBool = AtomicBool::new(false);
+static PEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn expect_pen(active: bool) { PEN_ACTIVE.store(active, SeqCst); }
+fn own_pen(m: &MSLLHOOKSTRUCT) -> bool {
+    PEN_ACTIVE.load(SeqCst)
+        && ((m.flags & 0x03) != 0 || (m.dwExtraInfo & 0xFFFF_FF00) == 0xFF51_5700)
+}
 thread_local! {
     static RDP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TARGETS: std::cell::RefCell<Vec<(i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -221,11 +227,12 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == 0 {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
             let msg = w.0 as u32;
+            let own = m.dwExtraInfo == EXTRA_INFO || own_pen(m);
             if msg == WM_MOUSEMOVE && PRECISION.load(SeqCst)
-                && physical_move((m.pt.x,m.pt.y),m.dwExtraInfo == EXTRA_INFO) {
+                && physical_move((m.pt.x,m.pt.y), own) {
                 notify(true);
             }
-            if m.dwExtraInfo != EXTRA_INFO
+            if !own
                 && matches!(
                     msg,
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL

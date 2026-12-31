@@ -43,6 +43,28 @@ impl Drive {
                 .as_array()
                 .filter(|a| (1..=32).contains(&a.len()))
                 .ok_or("steps")?;
+            let bg_mode = args["background"] == true
+                || (steps.len() == 1 && steps[0]["action"].as_str() == Some("bg_ax"));
+            if bg_mode {
+                let target_hwnd = args["hwnd"].as_i64().map(|x| x as isize).unwrap_or(owner);
+                let mut tree = crate::platform::win::ax::LiveTree::new()?;
+                for step in steps {
+                    self.check(false)?;
+                    if step["action"].as_str() != Some("bg_ax") {
+                        return Err("unsupported".into());
+                    }
+                    let op = step["op"].as_str().ok_or("action")?;
+                    let _ = tree.bg_perform(
+                        target_hwnd,
+                        step["name"].as_str(),
+                        step["id"].as_str(),
+                        op,
+                        step["text"].as_str(),
+                    )?;
+                    count += 1;
+                }
+                return Ok(());
+            }
             if owner == 0 || args.get("hwnd").is_some_and(|v| v.as_i64() != Some(owner as i64)) {
                 return Err("foreground".into());
             }
@@ -142,7 +164,8 @@ impl Drive {
                         }
                         let stop_ref = self.stop.clone();
                         let before_in = before;
-                        super::spinal::execute_strokes(
+                        let use_pen = step["pen"] == true;
+                        super::spinal::execute_strokes_opts(
                             &mut self.input,
                             &paths,
                             |p| {
@@ -155,7 +178,31 @@ impl Drive {
                                 Ok(())
                             },
                             deadline,
+                            use_pen,
                         )?;
+                    }
+                    "track" => {
+                        let reg = step["region"].as_array().filter(|a| a.len() == 4).ok_or("region")?;
+                        let region = [integer(&reg[0])?, integer(&reg[1])?, integer(&reg[2])?, integer(&reg[3])?];
+                        let mode = match step["mode"].as_str().unwrap_or("follow") {
+                            "intercept_click" => super::spinal::TrackMode::InterceptClick,
+                            "track_key" => super::spinal::TrackMode::TrackKey,
+                            _ => super::spinal::TrackMode::Follow,
+                        };
+                        let rgb = step["rgb"].as_array().filter(|a| a.len() == 3).map(|a| -> Result<[u8; 3], String> {
+                            Ok([integer(&a[0])?.clamp(0, 255) as u8, integer(&a[1])?.clamp(0, 255) as u8, integer(&a[2])?.clamp(0, 255) as u8])
+                        }).transpose()?;
+                        let spec = super::spinal::TrackSpec {
+                            region,
+                            mode,
+                            rgb,
+                            tolerance: step["tolerance"].as_u64().unwrap_or(28).clamp(4, 96) as u8,
+                            duration_ms: step["duration_ms"].as_u64().unwrap_or(1500),
+                            lead_ms: step["lead_ms"].as_f64().unwrap_or(32.0),
+                            key_left: step["key_left"].as_str().unwrap_or("left").into(),
+                            key_right: step["key_right"].as_str().unwrap_or("right").into(),
+                        };
+                        let _ = super::spinal::run_tracker(&mut self.input, owner, &spec, &self.stop, before)?;
                     }
                     _ => return Err("unsupported".into()),
                 }
@@ -165,7 +212,8 @@ impl Drive {
         })();
         let released = self.input.release_all().is_ok();
         let reason = outcome.err().map(|e| match e.as_str() {
-            "outside" | "target" | "capture" | "focus" | "protected" | "takeover" | "foreground" | "timeout" => e,
+            "outside" | "target" | "capture" | "focus" | "protected" | "takeover" | "foreground" | "timeout"
+            | "control_not_found" | "ambiguous_control" => e,
             _ => "action failed".into(),
         });
         json!({"reason":reason,"dispatched":count,"held":self.input.held().len(),"ok":reason.is_none()&&released&&self.input.held().is_empty(),

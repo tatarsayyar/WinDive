@@ -21,6 +21,19 @@ fn tools() -> Value {
     };
     let text = json!({"type":"string","maxLength":180});
     let i = json!({"type":"integer"});
+    let step_props = json!({
+        "action":{"enum":["click","right_click","double_click","drag","strokes","press","press_hold","type_text","scroll","focus_window","open","bg_ax","track"]},
+        "target":{"type":"string","maxLength":8},"x":i,"y":i,"x2":i,"y2":i,"dy":i,
+        "key":{"type":"string"},"text":{"type":"string"},"ms":i,"exe":{"type":"string"},
+        "strokes":{"type":"array"},"pen":{"type":"boolean"},
+        "name":{"type":"string"},"id":{"type":"string"},
+        "op":{"enum":["invoke","toggle","select","expand","collapse","set_value","scroll"]},
+        "region":{"type":"array","items":i,"minItems":4,"maxItems":4},
+        "mode":{"enum":["follow","intercept_click","track_key"]},
+        "rgb":{"type":"array","items":i,"minItems":3,"maxItems":3},
+        "tolerance":i,"duration_ms":i,"lead_ms":{"type":"number"},
+        "key_left":{"type":"string"},"key_right":{"type":"string"}
+    });
     json!([
         tool(
             "windive_status",
@@ -55,9 +68,8 @@ fn tools() -> Value {
         ),
         tool(
             "windive_act",
-            "Ordered steps. Supports `target` (\"#1\"..\"#60\" from windive_see fusion), absolute x,y, x2,y2, key, ms, text, dy, exe or strokes. Set diff=true to receive Action-Effect Diff Crop + ocr_delta.",
-            json!({
-            "hwnd":i,"tray_target":i,"diff":{"type":"boolean"},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["action"],"properties":{"action":{"enum":["click","right_click","double_click","drag","strokes","press","press_hold","type_text","scroll","focus_window","open"]},"target":{"type":"string","maxLength":8},"x":i,"y":i,"x2":i,"y2":i,"dy":i,"key":{"type":"string"},"text":{"type":"string"},"ms":i,"exe":{"type":"string"},"strokes":{"type":"array"}}}}}),
+            "Ordered steps. Supports `target` (\"#1\"..\"#60\" from windive_see fusion), background UIA `bg_ax` (background=true, hwnd, name/id, op: invoke|toggle|select|expand|collapse|set_value|scroll without stealing OS focus), 60Hz `track` (color/SAD + predictor), `strokes` (optional pen=true for PT_PEN), drag, click, press, type_text, scroll, open. Set diff=true for Action-Effect Diff Crop + ocr_delta.",
+            json!({"hwnd":i,"background":{"type":"boolean"},"tray_target":i,"diff":{"type":"boolean"},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["action"],"properties":step_props}}}),
             &["steps"]
         ),
         tool(
@@ -421,14 +433,14 @@ fn see_background(hwnd: isize, grid: bool) -> R<Value> {
     let has_rect = visible && unsafe { GetWindowRect(h, &mut r).is_ok() } && r.right > r.left && r.bottom > r.top;
     let mut nodes = Vec::new();
     if let Ok(mut tree) = crate::platform::win::ax::LiveTree::new()
-        && let Ok(list) = tree.snapshot(hwnd)
+        && let Ok(list) = tree.snapshot_any(hwnd)
     {
         for n in list
             .iter()
             .filter(|n| n.enabled && !n.name.is_empty() && !crate::drive::private_text(&n.name))
             .take(60)
         {
-            nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"rect":n.rect,"kind":n.kind}));
+            nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"id":n.id,"rect":n.rect,"kind":n.kind}));
         }
     }
     let can_bg_act = !nodes.is_empty();
@@ -494,7 +506,7 @@ fn see(a: &Value) -> R<Value> {
             .filter(|n| n.enabled && !n.name.is_empty() && !crate::drive::private_text(&n.name))
             .take(60)
         {
-            nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"rect":n.rect,"kind":n.kind}));
+            nodes.push(json!({"name":n.name.chars().take(80).collect::<String>(),"id":n.id,"rect":n.rect,"kind":n.kind}));
         }
     }
     let (mut meta, pixels, _) = snapshot_inner(owner, tray, None, zoom)?;

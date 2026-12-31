@@ -1417,6 +1417,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_DESTROY => {
                 KWS.replace(None);
                 crate::voice::tiny::shutdown();
+                crate::ocr::shutdown();
                 DEFER_SETTINGS.set(None);
                 SETTINGS_OWNER.store(0, Ordering::Release);
                 crate::drive::steer::expire_browser(true);

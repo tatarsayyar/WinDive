@@ -1,6 +1,6 @@
 [English](../README.md)　/　**Русский**　·　[Сайт WinDive](https://windive.sayyar.space/ru/)　·　[Инструкция](../clients/windows/PORTABLE.ru.md)　·　[Что нового](https://github.com/tatarsayyar/WinDive/releases/latest)
 
-[![WinDive 6.1 для Windows — управляйте приложениями голосом](github/ru-banner.png)](https://windive.sayyar.space/ru/)
+[![WinDive 6.2 для Windows — управляйте приложениями голосом](github/ru-banner.png)](https://windive.sayyar.space/ru/)
 
 <a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="github/ru-download.png" width="277" alt="Скачать WinDive.exe для Windows x64"></a> <a href="https://windive.sayyar.space/ru/#guide"><img src="github/ru-guide.png" width="209" alt="Как работает WinDive — интерактивная инструкция"></a>
 
@@ -12,7 +12,7 @@
 
 [SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
-Актуальный выпуск: [WinDive 6.1.0](HISTORY.md).
+Актуальный выпуск: [WinDive 6.2.0](HISTORY.md).
 
 ## Что нового в WinDive 5.2
 
