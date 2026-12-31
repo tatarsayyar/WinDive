@@ -6,6 +6,23 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 6.0.0 · 2026-12-31
+
+- **Речь 2.0 и надёжность диктовки (СИ-1 + СИ-2):**
+  - **Чистый старт и конец каждой фразы:** исправлена потеря коротких однословных фраз на `EOF` (`TinyASR` 400 мс тишины на дочитку буфера), не-отравляющий дренаж после обрыва Google Live (`draining`), защита от дублей на `ё/е`/падежных ревизиях (`Prefix::advance`/`covered`/`fuzzy_tail`) и удержание `hold=2` от утечки субслов.
+  - **Контекстный словарь (`voice/vocab.rs`):** активный заголовок/процесс окна + пользовательские термины через MCP (`vocab`) подмешиваются в Google Live `customVocabulary`, `windive_status` и `windive_inbox` с фильтрацией секретов.
+  - **Голосовой `Undo`, 4 настраиваемых кодовых слова, Earcons и opt-in Always-On KWS (`voice/kws.rs`):** `control_word`/`pause_word`/`agent_word`/`undo_word`, откат последней фразы через `VK_BACK` (без `Ctrl+Z`), чистые Rust-earcons и `narrate_delta` в `feedback.rs`, опциональный сверхлёгкий `Always-On` KWS с `0` сетевыми запросами и `0` запусками `tinyasr.exe` в тишине.
+- **Зрение 2.0 и фоновая работа ОС (СИ-2 + СИ-3):**
+  - **UI Fusion Graph (`fusion.rs`), Foveated 2× Zoom и `diff_rect + ocr_delta`:** слияние UIA + OCR по `IoU >= 0,45` в единые цели `#1..#60`, поддержка `target="#N"` и `diff=true` в `windive_act` с 2× апскейлом мелких кропов (`< 180×120`) в `ocr::scan_crop`, масштабирование на `downscale_ref` вместо nearest-neighbor.
+  - **Фоновый управляемый Chromium (`windive_browser`) и фоновый WGC `CreateForWindow` (`windive_see(hwnd=...)`):** навигация, чтение `@b1..@b60` и действия в фоновой вкладке с `0` краж фокуса ОС; захват фоновых окон через `IGraphicsCaptureItemInterop::CreateForWindow` с честными флагами `{can_bg_capture, can_bg_act, needs_foreground}`.
+  - **OS-Native безопасный `windive_fs` и активная процедурная память `SurrealKV pitfall`:** чтение файлов до `4 KiB` без оболочки с жёсткой блокировкой `.env`/`.dpapi`/UNC/reparse/секретов; автоматическая запись `fail → recover` (`kind="pitfall"`) и подсказки первого хода без нарушения неизменного системного префикса.
+  - **60 Hz / 30 Hz RDP Spinal Cord (`drive/spinal.rs`):** единый исполнитель плавных кривых `Catmull-Rom` на `CreateWaitableTimerExW(HIGH_RESOLUTION)` с буфером задержанных RDP-эхо в `monitor.rs`, защитой `<= 5 с`, `Esc × 2` и гарантией `held == 0`.
+- **Самодиагностика, живой `RichEdit`-зонд и сжатие ядра (`−2 125` строк `.rs` vs `5.8.1`):**
+  - **Нелинейный регистратор аномалий (`diagnostic.rs`)** + независимый `RICHEDIT50W`-тест (`livecheck/richedit.rs`) + мгновенное завершение MCP на `EOF`.
+  - **Удаление легаси и Perf Ratchet (`perf_baseline.json`):** вырезаны `Decision 2`, мёртвый код GigaAM/`models.json`, v1 Excel/форм-парсер и старые `lab/{full,soak,interrupt}.rs` при сохранении Ed25519-подписи и совместимости с `TinyASR` (`v5.6.12`) и `WinOCR` (`v5.7.1`).
+
+WinDive.exe SHA-256 `A0CA5DBE6263FBADE3B324F8ADBC99D8C690D15A8A2B72AC78738E2E08A311D8`
+
 ## 5.8.1 · 2026-12-30
 
 - **Стабильность старта/выхода, ноль фантомной печати на `Ctrl+Win`, быстрый `WinOCR`, параллельный MCP и полная ротация ключей Google:**

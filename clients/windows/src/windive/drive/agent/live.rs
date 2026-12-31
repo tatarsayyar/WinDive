@@ -817,6 +817,7 @@ impl Snapshot {
             }
         })?;
         for a in &steps {
+            #[cfg(any(test, feature = "desktop-lab"))]
             if let Err(tag) = fixture_action(a, self.scene.window) {
                 if d.trace {println!("live_event={tag}");}
                 return Err("Live fixture rejected".into());
@@ -859,7 +860,11 @@ impl Snapshot {
                         if d.trace {println!("live_event=switch_unconfirmed live_window_changed=false");}
                         // Only ordinary activation failures are recoverable.
                         // Cancellation, guard failure and QA mismatches remain fatal.
-                        if fixture_pair().is_none() && (e == "focus change refused"
+                        #[cfg(any(test, feature = "desktop-lab"))]
+                        let no_fixture = fixture_pair().is_none();
+                        #[cfg(not(any(test, feature = "desktop-lab")))]
+                        let no_fixture = true;
+                        if no_fixture && (e == "focus change refused"
                             || e == "window changed" || e.starts_with("open_not_found:")) {
                             switch_failed = true;
                             break;
