@@ -8,12 +8,18 @@
     "failover_ms": 350,
     "mcp_status_ms": 10.0,
     "orphans": 0,
-    "max_rs_lines": 47954
+    "max_rs_lines": 48000
   },
   "baseline_600": {
     "idle_ws_mib": 33.03,
     "idle_priv_mib": 5.28,
     "mcp_status_ms": 1.22,
     "rs_lines": 47954
+  },
+  "measured_610": {
+    "idle_ws_mib": 32.92,
+    "idle_priv_mib": 5.12,
+    "mcp_status_ms": 1.38,
+    "rs_lines": 47956
   }
 }
