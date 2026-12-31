@@ -120,3 +120,32 @@ pub fn voice_wav(clip: &std::ffi::OsString) -> Result<(), String> {
     println!("{}", serde_json::json!({"ok": true, "elapsed_ms": start.elapsed().as_millis(), "segments": segs}));
     Ok(())
 }
+
+pub fn tts_wav(voice_name: &str, out_path: &std::ffi::OsString, text: &str) -> Result<(), String> {
+    let voice = if voice_name.eq_ignore_ascii_case("male") {
+        super::settings::TtsVoice::Male
+    } else {
+        super::settings::TtsVoice::Female
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let pcm = super::brain::google_tts(text, voice, &stop)?;
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&24_000u32.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in &pcm { wav.extend_from_slice(&s.to_le_bytes()); }
+    std::fs::write(out_path, wav).map_err(|e| e.to_string())?;
+    println!("{}", serde_json::json!({"ok": true, "samples": pcm.len(), "ms": start.elapsed().as_millis()}));
+    Ok(())
+}
