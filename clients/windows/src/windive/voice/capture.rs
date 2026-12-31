@@ -61,7 +61,7 @@ enum MixFormat {
     },
 }
 
-struct Capture {
+pub(super) struct Capture {
     // Rust drops fields in declaration order. Release the service before its client.
     reader: IAudioCaptureClient,
     client: IAudioClient,
@@ -259,7 +259,7 @@ fn convert_to_24k_mono(
 }
 
 impl Capture {
-    fn open() -> Result<Self, String> {
+    pub(super) fn open() -> Result<Self, String> {
         let com = ComGuard::enter_mta()?;
         // SAFETY: valid COM apartment; every COM interface and Win32 HANDLE is cleaned up on drop/error.
         unsafe {
@@ -411,7 +411,7 @@ impl Capture {
         Ok(())
     }
 
-    fn next(&mut self) -> Result<Option<Samples>, String> {
+    pub(super) fn next(&mut self) -> Result<Option<Samples>, String> {
         let deadline = Instant::now() + Duration::from_millis(24);
         loop {
             if self.pending.len() < FRAME {

@@ -834,6 +834,16 @@ pub(crate) fn bg_invoke(a: &Value) -> Result<Value> {
             guard.1 = els.clone();
             Ok(json!({"ok": true, "background": true, "url": snap["url"], "title": snap["title"], "elements": els}))
         }
+        "scroll" => {
+            let tab = guard.0.as_mut().ok_or("No active background browser tab")?;
+            let dy = a["dy"].as_i64().unwrap_or(480).clamp(-4000, 4000);
+            tab.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": 640, "y": 360, "deltaX": 0, "deltaY": dy}), &mut noop)?;
+            sleep(Duration::from_millis(80));
+            let snap = tab.eval(BG_DOM_JS, &mut noop)?;
+            let els = snap["elements"].as_array().cloned().unwrap_or_default();
+            guard.1 = els.clone();
+            Ok(json!({"ok": true, "background": true, "dy": dy, "url": snap["url"], "title": snap["title"], "elements": els}))
+        }
         _ => Err("Unknown browser op".into()),
     }
 }

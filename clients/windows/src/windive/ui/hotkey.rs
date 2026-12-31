@@ -695,6 +695,11 @@ pub(super) fn choose(hwnd: HWND) {
             });
         }
         item(10, pref.spoken, bi("Spoken replies", "Голосовые ответы"));
+        item(17, pref.earcons, bi("Earcons · tactile feedback chimes", "Звуки-отклики (Earcons)"));
+        item(18, pref.narrate_delta, bi("Narrate screen delta (with spoken replies)", "Озвучивать дельту экрана"));
+        if !crate::STORE {
+            item(19, pref.always_on_kws, bi("Always-On wake word (offline, TinyASR)", "Always-On прослушка кодового слова (офлайн)"));
+        }
         item(13, crate::settings::autostart_enabled(), bi("Start with Windows", "Запускать с Windows"));
         divider();
         item(11, pref.mic.is_empty(), bi("Microphone · system default", "Микрофон · как в Windows"));
@@ -775,6 +780,41 @@ pub(super) fn choose(hwnd: HWND) {
             setup::labels(hwnd);
             status(hwnd,bi("Cloud speech disabled", "Передача речи отключена"),false);
             return
+        }
+        if result == 17 {
+            let mut a = crate::settings::audio();
+            a.earcons = !a.earcons;
+            if let Err(e) = crate::settings::save_audio(&a) { return status(hwnd, &e, true); }
+            if a.earcons { crate::feedback::earcon(crate::feedback::Earcon::Start); }
+            return status(hwnd, if a.earcons {
+                bi("Earcons enabled.", "Звуки-отклики (Earcons) включены.")
+            } else {
+                bi("Earcons disabled.", "Звуки-отклики (Earcons) выключены.")
+            }, false);
+        }
+        if result == 18 {
+            let mut a = crate::settings::audio();
+            a.narrate_delta = !a.narrate_delta;
+            if let Err(e) = crate::settings::save_audio(&a) { return status(hwnd, &e, true); }
+            return status(hwnd, if a.narrate_delta {
+                bi("Screen delta narration enabled (requires Spoken replies).", "Озвучка дельты экрана включена (работает с «Голосовые ответы»).")
+            } else {
+                bi("Screen delta narration disabled.", "Озвучка дельты экрана выключена.")
+            }, false);
+        }
+        if result == 19 {
+            if !crate::voice::tiny::ready() && !pref.always_on_kws {
+                return status(hwnd, bi("Enable TinyASR first for offline Always-On wake word.", "Сначала включите TinyASR для офлайн-прослушки Always-On."), true);
+            }
+            let mut a = crate::settings::audio();
+            a.always_on_kws = !a.always_on_kws;
+            if let Err(e) = crate::settings::save_audio(&a) { return status(hwnd, &e, true); }
+            super::sync_kws(hwnd);
+            return status(hwnd, if a.always_on_kws {
+                bi("Always-On wake word enabled (offline, 0 network in silence).", "Always-On прослушка включена (офлайн, 0 сети в тишине).")
+            } else {
+                bi("Always-On wake word disabled.", "Always-On прослушка выключена.")
+            }, false);
         }
         if result == 33 {return edit(hwnd,true);}
         if result == 12 { return setup::privacy(hwnd); }

@@ -98,6 +98,22 @@ const QUIET: i32 = 172;
 // Only finish() on the owning UI thread can start the next mode.
 const VOICE_MODE: u32 = WM_APP + 94;
 const JOB_WAKE: u32 = WM_APP + 95;
+const KWS_WAKE: u32 = WM_APP + 96;
+thread_local! {
+    static KWS: RefCell<Option<crate::voice::kws::Guard>> = const { RefCell::new(None) };
+    static KWS_ALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+pub(super) fn sync_kws(hwnd: HWND) {
+    if MODE.get() == Mode::Idle && KWS_ALLOWED.get() && crate::settings::audio().always_on_kws && crate::voice::tiny::ready() {
+        KWS.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = crate::voice::kws::Guard::start(hwnd.0 as isize, KWS_WAKE);
+            }
+        });
+    } else {
+        KWS.replace(None);
+    }
+}
 fn wake_ui(hwnd: isize) {
     if hwnd != 0 {
         unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), JOB_WAKE, WPARAM(0), LPARAM(0)); }
@@ -1685,6 +1701,7 @@ fn finish(hwnd: HWND, result: Result<(), String>) {
     if completed && next_voice == 0 && let Some(id) = deferred {
         launch_setting(hwnd, id);
     }
+    sync_kws(hwnd);
 }
 
 fn receive(hwnd: HWND) {
@@ -1826,6 +1843,7 @@ fn start_session(hwnd: HWND, next: Mode, task: String, local_only: bool) {
         status(hwnd, bi("Finish the current action first.", "Сначала завершите текущее действие."), true);
         return;
     }
+    KWS.replace(None);
     if task == "::dictate" && own_protected_edit(hwnd) {
         let label = bi("Dictation is unavailable in the API key field.", "Поле ключа API защищено от диктовки.");
         status(hwnd, label, true);
@@ -2331,6 +2349,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 crate::overlay::controls(hwnd, if dictate {2} else {3});
             }
             hotkey::TOGGLE => toggle_voice(hwnd),
+            KWS_WAKE if MODE.get() == Mode::Idle => {
+                KWS.replace(None);
+                crate::feedback::earcon(crate::feedback::Earcon::Start);
+                command(hwnd, if wp.0 == 2 { DICTATE } else { LIVE });
+            }
             WM_HOTKEY if wp.0 == hotkey::ALT_ID as usize => toggle_voice(hwnd),
             WM_HOTKEY if wp.0 == HOTKEY as usize => stop(hwnd),
             WM_TIMER if wp.0 == 1 => receive(hwnd),
@@ -2350,6 +2373,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_DESTROY => {
+                KWS.replace(None);
                 crate::voice::tiny::shutdown();
                 DEFER_SETTINGS.set(None);
                 SETTINGS_OWNER.store(0, std::sync::atomic::Ordering::Release);
@@ -2618,9 +2642,11 @@ fn window(class: PCWSTR, isolated: bool) -> windows::core::Result<()> {
         SETTINGS_OWNER.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
         tips::attach(hwnd);
         if !isolated {
+            KWS_ALLOWED.set(true);
             hotkey::install(hwnd);
             crate::agent_bridge::listen();
             let _=RegisterHotKey(Some(hwnd),RESTORE_HOTKEY,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_W.0.into());
+            sync_kws(hwnd);
         }
         // Keep cold start instant and idle RAM minimal (~2–15 MiB): run only
         // lightweight startup housekeeping off the UI thread. Do NOT eagerly load

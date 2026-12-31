@@ -215,6 +215,34 @@ pub(crate) fn run_test() -> Result<(), String> {
             return Err("select_unique returned false on RICHEDIT50W".into());
         }
 
+        // Case 3b: Live Voice Undo (VK_BACK) via duplex::Session::undo_last on RICHEDIT50W.
+        // Place caret at end, dictate an extra phrase, then undo ONLY that phrase via VK_BACK.
+        let _ = super::message(edit, 0x00B1 /* EM_SETSEL */, usize::MAX, -1);
+        let before_undo_insert = super::field(edit);
+        let before_trimmed = before_undo_insert.trim_end_matches(['\r', '\n']).to_owned();
+        let mut session = duplex::Session::default();
+        crate::dictation::observe(true);
+        let t_start = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        engine.origin = Some(crate::voice::Origin::current_for_check());
+        session.dictate(&mut engine, "Отменяемая фраза.", Instant::now(), t_start)?;
+        let after_insert = super::field(edit);
+        if !after_insert.contains("Отменяемая фраза.") {
+            return Err(format!("Voice Undo setup phrase missing: got={after_insert:?}"));
+        }
+        let undone_chars = session.undo_last(&mut engine)?;
+        let _ = super::wait(|| super::field(edit).trim_end_matches(['\r', '\n']) == before_trimmed);
+        let after_undo = super::field(edit);
+        let after_undo_trimmed = after_undo.trim_end_matches(['\r', '\n']);
+        if after_undo_trimmed != before_trimmed {
+            return Err(format!(
+                "Voice Undo mismatch (chars={undone_chars} after_insert={after_insert:?}): got={after_undo_trimmed:?} want={before_trimmed:?}"
+            ));
+        }
+        if engine.held_count() != 0 {
+            return Err(format!("held={} after Voice Undo", engine.held_count()));
+        }
+
         // Case 4: Password RICHEDIT50W MUST fail closed.
         let _ = unsafe { PostMessageW(Some(host), FOCUS_PW, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(120));
@@ -238,6 +266,8 @@ pub(crate) fn run_test() -> Result<(), String> {
             "typed_exact": true,
             "verified_note": verified_note,
             "select_unique": selected,
+            "voice_undo_chars": undone_chars,
+            "voice_undo_exact": true,
             "password_blocked": true,
             "held": engine.held_count(),
             "verdict": "PASS"

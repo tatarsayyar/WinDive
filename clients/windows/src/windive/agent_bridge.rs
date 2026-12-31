@@ -91,13 +91,14 @@ fn tools() -> Value {
         ),
         tool(
             "windive_browser",
-            "Background managed headless Chromium co-pilot (0 OS focus/mouse steals). ops: nav (url), read (@b1..@b60 elements + text), act (target @bN, optional text/enter), tab (new/prev), close.",
+            "Background managed headless Chromium co-pilot (0 OS focus/mouse steals). ops: nav (url), read (@b1..@b60 elements + text), act (target @bN, optional text/enter), scroll (dy), tab (new/prev), close.",
             json!({
-                "op":{"enum":["nav","read","act","tab","close"]},
+                "op":{"enum":["nav","read","act","scroll","tab","close"]},
                 "url":{"type":"string","maxLength":512},
                 "target":{"type":"string","maxLength":12},
                 "text":{"type":"string","maxLength":2048},
                 "enter":{"type":"boolean"},
+                "dy":{"type":"integer","minimum":-4000,"maximum":4000},
                 "action":{"enum":["new","prev"]}
             }),
             &["op"]
@@ -542,7 +543,7 @@ fn invoke(q: &Value, tray: bool) -> Value {
                 }
                 let hwnd = scene::window();
                 Ok(content(
-                    json!({"version":crate::VERSION,"tray":tray,"pid":std::process::id(),"hwnd":hwnd,"agent":SESSION.lock().is_ok_and(|s|s.is_some()),"vocab":crate::voice::vocab::merged(hwnd),"anomalies":crate::diagnostic::recent_anomalies()}),
+                    json!({"version":crate::VERSION,"tray":tray,"pid":std::process::id(),"hwnd":hwnd,"agent":SESSION.lock().is_ok_and(|s|s.is_some()),"kws":crate::voice::kws::running(),"vocab":crate::voice::vocab::merged(hwnd),"anomalies":crate::diagnostic::recent_anomalies()}),
                 ))
             }
             "windive_memory" => Ok(crate::memory::invoke(a).map(content).unwrap_or_else(|e| failure(&e))),
