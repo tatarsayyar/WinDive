@@ -760,7 +760,7 @@ pub(crate) fn bg_invoke(a: &Value) -> Result<Value> {
     if op == "close" {
         guard.0 = None;
         guard.1.clear();
-        return Ok(json!({"ok": true, "closed": true}));
+        return Ok(json!({"ok": true, "background": true, "closed": true}));
     }
     let mut noop = || Ok(());
     fn ensure_tab<'a>(slot: &'a mut Option<Tab>, noop: &mut impl FnMut() -> Result<()>) -> Result<&'a mut Tab> {
@@ -797,12 +797,12 @@ pub(crate) fn bg_invoke(a: &Value) -> Result<Value> {
                     if let Some(url) = a["url"].as_str().filter(|u| web_url(u)) {
                         let _ = tab.load(url, false, &mut noop)?;
                     }
-                    Ok(json!({"ok": true, "tabs": tab.others.len() + 1}))
+                    Ok(json!({"ok": true, "background": true, "tabs": tab.others.len() + 1}))
                 }
                 "prev" => {
                     let other = tab.others.pop().ok_or("No previous background tab")?;
                     tab.others.push(tab.session.replace(other).ok_or(BAD)?);
-                    Ok(json!({"ok": true, "tabs": tab.others.len() + 1}))
+                    Ok(json!({"ok": true, "background": true, "tabs": tab.others.len() + 1}))
                 }
                 _ => Err("Unknown tab action".into()),
             }
