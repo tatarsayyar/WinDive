@@ -8,11 +8,11 @@ Use the Store name only once Microsoft has reserved it. The listing below assume
 
 **Short description**
 
-Dictate in Russian offline, control Windows by voice and ask for on-screen guidance.
+Dictate in Russian, control Windows by voice and ask for on-screen guidance.
 
 **Description**
 
-Put your cursor in a text box and press Ctrl + Windows to start Russian dictation. Press the same keys again to finish. If no editable field is available, paste the result from the clipboard. The optional GigaAM speech pack needs a separate download before first use.
+Put your cursor in a text box and press Ctrl + Windows to start Russian dictation. Press the same keys again to finish. If no editable field is available, paste the result from the clipboard. Online speech requires a Google key, a network connection and microphone permission.
 
 Open apps, switch windows and ask WinDive to point to a control. The floating panel shows progress. Move it out of the way or stop the session with the square button. Text commands work without a microphone.
 
@@ -28,11 +28,11 @@ In optional AI modes, generative AI creates answers and action plans in real tim
 
 **Краткое описание**
 
-Диктуйте по-русски офлайн, управляйте Windows голосом и получайте подсказки на экране.
+Диктуйте по-русски, управляйте Windows голосом и получайте подсказки на экране.
 
 **Описание**
 
-Поставьте курсор в текстовое поле и нажмите Ctrl + Windows. Продиктуйте текст и нажмите это сочетание ещё раз. Если подходящего поля нет, вставьте результат из буфера обмена. Для офлайн-диктовки один раз скачайте пакет GigaAM.
+Поставьте курсор в текстовое поле и нажмите Ctrl + Windows. Продиктуйте текст и нажмите это сочетание ещё раз. Если подходящего поля нет, вставьте результат из буфера обмена. Для облачной диктовки нужны ключ Google, интернет и доступ к микрофону.
 
 Открывайте программы, переключайте окна и просите WinDive показать нужную кнопку. Плавающую панель можно передвинуть. Квадратная кнопка останавливает сеанс. Текстовые команды доступны без микрофона.
 
@@ -52,7 +52,7 @@ In optional AI modes, generative AI creates answers and action plans in real tim
 
 **Live generative AI.** Declare this use in Partner Center. Provide the [report form](https://github.com/tatarsayyar/WinDive/issues/new?template=ai-report.md) to users, review incoming reports and address policy violations before continuing distribution. Confirm moderation coverage across enabled providers.
 
-**Reviewer steps.** Start in a clean standard-user Windows desktop without the portable edition already running. Open the tour. Use a local text command such as "открой блокнот" to open an empty Notepad. Check that the Store update control opens Downloads and updates. For speech testing, install GigaAM from setup, allow microphone access, and dictate into the empty test document. Stop with the same shortcut. Exit WinDive with Ctrl + Q. Remove the package in Windows Settings.
+**Reviewer steps.** Start in a clean standard-user Windows desktop without the portable edition already running. Open the tour. Use a local text command such as "открой блокнот" to open an empty Notepad. Check that the Store update control opens Downloads and updates. For speech testing, connect a test Google account through Settings, allow microphone access, and dictate into the empty test document. Stop with the same shortcut. Exit WinDive with Ctrl + Q. Remove the package in Windows Settings.
 
 **Network and dependencies.** Optional speech packs and ONNX Runtime download after a user request. A compatible Microsoft Visual C++ runtime may be needed. AI tasks require a configured external account. The managed browser uses an installed Chrome or Edge. Office features require the corresponding Office apps. Supply temporary review access through Partner Center if needed. Never include account credentials in this file, the package or public issues.
 

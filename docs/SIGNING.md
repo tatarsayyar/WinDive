@@ -4,7 +4,7 @@ WinDive is a Windows desktop application maintained at [tatarsayyar/WinDive](htt
 
 ## Current status
 
-The GitHub release v2.0.2 has a signed update manifest and an unsigned Windows executable. Its SHA-256 can be checked against the published checksums. An update signature protects the WinDive updater. Windows verifies publisher signatures separately.
+The standalone updater checks a signed manifest. Check Authenticode separately with `Get-AuthenticodeSignature .\WinDive.exe`. The 6.4.0 executable reports `NotSigned`. Its SHA-256 can be checked against the published checksums. An update signature protects the WinDive updater. Windows verifies publisher signatures separately.
 
 WinDive has prepared a workflow for [SignPath.io](https://signpath.io/) and [SignPath Foundation](https://signpath.org/). Approval has not been obtained. No Foundation certificate or Microsoft Store listing is claimed. If the project is accepted, the Foundation will be the certificate holder. Use the Windows file properties to verify each download. Do not disable Windows security checks.
 

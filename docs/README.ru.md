@@ -1,101 +1,49 @@
-[English](../README.md)　/　**Русский**　·　[Сайт WinDive](https://windive.sayyar.space/ru/)　·　[Инструкция](../clients/windows/PORTABLE.ru.md)　·　[Что нового](https://github.com/tatarsayyar/WinDive/releases/latest)
+[English](../README.md) · [Русский](README.ru.md)　/　[sayyar.](https://sayyar.space/)
 
-[![WinDive 6.4 для Windows — управляйте приложениями голосом](github/ru-banner.png)](https://windive.sayyar.space/ru/)
+[![WinDive — Голосовое управление Windows](ru/share.png)](https://windive.sayyar.space/ru/)
 
-<a href="https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe"><img src="github/ru-download.png" width="277" alt="Скачать WinDive.exe для Windows x64"></a> <a href="https://windive.sayyar.space/ru/#guide"><img src="github/ru-guide.png" width="209" alt="Как работает WinDive — интерактивная инструкция"></a>
+# WinDive · Голосовое управление Windows
 
-# WinDive — голосовое управление Windows и офлайн-диктовка
+Управляйте окнами голосом и текстом, находите данные в браузере и диктуйте по-русски без интернета с TinyASR.
 
-Диктуйте по-русски, управляйте приложениями Windows и переносите данные между окнами голосом или текстом. Для распознавания доступны Google и локальный TinyASR, для озвучки — Google.
+**[Скачать WinDive 6.4.0 (`WinDive.exe`, 7,4 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**　·　[ZIP](https://github.com/tatarsayyar/WinDive/releases/latest)　·　[Интерактивная инструкция](https://windive.sayyar.space/ru/#guide)
 
-**[Скачать стабильную версию WinDive (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)** · [Прямая ссылка с сайта](https://windive.sayyar.space/downloads/WinDive.exe) · Windows x64 · Бесплатно · [Пошаговое обучение](https://windive.sayyar.space/ru/#guide)
-
-[SHA-256 (`WinDive.exe`)](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Code signing policy](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
-
-Актуальный выпуск: [WinDive 6.2.0](HISTORY.md).
-
-## Что нового в WinDive 5.2
-
-- **Универсальное ядро без хардкода:** работа в любых настольных окнах, вкладках браузера, редакторах кода и формул со скрытым `<textarea>` (Monaco, CodeMirror, Desmos, Mermaid) и на любых холстах (плавные кривые `stroke` с гарантированным отпусканием мыши).
-- **Межоконные цепочки:** надёжное переключение фокуса (`focus_window`) и перенос данных между окнами (`Excel → PowerPoint`, `Chrome → Блокнот`).
-- **Хоткеи при русской раскладке `РУС`:** односимвольные горячие клавиши инструментов (`r`, `a`, `b`, `d`, `v` и др.) срабатывают корректно без переключения системной раскладки пользователя.
-- **Аккуратная работа в трее:** закрытие (`×`) и сворачивание (`_`) прячут окно в системный трей, оставляя голос и горячие клавиши активными; полный выход — через меню трея или `Ctrl + Q`.
-- **Гибридная диктовка.** Включите TinyASR для работы без сети и подстраховки Google.
+Windows x64 · [SHA-256](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Подпись обновлений](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
 ## Первый запуск
 
-1. Откройте **WinDive.exe** из «Загрузок». На странице выпуска нужен только этот файл. JSON, SHA256SUMS и архивы Source code для запуска не нужны.
-2. Выберите **Установка и значок → Открыть без установки**. Если нужен ярлык в «Пуске», выберите **Установить в Program Files** и подтвердите установку в Windows.
-3. Сначала можно обойтись без ключей и микрофона. Введите **Открой браузер** в поле **Текстовая команда** и нажмите **Выполнить**.
+1. Откройте WinDive.exe. В разделе «Установка» выберите «Открыть без установки». Для постоянной установки в Program Files подтвердите запрос Windows.
+2. Введите «Открой браузер» в поле «Что сделать или показать?» и нажмите «Выполнить». Эта команда работает без микрофона и ключа ИИ.
+3. Для русской речи без интернета откройте «Настройки» → «Звук и клавиши» и включите TinyASR. Один раз скачайте пакет 34,4 МиБ. Для облачной речи подключите Google со своим ключом.
 
-## Что нажать в программе
+## Что вы хотите сделать?
 
-| Хочу | Что выбрать | Что понадобится |
-| --- | --- | --- |
-| [Диктовать письмо](https://windive.sayyar.space/ru/#guide-dictate) | Поставьте курсор в черновик и нажмите **Ctrl + Win**. Продиктуйте фразу и нажмите снова. Без поля ввода вставьте результат через **Ctrl + V**. | Google / TinyASR |
-| [Управлять голосом](https://windive.sayyar.space/ru/#guide-voice) | **Управлять голосом** → «Компьютер, покажи номера». Дождитесь меток и назовите нужный номер. | Google / TinyASR |
-| [Слышать ответы](https://windive.sayyar.space/ru/#guide-replies) | **Настройки → Звук и клавиши → Голосовые ответы**. Там же выбирают микрофон и сочетание для диктовки. | Google TTS |
-| [Разобраться в интерфейсе](https://windive.sayyar.space/ru/#guide-key) | Введите «Покажи, где здесь поиск, без нажатия» и нажмите **Выполнить**. | ИИ с поддержкой изображений |
-| [Обсудить экран](https://windive.sayyar.space/ru/#guide-live) | **Настройки → Разговор** → выберите сервис. Вернитесь на главный экран и нажмите **Живой разговор**. | Google Gemini или OpenAI Realtime |
+| Задача | Как выполнить |
+| --- | --- |
+| [Надиктуйте черновик](https://windive.sayyar.space/ru/#guide-dictate) | Поставьте курсор в черновик. Нажмите **Ctrl + Win**, при запросе выберите диктовку. Продиктуйте текст и нажмите сочетание ещё раз. Если поля ввода нет, вставьте текст через **Ctrl + V**. |
+| [Управляйте окном](https://windive.sayyar.space/ru/#guide-voice) | Выберите «Управлять голосом». Скажите «Компьютер, покажи номера». Для сложных задач между окнами подключите ИИ со зрением. Чтобы прервать выполнение, дважды нажмите Esc. |
+| [Попросите подсказку](https://windive.sayyar.space/ru/#guide-talk) | Введите «Покажи, где включить фильтр в этой таблице» и выберите «Показать без клика». Проверьте подсвеченную кнопку и нажмите её сами. |
+| [Послушайте голос](https://windive.sayyar.space/ru/#guide-replies) | Сохраните ключ Google и выберите голос. Нажмите «Прослушать голос». Для ответов вслух выключите «Тихий режим». Текст для озвучки передаётся Google. |
+| [Проверьте микрофон](https://windive.sayyar.space/ru/#guide-sound) | Откройте «Звук и клавиши». Выберите микрофон и сочетание для диктовки. Если звука нет, проверьте разрешение Windows на доступ классических приложений к микрофону. |
 
-**Остановить задачу** — дважды нажмите **Esc**. Закрытие (`×`) и сворачивание (`_`) прячут WinDive в трей, оставляя голос активным. Для полного выхода нажмите **Ctrl + Q** в окне или выберите «Выйти» в трее.
+## Подключение ИИ
 
-## Гибридная диктовка
+Ключ API даёт программе доступ к сервису от вашего имени. Создайте ключ в кабинете провайдера. Перед этим проверьте тариф и условия обработки данных.
 
-В **Настройках → Звук и клавиши** выберите **Включить TinyASR**. WinDive для Windows x64 загрузит пакет русского языка (34,4 МиБ) с GitHub и проверит его по SHA-256. Для диктовки без сети отключите передачу речи в Google. Включите её с сохранённым ключом Google для гибридного режима. Нажмите **Ctrl + Win** в поле ввода.
+[Google](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [OpenCode Go](https://opencode.ai/console) · [RouterAI](https://routerai.ru/settings/keys)
 
-В гибридном режиме 5.7.0 TinyASR работает параллельно с Google. При обрыве связи TinyASR может закончить текущую фразу. Между фразами WinDive может восстановить соединение с Google. Если начало фразы не совпало с уже напечатанным, проверьте текст. При остановке сеанса локальный процесс выгружается.
+Выберите провайдера, оставьте предложенный адрес API и вставьте ключ в поле «Ключ API». Нажмите «Сохранить». Windows защищает ключи отдельно для каждого сервиса. Для работы с экраном нужна модель, которая принимает изображения. Нажмите «Проверить модель», разрешите ИИ и сохраните настройки. Закройте личные окна.
 
-[TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) распознаёт русскую речь. Для озвучки нужен Google. Для разговоров и сложных команд нужен настроенный провайдер ИИ. Обновления пакета привязаны к подписанным версиям WinDive. В архиве находятся исходники отдельного распознавателя и лицензия GPL. Загрузка внешнего модуля недоступна в сборке Microsoft Store.
+[Показать поле для ключа](https://windive.sayyar.space/ru/#guide-key) · [Живой разговор](https://windive.sayyar.space/ru/#guide-live)
 
-Если не хватает VCRUNTIME140.dll или MSVCP140.dll, установите [Visual C++ Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe) с сайта [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) и перезапустите WinDive.
+## Как выглядит WinDive
 
-## Как подключить ИИ за 30 секунд
+<a href="https://windive.sayyar.space/ru/#guide-text"><img src="screens/ru-home.png" width="32%" alt="Главная"></a>
+<a href="https://windive.sayyar.space/ru/#guide-install"><img src="screens/ru-setup.png" width="32%" alt="Установка"></a>
+<a href="https://windive.sayyar.space/ru/#guide-key"><img src="screens/ru-settings.png" width="32%" alt="Настройки"></a>
 
-![Куда вставить ключ API в настройках WinDive](github/ru-api-guide.png)
+Дважды нажмите Esc для остановки задачи. После закрытия окна WinDive может остаться в трее. Для полного выхода нажмите Ctrl + Q.
 
-Для офлайн-диктовки с TinyASR ключ не нужен. Для умного управления любыми окнами и сайтами выберите один из встроенных сервисов — WinDive нативно принимает их API-ключи и шифрует каждый локально через **Windows DPAPI** (раздельно по сервисам, без отправки куда-либо кроме выбранного провайдера).
+Для локальной русской диктовки нужен пакет TinyASR. Провайдеры могут брать плату за облачную речь, анализ экрана и озвучку. Для задач с ИИ данные экрана могут передаваться резервному провайдеру.
 
-> **Для пользователей из России:** **RouterAI** принимает карты РФ и СБП напрямую, а подписки и API **OpenCode Go** (включает **DeepSeek V4.1 Flash**, **Kimi K3.1 Pro**, **GLM 5.3 Flash**), **DeepSeek**, **Kimi** и **OpenRouter** сегодня уже можно оплачивать напрямую из приложений самых популярных розничных банков РФ.
-
-| Сервис | Встроенные модели / особенности | Где взять ключ |
-| --- | --- | --- |
-| **RouterAI** | `deepseek/deepseek-v4.1-flash-1214` (по умолчанию), Decision 2 | [Кабинет RouterAI ↗](https://routerai.ru/settings/keys) · Карты РФ / СБП |
-| **OpenCode Go** | `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `glm-5.3-flash`, `gpt-6-luna` | [Кабинет OpenCode Go ↗](https://opencode.ai/console) · Единая подписка Go |
-| **DeepSeek** | Прямой API (`api.deepseek.com/v1`) | [DeepSeek API Keys ↗](https://platform.deepseek.com/api_keys) |
-| **OpenRouter** | Единый шлюз к сотням моделей (`openrouter.ai/api/v1`) | [OpenRouter Keys ↗](https://openrouter.ai/keys) |
-| **Google Gemini** | `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-live` | [Google AI Studio ↗](https://aistudio.google.com/apikey) · Поддерживает Live-разговор |
-| **OpenAI** | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-realtime` | [OpenAI API Keys ↗](https://platform.openai.com/api-keys) · Поддерживает Live-разговор |
-| **LM Studio** | Локальные модели (`127.0.0.1:1234/v1`) | Полностью офлайн на вашем ПК |
-
-1. На главном экране WinDive нажмите **«Настройки»**.
-2. Выберите вкладку сервиса сверху (**OpenCode Go**, **Google**, **OpenAI**, **RouterAI**) или раскройте список пресетов ниже (**RouterAI · routerai.ru**, **DeepSeek**, **OpenRouter**, **LM Studio**).
-3. Поле **«Адрес API»** заполнится само — вставьте ключ в **«Ключ API»**.
-4. Модель для основных сервисов подбирается автоматически (при желании выберите другую через **«Найти и выбрать»**). Нажмите **«Проверить модель» → «Сохранить»** и убедитесь, что включено **«ИИ разрешён»**. · [Пошагово на сайте ↗](https://windive.sayyar.space/ru/#guide-api)
-
-<details>
-<summary>Открыть снимки главного окна, установки и настроек</summary>
-
-<p>
-<img alt="Главное окно" width="31%" src="screens/ru-home.png">
-<img alt="Установка" width="31%" src="screens/ru-setup.png">
-<img alt="Настройки" width="31%" src="screens/ru-settings.png">
-</p>
-
-![Подсказки на десяти языках](languages.png)
-
-</details>
-
-## Что под капотом
-
-WinDive написан на Rust без хардкода под отдельные сайты и приложения. Windows UI Automation и зрение экрана помогают работать с любыми окнами, редакторами и холстами, а ONNX Runtime запускает локальные речевые модели. Для обработки записи используйте текстовую команду `/trim` с путём к файлу.
-
-Облачный ИИ может получить запрос, снимок экрана и названия элементов. Живой разговор также передаёт звук. Перед сеансом закройте окна с конфиденциальной информацией.
-
-Для обновления нажмите **Проверить обновления**. Установленная версия предлагает **Обновить и перезапустить** в трее. WinDive проверяет подпись манифеста RSA-2048 и SHA-256. EXE не подписан Windows Authenticode.
-
----
-
-Создано по методу [Nonlinear AI Dev](https://github.com/tatarsayyar/nonlinear-ai-dev) · [sayyar.space](https://sayyar.space/)
-
-[Руководство](../clients/windows/PORTABLE.ru.md) · [История](HISTORY.md) · [Исходный код](../clients/windows/src/windive/) · [Безопасность](../.github/SECURITY.md) · [MIT](../LICENSE) · [Компоненты](THIRD_PARTY.md)
+[Текущий выпуск](https://github.com/tatarsayyar/WinDive/releases/latest) · [Компоненты](THIRD_PARTY.md) · [Rust](../clients/windows/src/windive/) · [MIT](../LICENSE) · [@tatarsayyar](https://github.com/tatarsayyar)

@@ -24,19 +24,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: main
           fetch-depth: 0
       - name: Sync README, docs metadata, and main branch (zero compile)
         run: |
           set -euo pipefail
           git config user.name "tatarsayyar"
           git config user.email "270239738+tatarsayyar@users.noreply.github.com"
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          if [ "$latest" != "$RELEASE_TAG" ]; then echo "Only the current stable release updates the showcase."; exit 0; fi
           python3 ops/site-sync/sync_showcase.py --tag "$RELEASE_TAG" --token "$GH_TOKEN"
           if ! git diff --quiet -- README.md docs/; then
             git add README.md docs/
             git commit -m "docs: auto-sync showcase metadata for $RELEASE_TAG [skip ci]"
           fi
-          git push --force-with-lease origin HEAD:refs/heads/main
+          git push origin HEAD:refs/heads/main
       - name: Prune obsolete pre-release workflow runs
         run: |
           python3 - <<'PY'

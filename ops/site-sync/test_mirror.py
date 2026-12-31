@@ -14,6 +14,22 @@ import sync_showcase
 
 
 class CurrentShowcaseTests(unittest.TestCase):
+    def test_current_release_only(self):
+        root = Path(__file__).resolve().parents[2]
+        metadata = dict(version="99.1.2", series="99.1", size=4567000,
+                        mb_en="4.6 MB", mb_ru="4,6 МБ", tag="v99.1.2", sha256="A"*64)
+        for ru, doc, language in [(True, "docs/README.ru.md", "ru"), (False, "README.md", "en")]:
+            old = (root/doc).read_text(encoding="utf-8")
+            updated = sync_showcase.sync_readme(old, metadata, ru)
+            self.assertEqual(updated.count("99.1.2"), 1)
+            self.assertEqual(updated.count("4,6 МБ" if ru else "4.6 MB"), 1)
+            self.assertEqual(sync_showcase.sync_readme(updated, metadata, ru), updated)
+            page = (root/"docs"/language/"index.html").read_text(encoding="utf-8")
+            page = sync_showcase.sync_html(page, metadata, ru)
+            self.assertIn("/downloads/v99.1.2/WinDive.exe", page)
+            self.assertNotIn("releases/tag/", page)
+        self.assertNotIn("obsolete", sync_showcase.sync_history("obsolete", metadata))
+
     def test_one_tab_orbit_survives_release_refresh(self):
         docs = Path(__file__).resolve().parents[2] / "docs"
         archive = io.BytesIO()

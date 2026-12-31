@@ -126,6 +126,11 @@ def sync_html(text: str, rel: dict, ru: bool) -> str:
     m = re.search(r'class="version"[^>]*><i></i>WinDive (\d+\.\d+\.\d+)', text)
     if m:
         old = m.group(1)
+        if old != v:
+            title = "Что нового" if ru else "Release notes"
+            notes = (f'<details id="release" class="release-help"><summary>{title} · {v}<span aria-hidden="true"></span></summary>'
+                     f'<a href="https://github.com/{REPO}/releases/latest">GitHub ↗</a></details>')
+            text = re.sub(r'<details id="release" class="release-help">.*?</details>', notes, text, flags=re.S)
         text = text.replace(f"WinDive {old}", f"WinDive {v}").replace(f"· {old}<", f"· {v}<")
     text = re.sub(r"https://windive\.sayyar\.space/downloads/(?:v[\d.]+/)?WinDive\.exe", direct, text)
     text = re.sub(
@@ -148,32 +153,13 @@ def sync_html(text: str, rel: dict, ru: bool) -> str:
 
 def sync_history(text: str, rel: dict) -> str:
     v = rel["version"]
-    if f"## {v} · " in text:
-        return text
-    commit_line = (
-        f"[{rel['commit'][:7]}](https://github.com/{REPO}/commit/{rel['commit']})\n\n"
-        if rel["commit"]
-        else ""
+    # Keep a single snapshot. Authoritative notes live on the matching release.
+    return (
+        "# WinDive · Current release / Текущий выпуск\n\n"
+        f"[WinDive {v}](https://github.com/{REPO}/releases/tag/v{v}) · Windows x64 · {rel['mb_en']}\n\n"
+        f"WinDive.exe SHA-256 `{rel['sha256']}`\n\n"
+        "[English](../README.md) · [Русский](README.ru.md)\n"
     )
-    bullets = []
-    for line in rel["body"].splitlines():
-        s = line.strip()
-        if s.startswith("- ") and "SHA-256" not in s:
-            bullets.append(s)
-        if len(bullets) >= 3:
-            break
-    if not bullets:
-        bullets = [f"- Signed stable release WinDive {v} (`WinDive.exe`, {rel['mb_en']})."]
-    entry = (
-        f"## {v} · {rel['date']}\n\n"
-        f"{commit_line}"
-        + "\n".join(bullets)
-        + f"\n\nWinDive.exe SHA-256 `{rel['sha256']}`\n\n"
-    )
-    marker = re.search(r"^## \d+\.\d+\.\d+ · ", text, re.M)
-    if marker:
-        return text[: marker.start()] + entry + text[marker.start() :]
-    return text.rstrip() + "\n\n" + entry
 
 
 def verify_orbit(docs: Path) -> None:
