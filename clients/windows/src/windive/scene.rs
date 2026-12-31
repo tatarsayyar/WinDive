@@ -24,7 +24,6 @@ pub struct Frame {
     pub window: isize,
     pub pid: u32,
     pub born: u64,
-    pub time: Instant,
     pub nodes: Vec<LiveControl>,
 }
 impl Frame {
@@ -40,13 +39,11 @@ impl Frame {
             return Err("Выберите окно приложения".into());
         }
         let born = probe::start_time(pid).ok_or("Нет доступа к процессу")?;
-        let time = Instant::now();
         let nodes = tree.snapshot(w)?;
         let f = Self {
             window: w,
             pid,
             born,
-            time,
             nodes,
         };
         if !f.valid() {
@@ -87,7 +84,6 @@ type ActRequest = (
 pub struct Watcher {
     channel: SyncSender<Request>,
     action: SyncSender<ActRequest>,
-    latest: Arc<Mutex<Option<Frame>>>,
 }
 pub(super) const BUSY: &str = "Элементы окна пока недоступны. Попробуйте команду «Покажи сетку».";
 impl Watcher {
@@ -143,14 +139,7 @@ impl Watcher {
                 }
             }
         });
-        Self { channel: tx, action: act_tx, latest }
-    }
-    pub fn cached(&self) -> Option<Frame> {
-        self.latest
-            .lock()
-            .ok()?
-            .clone()
-            .filter(|f| f.valid() && f.time.elapsed() < Duration::from_millis(220))
+        Self { channel: tx, action: act_tx }
     }
     pub fn read(&self, timeout: u64) -> Result<Frame, String> {
         let (tx, rx) = mpsc::sync_channel(1);

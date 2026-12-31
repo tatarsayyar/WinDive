@@ -68,21 +68,6 @@ pub(super) fn layout() -> Result<Vec<Display>, String> {
     {
         return Err(NO_SCREEN.into());
     }
-    #[cfg(feature = "desktop-lab")]
-    if crate::lab::SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        // This fixture partitions only the local selector. No display settings
-        // change, and screen coordinates always stay in the real desktop.
-        if ds.len() != 1 {
-            return Err("Проверка половин рассчитана на один дисплей.".into());
-        }
-        let mut right = ds[0];
-        let mid = right.rect[0].midpoint(right.rect[2]);
-        ds[0].rect[2] = mid;
-        right.rect[0] = mid;
-        right.primary = false;
-        right.handle = !right.handle;
-        ds.push(right);
-    }
     sort_displays(&mut ds);
     Ok(ds)
 }

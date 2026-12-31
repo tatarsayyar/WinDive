@@ -1,8 +1,9 @@
 //! WinHTTP owns TLS, proxy discovery and WebSocket framing. One reader, one writer.
 use super::{
-    Endpoint, Http, IdleSession, Slot, WinHttpConnect, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, check, handle, lease_session, wide,
+    Endpoint, Http, Parent, WinHttpConnect, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, check, handle, open_parent, wide,
 };
+use crate::settings::routes::Slot;
 use serde_json::Value;
 use std::{
     ptr::null,
@@ -17,7 +18,7 @@ use windows::Win32::Networking::WinHttp::*;
 struct Channel {
     socket: Http,
     _connection: Http,
-    _session: IdleSession,
+    _parent: Arc<Parent>,
 }
 // SAFETY: the handles own no thread-local data. After upgrade only Receive and
 // QueryCloseStatus run on the reader. There is only one sender. Parent handles
@@ -62,14 +63,7 @@ pub(crate) struct Socket {
 }
 impl Socket {
     pub fn connect(slot: &Slot) -> Result<Self, String> {
-        let result = Self::handshake(slot);
-        let origin = match slot.url.as_str() {
-            crate::settings::routes::WS => crate::settings::routes::REST,
-            crate::settings::routes::REALTIME => crate::settings::OPENAI,
-            _ => return result,
-        };
-        crate::settings::registry::observe(origin, &slot.model, &result);
-        result
+        Self::handshake(slot)
     }
     fn handshake(slot: &Slot) -> Result<Self, String> {
         let google = slot.protocol == "google-live";
@@ -94,10 +88,10 @@ impl Socket {
         if slot.key.is_empty() || !slot.key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Проверьте ключ Live".into());
         }
-        let session = lease_session(ep.is_local(), false)?;
+        let parent = open_parent(ep.is_local(), false)?;
         // SAFETY: all W strings and header buffers live through the synchronous calls.
         let channel = unsafe {
-            let conn = handle(WinHttpConnect(session.http.0, wide(ep.host).as_ptr(), ep.port, 0))?;
+            let conn = handle(WinHttpConnect(parent.0, wide(ep.host).as_ptr(), ep.port, 0))?;
             let req = handle(WinHttpOpenRequest(
                 conn.0,
                 wide("GET").as_ptr(),
@@ -149,7 +143,7 @@ impl Socket {
             Arc::new(Channel {
                 socket,
                 _connection: conn,
-                _session: session,
+                _parent: parent,
             })
         };
         let (tx, rx) = mpsc::sync_channel(64);

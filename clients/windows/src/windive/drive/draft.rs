@@ -2,7 +2,7 @@
 //! the request. Never focus a guessed control or replay an unconfirmed send.
 use super::{Drive, SeqCst, superseded};
 use crate::duplex::TextWitness;
-use serde_json::{Value, json};
+use serde_json::json;
 
 // An explicit draft goes only to the already focused editor. Reserve the
 // incomplete command too, so it never falls through to a remote planner.
@@ -10,10 +10,6 @@ pub(super) fn request(task: &str) -> Option<&str> {
     let task = task.trim();
     let (verb, text) = task.split_once([' ', ':', ',']).unwrap_or((task, ""));
     matches!(verb.to_lowercase().as_str(), "черновик" | "draft").then(|| text.trim_start())
-}
-
-fn receipt(sent: bool, verified: Option<bool>) -> Value {
-    json!({"sent":sent,"verified":verified.map_or(json!("unknown"),Value::Bool)})
 }
 
 impl Drive {
@@ -30,10 +26,6 @@ impl Drive {
         self.result = Some(label.into());
         self.caption = Some((crate::scene::window(), label.into(), None));
         Ok(())
-    }
-
-    pub(super) fn text_result(&self) -> Value {
-        receipt(self.sent_text, self.text_proof)
     }
 
     pub(super) fn type_text(&mut self, text: &str, address: bool) -> Result<(), String> {
@@ -86,11 +78,4 @@ impl Drive {
         }
         Ok(())
     }
-}
-
-#[test]
-fn proof_is_independent_of_dispatch() {
-    assert_eq!(receipt(true, None), json!({"sent":true,"verified":"unknown"}));
-    assert_eq!(receipt(true, Some(false))["verified"], false);
-    assert_eq!(receipt(true, Some(true))["verified"], true);
 }

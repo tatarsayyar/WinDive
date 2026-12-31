@@ -1,99 +1,9 @@
-//! Immutable WGC generation. The unmasked monitor is only a local reference.
-//! Fuse cropping, black masking and box filtering into the model-sized output.
+//! Immutable WGC generation. Fuse cropping, black masking and box filtering into output.
 use super::*;
-use std::{
-    cell::RefCell,
-    sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, Mutex};
 
-// A single producer per capture apartment. Reuse the worker's COM apartment
-// and WIC factory across turns. The worker never receives a window handle,
-// capture device, key or task; each reply belongs to one immutable generation.
-thread_local! {
-    static WORKER: RefCell<Option<mpsc::SyncSender<Job>>> = const { RefCell::new(None) };
-}
-pub(super) fn clear() {
-    WORKER.with(|slot| {
-        slot.borrow_mut().take();
-    });
-}
-type Output = Result<(Vec<u8>, u128), String>;
-struct Job {
-    raw: Arc<Reference>,
-    region: [usize; 4],
-    limit: u32,
-    fine: bool,
-    start: Instant,
-    reply: mpsc::Sender<Output>,
-}
-fn worker() -> Result<mpsc::SyncSender<Job>, String> {
-    let (tx, rx) = mpsc::sync_channel::<Job>(1);
-    std::thread::Builder::new()
-        .name("WinDive WIC".into())
-        .spawn(move || {
-            let Ok(_apt) = crate::Apartment::new() else {
-                return;
-            };
-            while let Ok(job) = rx.recv() {
-                let image = job.raw.reduced(job.region, job.limit);
-                let encoded = encode_planner(&image, job.limit, job.fine);
-                drop(job.raw);
-                let _ = job
-                    .reply
-                    .send(encoded.map(|jpeg| (jpeg, job.start.elapsed().as_millis())));
-            }
-        })
-        .map_err(|_| CHANGED)?;
-    Ok(tx)
-}
-pub(crate) struct Scale(mpsc::Receiver<Output>);
-impl Scale {
-    pub(crate) fn finish(self, mut check: impl FnMut() -> Result<(), String>) -> Output {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            check()?;
-            match self.0.recv_timeout(Duration::from_millis(10)) {
-                Ok(result) => return result,
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-                Err(_) => {
-                    clear();
-                    return Err(CHANGED.to_owned());
-                }
-            }
-        }
-    }
-}
-impl Scene {
-    pub(crate) fn start_scale(&self, limit: u32, fine: bool) -> Result<Scale, String> {
-        let start = Instant::now();
-        let raw = self.raw.as_ref().ok_or(CHANGED)?.clone();
-        let (reply, rx) = mpsc::channel();
-        let job = Job {
-            raw,
-            region: self.region,
-            limit,
-            fine,
-            start,
-            reply,
-        };
-        WORKER.with(|slot| {
-            let mut sender = slot.borrow_mut();
-            if sender.is_none() {
-                *sender = Some(worker()?);
-            }
-            if sender.as_ref().ok_or(CHANGED)?.try_send(job).is_err() {
-                sender.take();
-                return Err(CHANGED.to_owned());
-            }
-            Ok(Scale(rx))
-        })
-    }
-}
+pub(super) fn clear() {}
 
-// A cache belongs to exactly one immutable generation, never to the device.
-// Keep the planner and reflex resolutions without retaining prior frames.
-// Every resampling starts from the original, even after a smaller preview.
 #[derive(Default)]
 pub(super) struct Reductions(Mutex<Vec<Reduction>>);
 
@@ -233,11 +143,4 @@ fn preview_does_not_degrade_the_planner_or_reuse_a_different_crop() {
     assert!(Arc::ptr_eq(&plan, &a.reduced(region, 96)));
     assert_eq!(a.reduced([5, 5, 90, 80], 96).width, 90);
     assert!(!Arc::ptr_eq(&plan, &capture().reduced(region, 96)));
-}
-
-#[test]
-fn interrupted_scale_never_returns_queued_pixels() {
-    let (tx, rx) = mpsc::channel();
-    tx.send(Ok((vec![1], 0))).unwrap();
-    assert!(Scale(rx).finish(|| Err(CHANGED.to_owned())).is_err());
 }

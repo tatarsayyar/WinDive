@@ -49,9 +49,6 @@ pub fn dictation_panel_rect(l: i32, t: i32, r: i32, b: i32) {
 pub fn clear_dictation_panel() {
     store_rect(&PANEL_RECT, 0, 0, 0, 0);
 }
-pub fn dictation_grip_rect(l: i32, t: i32, r: i32, b: i32) {
-    store_rect(&GRIP_RECT, l, t, r, b);
-}
 pub fn clear_dictation_grip() {
     store_rect(&GRIP_RECT, 0, 0, 0, 0);
 }
@@ -131,11 +128,6 @@ fn escape() {
     } else if !STOP.load(SeqCst) {
         ESC_COUNT.store(1, SeqCst);
     }
-}
-#[cfg(test)]
-pub fn exercise_escape() {
-    on_key(27, true);
-    on_key(27, false);
 }
 fn on_key(vk: u32, down: bool) {
     if vk == 27 && !PRESSED.swap(down, SeqCst) && down {

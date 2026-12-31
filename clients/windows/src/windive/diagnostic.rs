@@ -15,8 +15,9 @@ static HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 // The last witnessed effect survives a later planner failure. Fixed tags only.
 static EFFECT: AtomicUsize = AtomicUsize::new(0);
+#[allow(dead_code)]
 #[repr(usize)]
-pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown, SelectionVerified }
+pub enum Effect { WindowPending = 1, WindowVerified, TextSent, TextVerified, TextMismatch, TextUnknown }
 pub fn effect(value: Effect) { EFFECT.store(value as usize, Relaxed); }
 // One bounded counter snapshot. No screen data or model-provided strings.
 static PROGRESS: AtomicUsize = AtomicUsize::new(0);
@@ -271,7 +272,7 @@ fn line(stage: &'static str, code: &str) -> Option<String> {
         usize::MAX => "unknown".to_string(),
         n => n.to_string(),
     };
-    let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown","selection_verified"]
+    let effect = ["none","window_pending","window_verified","text_sent","text_verified","text_mismatch","text_unknown"]
         [EFFECT.load(Relaxed)];
     let progress = PROGRESS.load(Relaxed);
     Some(format!(
@@ -302,10 +303,6 @@ pub fn step(stage: &'static str, code: &'static str) {
         trace(Subsystem::System, 0, 0, stage, 0, 0, [0; 4]);
     }
     write("last-step.txt", stage, code)
-}
-// Store only the normalized terminal tag. GUI transitions overwrite last-step.
-pub fn live(stage: &'static str, tag: &str) {
-    write("last-live.txt", stage, tag)
 }
 #[test]
 fn metadata_only() {

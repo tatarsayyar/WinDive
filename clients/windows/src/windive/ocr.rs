@@ -121,11 +121,6 @@ fn unpack(dest: &Path, data: Vec<u8>, stop: &AtomicBool) -> Result<(), String> {
     result
 }
 
-#[cfg(feature = "desktop-lab")]
-pub(crate) fn install_lab(zip: &Path) -> Result<(), String> {
-    unpack(&dir()?, fs::read(zip).map_err(|_| BAD)?, &AtomicBool::new(false))
-}
-
 pub(crate) struct Line {
     pub text: String,
     pub rect: [i32; 4],

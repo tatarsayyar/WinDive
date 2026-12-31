@@ -305,17 +305,6 @@ impl Gate {
     }
 }
 
-pub(super) const MODEL_IDLE: Duration = Duration::from_secs(45);
-#[cfg(all(test,feature="desktop-lab"))]
-const SPEECH_IDLE: Duration = Duration::from_secs(300);
-
-#[cfg(all(test,feature="desktop-lab"))]
-fn idle_wait(elapsed: Duration, listened: bool, spare: impl FnOnce() -> bool) -> Duration {
-    if elapsed < MODEL_IDLE { return MODEL_IDLE - elapsed; }
-    if !listened || elapsed >= SPEECH_IDLE || !spare() { return Duration::ZERO; }
-    (SPEECH_IDLE - elapsed).min(Duration::from_secs(15))
-}
-
 const NO_WORKER: &str = "Модуль речи завершил работу. Снова включите голосовое управление.";
 /// Guard the small gap between transcription and actual input. The capture
 /// generation changes immediately, before the asynchronous pause is delivered.
@@ -475,55 +464,6 @@ impl Drop for MicLease {
     }
 }
 
-pub(super) fn transcribe_segment(pcm: &[i16], stop: &AtomicBool) -> Result<String, String> {
-    const BUSY: &str = "Остановите микрофон перед расшифровкой файла.";
-    // dsp::segments emits at most 14.4 seconds, mono 16 kHz.
-    if pcm.len() > 16_000 * 15 {
-        return Err("Слишком длинный фрагмент речи.".into());
-    }
-    if stop.load(Ordering::Acquire) {
-        return Err("Остановлено".into());
-    }
-    if LISTENING.load(Ordering::Acquire) {
-        return Err(BUSY.into());
-    }
-    crate::brain::google_file(pcm,stop)
-}
-
-#[test]
-fn media_checks_bounds_and_cancellation_before_loading_weights() {
-    assert_eq!(transcribe_segment(&[0], &true.into()).unwrap_err(), "Остановлено");
-    assert!(transcribe_segment(&vec![0; 240_001], &false.into()).is_err());
-}
-
-#[test]
-#[cfg(feature="desktop-lab")]
-fn decoder_wait_is_bounded_and_yields_under_pressure() {
-    let wait = |s, live, free| idle_wait(Duration::from_secs(s), live, || free).as_secs();
-    assert_eq!(wait(0, false, true), 45);
-    assert_eq!(wait(45, false, true), 0);
-    assert_eq!(wait(45, true, true), 15);
-    assert_eq!(wait(60, true, false), 0);
-    assert_eq!(wait(299, true, true), 1);
-    assert_eq!(wait(300, true, true), 0);
-}
-
-// A primed RNN-T can decode commands with the command VAD and punctuation
-// rules. The reverse is not true: CTC must not replace enhanced dictation.
-#[cfg(all(test,feature="desktop-lab"))]
-fn reusable_model(same_pack: bool, enhanced: bool, want_enhanced: bool) -> bool {
-    same_pack && (enhanced || !want_enhanced)
-}
-
-#[test]
-#[cfg(feature="desktop-lab")]
-fn mode_switch_reuses_only_compatible_weights() {
-    assert!(reusable_model(true, true, false));
-    assert!(reusable_model(true, true, true));
-    assert!(!reusable_model(true, false, true));
-    assert!(!reusable_model(false, true, false));
-}
-
 fn listen_cloud(live:&mut Listening)->Result<(),String>{
     if LISTENING.swap(true,Ordering::AcqRel){return Err("Микрофон занят".into())}
     let _lease=MicLease;
@@ -563,23 +503,6 @@ pub(super) fn begin_input_check() -> Result<mpsc::Receiver<Result<(), String>>, 
         let _ = tx.send(capture::check_input());
     }).map_err(|_| NO_WORKER)?;
     Ok(rx)
-}
-
-#[cfg(feature = "desktop-lab")]
-static LAST_INPUT_OK: Mutex<Option<Instant>> = Mutex::new(None);
-
-#[cfg(feature = "desktop-lab")]
-pub(super) fn check_input(stop: &AtomicBool) -> Result<(), String> {
-    // Skip redundant COM endpoint re-enumeration when switching Choose -> Dictate/Commands
-    // within 10 seconds of a confirmed working microphone.
-    if LAST_INPUT_OK.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-        return Ok(());
-    }
-    let res = await_input(stop, begin_input_check()?, Duration::from_secs(4));
-    if res.is_ok() && let Ok(mut g) = LAST_INPUT_OK.lock() {
-        *g = Some(Instant::now());
-    }
-    res
 }
 
 pub(super) fn await_input(stop: &AtomicBool, rx: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Result<(), String> {
@@ -768,35 +691,6 @@ pub(crate) fn wave(buf: &[u8]) -> Result<(u32, &[u8]), String> {
 }
 
 #[cfg(feature = "desktop-lab")]
-pub fn transcribe(wav: &std::ffi::OsString) -> Result<String, String> {
-    let mut text = Vec::new();
-    replay_pcm(std::slice::from_ref(wav), &false.into(), |_, s, _| {
-        text.push(s.to_owned());
-        Ok(())
-    })?;
-    Ok(text.join(" "))
-}
-
-#[cfg(feature = "desktop-lab")]
-pub fn benchmark(paths: &[std::ffi::OsString]) -> Result<(), String> {
-    replay_pcm(paths, &AtomicBool::new(false), |_, _, _| Ok(()))
-}
-
-#[cfg(feature = "desktop-lab")]
-pub(super) fn trial_audio(
-    paths: &[std::ffi::OsString],
-    stop: &AtomicBool,
-    dictate: bool,
-    mut emit: impl FnMut(String, Instant, Option<Origin>),
-) -> Result<(), String> {
-    monitored_replay(paths, stop, dictate, |index, text, end, origin| {
-        println!("sample={}", index + 1);
-        emit(text.to_owned(), end, origin);
-        Ok(())
-    })
-}
-
-#[cfg(feature = "desktop-lab")]
 fn monitored_replay(
     paths: &[std::ffi::OsString],
     stop: &AtomicBool,
@@ -815,70 +709,6 @@ fn monitored_replay(
         let _finish = Finish(&done);
         playback(paths, stop, true, dictate, accept)
     })
-}
-#[cfg(feature = "desktop-lab")]
-pub fn replay_pcm(
-    paths: &[std::ffi::OsString],
-    stop: &AtomicBool,
-    mut accept: impl FnMut(usize, &str, Instant) -> Result<(), String>,
-) -> Result<(), String> {
-    replay_mode(paths, stop, false, |file, text, end, _| accept(file, text, end))
-}
-
-#[cfg(feature = "desktop-lab")]
-pub fn replay_mode(
-    paths: &[std::ffi::OsString],
-    stop: &AtomicBool,
-    addressed: bool,
-    accept: impl FnMut(usize, &str, Instant, Option<Origin>) -> Result<(), String>,
-) -> Result<(), String> {
-    playback(paths, stop, addressed, false, accept)
-}
-
-// A single explicit WAV, restricted to an empty, focused Chrome address bar
-// in a caller-bound test process. Never synthesize Enter or read back an address.
-#[cfg(feature = "desktop-lab")]
-pub fn check_address(clip: &std::ffi::OsString, expected: &str) -> Result<(), String> {
-    use crate::{drive, duplex, lab, scene};
-    use crate::platform::win::probe;
-    const FAILED: &str = "Нужна пустая адресная строка в тестовом Chrome.";
-    let pid = lab::bound_pid().filter(|p|*p>0).ok_or(FAILED)?;
-    let window = scene::window();
-    let birth = probe::start_time(pid).ok_or(FAILED)?;
-    if !probe::image_path(pid).is_some_and(|s| s.to_ascii_lowercase().ends_with(r"\chrome.exe"))
-        || expected.trim().is_empty() || expected.len()>256 || expected.chars().any(char::is_control) {
-        return Err(FAILED.into());
-    }
-    let focused = || scene::window()==window && probe::pid_of(probe::hwnd(window))==pid
-        && probe::start_time(pid)==Some(birth);
-    let matches = |value: &str| focused() && duplex::address_matches(pid, window, value) && focused();
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut engine = drive::Drive::new(stop.clone())?;
-    engine.local_only = true;
-    if !matches("") {return Err(FAILED.into());}
-    let mut confirmed = false;
-    let mut session = duplex::Session::default();
-    let start = Instant::now();
-    let outcome = replay_dictation(std::slice::from_ref(clip), &stop, |_, text, end, origin| {
-        let Some(duplex::Speech::Literal(line)) = duplex::dictated(text) else {return Err(FAILED.into());};
-        if confirmed || line!=expected || !origin.as_ref().is_some_and(Origin::valid) || !matches("") {
-            return Err(FAILED.into());
-        }
-        engine.origin = origin;
-        session.dictate(&mut engine, &line, end, start)?;
-        let tick = Instant::now();
-        while focused() && tick.elapsed()<Duration::from_millis(450) {
-            if matches(expected) {confirmed=true; break;}
-            thread::sleep(Duration::from_millis(15));
-        }
-        println!("dictation_verified={confirmed} elapsed_ms={}", end.elapsed().as_millis());
-        if !confirmed {return Err(FAILED.into());}
-        Ok(())
-    });
-    session.cancel();
-    outcome?;
-    if !confirmed {return Err(FAILED.into());}
-    Ok(())
 }
 
 #[cfg(feature = "desktop-lab")]
@@ -973,37 +803,6 @@ fn playback(
 }
 
 pub(crate) type LiveAudio = (u64, Option<(Instant, [i16; FRAME])>);
-// Explicit local check. No transcription, network or retained audio.
-#[cfg(feature = "desktop-lab")]
-pub(super) fn check_stream()->Result<(),String> {
-    let stop=AtomicBool::new(false);
-    let quit=AtomicBool::new(false);
-    let epoch=AtomicU64::new(0);
-    let (tx,rx)=mpsc::sync_channel(16);
-    thread::scope(|s| {
-        let worker=s.spawn(||capture::run(&stop,&quit,&epoch,tx));
-        let start=Instant::now();
-        let mut frames=0;
-        let mut signal=0;
-        while start.elapsed()<Duration::from_secs(3) {
-            match rx.recv_timeout(Duration::from_millis(60)) {
-                Ok((_,Some((_,samples))))=>{
-                    frames+=1;
-                    if samples.iter().any(|x|x.unsigned_abs()>256) { signal+=1; }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-                _=>()
-            }
-        }
-        quit.store(true,Ordering::Release);
-        drop(rx);
-        let result=worker.join().map_err(|_|"Сбой потока")?;
-        println!("rdp={} frames={frames} signal_frames={signal} ms={}",session_rdp(),start.elapsed().as_millis());
-        result?;
-        if frames==0 {return Err("Нет кадров микрофона".into())}
-        Ok(())
-    })
-}
 
 pub(crate) fn live_audio(
     stop: &AtomicBool,
@@ -1011,29 +810,6 @@ pub(crate) fn live_audio(
     epoch: &AtomicU64,
     tx: mpsc::SyncSender<LiveAudio>,
 ) -> Result<(), String> {
-    #[cfg(feature = "desktop-lab")]
-    if let Some(path) = crate::lab::LIVE_WAV.get() {
-        let data = std::fs::read(path).map_err(|_| "Нет тестового WAV")?;
-        let (rate, pcm) = wave(&data)?;
-        if rate != RATE || pcm.len() > RATE as usize * 2 * 90 {
-            return Err("Нужен тестовый WAV 24 кГц до 90 с.".into());
-        }
-        let start = Instant::now();
-        for (i, chunk) in pcm.chunks_exact(FRAME * 2).enumerate() {
-            if stop.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let frame = std::array::from_fn(|n| i16::from_le_bytes([chunk[n * 2], chunk[n * 2 + 1]]));
-            if tx
-                .send((epoch.load(Ordering::Acquire), Some((Instant::now(), frame))))
-                .is_err()
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20 * (i + 1) as u64).saturating_sub(start.elapsed()));
-        }
-        return Ok(());
-    }
     capture::run(stop, quit, epoch, tx)
 }
 

@@ -33,7 +33,7 @@ pub(super) fn command(task: &str) -> Option<Action> {
 }
 
 pub(super) mod registry;
-pub(super) use registry::{WindowRegistry, is_browser};
+pub(super) use registry::WindowRegistry;
 
 impl Drive {
     pub(super) fn window_action(&mut self, action: Action) -> Result<(), String> {

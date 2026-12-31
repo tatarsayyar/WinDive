@@ -969,62 +969,6 @@ pub(super) fn stream(
         }
     }
 }
-#[cfg(feature = "desktop-lab")]
-pub(crate) fn bench(paths: &[std::ffi::OsString]) -> Result<(), String> {
-    let (tx, frames) = mpsc::sync_channel(1000);
-    let (events, _) = mpsc::channel();
-    let l = Listening {
-        mic: None,
-        live_mic: false,
-        cutoff: None,
-        dictate: Arc::new(true.into()),
-        wake: Arc::new(false.into()),
-        cancel: Arc::new(false.into()),
-        events,
-        epoch: Arc::new(0.into()),
-        playback: None,
-    };
-    let files = paths.to_vec();
-    let number = Arc::new(AtomicU64::new(0));
-    let id = number.clone();
-    let begin = Instant::now();
-    let input = thread::spawn(move || -> Result<(), String> {
-        for (i, file) in files.iter().enumerate() {
-            let data = std::fs::read(file).map_err(|_| "wav")?;
-            let (rate, raw) = wave(&data)?;
-            if rate != RATE {
-                return Err("rate".into());
-            }
-            id.store(i as u64 + 1, Ordering::Release);
-            let start = Instant::now();
-            let pad = if i + 1 == files.len() { 0 } else { 75 };
-            for (j, row) in raw
-                .chunks(2 * FRAME)
-                .chain(std::iter::repeat_n(&[][..], pad))
-                .enumerate()
-            {
-                let mut pcm = [0; FRAME];
-                for (v, x) in pcm.iter_mut().zip(row.chunks_exact(2)) {
-                    *v = i16::from_le_bytes([x[0], x[1]]);
-                }
-                let at = start + Duration::from_millis((j + 1) as u64 * 20);
-                thread::sleep(at.saturating_duration_since(Instant::now()));
-                tx.send((0, Some((at, pcm)))).map_err(|_| "capture")?;
-            }
-        }
-        Ok(())
-    });
-    let r = stream(&l, &frames, |_, text, at, _, _, literal| {
-        println!(
-            "{}",
-            json!({"literal":literal,"file":number.load(Ordering::Acquire),"text":text,"elapsed_ms":at.elapsed().as_millis(),"at":begin.elapsed().as_millis()})
-        )
-    });
-    drop(frames);
-    let sent = input.join().map_err(|_| "input")?;
-    r.and(sent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

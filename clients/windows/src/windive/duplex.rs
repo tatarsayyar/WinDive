@@ -21,7 +21,7 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 mod witness;
-pub(super) use witness::{TextWitness, select_unique, selection_state};
+pub(super) use witness::TextWitness;
 const CHANGED: &str = "Диктовка на паузе. Выберите поле и скажите «Компьютер, включи диктовку».";
 const PICK: &str = "Выберите обычное поле ввода и повторите «Компьютер, включи диктовку».";
 pub(super) const FIELD_UNAVAILABLE: &str = "Не удалось подтвердить доступ к редактору.";
@@ -255,17 +255,6 @@ fn browser_witness_requires_an_exact_label(){
     assert!(!is_address_label("Password Address and search bar"));
 }
 
-// QA only. Compare the proposed literal inside UIA, never retrieve field contents.
-#[cfg(any(test,feature="desktop-lab"))]
-#[cfg(feature = "desktop-lab")]
-pub(crate) fn address_matches(pid: u32, window: isize, value: &str) -> bool {
-    let Some(edit) = focused_edit(window) else {return false};
-    let name = edit.name.to_lowercase();
-    (name.contains("address and search bar") || name.contains("адресная строка")
-        || name.contains("адресная и поисковая строка"))
-        && Field::bind(pid, true).is_some_and(|f| f.current(pid) && f.equals(value) && f.current(pid))
-}
-
 // Never copy when focus sits inside a password or protected input.
 pub(super) fn clipboard_safe()->bool {
     let owner=unsafe{GetForegroundWindow()};
@@ -277,72 +266,6 @@ pub(super) fn clipboard_safe()->bool {
         let Ok(el)=api.GetFocusedElement() else{return false;};
         el.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool()) && GetForegroundWindow()==owner
     }
-}
-
-#[cfg(feature = "desktop-lab")]
-#[test]
-#[ignore = "requires a focused, empty Codex draft; no input is injected"]
-fn keep_codex_focus_without_typing() {
-    let _apt = crate::Apartment::new().unwrap();
-    let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
-    let pid = probe::pid_of(probe::hwnd(owner));
-    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\codex.exe"));
-    let birth = probe::start_time(pid).unwrap();
-    assert_eq!(crate::scene::window(), owner);
-    let field = Field::bind(pid, true).expect("could not bind the focused edit");
-    assert!(field.equals("") || field.equals("\n"));
-    let mut timings = Vec::new();
-    for _ in 0..20 {
-        assert_eq!(crate::scene::window(), owner);
-        assert_eq!(probe::start_time(pid), Some(birth));
-        let start = Instant::now();
-        assert!(field.current(pid));
-        timings.push(start.elapsed().as_micros());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(field.equals("") || field.equals("\n"));
-    timings.sort_unstable();
-    println!("checks=20 p50_us={} max_us={}", timings[9], timings[19]);
-}
-
-#[cfg(feature = "desktop-lab")]
-#[cfg(feature="desktop-lab")]
-#[test]
-#[ignore = "requires an explicitly selected empty Codex test draft and a test WAV"]
-fn verify_codex_dictation_without_submit() {
-    let _apt = crate::Apartment::new().unwrap();
-    let owner: isize = std::env::var("WINDIVE_EMPTY_DRAFT_HWND").unwrap().parse().unwrap();
-    let pid = probe::pid_of(probe::hwnd(owner));
-    assert!(pid != 0 && probe::image_path(pid).unwrap().to_lowercase().ends_with(r"\codex.exe"));
-    let birth = probe::start_time(pid).unwrap();
-    let path = std::env::var_os("WINDIVE_TEST_WAV").unwrap();
-    let focused = || crate::scene::window() == owner && probe::pid_of(probe::hwnd(owner)) == pid
-        && probe::start_time(pid) == Some(birth);
-    assert!(focused());
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut engine = Drive::new(stop.clone()).unwrap();
-    engine.local_only = true;
-    let field = Field::bind(pid, true).unwrap();
-    let blank = || focused() && field.current(pid) && (field.equals("") || field.equals("\n"));
-    assert!(blank());
-    let start = Instant::now();
-    let mut session = Session::default();
-    let mut sent = false;
-    crate::voice::replay_dictation(&[path], &stop, |_, text, end, origin| {
-        assert!(!sent && blank());
-        let o = origin.as_ref().expect("no origin");
-        assert!(o.hotkey);
-        assert!(o.input_valid(), "input interrupted");
-        assert!(o.valid(), "focus changed");
-        assert!(text.trim_end_matches('.').to_lowercase() == "Голосовые ответы включены".to_lowercase());
-        engine.origin = origin;
-        session.dictate(&mut engine, text, end, start)?;
-        sent = engine.sent_text;
-        println!("verified={} held={} elapsed_ms={}", engine.verified_note, engine.held_count(), end.elapsed().as_millis());
-        assert!(focused() && field.current(pid) && field.equals(text) && engine.verified_note);
-        Ok(())
-    }).unwrap();
-    assert!(sent && engine.held_count() == 0);
 }
 
 // A focused Edit or Document need not implement ValuePattern, nor expose a
@@ -409,57 +332,6 @@ enum Field {
     Native(isize),
     Automation(IUIAutomation, IUIAutomationElement, bool),
     Window((isize, Option<IUIAutomation>)),
-}
-pub(crate) struct BrowserFind(Field);
-impl BrowserFind {
-    pub(crate) fn focused(owner:isize) -> Option<Self> {
-        use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
-        let pid = probe::owner_of(probe::hwnd(owner)).0;
-        let path = probe::image_path(pid)?;
-        if !matches!(path.rsplit('\\').next()?.to_ascii_lowercase().as_str(), "chrome.exe"|"msedge.exe"|"brave.exe"|"chromium.exe") {
-            return None;
-        }
-        let Field::Automation(api, edit, continuous) = Field::bind(pid,false)? else {return None;};
-        unsafe {
-            let id = edit.CurrentAutomationId().ok()?.to_string();
-            let name = edit.CurrentName().ok()?.to_string().to_lowercase();
-            if edit.CurrentControlType().ok()? != UIA_EditControlTypeId || !id.starts_with("view_")
-                || !matches!(name.as_str(), "find"|"find in page"|"найти"|"найти на странице"|"поиск на странице") {
-                return None;
-            }
-        }
-        let result = Self(Field::Automation(api, edit, continuous));
-        result.count_label().map(|_|()).and_then(|_|(crate::scene::window()==owner).then_some(result))
-    }
-
-    pub(crate) fn current(&self, owner:isize) -> bool {
-        crate::scene::window()==owner && self.0.current(probe::owner_of(probe::hwnd(owner)).0)
-    }
-
-    fn count_label(&self) -> Option<String> {
-        use windows::Win32::UI::Accessibility::UIA_StatusBarControlTypeId;
-        let Field::Automation(api,edit,_) = &self.0 else {return None;};
-        unsafe {
-            let walker = api.RawViewWalker().ok()?;
-            let parent = walker.GetParentElement(edit).ok()?;
-            let mut child = walker.GetFirstChildElement(&parent).ok()?;
-            for _ in 0..12 {
-                if child.CurrentControlType().ok()? == UIA_StatusBarControlTypeId {
-                    return Some(child.CurrentName().ok()?.to_string());
-                }
-                child = walker.GetNextSiblingElement(&child).ok()?;
-            }
-        }
-        None
-    }
-
-    pub(crate) fn matched(&self, needle:&str) -> bool {
-        self.0.equals(needle) && self.count_label().is_some_and(|label| {
-            let mut numbers = label.split(|c:char| !c.is_ascii_digit())
-                .filter_map(|s|s.parse::<u32>().ok());
-            matches!((numbers.next(),numbers.next()),(Some(at),Some(count)) if at > 0 && at<=count)
-        })
-    }
 }
 
 impl Field {
@@ -681,8 +553,8 @@ struct Recipient {
     birth: u64,
     // Cached typing mode for the lifetime of this bound Recipient.
     pace: crate::platform::win::input::TypingMode,
-    // Last inserted phrase metadata for safe 0-input Voice Undo: (char_count, input_count, hwnd).
-    last_inserted: Option<(usize, u64, isize)>,
+    // 16-phrase LIFO Voice Undo stack: (char_count, input_count, hwnd). Reset on window/input change.
+    undo_stack: std::collections::VecDeque<(usize, u64, isize)>,
     // Only our own prefix and the empty editor’s original line terminator.
     prefix: Option<(String, &'static str)>,
     field: Field,
@@ -719,7 +591,7 @@ impl Recipient {
             pid,
             birth,
             pace,
-            last_inserted: None,
+            undo_stack: std::collections::VecDeque::with_capacity(16),
             prefix,
             field,
         };
@@ -1004,11 +876,14 @@ impl Session {
         if outcome.is_ok() {
             let chars = literal.chars().count();
             if chars > 0 && chars <= 256 {
-                recipient.last_inserted = Some((
-                    chars,
-                    crate::platform::win::monitor::user_input_count(),
-                    recipient.focus.0,
-                ));
+                let now_input = crate::platform::win::monitor::user_input_count();
+                if recipient.undo_stack.back().is_some_and(|&(_, inp, hwnd)| inp != now_input || hwnd != recipient.focus.0) {
+                    recipient.undo_stack.clear();
+                }
+                if recipient.undo_stack.len() >= 16 {
+                    recipient.undo_stack.pop_front();
+                }
+                recipient.undo_stack.push_back((chars, now_input, recipient.focus.0));
             }
         }
         if outcome.is_ok() && !bound && let Some((expected, suffix)) = expected {
@@ -1038,7 +913,7 @@ impl Session {
         let Some(recipient) = self.recipient.as_mut() else {
             return Err("Нет фразы для отмены.".into());
         };
-        let Some((chars, saved_input, saved_hwnd)) = recipient.last_inserted.take() else {
+        let Some((chars, saved_input, saved_hwnd)) = recipient.undo_stack.pop_back() else {
             return Err("Нет фразы для отмены.".into());
         };
         let now_input = crate::platform::win::monitor::user_input_count();
@@ -1049,6 +924,7 @@ impl Session {
             || now_input != saved_input
             || !recipient.current()
         {
+            recipient.undo_stack.clear();
             return Err("Поле или курсор изменились — отмена отменена.".into());
         }
         let mut none = None;
@@ -1060,7 +936,7 @@ impl Session {
     pub fn boundary(&mut self) {
         if let Some(r) = self.recipient.as_mut() {
             r.prefix = None;
-            r.last_inserted = None;
+            r.undo_stack.clear();
             r.stream.append = false
         }
     }

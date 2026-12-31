@@ -20,7 +20,6 @@ pub(crate) fn guidance_only(task: &str) -> bool {
 }
 pub(crate) fn own_command(task: &str) -> bool {
     !guidance_only(task) && !local_delivery(task) && (crate::settings_cmd::parse(task).is_some()
-        || agent::browsing::local_relative_tab(task)
         || matches!(window::command(task), Some(window::Action::Show | window::Action::Hide)))
 }
 
@@ -246,38 +245,6 @@ fn split_agent_prefix(task: &str) -> (Option<String>, &str) {
     (None, trimmed)
 }
 
-/// Generic complexity classifier for Free Google Auto mode:
-/// Fast single-window / editor / Q&A tasks stay on the 1.3s free Google 4-key pool;
-/// long-horizon multi-tab research, full games, or multi-element creative missions auto-route
-/// to an installed persistent companion chat (Codex / Antigravity) via MCP.
-fn auto_long_horizon_harness(cfg: &Settings, task: &str) -> Option<String> {
-    #[cfg(feature = "desktop-lab")]
-    if crate::lab::MEASURE.get().is_some() {
-        return None;
-    }
-    if !cfg.endpoint.trim_end_matches('/').starts_with("https://generativelanguage.googleapis.com") {
-        return None;
-    }
-    let lower = task.to_lowercase();
-    let long_horizon = [
-        "вкладках", "отдельных вкладках", "разные статьи", "две статьи", "несколько статей",
-        "two articles", "separate tabs", "multiple tabs",
-        "победи", "выиграй", "сыграй партию", "сыграй со мной", "play a full game", "win the game",
-        "нарисуй", "рисунок", "draw ", "paint ",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    if !long_horizon || guidance_only(task) {
-        return None;
-    }
-    let detected = crate::agent_bridge::harnesses::detect_all();
-    // In Free Google Auto mode ($0), prioritize no-subscription free harnesses (OpenCode Free DeepSeek/Muse,
-    // Antigravity Free) before paid CLI subscriptions.
-    ["opencode", "antigravity", "codex", "claude"]
-        .into_iter()
-        .find_map(|id| detected.iter().find(|d| d.harness.id == id && d.bidirectional()).map(|d| d.harness.id.clone()))
-}
-
 #[test]
 fn quick_open_app_handles_single_launches_only() {
     assert_eq!(quick_open_app("Открой браузер"), Some("браузер"));
@@ -315,9 +282,6 @@ fn explicit_hotkeys_only() {
     assert!(validate_planner(&cfg).unwrap_err().contains("API"));
     assert!(!ai_configured(&cfg));
     let mut configured = cfg;
-    configured.provider = settings::Provider::Codex;
-    assert!(!ai_configured(&configured));
-    configured.provider = settings::Provider::Api;
     configured.key = "test".into();
     configured.model = "test-model".into();
     assert!(ai_configured(&configured));
@@ -491,10 +455,8 @@ pub struct Drive {
     session_memory: session::Memory,
     pub(crate) redirected:bool,
     edit_risk: Option<isize>,
-    browser:cdp::Browser,
     pub text_proof: Option<bool>,
     visual_edit: bool,
-    pub(crate) preview:Option<agent::prefetch::Cache>,
     planned: bool,
     remote: bool,
     input: WinInput,
@@ -530,10 +492,8 @@ impl Drive {
             session_memory: session::Memory::default(),
             redirected:false,
             edit_risk:None,
-            browser:Default::default(),
             text_proof: None,
             visual_edit:false,
-            preview:None,
             planned: false,
             remote: false,
             input: WinInput::default(),
@@ -707,28 +667,9 @@ impl Drive {
             emit(label);
             return Ok(());
         }
-        if let Some(request) = task.trim().strip_prefix("/cdp ") {
-            self.physical = crate::platform::win::monitor::user_input_count();
-            self.check(false)?;
-            self.result = None;
-            self.sent_text = false;
-            self.verified_note = false;
-            if self.local_only || sensitive(request) || private_text(request)
-                || (!cfg.key.is_empty() && request.contains(&cfg.key)) {
-                return Err("Проверьте адрес, сетевой режим и отсутствие личных данных.".into());
-            }
-            emit(crate::i18n::bi("Opening isolated browser…","Открываю изолированный браузер…").into());
-            let stop = self.stop.clone();
-            let reply = cdp::run(request, cfg, &stop, || self.check(true))?;
-            self.result = Some(reply.clone());
-            emit(format!("Ответ · {reply}"));
-            return Ok(());
-        }
         if session::reset(task) {
-            self.browser=Default::default();
             crate::brain::new_go_session();
             self.session_memory = session::Memory::default();
-            self.preview = None;
             crate::duplex::clear_focus_cache();
             crate::panorama::clear_jpeg();
             self.nav.cancel();
@@ -801,8 +742,7 @@ impl Drive {
         let audio = settings::audio();
         let (explicit_harness, routed_task) = split_agent_prefix(task);
         let resolved_harness = explicit_harness
-            .or_else(|| (!audio.active_harness().is_empty()).then(|| audio.active_harness().to_owned()))
-            .or_else(|| auto_long_horizon_harness(cfg, routed_task));
+            .or_else(|| (!audio.active_harness().is_empty()).then(|| audio.active_harness().to_owned()));
         if let Some(harness) = resolved_harness.as_deref()
             && password.is_none()
             && !own_command(routed_task)
@@ -833,24 +773,6 @@ impl Drive {
             if let Some(label) = &self.result { emit(label.clone()); }
             return Ok(());
         }
-        if let Some(label) = agent::browsing::relative_tab_task(self, task)? {
-            self.caption=Some((crate::scene::window(),label.into(),None));
-            self.result=Some(label.into());
-            emit(label.into());
-            return Ok(());
-        }
-        if crate::excel::foreground() && let Some(Ok(target))=crate::excel::parse(task) {
-            let _motion=crate::platform::win::monitor::watch_motion();
-            self.check(true)?;
-            let label=crate::excel::navigate(&target, || !self.stop.load(SeqCst)
-                && self.epoch==self.generation.load(SeqCst)
-                && self.physical!=u64::MAX && self.physical==crate::platform::win::monitor::user_input_count()
-                && self.origin.as_ref().is_none_or(|o|o.valid()))?;
-            self.check(true)?;
-            self.result=Some(label.clone());
-            emit(label);
-            return Ok(());
-        }
         if let Some((action, app)) = window::registry::explicit(task) {
             let _motion = crate::platform::win::monitor::watch_motion();
             let registry = window::registry::WindowRegistry::read();
@@ -858,22 +780,6 @@ impl Drive {
             let status = crate::i18n::bi("Window state verified.", "Состояние окна подтверждено.");
             self.result = Some(status.into());
             emit(status.into());
-            return Ok(());
-        }
-        if crate::excel::foreground() && let Some((cell, number)) = crate::excel::number_edit(task) {
-            let physical = self.physical;
-            crate::excel::write_number(&cell, number, || !self.stop.load(SeqCst)
-                && self.epoch == self.generation.load(SeqCst)
-                && physical != u64::MAX && physical == crate::platform::win::monitor::user_input_count())?;
-            let status = format!("Excel {cell} · {number}");
-            self.result = Some(status.clone());
-            emit(status);
-            return Ok(());
-        }
-        if let Some(literal) = find_literal(task)
-            && window::registry::is_browser(crate::scene::window()) {
-            self.find_in_browser(literal)?;
-            if let Some(status) = self.result.as_ref() {emit(status.clone());}
             return Ok(());
         }
         if let Some(target) = quick_open_app(task) {
@@ -955,58 +861,4 @@ fn local_delivery_and_read_only_intent() {
         assert!(!local_delivery(task));
     }
     assert!(!guidance_only("Черновик: Покажи, не нажимая: перейди"));
-}
-
-fn find_literal(task: &str) -> Option<&str> {
-    let request = task.trim().trim_end_matches(['.','!']);
-    let (verb, tail) = request.split_once(' ')?;
-    if !matches!(verb.to_lowercase().as_str(),"найди"|"find") {return None;}
-    let tail = tail.strip_prefix("слово ").unwrap_or(tail);
-    let (start,end) = if tail.starts_with('«') {('«','»')} else {('"','"')};
-    let (literal, rest) = tail.strip_prefix(start)?.split_once(end)?;
-    matches!(rest.trim().to_ascii_lowercase().as_str(),"через ctrl+f"|"using ctrl+f"|"with ctrl+f")
-        .then_some(literal).filter(|q|!q.is_empty() && q.chars().count()<=120 && !q.chars().any(char::is_control))
-}
-
-impl Drive {
-    fn find_in_browser(&mut self, literal:&str) -> Result<(),String> {
-        let owner=crate::scene::window();
-        let _motion=crate::platform::win::monitor::watch_motion();
-        let physical=self.physical;
-        self.execute(&action("press","ctrl+f"),[0.;4])?;
-        let started=std::time::Instant::now();
-        let field=loop {
-            self.check(false)?;
-            if crate::scene::window()!=owner {return Err("Окно браузера изменилось.".into());}
-            if let Some(f)=crate::duplex::BrowserFind::focused(owner) {break f;}
-            if started.elapsed()>std::time::Duration::from_millis(450) {
-                return Err("Строка Ctrl+F не подтверждена. Текст не введён.".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let stable=||physical!=u64::MAX && crate::platform::win::monitor::user_input_count()==physical && field.current(owner);
-        if !stable() {return Err("Строка поиска больше не активна.".into());}
-        self.execute(&action("press","ctrl+a"),[0.;4])?;
-        let stop=&self.stop;
-        self.input.type_dictation(literal, crate::platform::win::input::TypingMode::VerifiedEdit, ||!stop.load(SeqCst) && stable())?;
-        let start=std::time::Instant::now();
-        while stable() && start.elapsed()<std::time::Duration::from_millis(600) {
-            if field.matched(literal) && stable() {
-                self.result=Some("Совпадение на странице подтверждено.".into());
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        Err("Поиск выполнен, совпадение не подтверждено.".into())
-    }
-}
-
-impl Drive {
-    pub(crate) fn clear_requested(&self, task: &str) -> bool { session::reset(task) }
-    pub(crate) fn recent_facts(&self) -> Vec<serde_json::Value> {
-        self.session_memory.snapshot()
-    }
-    pub(crate) fn remember_reply(&mut self, task: &str, cfg: &Settings, answer: &str) {
-        self.session_memory.remember(task, &cfg.key, answer);
-    }
 }

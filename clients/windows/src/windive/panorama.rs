@@ -28,13 +28,8 @@ fn with_jpeg<T>(f: impl FnOnce(&Jpeg) -> Result<T, String>) -> Result<T, String>
     })
 }
 fn encode_planner(image: &Bgra, limit: u32, fine: bool) -> Result<Vec<u8>, String> {
-    // Explicit, isolated A/B runs can compare encoding quality at the same resolution.
-    let quality = crate::lab::MEASURE.get().and_then(|_| std::env::var("WINDIVE_MEASURE_JPEG").ok());
-    let high = limit > 1024 || match quality.as_deref() {
-        Some("60") => false, Some("72") => true,
-        _ => fine || image.width.max(image.height) < 640,
-    };
-    with_jpeg(|jpeg| jpeg.encode_quality(image, if high {0.72} else {0.60}))
+    let high = limit > 1024 || fine || image.width.max(image.height) < 640;
+    with_jpeg(|jpeg| jpeg.encode_quality(image, if high { 0.72 } else { 0.60 }))
 }
 use serde_json::Value;
 use windows::Win32::{
@@ -332,10 +327,6 @@ fn grab(cap: &mut WinCapture, display: u32, bounds: [f64; 4]) -> Result<Frame, S
     cap.grab(display,bounds)
 }
 impl Scene {
-#[cfg(feature="desktop-lab")]
-    pub fn capture(cap: &mut WinCapture, requested: u32) -> Result<(Self, Frame), String> {
-        Self::capture_mode(cap,requested,false)
-    }
     pub fn capture_mode(cap:&mut WinCapture,requested:u32,crop:bool)->Result<(Self,Frame),String>{
         Self::capture_impl(cap,requested,crop,false,false)
     }
@@ -441,10 +432,6 @@ impl Scene {
     }
     fn pixels(&self) -> Result<&[u8],String> {
         cached_pixels(&self.initial_pixels,||decode(&self.reference))
-    }
-    fn channels(&self) -> Result<(&[u8], usize), String> {
-        if let Some(raw) = &self.raw { return Ok((&raw.pixels.data, 4)); }
-        Ok((self.pixels()?, 3))
     }
     pub(crate) fn bridge_pixels(&self) -> Result<std::sync::Arc<Bgra>, String> { self.reduced(32768) }
     /// Foveated 1x..2x zoom crop directly from raw captured pixels, strictly clamped to `raw.clip`
@@ -558,35 +545,6 @@ impl Scene {
             return Err(MOVED.into());
         }
         Ok(())
-    }
-    // A coarse difference hash detects an unchanged scene despite a caret,
-    // cursor or recompressed JPEG. It can only reject input, never authorize it.
-    // Restrict comparisons to the owner and, for drawing, the stroke bounds.
-    // Stagger samples so a one-pixel horizontal or vertical line isn't skipped.
-    pub(crate) fn grayscale(&mut self, area: Option<[i32;4]>) -> Result<Vec<u8>,String> {
-        let (raw, bytes) = self.channels()?;
-        let [l,t,r,b]=self.owner.rect;
-        let [x,y,u,v]=area.unwrap_or(self.owner.rect);
-        let [ox,oy,w,h]=self.bounds;
-        let stride=self.reference.width as usize;
-        let scale=|p:i32,o:f64,size:f64,n:u32| (((p as f64-o)*n as f64/size).clamp(0.,n as f64)) as usize;
-        let col=|p| scale(p,ox,w,self.reference.width);
-        let row=|p| scale(p,oy,h,self.reference.height);
-        let left=col(x.max(l));
-        let right=col(u.min(r));
-        let top=row(y.max(t));
-        let bottom=row(v.min(b));
-        // A one-pixel diagonal can fall entirely between alternating samples.
-        let step=if area.is_some(){1}else{8};
-        let mut out=Vec::new();
-        for j in top..bottom {
-            for i in (left+(j-top)%step..right).step_by(step) {
-                let pos=bytes*(j*stride+i);
-                let p=raw.get(pos..pos+3).ok_or(CHANGED)?;
-                out.push(((p[0] as u16+2*p[1] as u16+p[2] as u16)/4) as u8);
-            }
-        }
-        Ok(out)
     }
     fn check_point(&mut self, cap: &mut WinCapture, x: usize, y: usize) -> Result<(), String> {
         if self.signal.is_some() {

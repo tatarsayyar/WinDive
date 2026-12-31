@@ -209,38 +209,42 @@ pub(crate) fn run_test() -> Result<(), String> {
             return Err(format!("held={} after RICHEDIT50W insert", engine.held_count()));
         }
 
-        // Case 3: Selection via duplex::select_unique on RICHEDIT50W.
-        let selected = duplex::select_unique(host_hwnd, "мир!", || true).map_err(|_| "select_unique err")?;
-        if !selected {
-            return Err("select_unique returned false on RICHEDIT50W".into());
-        }
-
-        // Case 3b: Live Voice Undo (VK_BACK) via duplex::Session::undo_last on RICHEDIT50W.
-        // Place caret at end, dictate an extra phrase, then undo ONLY that phrase via VK_BACK.
+        // Case 3: Live 2-step Voice Undo x16 stack (VK_BACK) via duplex::Session::undo_last on RICHEDIT50W.
+        // Place caret at end, dictate two sequential phrases, then undo twice and verify exact text after each step.
         let _ = super::message(edit, 0x00B1 /* EM_SETSEL */, usize::MAX, -1);
-        let before_undo_insert = super::field(edit);
-        let before_trimmed = before_undo_insert.trim_end_matches(['\r', '\n']).to_owned();
+        let base_trimmed = super::field(edit).trim_end_matches(['\r', '\n']).to_owned();
         let mut session = duplex::Session::default();
         crate::dictation::observe(true);
-        let t_start = Instant::now();
+        let t1 = Instant::now();
         thread::sleep(Duration::from_millis(5));
         engine.origin = Some(crate::voice::Origin::current_for_check());
-        session.dictate(&mut engine, "Отменяемая фраза.", Instant::now(), t_start)?;
-        let after_insert = super::field(edit);
-        if !after_insert.contains("Отменяемая фраза.") {
-            return Err(format!("Voice Undo setup phrase missing: got={after_insert:?}"));
+        session.dictate(&mut engine, "Первая фраза.", Instant::now(), t1)?;
+        let after_p1 = super::field(edit).trim_end_matches(['\r', '\n']).to_owned();
+        if !after_p1.contains("Первая фраза.") {
+            return Err(format!("Voice Undo phrase 1 missing: got={after_p1:?}"));
         }
-        let undone_chars = session.undo_last(&mut engine)?;
-        let _ = super::wait(|| super::field(edit).trim_end_matches(['\r', '\n']) == before_trimmed);
-        let after_undo = super::field(edit);
-        let after_undo_trimmed = after_undo.trim_end_matches(['\r', '\n']);
-        if after_undo_trimmed != before_trimmed {
-            return Err(format!(
-                "Voice Undo mismatch (chars={undone_chars} after_insert={after_insert:?}): got={after_undo_trimmed:?} want={before_trimmed:?}"
-            ));
+        let t2 = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        engine.origin = Some(crate::voice::Origin::current_for_check());
+        session.dictate(&mut engine, "Вторая фраза.", Instant::now(), t2)?;
+        let after_p2 = super::field(edit).trim_end_matches(['\r', '\n']).to_owned();
+        if !after_p2.contains("Вторая фраза.") {
+            return Err(format!("Voice Undo phrase 2 missing: got={after_p2:?}"));
+        }
+        let undone2 = session.undo_last(&mut engine)?;
+        let _ = super::wait(|| super::field(edit).trim_end_matches(['\r', '\n']) == after_p1);
+        let mid = super::field(edit).trim_end_matches(['\r', '\n']).to_owned();
+        if mid != after_p1 {
+            return Err(format!("Voice Undo step 1 mismatch (chars={undone2}): got={mid:?} want={after_p1:?}"));
+        }
+        let undone1 = session.undo_last(&mut engine)?;
+        let _ = super::wait(|| super::field(edit).trim_end_matches(['\r', '\n']) == base_trimmed);
+        let final_txt = super::field(edit).trim_end_matches(['\r', '\n']).to_owned();
+        if final_txt != base_trimmed {
+            return Err(format!("Voice Undo step 2 mismatch (chars={undone1}): got={final_txt:?} want={base_trimmed:?}"));
         }
         if engine.held_count() != 0 {
-            return Err(format!("held={} after Voice Undo", engine.held_count()));
+            return Err(format!("held={} after 2-step Voice Undo", engine.held_count()));
         }
 
         // Case 4: Password RICHEDIT50W MUST fail closed.
@@ -265,8 +269,8 @@ pub(crate) fn run_test() -> Result<(), String> {
             "typing_mode": format!("{pace:?}"),
             "typed_exact": true,
             "verified_note": verified_note,
-            "select_unique": selected,
-            "voice_undo_chars": undone_chars,
+            "voice_undo_steps": 2,
+            "voice_undo_chars": [undone2, undone1],
             "voice_undo_exact": true,
             "password_blocked": true,
             "held": engine.held_count(),

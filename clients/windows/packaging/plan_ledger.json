@@ -1,0 +1,18 @@
+{
+  "schema": "Nonlinear-Plan-Ledger-v1",
+  "campaign": "WinDive 6.2.0 Thin-Core Halving & Master-Plan Closure + nonlinear-ai-dev 10.2.0",
+  "target_rs_lines": 27000,
+  "items": [
+    {"id": "cut_tier2", "title": "Delete Tier 2 (media, excel, tour, coach, live_fast/stream, ::choose)", "status": "OPEN", "receipt": ""},
+    {"id": "halve_core", "title": "Halve codebase from 47,956 to <= 27,000 .rs lines (thin single API/Live + MCP core)", "status": "OPEN", "receipt": ""},
+    {"id": "winocr_daemon", "title": "winocr.exe --daemon (60s TTL, warm frame < 250ms, 0 orphans)", "status": "OPEN", "receipt": ""},
+    {"id": "bg_uia_patterns", "title": "Background native UIA Patterns (Invoke/Toggle/SelectionItem/SetValue without focus steal)", "status": "OPEN", "receipt": ""},
+    {"id": "live_no_2rtt", "title": "Remove 2-RTT observe_ui->act barrier in drive/agent/live.rs", "status": "OPEN", "receipt": ""},
+    {"id": "spinal_tracker_pen", "title": "SpinalTracker (0-token 60Hz color/SAD tracker) + PT_PEN RAII PenGuard", "status": "OPEN", "receipt": ""},
+    {"id": "undo16_stream_tts", "title": "Voice Undo 16-phrase stack (RICHEDIT50W live) + sentence-prefetch streaming TTS", "status": "OPEN", "receipt": ""},
+    {"id": "gallery_ci_green", "title": "Regenerate gallery.ps1 screenshots and confirm ALL GitHub Actions green on main & tag", "status": "OPEN", "receipt": ""},
+    {"id": "codex_blind_620", "title": "Independent blind Codex Astra 6.3 1-shot Super-Test PASS on all new VFPs", "status": "OPEN", "receipt": ""},
+    {"id": "release_620_curl", "title": "Signed CRT-static WinDive 6.2.0 release + Vitality A/B + anonymous curl HTTP 200", "status": "OPEN", "receipt": ""},
+    {"id": "skill_1020", "title": "Upgrade nonlinear-ai-dev 10.1.0 -> 10.2.0 (--plan-ledger, --target-lines, CI-on-main gate) after verified backup", "status": "OPEN", "receipt": ""}
+  ]
+}

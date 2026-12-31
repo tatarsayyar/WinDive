@@ -3,7 +3,7 @@ use super::{
     feedback,
     scene::{Guard, Watcher},
 };
-use crate::platform::win::{ax::LiveControl as Node, input::WinInput};
+use crate::platform::win::input::WinInput;
 use crate::platform::{backend::Input, lines::Button, plan::PlannedEvent as E};
 use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
@@ -55,13 +55,6 @@ pub(super) fn click(input: &mut WinInput, g: &Guard, p: (i32, i32)) -> R<()> {
     release?;
     Ok(())
 }
-pub(super) fn drag(input: &mut WinInput, g: &Guard, observer: &Watcher, source: &Node, destination: &Node) -> R<()> {
-    let (a, b) = (source.center(), destination.center());
-    drag_points(input, g, a, b, |end| {
-        observer.verify(if end { destination } else { source }, g)
-    })
-}
-
 pub(super) fn drag_points(
     input: &mut WinInput,
     g: &Guard,

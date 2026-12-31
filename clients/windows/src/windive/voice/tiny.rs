@@ -243,7 +243,3 @@ impl Local {
         }
     }
 }
-#[cfg(feature="desktop-lab")]
-pub(crate) fn install_lab(zip:&Path)->Result<(),String>{
-    unpack(&dir()?,fs::read(zip).map_err(|_|BAD)?,&AtomicBool::new(false))
-}

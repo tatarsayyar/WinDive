@@ -181,18 +181,6 @@ pub(crate) fn record(origin: &str, key: &str, model: &str, error: Option<&str>) 
     map.insert(slot, Entry { until: now + dur, open, strikes });
 }
 
-#[cfg(test)]
-pub(crate) fn expire_for_test(origin: &str) {
-    let now = Instant::now();
-    if let Ok(mut map) = COOLDOWNS.lock() {
-        for (k, v) in map.iter_mut() {
-            if k.origin == origin {
-                v.until = now;
-            }
-        }
-    }
-}
-
 #[test]
 fn multi_key_pool_isolates_accounts_and_parses_delimiters() {
     let parsed = split_keys("AIza-one,\n AIza-two ; AIza-three AIza-two");
