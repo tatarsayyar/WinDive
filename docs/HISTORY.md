@@ -6,6 +6,18 @@
 
 The link above points to the stable build. The TinyASR archive remains available in release 5.6.12. Earlier experimental versions have been retired — **`WinDive 5.2.17`** is the clean production baseline. Dates are UTC.
 
+## 6.1.0 · 2026-12-31
+
+- **Живая проводка `Voice 2.0` в трей и настройки:**
+  - **Офлайн-демон `Always-On KWS` (`voice/kws.rs` + `ui.rs`):** подключён к простою трея через событийный shared-mode WASAPI (`Capture`), автоматически останавливается при старте голосового сеанса, перезапускается по завершении и чисто гасится при выходе (`<= 25 мс`, `0` сети и `0` спавнов `tinyasr.exe` в тишине); статус `kws` выведен в `windive_status`.
+  - **Переключатели в меню «Звук и клавиши» (`ui/hotkey.rs`):** добавлены наглядные пункты для **Звуки-отклики (Earcons)**, **Озвучивать дельту экрана (`narrate_delta`)** и **Always-On прослушки кодового слова (офлайн, TinyASR)**.
+- **Фоновый браузер, живой `Voice Undo` в `RICHEDIT50W` и сжатие ядра:**
+  - **Полный фоновый цикл `windive_browser` (`drive/cdp.rs`):** добавлен `op="scroll"` (`mouseWheel` в фоне с `0` краж фокуса ОС) и единый контракт `background=true` на всех операциях (`nav`/`read`/`scroll`/`act`/`tab`/`close`).
+  - **Живая проверка `Voice Undo` (`VK_BACK`) в отдельном PID `RICHEDIT50W` (`livecheck/richedit.rs`):** подтверждено точное стирание последней продиктованной фразы без потери предыдущего текста и с `held == 0`.
+  - **Perf Ratchet и сжатие:** удалён устаревший монолитный `--live-check` из `livecheck.rs` (`−212` строк), затянуты потолки [perf_baseline.json](../clients/windows/packaging/perf_baseline.json) (`idle_ws_mib <= 38.0`, `idle_priv_mib <= 7.0`, `mcp_status_ms <= 10.0`, `max_rs_lines <= 47954`).
+
+WinDive.exe SHA-256 `4053E87E78482A9F2909377118995287AFBB307CD8254D7135AC0E84241DBF86`
+
 ## 6.0.0 · 2026-12-31
 
 - **Речь 2.0 и надёжность диктовки (СИ-1 + СИ-2):**
