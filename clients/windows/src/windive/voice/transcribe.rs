@@ -572,6 +572,12 @@ impl Prefix {
         if n <= pos {
             return String::new();
         }
+        if !done && pos > 0 && words[pos - 1].ends_with(['.', '!', '?', '…']) {
+            let tail = words[pos..].join(" ");
+            if crate::addressed::possibly_code(&tail) || crate::addressed::control(&tail).is_some() {
+                return String::new();
+            }
+        }
         let delta = words[pos..n].join(" ");
         self.written = words[..n].join(" ");
         delta
@@ -789,7 +795,8 @@ pub(super) fn stream(
                 };
                 if let Some((text, at)) = reply {
                     last_emit = at;
-                    emit(generation, text, at, gate.onset, addressed, streamed)
+                    let literal = streamed && crate::addressed::control(&text).is_none();
+                    emit(generation, text, at, gate.onset, addressed, literal)
                 }
                 prefix = Prefix::after(if mismatch && !prefix.written.is_empty() { &prefix.written } else { t });
                 if gate.pending_stop.is_none() {
@@ -1013,6 +1020,14 @@ mod tests {
             crate::addressed::control("ракамакафо"),
             Some(crate::addressed::Control::ToggleCommand)
         );
+        // Mid-turn Undo after a sentence period must hold "Отмени" while streaming
+        // and emit clean "Отмени фразу." at final so Control::Undo dispatches.
+        let mut mid = Prefix::default();
+        assert_eq!(mid.advance("Бабушка читает.", true), "Бабушка читает.");
+        assert_eq!(mid.advance("Бабушка читает. Отмени фразу", false), "");
+        let rest = mid.advance("Бабушка читает. Отмени фразу.", true);
+        assert_eq!(rest, "Отмени фразу.");
+        assert_eq!(crate::addressed::control(&rest), Some(crate::addressed::Control::Undo));
     }
     #[test]
     fn growing_prefix_is_append_only_and_never_reparsed() {

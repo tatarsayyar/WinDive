@@ -164,8 +164,7 @@ pub(super) struct Surface {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     pub size: SIZE,
-    #[cfg(test)]
-    pub pixels: *const u8,
+    pixels: *mut u32,
 }
 impl Drop for Surface {
     fn drop(&mut self) {
@@ -175,9 +174,6 @@ impl Drop for Surface {
 
 impl Surface {
     fn draw(width: i32, height: i32, paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
-        Self::draw_with_pixels(width, height, |_, _, _| {}, paint)
-    }
-    pub(super) fn draw_with_pixels(width: i32, height: i32, paint_bits: impl FnOnce(&mut [u32], i32, i32), paint: impl FnOnce(&Graphics) -> Option<()>) -> Option<Self> {
         if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 { return None; }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -191,11 +187,10 @@ impl Surface {
             let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, bitmap.into());
-            let surface = Self { dc, bitmap, old, size: SIZE { cx: width, cy: height }, #[cfg(test)] pixels: bits.cast() };
+            let surface = Self { dc, bitmap, old, size: SIZE { cx: width, cy: height }, pixels: bits.cast() };
             if bits.is_null() || old.is_invalid() { return None; }
             let slice = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
             slice.fill(0);
-            paint_bits(slice, width, height);
             let mut image = null_mut();
             check(gp::GdipCreateBitmapFromScan0(width, height, width * 4, 0x000e200b, Some(bits.cast()), &mut image))?;
             let image = Image(image);
@@ -299,6 +294,6 @@ impl Surface {
 
     #[cfg(test)]
     pub(super) fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.pixels, (self.size.cx * self.size.cy * 4) as usize) }
+        unsafe { std::slice::from_raw_parts(self.pixels.cast(), (self.size.cx * self.size.cy * 4) as usize) }
     }
 }

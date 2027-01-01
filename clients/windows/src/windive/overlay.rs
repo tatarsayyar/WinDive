@@ -208,6 +208,7 @@ thread_local! {
     static PRESS: std::cell::Cell<Option<Press>> = const { std::cell::Cell::new(None) };
     static VISIBLE_ANCHOR: std::cell::Cell<POINT> = const { std::cell::Cell::new(POINT { x: 0, y: 0 }) };
     static DROPPED: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+    static LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HOVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -237,7 +238,11 @@ unsafe extern "system" fn action_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let owner = HWND(CONTROL_OWNER.load(Ordering::Acquire) as *mut _);
             if GetClientRect(h, &mut rect).is_ok() {
                 let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
-                let action = control_action(x, rect.right);
+                let action = if rect.right == rect.bottom {
+                    crate::ui::RESTORE_MAIN
+                } else {
+                    control_action(if LEFT.get() { rect.right - 1 - x } else { x }, rect.right)
+                };
                 let dpi = GetDpiForWindow(h).max(96) as f32 / 96.;
                 if msg == WM_LBUTTONDOWN && CONTROL_STATE.load(Ordering::Acquire) != 0 && let Some(c) = cursor() {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
@@ -329,6 +334,21 @@ fn bounded(work: RECT, w: i32, h: i32, pos: POINT) -> POINT {
     POINT { x: pos.x.clamp(work.left, (work.right - w).max(work.left)), y: pos.y.clamp(work.top, (work.bottom - h).max(work.top)) }
 }
 
+fn cloud_position(pinned: &mut Option<POINT>, work: RECT, dpi: f32) -> (POINT, POINT, i32, bool) {
+    // Preserve the legacy drag grip (40,8). Clamp just the cloud, never
+    // the hidden controls. Opening another window cannot reset this point.
+    let side = (ribbon::HEIGHT as f32 * dpi).ceil() as i32;
+    let grip = POINT { x: (40.*dpi).round() as i32, y: (8.*dpi).round() as i32 };
+    let pin = *pinned.get_or_insert_with(|| POINT {
+        x: work.left + (work.right - work.left - side) / 2 + grip.x,
+        y: work.top + (12.*dpi).round() as i32 + grip.y,
+    });
+    let orb = bounded(work, side, side, POINT { x: pin.x - grip.x, y: pin.y - grip.y });
+    let left = orb.x + (ribbon::WIDTH as f32*dpi).ceil() as i32 > work.right
+        && orb.x - work.left > work.right - orb.x - side;
+    (orb, grip, side, left)
+}
+
 fn anchor_path() -> Option<std::path::PathBuf> {
     let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     local.is_absolute().then(|| local.join(r"WinDive\overlay-position-v1.json"))
@@ -344,10 +364,28 @@ fn save_anchor(anchor: POINT) {
     }
 }
 
-fn apps_light_theme() -> bool {
-    use windows::Win32::System::Registry::*;
-    let (mut value, mut size) = (1u32, 4u32);
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)).is_ok() && value != 0 }
+static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn set_light(light: bool) { LIGHT.store(light, Ordering::Relaxed); }
+
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+struct FrameTimer(windows::Win32::Foundation::HANDLE);
+impl Drop for FrameTimer {
+    fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } }
+}
+impl FrameTimer {
+    fn new() -> Option<Self> {
+        use windows::Win32::System::Threading::*;
+        unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok().map(Self) }
+    }
+    fn wait(timer: Option<&Self>, remaining: Duration) {
+        if remaining.is_zero() { return }
+        let due = -((remaining.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            let handles = timer.filter(|h| windows::Win32::System::Threading::SetWaitableTimerEx(
+                h.0, &due, 0, None, None, None, 0).is_ok()).map(|h| std::slice::from_ref(&h.0));
+            let _ = MsgWaitForMultipleObjectsEx(handles, remaining.as_millis() as u32 + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
 }
 
 struct Indicator { owner: isize, anchor: Option<RECT>, mark: Mark, label: String, at: Instant, last: Option<(i32, i32, u32)>, duration_ms: u128 }
@@ -400,9 +438,13 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
     let mut highlight = Popup::create(w!("WinDive.TargetOverlay"), false)?;
     let mut bar = Popup::create(w!("WinDive.ActionOverlay"), false)?;
     let mut controls = Popup::create(w!("WinDive.SessionActions"), true);
-    let (mut rendered, mut changed, mut wing, mut hover, mut meter, mut phase, mut light) = (0u32, Instant::now(), 0f32, false, 0u8, 0f32, false);
-    let (mut tone, mut sampled, mut pinned, mut released) = (None::<Instant>, Instant::now(), read_anchor(), false);
-    let (mut active, mut indicator, mut listening, mut last_frame) = (None::<Status>, None::<Indicator>, false, None::<u8>);
+    let mut cloud = ribbon::Cloud::default();
+    let timer = FrameTimer::new();
+    let (mut rendered, mut wing, mut meter, mut phase) = (0u32, 0f32, 0f32, 0f32);
+    let mut changed = Instant::now();
+    let (mut sampled, mut deadline) = (changed, changed);
+    let (mut layout, mut pinned, mut released) = (None, read_anchor(), false);
+    let (mut active, mut indicator, mut listening, mut last_frame) = (None::<Status>, None::<Indicator>, false, None);
 
     loop {
         let mut had_event = false;
@@ -451,46 +493,65 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
         let state = CONTROL_STATE.load(Ordering::Acquire);
         let (work, dpi) = monitor(pinned.unwrap_or_default())?;
         let pressed = PRESS.get().is_some();
-        if state != rendered && (state == 0 || !pressed) && let Some(panel) = controls.as_mut() {
-            changed = Instant::now();
-            if state == 0 { HOVER.set(false); }
-            wing = 0.; hover = false; rendered = state; meter = 0; tone = None; MIC_PEAK.store(0, Ordering::Relaxed);
-            if state == 0 {
-                panel.clear();
-                crate::platform::win::monitor::clear_dictation_panel();
-            } else if let Some(image) = Surface::floating(state, i18n::ui(), dpi, 0, phase, wing, hover, light) {
-                let pos = pinned.map_or(POINT { x: (work.left + work.right - (80. * dpi) as i32) / 2, y: work.top + (12. * dpi) as i32 }, |p| POINT { x: p.x - (40. * dpi) as i32, y: p.y - (8. * dpi) as i32 });
-                panel.replace(Some((bounded(work, image.size.cx, image.size.cy, pos), image)));
-            }
-            last_frame = None;
-        }
-        let over = state != 0 && (HOVER.get() || pressed);
-        let target = if state != 0 && (over || changed.elapsed() < Duration::from_millis(1150)) { 1. } else { 0. };
-        let animate = wing != target || hover != over;
-        let interval = if animate { Duration::from_millis(33) } else if MIC_PEAK.load(Ordering::Relaxed) > 0 || meter > 0 { Duration::from_millis(90) } else { Duration::from_millis(200) };
-        if rendered == state && state != 0 && (animate || sampled.elapsed() >= interval) {
-            let dt = sampled.elapsed().as_secs_f32();
-            sampled = Instant::now();
-            let next = (wing + (target - wing).clamp(-dt * 7., dt * 7.)).clamp(0., 1.);
-            let level = (MIC_PEAK.swap(0, Ordering::Relaxed) / 2).max(meter.saturating_sub(1));
-            phase = (phase + dt.min(0.25) * (1.15 + level as f32 * 0.28)) % std::f32::consts::TAU;
-            if let Some(panel) = controls.as_mut() && let Some((_, image)) = panel.frame.as_mut() {
-                if tone.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) { light = apps_light_theme(); tone = Some(Instant::now()); }
-                *image = Surface::floating(state, i18n::ui(), dpi, level * 2, phase, next * next * (3. - 2. * next), over, light)?;
-                panel.last = None; meter = level; wing = next; hover = over;
-            }
-        }
+        let now = Instant::now();
         let mut strip = None;
-        if let Some(panel) = controls.as_mut() && let Some((origin, image)) = panel.frame.as_mut() {
-            let (w, h) = (image.size.cx, image.size.cy);
-            if let Some(p) = pinned { *origin = POINT { x: p.x - (40. * dpi) as i32, y: p.y - (8. * dpi) as i32 }; }
-            *origin = bounded(work, w, h, *origin);
-            let o = *origin;
-            if panel.present(255).is_some() {
-                let hit_w = if over { w } else if wing > 0. { (262. * dpi) as i32 } else { (76. * dpi) as i32 };
-                crate::platform::win::monitor::dictation_panel_rect(o.x, o.y, o.x + hit_w, o.y + h);
-                VISIBLE_ANCHOR.set(POINT { x: o.x + (40. * dpi) as i32, y: o.y + (8. * dpi) as i32 });
-                strip = Some((o, w));
+        if state != rendered && (state == 0 || !pressed) {
+            changed = now;
+            sampled = now;
+            deadline = now;
+            rendered = state;
+            wing = 0.;
+            meter = 0.;
+            layout = None;
+            MIC_PEAK.store(0, Ordering::Relaxed);
+            last_frame = None;
+            if state == 0 {
+                HOVER.set(false);
+                if let Some(panel) = controls.as_mut() { panel.clear(); }
+                crate::platform::win::monitor::clear_dictation_panel();
+            }
+        }
+        if rendered != 0 && let Some(panel) = controls.as_mut() {
+            let (orb, grip, side, left) = cloud_position(&mut pinned, work, dpi);
+            let over = HOVER.get() || pressed;
+            let open = over || changed.elapsed() < Duration::from_millis(2200);
+            let lang = i18n::ui();
+            let key = (side, left, over, lang);
+            if now >= deadline || layout != Some(key) {
+                let dt = now.duration_since(sampled).as_secs_f32().min(0.08);
+                sampled = now;
+                if now >= deadline {
+                    deadline = if now >= deadline + FRAME { now + FRAME } else { deadline + FRAME };
+                }
+                let prev = wing;
+                wing = (wing + if open { 6.8*dt } else { -4.8*dt }).clamp(0., 1.);
+                if prev != wing || layout != Some(key) {
+                    let reveal = wing*wing*(3. - 2.*wing);
+                    let image = Surface::wing(rendered, lang, dpi, reveal, over, left)?;
+                    panel.replace(Some((orb, image)));
+                    layout = Some(key);
+                }
+                let peak = MIC_PEAK.swap(0, Ordering::Relaxed) as f32 / 10.;
+                let rate = if peak > meter { 31. } else { 5.6 };
+                meter += (peak-meter) * (1. - (-dt*rate).exp());
+                phase = (phase + dt*(1.12 + 1.4*meter)) % (10.*std::f32::consts::TAU);
+                let thinking = active.as_ref().is_some_and(|s| s.kind == Kind::Thinking && s.at.elapsed().as_millis() < s.kind.lifetime(&s.label));
+                if let Some((_, frame)) = panel.frame.as_mut() {
+                    cloud.paint(frame, left, if thinking { 4 } else { rendered }, meter, phase, LIGHT.load(Ordering::Relaxed));
+                    panel.last = None;
+                }
+            }
+            if let Some((origin, image)) = panel.frame.as_mut() {
+                let w = image.size.cx;
+                *origin = POINT { x: if left { orb.x + side - w } else { orb.x }, y: orb.y };
+                if panel.present(255).is_some() {
+                    let hit = if over { w } else { w.min((232.*dpi).ceil() as i32) };
+                    let x = if left { orb.x + side - hit } else { orb.x };
+                    crate::platform::win::monitor::dictation_panel_rect(x, orb.y, x+hit, orb.y+side);
+                    VISIBLE_ANCHOR.set(POINT { x: orb.x + grip.x, y: orb.y + grip.y });
+                    LEFT.set(left);
+                    strip = Some((orb, side));
+                }
             }
         }
         if let Some(s) = active.as_mut() {
@@ -504,24 +565,30 @@ fn run(rx: mpsc::Receiver<Event>) -> Option<()> {
                 bar.clear();
             } else if !s.label.is_empty() {
                 let alpha = ((((ttl.saturating_sub(age)) as f32 / 130.).min(1.)) * 255.) as u8;
-                if last_frame != Some(1) {
+                if last_frame != Some((work, dpi, strip.is_some())) {
                     if let Some(img) = Surface::bubble(&s.label, s.kind, i18n::hints(), dpi, ((work.right - work.left) as f32 * 0.72) as i32, ((work.bottom - work.top) as f32 * 0.68) as i32) {
                         let (w, h) = (img.size.cx, img.size.cy);
-                        let p = match strip {
-                            Some((o, sw)) => bounded(work, w, h, POINT { x: o.x + (sw - w) / 2, y: o.y + (ribbon::BODY_BOTTOM * dpi) as i32 }),
-                            None => bounded(work, w, h, POINT { x: (work.left + work.right - w) / 2, y: work.top + (12. * dpi) as i32 }),
-                        };
-                        bar.replace(Some((p, img)));
+                        bar.replace(Some((bounded(work, w, h, POINT { x: (work.left + work.right - w) / 2, y: work.top + (12. * dpi) as i32 }), img)));
                     }
-                    last_frame = Some(1);
+                    last_frame = Some((work, dpi, strip.is_some()));
+                }
+                if let (Some((o, side)), Some((pos, image))) = (strip, bar.frame.as_mut()) {
+                    let (w,h) = (image.size.cx, image.size.cy);
+                    let below = o.y + side;
+                    let y = if below + h <= work.bottom { below } else { o.y - h };
+                    *pos = bounded(work, w, h, POINT { x: o.x + (side-w)/2, y });
                 }
                 let _ = bar.present(alpha);
             }
             if indicator.as_mut().is_some_and(|m| m.update(&mut highlight).is_none()) { highlight.clear(); indicator = None; }
         }
         if !had_event {
-            let wait_ms = if animate || pressed { 16 } else if active.is_some() || indicator.is_some() { 45 } else if state != 0 { if meter > 0 { 90 } else { 200 } } else { 500 };
-            unsafe { let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+            if rendered != 0 && controls.is_some() {
+                FrameTimer::wait(timer.as_ref(), deadline.saturating_duration_since(Instant::now()));
+            } else {
+                let wait_ms = if active.is_some() || indicator.is_some() { 45 } else { 500 };
+                unsafe { let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+            }
         }
     }
 }

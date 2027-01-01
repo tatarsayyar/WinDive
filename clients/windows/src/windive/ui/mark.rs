@@ -57,6 +57,8 @@ pub(super) fn reload(hwnd: HWND) {
     }
 }
 pub(super) fn apply(hwnd: HWND) {
+    // Keep the transparent ribbon and title icon on the same foreground ink.
+    crate::overlay::set_light(LIGHT_MODE.get());
     let icons = HANDLES.with_borrow(|p| {
         p.as_ref().map(|pair| {
             let set = if LIGHT_MODE.get() { &pair.dark_ink } else { &pair.light_ink };

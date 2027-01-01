@@ -93,10 +93,12 @@ struct LiveContinuity {
 }
 impl LiveContinuity {
     fn note(&mut self, role: &str, text: &str) {
-        let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+        let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
         if clean.is_empty() { return; }
-        if self.summary.len() >= 4 { self.summary.pop_front(); }
-        self.summary.push_back(format!("{role}: {clean}"));
+        let entry = format!("{role}: {clean}");
+        if self.summary.back().is_some_and(|last| last == &entry) { return; }
+        if self.summary.len() >= 8 { self.summary.pop_front(); }
+        self.summary.push_back(entry);
     }
     fn context_brief(&self) -> Option<String> {
         (!self.summary.is_empty()).then(|| self.summary.iter().cloned().collect::<Vec<_>>().join(" | "))
@@ -574,4 +576,12 @@ fn live_act_is_1rtt_without_revision_or_observe_barrier() {
     let mut turns = GeminiTurns::default();
     assert!(!turns.advance(&json!({"turnComplete": true}), false));
     assert!(turns.advance(&json!({"inputTranscription": {"text": "открой"}}), false));
+    let mut c = LiveContinuity { handle: None, summary: std::collections::VecDeque::new() };
+    for i in 0..10 {
+        c.note("step", &format!("move {i}"));
+        c.note("step", &format!("move {i}"));
+    }
+    assert_eq!(c.summary.len(), 8);
+    assert!(c.context_brief().unwrap().contains("move 9"));
+    assert!(!c.context_brief().unwrap().contains("move 0"));
 }

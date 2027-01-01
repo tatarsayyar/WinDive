@@ -1,141 +1,123 @@
-// All geometry is logical pixels. The volumetric nebula orb renders directly
-// into premultiplied BGRA DIB pixels (inspired by windive.sayyar.space), while
-// GDI+ draws only the crisp equalizer bars and hover controls on top.
+//! Animated PARGB cloud. Only the static caption and buttons need GDI+.
 use super::{Graphics, Path, Surface, check, gp};
 use crate::i18n::Lang;
+use std::f32::consts::TAU;
 
 pub(crate) const WIDTH: i32 = 380;
 pub(crate) const HEIGHT: i32 = 76;
 pub(crate) const STOP: i32 = 278;
 pub(crate) const CLOSE: i32 = 320;
-pub(crate) const BODY_BOTTOM: f32 = 68.;
+const RAYS: usize = 192;
 
-#[derive(Clone, Copy)]
-enum Palette {
-    /// Control ON / Live / Working: fiery crimson-scarlet nebula (like windive.sayyar.space).
-    Control,
-    /// Dictation (Control OFF): warm, luminous coral-rose cloud — rich & clean on light and dark screens.
-    Dictate,
-    /// Starting / Paused / Choose: warm soft amber-pearl cloud.
-    Standby,
+#[derive(Clone, Copy, Default)]
+struct Band { radius: f32, width: f32, light: f32 }
+struct Pixel { x: u16, y: u16, radius: f32, ray: u16, mix: f32 }
+
+#[derive(Default)]
+pub(in crate::overlay) struct Cloud {
+    side: usize,
+    ring: Vec<Pixel>,
 }
 
-impl Palette {
-    fn for_state(state: u32) -> Self {
-        match state {
-            3 | 4 | 8 => Self::Control,
-            2 => Self::Dictate,
-            _ => Self::Standby,
-        }
-    }
-    #[inline]
-    fn rgb(self, heat: f32) -> (f32, f32, f32) {
-        let h = heat.clamp(0.0, 1.0);
-        match self {
-            // Deep crimson halo -> vivid scarlet body -> bright ruby-orange highlight.
-            Self::Control => {
-                let r = (0.86 + 0.14 * h).min(1.0);
-                let g = 0.025 + 0.34 * h * h + 0.08 * h;
-                let b = 0.06 + 0.14 * h * h;
-                (r, g, b)
-            }
-            // Lush warm coral nebula: rich coral-rose halo -> bright warm peach-coral body -> luminous cream-coral crest.
-            Self::Dictate => {
-                let r = (0.94 + 0.06 * h).min(1.0);
-                let g = 0.36 + 0.36 * h + 0.14 * h * h;
-                let b = 0.28 + 0.32 * h + 0.18 * h * h;
-                (r, g, b)
-            }
-            // Soft warm pearl-amber for transient startup/pause states.
-            Self::Standby => {
-                let r = 0.88 + 0.12 * h;
-                let g = 0.62 + 0.28 * h;
-                let b = 0.44 + 0.34 * h;
-                (r, g, b)
+impl Cloud {
+    // Cache polar coordinates for the current DPI. Trigonometry then scales
+    // with the number of rays, independent of the number of physical pixels.
+    fn resize(&mut self, side: usize) {
+        self.side = side;
+        self.ring.clear();
+        let scale = HEIGHT as f32 / side as f32;
+        for y in 0..side {
+            for x in 0..side {
+                let dx = (x as f32 + 0.5) * scale - 38.;
+                let dy = (y as f32 + 0.5) * scale - 38.;
+                let radius = (dx * dx + dy * dy).sqrt();
+                if !(11.0..36.0).contains(&radius) { continue }
+                let angle = (dy.atan2(dx) / TAU + 0.5) * RAYS as f32;
+                self.ring.push(Pixel { x: x as u16, y: y as u16, radius,
+                    ray: (angle as usize % RAYS) as u16, mix: angle.fract() });
             }
         }
     }
-}
 
-/// Lush, volumetric software nebula shader rendered straight into a ~76x76 logical
-/// region of the premultiplied BGRA DIB. Zero solid disc, zero wireframe threads,
-/// <0.3% CPU at 12-30 FPS adaptive cadence.
-fn render_nebula_bits(bits: &mut [u32], width: i32, height: i32, s: f32, level: f32, phase: f32, palette: Palette) {
-    let cx = 38.0 * s;
-    let cy = 38.0 * s;
-    let max_r = 35.0 * s;
-    let x0 = ((cx - max_r).floor() as i32).max(0);
-    let y0 = ((cy - max_r).floor() as i32).max(0);
-    let x1 = ((cx + max_r).ceil() as i32).min(width - 1);
-    let y1 = ((cy + max_r).ceil() as i32).min(height - 1);
-    let inv_r = 1.0 / (28.5 * s).max(1.0);
-    let t = phase;
-    let beat_y = level.clamp(0.0, 1.0);
-    let beat_z = (t * 2.0).sin() * 0.5 + 0.5;
-    let breath = (t * 1.4).sin() * 0.032 + beat_y * 0.075;
-
-    for py in y0..=y1 {
-        let dy = (py as f32 + 0.5 - cy) * inv_r;
-        let dy2 = dy * dy;
-        let row = (py * width) as usize;
-        for px in x0..=x1 {
-            let dx = (px as f32 + 0.5 - cx) * inv_r;
-            let r2 = dx * dx + dy2;
-            if r2 > 1.56 {
-                continue;
+    pub(in crate::overlay) fn paint(&mut self, frame: &mut Surface, left: bool,
+        state: u32, level: f32, t: f32, light: bool) {
+        let (stride, side) = (frame.size.cx as usize, frame.size.cy as usize);
+        if self.side != side { self.resize(side); }
+        // SAFETY: Surface owns the top-down 32-bit DIB. Its GDI+ graphics
+        // context has been dropped, and this thread exclusively owns the frame.
+        let bits = unsafe { std::slice::from_raw_parts_mut(frame.pixels, stride * side) };
+        let start = if left { stride - side } else { 0 };
+        let bits = &mut bits[start..];
+        let mut rays = [[Band::default(); 4]; RAYS + 1];
+        let beat = 0.55 * (1.3*t).sin() + 0.27 * (2.3*t).cos() + 1.55*level;
+        for (i, ray) in rays[..RAYS].iter_mut().enumerate() {
+            let a = TAU * (i as f32 / RAYS as f32 - 0.5);
+            for (j, b) in ray.iter_mut().enumerate() {
+                let p = j as f32 * 1.618;
+                let turn = a + 0.16 * (2.*a + p + 0.3*t).sin();
+                let fold = (3.*turn + p + 0.4*t).sin() + 0.48*(5.*a - 1.6*p - 0.5*t).cos();
+                let swell = (2.*turn - 1.6*p - 0.6*t).sin();
+                let depth = 0.5 + 0.5*(3.*a - 0.7*t + 2.*p).cos();
+                b.radius = 22.7 + (j as f32 - 1.5)*0.91 + 2.15*fold + 1.82*swell + beat;
+                b.width = 2.6 + 2.6*depth + level;
+                b.light = 0.36 + 0.36*depth + 0.23*(2.*a + 0.6*t + p).cos();
             }
-            let r = r2.sqrt();
-            let a = dy.atan2(dx);
-
-            // 3 lush flowing golden-ratio nebula bands matching site.js vertex/fragment kinematics,
-            // wrapping a clean luminous open center behind the equalizer.
-            let mut density = 0.0f32;
-            let mut hot = 0.0f32;
-            for layer in 0..3 {
-                let p = layer as f32 * 1.618;
-                let turn = a + 0.16 * (2.0 * a + p + 0.35 * t).sin();
-                let fold = (3.0 * turn + p + 0.42 * t).sin() + 0.45 * (5.0 * a - 1.6 * p - 0.55 * t).cos();
-                let swell = (2.0 * turn - 1.6 * p - 0.62 * t).sin();
-                let center_r = 0.72 + 0.048 * (layer as f32 - 1.0) + 0.058 * fold + 0.046 * swell + breath;
-                let band_w = 0.185 + 0.055 * (0.5 + 0.5 * (3.0 * a - 0.7 * t + 2.0 * p).cos()) + 0.045 * beat_y;
-                let u = (r - center_r) / band_w;
-                let body = (-u * u * 2.4).exp();
-                // Silky luminous filament ridge + bright specular crest inside the volumetric mist.
-                let ridge = (-(u - 0.16).powi(2) * 14.0).exp();
-                let wave = 0.58 + 0.42 * (2.0 * a + 0.7 * t + p + u * 0.9).cos();
-                let spec = (0.5 + 0.5 * (3.0 * a - 1.15 * t + p).cos()).powi(4);
-                let l_lum = body * wave * (0.62 + 0.78 * ridge + 0.48 * spec);
-                density += l_lum;
-                hot += l_lum * (0.38 + 0.65 * ridge + 0.55 * spec);
+        }
+        rays[RAYS] = rays[0];
+        // The centre stays visually clear. One unit of alpha keeps it draggable.
+        let c = side as f32 * 0.5;
+        let s = side as f32 / HEIGHT as f32;
+        let middle = (c-11.*s).floor() as usize..(c+11.*s).ceil() as usize;
+        for y in middle.clone() { bits[y*stride+middle.start..y*stride+middle.end].fill(0x01000000); }
+        for px in &self.ring {
+            let (x, y, ray) = (px.x as usize, px.y as usize, px.ray as usize);
+            let mut mist = 0.;
+            let mut crest = 0.;
+            let lerp = |a, b| a + (b-a)*px.mix;
+            for (a,b) in rays[ray].iter().zip(&rays[ray+1]) {
+                let d = px.radius - lerp(a.radius,b.radius);
+                let u = d / lerp(a.width,b.width);
+                let energy = lerp(a.light,b.light);
+                mist += energy * (1. - 0.48*u*u).max(0.).powi(3);
+                let v = d - 0.9;
+                crest += energy * (1. - 0.58*v*v).max(0.).powi(2);
             }
-
-            // Lush volumetric mist bed concentrated in the cloud ring (r=0.45..1.05),
-            // leaving the inner equalizer core open and crisp just like windive.sayyar.space.
-            let inner_mask = ((r - 0.36) / 0.18).clamp(0.0, 1.0);
-            let inner_mask = inner_mask * inner_mask * (3.0 - 2.0 * inner_mask);
-            let radial_glow = (-((r - 0.72) / 0.25).powi(2)).exp();
-            let outer_fade = (1.0 - ((r - 0.94).max(0.0) / 0.30)).clamp(0.0, 1.0);
-            let outer_fade = outer_fade * outer_fade * (3.0 - 2.0 * outer_fade);
-
-            let energy = (density * 0.58 + radial_glow * (0.46 + 0.16 * beat_y + 0.06 * beat_z)) * inner_mask * outer_fade;
-            // Keep alpha >= 1 inside the central drag/hover zone so layered hit-testing stays rock solid.
-            let alpha = (energy * 0.98).clamp(0.0, 0.98);
-            let a_u8 = if r < 0.78 {
-                (alpha * 255.0).round().max(1.0) as u32
-            } else {
-                (alpha * 255.0).round() as u32
+            let veil = (1. - ((px.radius - 23.) / 13.).powi(2)).max(0.).powi(3);
+            let glow = (0.095*veil + 0.29*mist + 1.02*crest) * (0.96 + 0.14*level);
+            let alpha = (255. * (1. - (1. + glow*0.55).powi(-3))) as u32;
+            let a = alpha.max(u32::from(px.radius < 26.));
+            let heat = (0.65*crest + 0.06*mist).min(1.) * if light { 0.42 } else { 1. };
+            let (g,b) = match state {
+                2 => (0.05 + 0.4*heat, 0.15 + 0.13*heat),
+                3 | 4 | 8 => (0.024 + 0.42*heat, 0.085 + 0.05*heat),
+                _ => (0.21 + 0.34*heat, 0.14 + 0.16*heat),
             };
-            if a_u8 == 0 {
-                continue;
+            let red = (a as f32 * (0.96 + 0.04*heat)) as u32;
+            let bridge = stride > side && y.abs_diff(side/2) < side/12
+                && if left { x < side/2 } else { x > side/2 };
+            bits[y*stride + x] = a.max(u32::from(bridge))<<24 | red<<16
+                | ((a as f32*g) as u32)<<8 | (a as f32*b) as u32;
+        }
+        // Antialiased capsule coverage, single ink. Listening follows speech,
+        // control pulses from the centre, thinking moves a crest across the bars.
+        let ink = if light { 0x01000000 } else { 0x01010101 };
+        for (i, base) in [2.0, 4.3, 6.8, 5.1, 2.9, 5.5, 2.3].into_iter().enumerate() {
+            let k = i as f32 - 3.;
+            let h = match state {
+                4 => 1.6 + 5.7*(0.5+0.5*(3.8*t-k*0.95).cos()).powi(2),
+                3 | 8 => (7.2 - 1.65*k.abs()) * (0.76 + 0.18*(2.6*t-k.abs()).sin() + level*0.62),
+                _ => base * (0.72 + 0.09*(1.9*t+k).sin() + level*(0.6+0.35*(4.*t+k*1.8).sin())),
+            } * s;
+            let x = c + k*3.55*s;
+            let r = 1.1*s + 0.5;
+            for py in (c-h-r).floor() as usize..(c+h+r).ceil() as usize {
+                let dy = ((py as f32 + 0.5 - c).abs() - h).max(0.);
+                for px in (x-r).floor() as usize..(x+r).ceil() as usize {
+                    let dx = px as f32 + 0.5 - x;
+                    let a = (255. * (r - (dx*dx+dy*dy).sqrt()).clamp(0.,1.)) as u32;
+                    if a != 0 { bits[py*stride+px] = ink*a; }
+                }
             }
-            let heat = (hot / (density + 0.45) + 0.18 * beat_y).clamp(0.0, 1.0);
-            let (cr, cg, cb) = palette.rgb(heat);
-            // Premultiplied BGRA (PARGB32) expected by UpdateLayeredWindow.
-            let a_f = a_u8 as f32;
-            let r_u8 = (cr * a_f).round().min(255.0) as u32;
-            let g_u8 = (cg * a_f).round().min(255.0) as u32;
-            let b_u8 = (cb * a_f).round().min(255.0) as u32;
-            bits[row + px as usize] = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
         }
     }
 }
@@ -151,12 +133,10 @@ impl Graphics {
     }
 
     pub(super) fn waveform(&self, x: f32, y: f32, s: f32, level: f32, phase: f32, ink: u32) -> Option<()> {
-        let halo = if ink & 0x00ff_ffff == 0x00ff_ffff { 0x3e00_0000 } else { 0x48ff_ffff };
         for (i, base) in [2.2, 5.2, 8.2, 5.8, 3.2, 6.8, 2.6].into_iter().enumerate() {
             let u = i as f32;
             let h = base * (0.64 + level * (0.58 + 0.42 * (phase * 3. + u * 1.8).sin()));
             let cx = x + (u - 3.) * 3.55;
-            self.line((cx, y - h), (cx, y + h), halo, 3.4, s)?;
             self.line((cx, y - h), (cx, y + h), ink, 2.2, s)?;
         }
         Some(())
@@ -164,80 +144,55 @@ impl Graphics {
 }
 
 impl Surface {
-    pub(in crate::overlay) fn floating(
-        state: u32,
-        lang: Lang,
-        s: f32,
-        level: u8,
-        phase: f32,
-        reveal: f32,
-        hover: bool,
-        light: bool,
-    ) -> Option<Self> {
-        let (en, ru) = match state {
-            1 => ("Starting…", "Запуск…"),
-            2 => ("Dictation", "Диктовка"),
-            3 => ("Control ON", "Управление ВКЛ"),
-            8 => ("Live voice ON", "Живой голос ВКЛ"),
-            4 => ("Working…", "Выполняю…"),
-            5 => ("Finishing", "Завершаю"),
-            7 => ("Choose mode", "Выбор режима"),
-            _ => ("Paused", "Пауза"),
-        };
-        let label = if lang == Lang::Ru { ru } else { en };
-        let palette = Palette::for_state(state);
-        let amp = f32::from(level) / 10.;
-        let eq_ink = match palette {
-            Palette::Control => 0xffffffff,
-            Palette::Dictate => if light { 0xff241014 } else { 0xffffffff },
-            Palette::Standby => if light { 0xff1c1917 } else { 0xfffffaf5 },
-        };
-        Self::draw_with_pixels(
-            (WIDTH as f32 * s).ceil() as i32,
-            (HEIGHT as f32 * s).ceil() as i32,
-            |bits, w, h| render_nebula_bits(bits, w, h, s, amp, phase, palette),
-            |g| {
-                g.waveform(38., 38., s, amp, phase, eq_ink)?;
-                if reveal <= 0.01 {
-                    return Some(());
+    // The wing is static between transitions. Collapse to a square DIB at rest.
+    pub(in crate::overlay) fn wing(state: u32, lang: Lang, s: f32, reveal: f32, hover: bool, left: bool) -> Option<Self> {
+        let side = (HEIGHT as f32 * s).ceil() as i32;
+        let width = if reveal == 0. { side } else { (WIDTH as f32 * s).ceil() as i32 };
+        Self::draw(width, side, |g| {
+            if reveal == 0. { return Some(()) }
+            let (en, ru) = match state {
+                1 => ("Starting…", "Запуск…"),
+                2 => ("Dictation", "Диктовка"),
+                3 => ("Control", "Управление"),
+                8 => ("Live voice", "Живой разговор"),
+                4 => ("Working…", "Выполняю…"),
+                5 => ("Finishing", "Завершаю"),
+                7 => ("Choose mode", "Выбор режима"),
+                _ => ("Paused", "Пауза"),
+            };
+            let fade = |a: f32, rgb: u32| ((a * reveal) as u32) << 24 | rgb;
+            let x = |u: f32| if left { WIDTH as f32 - u } else { u };
+            let shift = 6. * (1. - reveal);
+            let span = if hover { 292. } else { 154. };
+            let start = 78. - shift;
+            let origin = if left { x(start + span) } else { start };
+            // Transparent hit bridge. Never repaint the outer corners of the cloud.
+            g.fill(&Path::rounded(x(if left { 86. } else { 56. })*s, 31.*s, 30.*s, 14.*s, s)?, 0x01000000)?;
+            let wing = Path::rounded(origin*s, 20.*s, span*s, 36.*s, 18.*s)?;
+            g.fill(&wing, fade(200., 0x19181d))?;
+            g.stroke(&wing, fade(82., 0xff827e), s)?;
+            let label_x = if left { x(start+154.) } else { start };
+            g.label(lang, if lang == Lang::Ru { ru } else { en }, gp::RectF {
+                X: label_x*s, Y: 20.*s, Width: 154.*s, Height: 36.*s,
+            }, 13.0*s, (255. * reveal) as u32)?;
+            if hover {
+                let (stop, close, plus) = (x(STOP as f32-shift), x(CLOSE as f32-shift), x(352.-shift));
+                g.fill(&Path::rounded((stop-6.)*s, 32.*s, 12.*s, 12.*s, 2.*s)?, fade(255., 0xff3946))?;
+                let ink = fade(255., 0xffffff);
+                for d in [-5., 5.] {
+                    g.line((close-5.,38.-d), (close+5.,38.+d), ink, 1.8, s)?;
                 }
-                let shift = 10. * (1. - reveal);
-                let fade = |a: f32, rgb: u32| ((a * reveal) as u32) << 24 | rgb;
-                // Bridge orb-to-wing gap so moving pointer onto Stop/Close/+ never flickers.
-                g.fill(&Path::rounded(40. * s, 20. * s, 50. * s, 36. * s, s)?, 0x01000000)?;
-                let width = if hover { 292. } else { 154. };
-                let wing = Path::rounded((76. - shift) * s, 20. * s, width * s, 36. * s, 18. * s)?;
-                g.fill(&wing, fade(172., 0x1c181b))?;
-                let border = match palette {
-                    Palette::Control => 0xff3b47,
-                    Palette::Dictate => 0xff8a73,
-                    Palette::Standby => 0xe6d2b8,
-                };
-                g.stroke(&wing, fade(115., border), 1.0 * s)?;
-                g.label(
-                    lang,
-                    label,
-                    gp::RectF {
-                        X: (84. - shift) * s,
-                        Y: 20. * s,
-                        Width: 142. * s,
-                        Height: 36. * s,
-                    },
-                    13.0 * s,
-                    (255. * reveal) as u32,
-                )?;
-                if hover {
-                    let (stop, close, plus) = (STOP as f32 - shift, CLOSE as f32 - shift, 352. - shift);
-                    g.fill(&Path::rounded((stop - 6.) * s, 32. * s, 12. * s, 12. * s, 2. * s)?, fade(255., 0xff3946))?;
-                    let ink = fade(255., 0xffffff);
-                    for d in [-5., 5.] {
-                        g.line((close - 5., 38. - d), (close + 5., 38. + d), ink, 1.8, s)?;
-                    }
-                    g.line((plus - 6., 38.), (plus + 6., 38.), ink, 1.8, s)?;
-                    g.line((plus, 32.), (plus, 44.), ink, 1.8, s)?;
-                }
-                Some(())
-            },
-        )
+                g.line((plus-6.,38.), (plus+6.,38.), ink, 1.8, s)?;
+                g.line((plus,32.), (plus,44.), ink, 1.8, s)?;
+            }
+            Some(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::overlay) fn floating(state: u32, lang: Lang, s: f32, level: u8, phase: f32, reveal: f32, hover: bool, light: bool) -> Option<Self> {
+        let mut image = Self::wing(state, lang, s, reveal, hover, false)?;
+        Cloud::default().paint(&mut image, false, state, level as f32 / 10., phase, light);
+        Some(image)
     }
 }

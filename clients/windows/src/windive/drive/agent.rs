@@ -698,14 +698,67 @@ impl Drive {
                 }
                 if history.len() >= 64 { history.remove(0); }
                 history.push(json!({"action": kind, "value": if private_text(&v) { "[private]" } else { &v }}));
+                if history.len() > 16 && turns.is_multiple_of(8) {
+                    compact_memo(&mut working_memo, &history, &cfg.key);
+                }
                 if step["finish"] == true && allow_early_finish(&kind, &request) {
                     return Ok(());
                 }
-                if kind == "open_url" { self.wait(1200)?; }
-                transition = Some(Transition::new(window, hash, if kind == "scroll" { 150 } else { 110 }));
+                if kind == "open_url" {
+                    self.settle_open_url(device, window, hash, signal)?;
+                    transition = None;
+                } else {
+                    transition = Some(Transition::new(window, hash, if kind == "scroll" { 150 } else { 110 }));
+                }
             }
         }
     }
+
+    /// Adaptive paint settle after `open_url`: fast pages finish in ~600 ms,
+    /// slower sites get up to 2400 ms so turn 2 never captures a blank loading tab.
+    fn settle_open_url(
+        &mut self,
+        device: &mut Option<WinCapture>,
+        origin_window: isize,
+        origin_hash: [u8; 32],
+        signal: Option<panorama::Signal>,
+    ) -> ResultOf<()> {
+        let start = Instant::now();
+        self.wait(350)?;
+        let Some(probe) = signal else {
+            return self.wait(850);
+        };
+        let mut last = origin_hash;
+        let mut painted_at: Option<Instant> = None;
+        while start.elapsed() < Duration::from_millis(2400) {
+            self.active()?;
+            let now_win = crate::scene::window();
+            let cur = device.as_mut().and_then(|d| probe.poll(d)).unwrap_or(last);
+            if cur != last || now_win != origin_window {
+                last = cur;
+                painted_at = Some(Instant::now());
+            } else if painted_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(280))
+                && start.elapsed() >= Duration::from_millis(650)
+            {
+                break;
+            }
+            self.wait(45)?;
+        }
+        Ok(())
+    }
+}
+
+fn compact_memo(memo: &mut String, history: &[Value], key: &str) {
+    let tail: Vec<String> = history.iter().rev().take(8).rev().filter_map(|h| {
+        let act = h["action"].as_str()?;
+        let val = h["value"].as_str().unwrap_or("");
+        if private_text(val) || (!key.is_empty() && val.contains(key)) { return None; }
+        Some(if val.is_empty() { act.to_owned() } else { format!("{act}({})", val.chars().take(24).collect::<String>()) })
+    }).collect();
+    if tail.is_empty() { return; }
+    let joined = tail.join("->");
+    let merged = if memo.is_empty() { joined } else { format!("{memo} | {joined}") };
+    *memo = merged.chars().rev().take(320).collect::<String>().chars().rev().collect();
 }
 
 fn allow_early_finish(kind: &str, request_lower: &str) -> bool {
@@ -723,6 +776,17 @@ fn early_finish_blocks_open_and_read_tasks() {
     assert!(!allow_early_finish("click", "открой страницу и скажи заголовок"));
     assert!(allow_early_finish("press", "нажми enter"));
     assert!(allow_early_finish("scroll", "прокрути страницу вниз"));
+    let mut memo = String::new();
+    let hist = vec![
+        json!({"action": "open_url", "value": "https://example.org"}),
+        json!({"action": "click", "value": "e2e4"}),
+        json!({"action": "type", "value": "sk-secret-key-value"}),
+    ];
+    compact_memo(&mut memo, &hist, "sk-secret-key-value");
+    assert!(memo.contains("open_url(https://example.org)"));
+    assert!(memo.contains("click(e2e4)"));
+    assert!(!memo.contains("sk-secret"));
+    assert!(memo.chars().count() <= 320);
 }
 
 #[test]

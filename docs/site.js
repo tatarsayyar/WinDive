@@ -37,6 +37,15 @@ function measuredLink(path){
 
 if(measuring)document.querySelectorAll('.langs a').forEach(a=>a.href=measuredLink(a.href));
 
+// Localized pages and the embedded route get the version from the release feed.
+const version = document.querySelector('.version');
+if (version && /\b7\.0\.0\b/.test(version.textContent) && !version.querySelector('.edition')) {
+  const edition = document.createElement('span');
+  edition.className = 'edition';
+  edition.textContent = 'Bubble 2.0';
+  version.insertBefore(edition, version.querySelector('svg'));
+}
+
 const examples = [...document.querySelectorAll('.prompt [aria-live] span')];
 const next = document.querySelector('.prompt button:not([data-orbit])');
 let index = 0;
@@ -327,10 +336,13 @@ function setupOrbit() {
       // Reduce travel on motion-sensitive desktops, retaining the beat and glow.
       const calm=motion.matches;
       const pulse=Math.min(1.2,.48*bass+.38*middle+.30*air);
-      if(paint)paint(time*(calm?.45:1.38),drive*(calm?.42:1),shine,t);
-      image.style.scale=(1+(calm?.012:.045)*(breath-.5)+(calm?.051:.113)*pulse).toFixed(4);
-      image.style.opacity=Math.min(1,(paint?.65:.71)+.10*breath+.22*shine+.24*pulse).toFixed(3);
-      glow.style.setProperty('--halo',Math.min(1,.12+.18*breath+.91*pulse).toFixed(3));
+      // Let the outer glow trail the bass without resizing the control itself.
+      const swell=calm?0:.06*breath+.13*drive;
+      glow.style.setProperty('--pulse',(1+swell).toFixed(3));
+      if(paint)paint(calm?0:time*1.12,calm?0:drive,shine,t);
+      image.style.scale=calm?"1":(1+.052*(breath-.5)+.085*pulse).toFixed(4);
+      image.style.opacity=Math.min(1,(paint?.62:.69)+.13*breath+.18*shine+.21*pulse).toFixed(3);
+      glow.style.setProperty('--halo',Math.min(1,.17+.27*breath+.82*pulse).toFixed(3));
       if(active||middle>.008||bass>.008||air>.008||moving){
         moving=active||middle>.008||bass>.008||air>.008;
         const [lo,mid,hi]=[bass,middle,air];
