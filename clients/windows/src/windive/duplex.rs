@@ -429,11 +429,32 @@ impl Field {
         let _el=Self::canvas_focus(&api,hwnd,pid)?;
         Some(Self::Window((hwnd,Some(api))))
     }
-    // Equality on the bound, focused, non-password Edit only.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Native(h) => {
+                let mut len = 0usize;
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+                        probe::hwnd(*h),
+                        windows::Win32::UI::WindowsAndMessaging::WM_GETTEXTLENGTH,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                        windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG
+                            | windows::Win32::UI::WindowsAndMessaging::SMTO_BLOCK,
+                        40,
+                        Some(&mut len),
+                    ).0 != 0 && len == 0
+                }
+            }
+            Self::Automation(_, _, _) => ["", "\n", "\r\n"].into_iter().any(|v| self.equals(v)),
+            Self::Window(_) => false,
+        }
+    }
+    // Equality on the bound, focused, non-password Edit/Document only.
     fn equals(&self, text: &str) -> bool {
         use windows::Win32::{
             System::Variant::VARIANT,
-            UI::Accessibility::{TreeScope_Element, UIA_ValueValuePropertyId},
+            UI::Accessibility::{TreeScope_Element, UIA_DocumentControlTypeId, UIA_ValueValuePropertyId},
         };
         let Self::Automation(api, el, _) = self else {
             return false;
@@ -442,7 +463,7 @@ impl Field {
         unsafe {
             if el.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
                 && el.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
-                && el.CurrentControlType().ok() == Some(UIA_EditControlTypeId)
+                && el.CurrentControlType().ok().is_some_and(|id| id == UIA_EditControlTypeId || id == UIA_DocumentControlTypeId)
                 && let Ok(test) = api.CreatePropertyCondition(UIA_ValueValuePropertyId, &VARIANT::from(text))
                 && let Ok(hit) = el.FindFirst(TreeScope_Element, &test)
             {
@@ -553,8 +574,9 @@ struct Recipient {
     birth: u64,
     // Cached typing mode for the lifetime of this bound Recipient.
     pace: crate::platform::win::input::TypingMode,
-    // 16-phrase LIFO Voice Undo stack: (char_count, input_count, hwnd). Reset on window/input change.
+    // 16-sentence LIFO Voice Undo stack: (char_count, input_count, hwnd). Reset on window/input change.
     undo_stack: std::collections::VecDeque<(usize, u64, isize)>,
+    sentence_ended: bool,
     // Only our own prefix and the empty editor’s original line terminator.
     prefix: Option<(String, &'static str)>,
     field: Field,
@@ -592,6 +614,7 @@ impl Recipient {
             birth,
             pace,
             undo_stack: std::collections::VecDeque::with_capacity(16),
+            sentence_ended: true,
             prefix,
             field,
         };
@@ -787,6 +810,14 @@ impl Session {
             self.suspend();
         }
         if self.recipient.is_none() {
+            // Once Alt+Tab already switched to clipboard stash mode on another window,
+            // stash immediately (<1ms) instead of sleeping 950ms in await_field and racing Ctrl+Win stop.
+            if hotkey && self.clipboard.active()
+                && !engine.origin.as_ref().is_some_and(Origin::same_window)
+                && crate::platform::win::monitor::escape_count() < 2
+            {
+                return self.undelivered(text);
+            }
             let anchor = self.anchor.as_ref().map(|a| a.hwnd);
             let mut restored = false;
             let bound = await_field(hotkey, || {
@@ -803,11 +834,15 @@ impl Session {
                 Ok(got)
             })?;
             let Some(mut recipient) = bound else {
-                engine.check(false)?;
-                if hotkey && dictation::idle_since().is_some()
-                    && engine.origin.as_ref().is_some_and(Origin::same_window) {
+                if crate::platform::win::monitor::escape_count() >= 2 {
+                    engine.check(false)?;
+                }
+                // Preserve undelivered dictation in the clipboard even after Alt+Tab / focus switch
+                // so the user never loses speech mid-phrase and can paste with Ctrl+V on finish.
+                if hotkey && dictation::idle_since().is_some() {
                     return self.undelivered(text);
                 }
+                engine.check(false)?;
                 return Err(FIELD_UNAVAILABLE.into());
             };
             let origin = engine.origin.as_ref().ok_or(CHANGED)?;
@@ -817,7 +852,7 @@ impl Session {
                 crate::health(format_args!("dictation_field verified=true rebound={}", self.active));
             }
             if !matches!(recipient.field, Field::Window(_)) {
-                let already_nonempty = recipient.prefix.is_none();
+                let already_nonempty = !recipient.field.is_empty();
                 recipient.stream.append = already_nonempty
                     || (self.active && self.anchor.as_ref().is_some_and(|a|
                         a.hwnd == recipient.focus.0 && a.pid == recipient.pid && a.birth == recipient.birth));
@@ -844,7 +879,7 @@ impl Session {
             return Err(LEASE_CHANGED.into());
         }
         if !preverified && !recipient.current() {
-            if bound && engine.origin.as_ref().is_some_and(Origin::same_window) {
+            if bound {
                 return self.undelivered(text);
             }
             let reason = self.pause_reason();
@@ -874,16 +909,40 @@ impl Session {
             engine.insert_literal(&literal)
         };
         if outcome.is_ok() {
-            let chars = literal.chars().count();
-            if chars > 0 && chars <= 256 {
-                let now_input = crate::platform::win::monitor::user_input_count();
-                if recipient.undo_stack.back().is_some_and(|&(_, inp, hwnd)| inp != now_input || hwnd != recipient.focus.0) {
-                    recipient.undo_stack.clear();
+            let now_input = crate::platform::win::monitor::user_input_count();
+            if recipient.undo_stack.back().is_some_and(|&(_, inp, hwnd)| inp != now_input || hwnd != recipient.focus.0) {
+                recipient.undo_stack.clear();
+                recipient.sentence_ended = true;
+            }
+            // Group streaming deltas into sentence-level Undo entries and split at internal
+            // sentence boundaries (. ! ? …) so Voice Undo erases ONLY the last spoken sentence.
+            let mut rest = literal.as_str();
+            while !rest.is_empty() {
+                let split_at = rest
+                    .char_indices()
+                    .find(|&(i, c)| {
+                        matches!(c, '.' | '!' | '?' | '…')
+                            && rest[i + c.len_utf8()..].starts_with(char::is_whitespace)
+                    })
+                    .map(|(i, c)| i + c.len_utf8());
+                let (part, next) = match split_at {
+                    Some(end_idx) => (&rest[..end_idx], &rest[end_idx..]),
+                    None => (rest, ""),
+                };
+                let chars = part.chars().count();
+                if chars > 0 {
+                    if !recipient.sentence_ended
+                        && let Some(last) = recipient.undo_stack.back_mut()
+                        && last.0 + chars <= 512
+                    {
+                        last.0 += chars;
+                    } else if chars <= 512 {
+                        if recipient.undo_stack.len() >= 16 { recipient.undo_stack.pop_front(); }
+                        recipient.undo_stack.push_back((chars, now_input, recipient.focus.0));
+                    }
+                    recipient.sentence_ended = part.trim_end().ends_with(['.', '!', '?', '…']);
                 }
-                if recipient.undo_stack.len() >= 16 {
-                    recipient.undo_stack.pop_front();
-                }
-                recipient.undo_stack.push_back((chars, now_input, recipient.focus.0));
+                rest = next;
             }
         }
         if outcome.is_ok() && !bound && let Some((expected, suffix)) = expected {
@@ -918,25 +977,28 @@ impl Session {
         };
         let now_input = crate::platform::win::monitor::user_input_count();
         if chars == 0
-            || chars > 256
+            || chars > 512
             || saved_hwnd != crate::scene::window()
             || now_input == u64::MAX
             || now_input != saved_input
             || !recipient.current()
         {
             recipient.undo_stack.clear();
+            recipient.sentence_ended = true;
             return Err("Поле или курсор изменились — отмена отменена.".into());
         }
         let mut none = None;
         let proof = TextWitness::bound(recipient, " ", &mut none);
         engine.backspace_bound(chars, &proof)?;
         recipient.prefix = None;
+        recipient.sentence_ended = true;
         Ok(chars)
     }
     pub fn boundary(&mut self) {
         if let Some(r) = self.recipient.as_mut() {
             r.prefix = None;
             r.undo_stack.clear();
+            r.sentence_ended = true;
             r.stream.append = false
         }
     }

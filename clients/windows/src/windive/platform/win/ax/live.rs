@@ -357,15 +357,23 @@ impl LiveTree {
                 let root = self.base.uia.ElementFromHandle(probe::hwnd(root_h)).map_err(err("root"))?;
                 let cond = self.base.uia.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).map_err(err("scroll_cond"))?;
                 let arr = root.FindAll(TreeScope_Subtree, &cond).map_err(err("scroll_find"))?;
-                let (mut best, mut fit) = (None, false);
-                for i in 0..arr.Length().unwrap_or(0).min(64) {
+                let mut cands: Vec<(f64, IUIAutomationScrollPattern)> = Vec::new();
+                let mut fit = false;
+                for i in 0..arr.Length().unwrap_or(0).min(96) {
                     let Ok(cand) = arr.GetElement(i) else { continue };
                     if cand.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) { continue; }
                     let Ok(p) = cand.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else { continue };
-                    if p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) { best = Some(p); break; }
-                    fit = true;
+                    if p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) {
+                        let vs = p.CurrentVerticalViewSize().unwrap_or(100.0);
+                        cands.push((vs, p));
+                    } else {
+                        fit = true;
+                    }
                 }
-                if let Some(p) = best {
+                // Prefer real inner scrollable containers (smallest viewport % < 99.5%) over outer shells (e.g. Task Manager).
+                cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut fallback_out = None;
+                for (_, p) in cands {
                     let before_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
                     let mut after_pct = before_pct;
                     if before_pct >= 0.0 {
@@ -382,6 +390,14 @@ impl LiveTree {
                         std::thread::sleep(std::time::Duration::from_millis(75));
                         after_pct = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
                     }
+                    let moved = (after_pct - before_pct).abs() >= 0.1;
+                    if moved {
+                        let (fg_unchanged, fg_restored) = restore_fg(fg_before, 0);
+                        return Ok(serde_json::json!({"ok":true,"background":true,"hwnd":window,"op":"scroll","dy":delta,"before_pct":before_pct,"after_pct":after_pct,"fg_unchanged":fg_unchanged,"fg_restored":fg_restored}));
+                    }
+                    if fallback_out.is_none() { fallback_out = Some((before_pct, after_pct)); }
+                }
+                if let Some((before_pct, after_pct)) = fallback_out {
                     let (fg_unchanged, fg_restored) = restore_fg(fg_before, 0);
                     return Ok(serde_json::json!({"ok":true,"background":true,"hwnd":window,"op":"scroll","dy":delta,"before_pct":before_pct,"after_pct":after_pct,"fg_unchanged":fg_unchanged,"fg_restored":fg_restored}));
                 }

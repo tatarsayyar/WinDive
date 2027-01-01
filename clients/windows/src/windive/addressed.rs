@@ -185,7 +185,11 @@ pub(super) fn possibly_code(raw:&str)->bool {
     let n=spoken.chars().count();
     if n==0 {return false}
     let limit = match n { 1..=2 => 0, 3 => 1, _ => 2 };
-    [audio.control_word_display(), audio.pause_word_display(), audio.agent_word_display(), audio.undo_word_display()]
+    [
+        audio.control_word_display(), audio.pause_word_display(),
+        audio.agent_word_display(), audio.undo_word_display(),
+        "отмени фразу", "отмени последнее", "удали последнее", "удали фразу",
+    ]
         .into_iter()
         .any(|cw| {
             let code = compact_word(cw);
@@ -246,9 +250,10 @@ pub(crate) fn control(raw:&str) -> Option<Control> {
         folded = mode.replace("ck","k").replace("ct","kt").replace("ei","oi");
         folded.as_str()
     } else {mode};
+    let mode = mode.strip_prefix("rezhim ").or_else(|| mode.strip_prefix("mode ")).unwrap_or(mode);
     let selected = match mode {
-        "diktovka"|"diktovku"|"diktovat"|"diktui"|"dictovka"|"dictoka"|"diktoka"|"dictation"|"diktation"=>Dictate,
-        "upravlenie"|"upravlyat"|"komandi"|"komandy"|"voice control"|"control"=>Command,
+        "diktovka"|"diktovku"|"diktovki"|"diktovat"|"diktui"|"dictovka"|"dictoka"|"diktoka"|"dictation"|"diktation"=>Dictate,
+        "upravlenie"|"upravleniya"|"upravlyat"|"komandi"|"komandy"|"voice control"|"control"=>Command,
         "zhivoi"|"zhivoi razgovor"|"zhivoy"|"laiv"|"live"|"live conversation"=>Live,
         _=>return None,
     };

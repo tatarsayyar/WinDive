@@ -153,7 +153,13 @@ pub fn local(task: &str) -> Option<Vec<Value>> {
         _ => "",
     };
     if !key.is_empty() { return Some(press(key)); }
-    None
+    match s {
+        "прокрути вниз" | "прокрути страницу вниз" | "прокрутить вниз" | "прокрутить страницу вниз"
+        | "листай вниз" | "листать вниз" | "скролл вниз" | "scroll down" => Some(vec![action("scroll", "-6")]),
+        "прокрути вверх" | "прокрути страницу вверх" | "прокрутить вверх" | "прокрутить страницу вверх"
+        | "листай вверх" | "листать вверх" | "скролл вверх" | "scroll up" => Some(vec![action("scroll", "6")]),
+        _ => None,
+    }
 }
 /// Single-app launch commands handled locally without an API key or cloud latency.
 fn quick_open_app(task: &str) -> Option<&'static str> {

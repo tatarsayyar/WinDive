@@ -48,7 +48,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-const VERSION: &str = "6.4.0";
+const VERSION: &str = "6.5.0";
 const READY_DICTATE: &str = "Микрофон готов";
 const READY_LIVE: &str = "Живой разговор · говорите";
 const READY_LOCAL: &str = "Слушаю · только локальные команды. ИИ не настроен.";
@@ -233,6 +233,7 @@ fn live(
         let wake_required = addressed_only.clone();
         scope.spawn(move || {
             let mut correction: Option<drive::steer::VoicePause> = None;
+            let mut last_undo: Option<Instant> = None;
             let capture_mode = hotkey.clone();
             let process = |text: String, end: Instant, origin: Option<voice::Origin>, literal:bool| {
                 if finished.load(SeqCst) { return; }
@@ -263,7 +264,11 @@ fn live(
                 if let Some(next) = command.filter(|v| *v != Control::Stop) {
                     if feedback::reject_echo(end, false, &text) { return; }
                     if next == Control::Undo {
-                        let _ = tx.send(Event::Undo);
+                        // Debounce dual-engine (TinyASR + Google Live) duplicate Undo for the same utterance.
+                        if last_undo.is_none_or(|at| at.elapsed() > Duration::from_millis(1800)) {
+                            last_undo = Some(Instant::now());
+                            let _ = tx.send(Event::Undo);
+                        }
                         return;
                     }
                     if next == Control::Pause {
@@ -650,10 +655,12 @@ fn live(
         diagnostic::released(engine.held_count());
         health(format_args!("held={}", engine.held_count()));
         let finished_by_toggle = dictate && !stop.load(SeqCst) && outcome.is_ok();
+        let canceled_by_esc = win::monitor::escape_count() >= 2;
         stop.store(true, SeqCst);
         overlay::hide();
-        let copied = (finished_by_toggle || dictate && spoken_finish.load(SeqCst))
-            && outcome.is_ok() && duplex.clipboard.active();
+        // Publish stashed dictation to clipboard on toggle, spoken Stop, or UI Stop button;
+        // only explicit Esc×2 cancellation discards stashed dictation.
+        let copied = dictate && outcome.is_ok() && !canceled_by_esc && duplex.clipboard.active();
         let published = if !copied { Ok(()) }
             else if duplex::clipboard_safe() { duplex.clipboard.publish() }
             else { Err(duplex::FIELD_UNAVAILABLE.to_owned()) };

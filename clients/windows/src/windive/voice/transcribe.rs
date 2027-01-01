@@ -364,6 +364,33 @@ impl Prefix {
     fn word(s:&str)->String{
         s.trim_matches(|c:char|!c.is_alphanumeric()).to_lowercase().replace('ё', "е")
     }
+    // Strip 1-word ASR sliding-window carry-over at a fresh sentence boundary
+    // ("... варежка." -> "варежка. Мальчик..." or "Здравствуй, сестра." -> "Здравствуй, большое...").
+    fn strip_carryover(&self, text: &str) -> String {
+        if !self.written.is_empty() || self.tail.is_empty() { return text.to_owned(); }
+        let words: Vec<_> = text.split_whitespace().collect();
+        let Some(&first) = words.first() else { return String::new(); };
+        let w0 = Self::word(first);
+        if w0.chars().count() < 3 { return text.to_owned(); }
+        let repeats_end = self.tail.last().is_some_and(|last| *last == w0)
+            && (first.ends_with(['.', '!', '?', '…', ',']) || words.len() == 1);
+        let repeats_open = self.tail.len() <= 5
+            && self.tail.first().is_some_and(|open| *open == w0)
+            && first.ends_with(',')
+            && words.get(1).is_some_and(|next| next.chars().next().is_some_and(char::is_lowercase));
+        // Lowercase carry-over word from the previous sentence's sliding window (e.g. "... сидит синица." -> "ветке за окном...").
+        let repeats_mid_lower = w0.chars().count() >= 4
+            && first.chars().next().is_some_and(char::is_lowercase)
+            && self.tail.iter().any(|prev| *prev == w0)
+            && words.len() >= 2;
+        if !repeats_end && !repeats_open && !repeats_mid_lower { return text.to_owned(); }
+        let mut rest = words[1..].join(" ");
+        if (repeats_open || repeats_mid_lower) && let Some(ch) = rest.chars().next() {
+            let up: String = ch.to_uppercase().collect();
+            rest.replace_range(..ch.len_utf8(), &up);
+        }
+        rest
+    }
     fn similar(a: &str, b: &str) -> bool {
         let (a, b) = (Self::word(a), Self::word(b));
         if a == b { return true; }
@@ -694,7 +721,8 @@ pub(super) fn stream(
                     && mode() == (dictate, addressed)
                     && can_flush(&l.cancel, &l.epoch, generation)
                 {
-                    let delta = prefix.advance_hold(t.trim(), false, if local { 2 } else { 1 });
+                    let cleaned = prefix.strip_carryover(t.trim());
+                    let delta = if cleaned.is_empty() { String::new() } else { prefix.advance_hold(&cleaned, false, if local { 2 } else { 1 }) };
                     if !delta.is_empty() {
                         last_emit = Instant::now();
                         crate::health(format_args!("dictation_delta_ms={}", start.elapsed().as_millis()));
@@ -754,7 +782,8 @@ pub(super) fn stream(
                     let rest = prefix.advance(t, true);
                     (!rest.is_empty()).then_some((rest, end))
                 } else if dictate {
-                    gate.dictate_segment(t.into(), end)
+                    let cleaned = prefix.strip_carryover(t);
+                    if cleaned.is_empty() { None } else { gate.dictate_segment(cleaned, end) }
                 } else {
                     gate.recognized(t.into(), end, true, false, false)
                 };

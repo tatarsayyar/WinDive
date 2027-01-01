@@ -698,13 +698,31 @@ impl Drive {
                 }
                 if history.len() >= 64 { history.remove(0); }
                 history.push(json!({"action": kind, "value": if private_text(&v) { "[private]" } else { &v }}));
-                if step["finish"] == true {
+                if step["finish"] == true && allow_early_finish(&kind, &request) {
                     return Ok(());
                 }
+                if kind == "open_url" { self.wait(1200)?; }
                 transition = Some(Transition::new(window, hash, if kind == "scroll" { 150 } else { 110 }));
             }
         }
     }
+}
+
+fn allow_early_finish(kind: &str, request_lower: &str) -> bool {
+    if matches!(kind, "open_url" | "open" | "open_path" | "switch" | "wait") {
+        return false;
+    }
+    !["прочитай", "прочти", "ответь", "скажи", "назови", "заголовок", "что на экране", "что написано",
+      "read", "answer", "tell me", "heading", "title", "what is"]
+        .iter().any(|w| request_lower.contains(w))
+}
+
+#[test]
+fn early_finish_blocks_open_and_read_tasks() {
+    assert!(!allow_early_finish("open_url", "открой сайт example.com и прочитай заголовок"));
+    assert!(!allow_early_finish("click", "открой страницу и скажи заголовок"));
+    assert!(allow_early_finish("press", "нажми enter"));
+    assert!(allow_early_finish("scroll", "прокрути страницу вниз"));
 }
 
 #[test]

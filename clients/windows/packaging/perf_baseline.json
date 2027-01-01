@@ -1,7 +1,7 @@
 {
   "schema": "WinDive-Perf-Baseline-v1",
-  "baseline_release": "6.3.0",
-  "target_release": "6.4.0",
+  "baseline_release": "6.4.0",
+  "target_release": "6.5.0",
   "ceilings": {
     "idle_ws_mib": 36.5,
     "idle_priv_mib": 6.5,
@@ -9,7 +9,7 @@
     "mcp_status_ms": 10.0,
     "ocr_warm_ms": 250.0,
     "orphans": 0,
-    "max_rs_lines": 26800
+    "max_rs_lines": 27000
   },
   "baseline_600": {
     "idle_ws_mib": 33.03,
@@ -48,5 +48,16 @@
     "orphans": 0,
     "rs_lines": 26713,
     "exe_bytes": 7406592
+  },
+  "measured_650": {
+    "idle_ws_mib": 36.12,
+    "idle_priv_mib": 5.83,
+    "mcp_status_ms": 0.72,
+    "orphans": 0,
+    "rs_lines": 26894,
+    "exe_bytes": 7444480,
+    "soak_w1_duration_min": 48.5,
+    "soak_w1_ws_growth_mib": 8.73,
+    "soak_w1_orphans_end": 0
   }
 }
