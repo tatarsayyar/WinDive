@@ -6,7 +6,7 @@
 
 Use voice or text to move between windows, find information in a browser and dictate in Russian offline with TinyASR.
 
-**[Download WinDive 6.4.0 (`WinDive.exe`, 7.4 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**　·　[ZIP](https://github.com/tatarsayyar/WinDive/releases/latest)　·　[Interactive guide](https://windive.sayyar.space/en/#guide)
+**[Download WinDive 6.5.0 (`WinDive.exe`, 7.4 MB)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**　·　[ZIP](https://github.com/tatarsayyar/WinDive/releases/latest)　·　[Interactive guide](https://windive.sayyar.space/en/#guide)
 
 Windows x64 · [SHA-256](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Update signatures](docs/SIGNING.md) · [Privacy](docs/PRIVACY.md)
 

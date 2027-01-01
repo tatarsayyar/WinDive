@@ -6,7 +6,7 @@
 
 Управляйте окнами голосом и текстом, находите данные в браузере и диктуйте по-русски без интернета с TinyASR.
 
-**[Скачать WinDive 6.4.0 (`WinDive.exe`, 7,4 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**　·　[ZIP](https://github.com/tatarsayyar/WinDive/releases/latest)　·　[Интерактивная инструкция](https://windive.sayyar.space/ru/#guide)
+**[Скачать WinDive 6.5.0 (`WinDive.exe`, 7,4 МБ)](https://github.com/tatarsayyar/WinDive/releases/latest/download/WinDive.exe)**　·　[ZIP](https://github.com/tatarsayyar/WinDive/releases/latest)　·　[Интерактивная инструкция](https://windive.sayyar.space/ru/#guide)
 
 Windows x64 · [SHA-256](https://github.com/tatarsayyar/WinDive/releases/latest/download/SHA256SUMS.txt) · [Подпись обновлений](SIGNING.md) · [Конфиденциальность](PRIVACY.md)
 
